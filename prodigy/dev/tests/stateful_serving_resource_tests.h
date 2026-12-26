@@ -1814,10 +1814,6 @@ static void testStaleMemberUnderServingRecord(TestSuite& suite, StreamingTestBra
                      others[1]->advertisements.contains(service), "stale_member_loses_the_client_role");
   }
   others[0]->runtimeReady = true;
-  brain.conditionalSlotApplications.insert(deployment.plan.config.applicationID);
-  settle();
-  suite.expect(!kills() && brain.containers.contains(staleUUID) && held("conditional store"), "stale_member_of_a_conditional_store_stays");
-  brain.conditionalSlotApplications.erase(deployment.plan.config.applicationID);
   deployment.statefulWorkerTopologyUpgradePending = true;
   brain.replaceStaleServingMembers();
   suite.require(!kills() && brain.containers.contains(staleUUID) && held("still being changed"), "stale_member_stays_while_an_upgrade_starts");

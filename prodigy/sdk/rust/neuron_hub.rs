@@ -1551,9 +1551,8 @@ pub enum ContainerTopic
    // accepts it and ignores the body.
    StatefulShardGroups = 39,
    // 40 is container -> Neuron recovery progress, which no SDK sends yet.
-   // One encoded conditional handoff, relayed to a member of a group with
-   // conditional routing. The SDK accepts it and ignores the body.
-   ConditionalHandoff = 41,
+   // 41 carried the retired conditional handoff; never reused, and from_u16
+   // rejects it as unknown.
    // Container -> Neuron only: a delivered credential does not work.
    CredentialFailing = 42,
    // An application's own metrics. This SDK does not offer them yet, so the
@@ -1596,7 +1595,6 @@ impl ContainerTopic
          37 => Ok(Self::StatefulMemberRetired),
          38 => Ok(Self::SingleHolder),
          39 => Ok(Self::StatefulShardGroups),
-         41 => Ok(Self::ConditionalHandoff),
          42 => Ok(Self::CredentialFailing),
          43 => Ok(Self::ApplicationMetrics),
          44 => Ok(Self::Panel),
@@ -2474,7 +2472,6 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::StatefulStoreSourceCut
          | ContainerTopic::StatefulStoreProofRecovery
          | ContainerTopic::StatefulShardGroups
-         | ContainerTopic::ConditionalHandoff
          | ContainerTopic::CredentialFailing
          | ContainerTopic::ApplicationMetrics
          | ContainerTopic::Panel => {}

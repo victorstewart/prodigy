@@ -423,9 +423,8 @@ enum class ContainerTopic : std::uint16_t {
   // accepts it and ignores the body.
   statefulShardGroups = 39,
   // 40 is container -> Neuron recovery progress, which no SDK sends yet.
-  // One encoded conditional handoff, relayed to a member of a group with
-  // conditional routing. The SDK accepts it and ignores the body.
-  conditionalHandoff = 41,
+  // 41 carried the retired conditional handoff; never reused, ingress rejects it.
+  reserved41 = 41,
   // Container -> Neuron only: a delivered credential does not work.
   credentialFailing = 42,
   // Container -> Neuron: an empty offer, or requestID and the application's
@@ -1622,7 +1621,6 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulMemberRetired) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulShardGroups) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::applicationMetrics) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::panel) ||
@@ -3317,7 +3315,6 @@ public:
       case ContainerTopic::statefulStoreProofRecovery:
       case ContainerTopic::statefulStoreSourceCut:
       case ContainerTopic::statefulShardGroups:
-      case ContainerTopic::conditionalHandoff:
       case ContainerTopic::credentialFailing:
         {
           return Result::ok;
@@ -3526,6 +3523,7 @@ public:
       case ContainerTopic::reserved25:
       case ContainerTopic::reserved26:
       case ContainerTopic::reserved29:
+      case ContainerTopic::reserved41:
         {
           return Result::protocol;
         }

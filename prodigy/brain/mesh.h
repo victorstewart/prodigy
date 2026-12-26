@@ -682,8 +682,7 @@ private:
   void createPairing(MeshNode *advertiser, MeshNode *subscriber, uint64_t service, bool notifyAdvertiser, bool notifySubscriber)
   {
     if (advertiser == subscriber || advertiser->advertisementGated(service) ||
-        pairingExcludedByReplacementWaiter(advertiser, subscriber) ||
-        !subscriber->permitsSubscriptionPairing(advertiser, service))
+        pairingExcludedByReplacementWaiter(advertiser, subscriber))
     {
       return;
     }
@@ -957,7 +956,7 @@ public:
     return from != to && to != subscriber && anyGroupForPairing(subscriber, service) != 0 &&
            pairingSecretFor(from, subscriber, service) != 0 && pairingSecretFor(to, subscriber, service) == 0 &&
            advertising.hasEntryFor(service, to) && !to->advertisementGated(service) &&
-           !pairingExcludedByReplacementWaiter(to, subscriber) && subscriber->permitsSubscriptionPairing(to, service);
+           !pairingExcludedByReplacementWaiter(to, subscriber);
   }
 
   // Withdraws one pairing from both sides. The caller has already paired the
@@ -1113,8 +1112,7 @@ public:
     struct RecoveredGroupPairing { uint128_t secret = 0; bool replay = false; };
     bytell_hash_map<MeshNode *, bytell_hash_map<uint64_t, RecoveredGroupPairing>> anyGroups;
     for (const auto& [secret, pairing] : bootingPairings) {
-      if (!pairing.advertiser || !pairing.subscriber || pairing.conflicting || !secret ||
-          !pairing.subscriber->permitsSubscriptionPairing(pairing.advertiser, pairing.service)) continue;
+      if (!pairing.advertiser || !pairing.subscriber || pairing.conflicting || !secret) continue;
       const uint64_t group = anyGroupForPairing(pairing.subscriber, pairing.service);
       if (!group) continue;
       auto& selected = anyGroups[pairing.subscriber][group];
@@ -1174,8 +1172,7 @@ public:
       else // two halves, good to go
       {
         const uint64_t group = pairing.conflicting ? 0 : anyGroupForPairing(pairing.subscriber, pairing.service);
-        if (pairing.conflicting || !pairing.subscriber->permitsSubscriptionPairing(pairing.advertiser, pairing.service) ||
-            (group && anyGroups[pairing.subscriber][group].secret != secret)) {
+        if (pairing.conflicting || (group && anyGroups[pairing.subscriber][group].secret != secret)) {
           pairing.advertiser->advertisementPairingFor(pairing.subscriber, secret, pairing.subscriberAddress,
               pairing.advertisementService, false);
           pairing.subscriber->subscriptionPairing(secret, pairing.advertiserAddress, pairing.subscriptionService,

@@ -289,7 +289,7 @@ Topic values:
 - `37`: `statefulMemberRetired` (topics `30` through `36` are Prodigy-internal and SDK parsing rejects them)
 - `38`: `singleHolder` (Neuron -> container only)
 - `39`: `statefulShardGroups` (Neuron -> container only; accepted and ignored)
-- `41`: `conditionalHandoff` (accepted and ignored)
+- `41`: retired (it carried the conditional handoff); never reused, and SDK parsing rejects it
 - `42`: `credentialFailing` (container -> Neuron only)
 - `43`: `applicationMetrics` (offered and answered by the C++ SDK only so far; no other SDK offers it, so its Neuron never asks)
 - `44`: `panel` (asked only of an application whose plan declares `panels`; answered by the C++ SDK only so far)

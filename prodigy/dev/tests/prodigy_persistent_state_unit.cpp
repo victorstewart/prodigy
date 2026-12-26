@@ -3076,9 +3076,8 @@ static void testStatelessAutoscaleRuntimeStateCodec(TestSuite& suite)
                "stateless_autoscale_v32_rejects_unordered_samples");
 }
 
-// A later release retains the first conditional assignment after its
-// temporary triple has retired. Each budget operation still names its own
-// result, even when UUID order is the reverse of commit order.
+// A budget record keeps the earlier tails, and each budget operation still
+// names its own result, even when UUID order is the reverse of commit order.
 static void testCombinedAuthorityTails(TestSuite& suite)
 {
   ProdigyMasterAuthorityRuntimeState state = {};
@@ -3092,9 +3091,6 @@ static void testCombinedAuthorityTails(TestSuite& suite)
     reservation.artifactSHA256.append('a');
     reservation.planSHA256.append('b');
   }
-  reservation.conditionalGenesisEligible = true;
-  reservation.initialConditionalDeploymentID = (uint64_t(reservation.applicationID) << 48) | 1;
-  reservation.initialConditionalOperationID = 91;
 
   auto& resize = state.resizeAdoptions.emplace_back();
   resize.containerUUID = 0x41a1;
@@ -3123,14 +3119,12 @@ static void testCombinedAuthorityTails(TestSuite& suite)
   String bytes = {};
   ProdigyMasterAuthorityRuntimeState decoded = {};
   const bool roundTrip = apply(first) && apply(second) && BitseryEngine::serialize(bytes, state) &&
-      masterAuthorityRecordVersion(bytes) == 47 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == state;
+      masterAuthorityRecordVersion(bytes) == 46 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == state;
   suite.expect(roundTrip && decoded.nextResizeDeltaID == 8 && decoded.resizeAdoptions.size() == 1 &&
                    decoded.resizeAdoptions.front() == resize && decoded.statefulServingAuthorities.empty() &&
                    decoded.deploymentVersionReservations.size() == 1 &&
-                   decoded.deploymentVersionReservations.front().initialConditionalOperationID == 91 &&
-                   decoded.deploymentVersionReservations.front().initialConditionalDeploymentID == ((uint64_t(0x36a2) << 48) | 1) &&
-                   prodigyInitialConditionalCohortsValid(decoded, {}),
-               "authority_v47_keeps_v45_resize_and_retired_initial_assignment");
+                   decoded.deploymentVersionReservations.front().highWaterVersionID == 2,
+               "authority_v46_keeps_v45_resize_and_version_reservation");
   const auto *prior = prodigyFindMachineBudgetReceipt(decoded.machineBudgetReceipts, first.operationID);
   const auto *latest = prodigyFindMachineBudgetReceipt(decoded.machineBudgetReceipts, second.operationID);
   suite.expect(roundTrip && decoded.generation == 52 && decoded.machineSchemas.size() == 1 &&
@@ -3138,7 +3132,7 @@ static void testCombinedAuthorityTails(TestSuite& suite)
                    decoded.machineBudgetReceipts.size() == 2 && latest == &decoded.machineBudgetReceipts.front() &&
                    prior && prodigyMachineBudgetReceiptMatches(*prior, first) && prior->budget == 13 && prior->generation == 51 &&
                    prodigyMachineBudgetReceiptMatches(*latest, second) && latest->budget == 11 && latest->generation == 52,
-               "authority_v47_keeps_both_v46_budget_results_in_uuid_order");
+               "authority_v46_keeps_both_budget_results_in_uuid_order");
 }
 
 // The deployment version high-water marks are the v36 tail. v36 is cumulative
@@ -3252,61 +3246,21 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                    decodes(v36Bytes, &v36State) && decodes(v34Bytes, &v34State),
                "deployment_version_v36_is_the_v34_bytes_an_empty_single_holder_slot_and_the_tail");
 
-  // The original v36 entries keep their bytes. v47 appends a positional
-  // tag per application after the cumulative v46 budget receipts.
-  auto unbound = v36State;
-  unbound.deploymentVersionReservations[1].conditionalGenesisEligible = true;
-  const auto unboundBytes = encode(unbound);
-  auto materialized = unbound;
-  auto& bound = materialized.deploymentVersionReservations[1];
-  bound.initialConditionalDeploymentID = (uint64_t(second.applicationID) << 48) | 1;
-  bound.initialConditionalOperationID = 91;
-  const auto boundBytes = encode(materialized);
-  suite.expect(masterAuthorityRecordVersion(unboundBytes) == 47 && masterAuthorityRecordVersion(boundBytes) == 47 &&
-                   decodes(unboundBytes, &unbound) && decodes(boundBytes, &materialized) &&
-                   boundBytes.size() == unboundBytes.size() + 16 &&
-                   uint8_t(unboundBytes[unboundBytes.size() - 2]) == 0 && uint8_t(unboundBytes[unboundBytes.size() - 1]) == 1 &&
-                   uint8_t(boundBytes[boundBytes.size() - 17]) == 2,
-               "conditional_v47_mixed_legacy_eligible_and_bound_without_budget");
-  auto advanced = materialized;
+  auto advanced = v36State;
   auto& latest = advanced.deploymentVersionReservations[1];
   latest.highWaterVersionID = 2;
   latest.planSHA256 = digest('e');
+  auto renamed = v36State;
+  renamed.deploymentVersionReservations[1].planSHA256 = digest('e');
   auto preserved = [](const auto& prior, const auto& next) {
     return prodigyDeploymentVersionReservationsPreserved(prior.deploymentVersionReservations, next.deploymentVersionReservations);
   };
-  suite.expect(preserved(unbound, materialized) && preserved(materialized, advanced) && preserved(unbound, advanced) &&
-                   !preserved(advanced, materialized) && !preserved(materialized, unbound) &&
-                   !preserved(v36State, unbound) && !preserved(unbound, v36State) && !preserved(advanced, v34State),
-               "conditional_preserves_first_binding_across_version_changes_only");
-  auto altered = advanced;
-  ++altered.deploymentVersionReservations[1].initialConditionalOperationID;
-  auto stale = unbound;
-  stale.deploymentVersionReservations[1].highWaterVersionID = 2;
-  suite.expect(!preserved(materialized, altered) && !preserved(stale, advanced),
-               "conditional_no_rebinding_or_late_first_assignment");
-  auto invalidWitness = [&](uint64_t deploymentID, uint64_t operationID) {
-    auto row = bound;
-    row.initialConditionalDeploymentID = deploymentID;
-    row.initialConditionalOperationID = operationID;
-    return !prodigyDeploymentVersionReservationValid(row);
-  };
-  suite.expect(invalidWitness(0, 91) && invalidWitness(bound.initialConditionalDeploymentID, 0) &&
-                   invalidWitness(bound.initialConditionalDeploymentID + 1, 91) &&
-                   invalidWitness((uint64_t(first.applicationID) << 48) | 1, 91),
-               "conditional_first_assignment_requires_matching_app_version_one_and_operation");
-  if (unboundBytes.size() < 18 || boundBytes.size() < 33) return;
-  String noWitness = {};
-  noWitness.assign(unboundBytes.data(), unboundBytes.size() - 2);
-  suite.expect(!decodes(withVersion(noWitness, 46)), "conditional_v46_without_budget_still_rejected");
-  auto tagRejected = [&](uint8_t tag) {
-    String bytes = {};
-    bytes.assign(unboundBytes.data(), unboundBytes.size() - 1);
-    bytes.append(&tag, 1);
-    return !decodes(bytes);
-  };
-  suite.expect(tagRejected(0) && tagRejected(2) && tagRejected(3) && !decodes(withVersion(boundBytes, 46)),
-               "conditional_rejects_empty_truncated_unknown_or_downgraded_tail");
+  suite.expect(preserved(v34State, v36State) && preserved(v36State, v36State) && preserved(v36State, advanced) &&
+                   !preserved(advanced, v36State) && !preserved(v36State, renamed) && !preserved(v36State, v34State),
+               "deployment_version_marks_only_advance");
+
+  // The budget receipts are the v46 tail. No Brain ever wrote v47, which
+  // assigned conditional slots: a record that names it is refused by name.
   auto budget = v36State;
   auto& receipt = budget.machineBudgetReceipts.emplace_back();
   receipt.operationID.assign("123e4567-e89b-42d3-a456-426614174002"_ctv);
@@ -3315,56 +3269,50 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   receipt.budget = 3;
   receipt.delta = 1;
   const auto budgetBytes = encode(budget);
-  budget.deploymentVersionReservations = advanced.deploymentVersionReservations;
-  auto legacyBudget = budget;
-  legacyBudget.deploymentVersionReservations[1].conditionalGenesisEligible = false;
-  legacyBudget.deploymentVersionReservations[1].initialConditionalDeploymentID = 0;
-  legacyBudget.deploymentVersionReservations[1].initialConditionalOperationID = 0;
-  const auto priorBytes = encode(legacyBudget);
-  const auto combinedBytes = encode(budget);
-  suite.expect(masterAuthorityRecordVersion(budgetBytes) == 46 && masterAuthorityRecordVersion(combinedBytes) == 47 &&
-                   combinedBytes.size() == priorBytes.size() + 18 &&
-                   std::memcmp(combinedBytes.data() + 16, priorBytes.data() + 16, priorBytes.size() - 16) == 0 &&
-                   decodes(combinedBytes, &budget) && !decodes(withVersion(budgetBytes, 47)),
-               "conditional_v47_extends_v46_budget_tail_exactly");
-  ProdigyMasterAuthorityRuntimeState reused = materialized;
+  suite.expect(masterAuthorityRecordVersion(budgetBytes) == 46 && decodes(budgetBytes, &budget),
+               "deployment_version_v46_budget_tail_round_trips");
+  auto reused = budget;
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, reused) && reused == v36State && encode(reused).equals(v36Bytes),
-               "conditional_legacy_decode_clears_reused_witness");
+               "deployment_version_v36_decode_clears_reused_budget");
+  auto refusedAsConditional = [&](const String& bytes) {
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+    const bool refused = !decodes(bytes) &&
+        prodigyMasterAuthorityRuntimeStateRetiredStateFailure == prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure;
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+    return refused;
+  };
+  {
+    // The old tail had one tag for each application: none, then eligible.
+    const uint8_t tags[2] = {0, 1};
+    String assigned = {};
+    assigned.assign(budgetBytes);
+    assigned.append(tags, sizeof(tags));
+    suite.expect(refusedAsConditional(withVersion(assigned, 47)) && refusedAsConditional(withVersion(budgetBytes, 47)),
+                 "retired_conditional_genesis_v47_refused_by_name");
+  }
 
-  // Validate only the join between reservations and serving payloads here.
+  // Validate only the join between an initial cohort and its payload here.
   // The serving validator separately owns topology and member digests.
-  auto paired = advanced;
+  auto paired = v36State;
   auto& initial = paired.statefulServingAuthorities.emplace_back();
   initial.initialCohortV1 = true;
   initial.applicationID = second.applicationID;
-  initial.deploymentID = bound.initialConditionalDeploymentID;
-  initial.operationID = bound.initialConditionalOperationID;
+  initial.deploymentID = (uint64_t(second.applicationID) << 48) | 1;
   Vector<BrainReplicatedContainerRuntimeState> members;
-  for (uint8_t slot = 1; slot <= 3; ++slot)
+  for (unsigned n = 0; n < 3; ++n)
   {
     auto& plan = members.emplace_back().plan;
     plan.config.applicationID = second.applicationID;
     plan.config.versionID = 1;
-    plan.statefulTopology.conditionalSlot = slot;
-    plan.statefulTopology.conditionalSlotRevision = 11;
   }
-  suite.expect(prodigyInitialConditionalCohortsValid(paired, members), "conditional_exact_initial_cohort_witness");
-  ++initial.operationID;
-  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_different_operation");
-  --initial.operationID;
-  paired.deploymentVersionReservations = unbound.deploymentVersionReservations;
-  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_unbound_initial_cohort");
-  paired.deploymentVersionReservations = v36State.deploymentVersionReservations;
-  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members), "conditional_rejects_legacy_slot_retrofit");
-  for (auto& member : members) member.plan.statefulTopology = {};
-  suite.expect(prodigyInitialConditionalCohortsValid(paired, members), "conditional_ordinary_cohort_unchanged");
-  paired.deploymentVersionReservations = advanced.deploymentVersionReservations;
-  suite.expect(!prodigyInitialConditionalCohortsValid(paired, members) &&
-                   prodigyInitialConditionalCohortsValid(advanced, {}),
-               "conditional_no_slot_downgrade_and_witness_outlives_temporary_authority");
+  suite.expect(prodigyInitialServingCohortsValid(paired, members) && prodigyInitialServingCohortsValid(v36State, {}),
+               "initial_cohort_carries_its_three_plans");
+  members.pop_back();
+  suite.expect(!prodigyInitialServingCohortsValid(paired, members), "initial_cohort_refuses_a_missing_plan");
 
-  // v48 appends a removal's provisioning freeze after the cumulative v47
-  // tail, and only while it holds. Clearing it gives the prior bytes back.
+  // v48 appends a removal's provisioning freeze after the cumulative v46
+  // tail and the retired v47 tags, and only while it holds. Clearing it gives
+  // the prior bytes back.
   {
     auto frozen = v36State;
     frozen.provisioningFreeze.removalID = (uint128_t(0x51) << 64) | 0x52;
@@ -3382,9 +3330,17 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     combined.provisioningFreeze = frozen.provisioningFreeze;
     const auto combinedFrozen = encode(combined);
     suite.expect(masterAuthorityRecordVersion(combinedFrozen) == 48 && decodes(combinedFrozen, &combined) &&
-                     combinedFrozen.size() == combinedBytes.size() + 24 &&
-                     std::memcmp(combinedFrozen.data() + 16, combinedBytes.data() + 16, combinedBytes.size() - 16) == 0,
-                 "provisioning_freeze_v48_extends_v47_tail_exactly");
+                     combinedFrozen.size() == budgetBytes.size() + 2 + 24 &&
+                     std::memcmp(combinedFrozen.data() + 16, budgetBytes.data() + 16, budgetBytes.size() - 16) == 0 &&
+                     combinedFrozen[budgetBytes.size()] == 0 && combinedFrozen[budgetBytes.size() + 1] == 0,
+                 "provisioning_freeze_v48_extends_v46_tail_past_the_retired_tags");
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      String tagged = {};
+      tagged.assign(combinedFrozen);
+      tagged.data()[budgetBytes.size() + index] = 1;
+      suite.expect(refusedAsConditional(tagged), "retired_conditional_genesis_tag_refused_by_name");
+    }
     // A v48 record must carry a freeze, and the freeze cannot be read from a
     // lower version.
     String inactive = {};
@@ -3604,8 +3560,9 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   // Both records carry them at the same offsets, since v36 only appends to
   // the v34 bytes. Setting a zero byte to one elsewhere can shift the parse
   // onto a slot, so the scan matches the slots by their layout, and any other
-  // refusal must name one of the same three retired reasons or the retired
-  // Mothership tunnel-provider desired state, whose live bytes also refuse.
+  // refusal must name one of the same three retired reasons, the retired
+  // Mothership tunnel-provider desired state, whose live bytes also refuse, or
+  // the retired conditional slots, whose bits a shifted parse can set.
   auto retiredRefusals = [](const String& bytes) {
     Vector<std::pair<uint32_t, const char *>> found = {};
     for (uint32_t offset = 16; offset < bytes.size(); ++offset)
@@ -3628,6 +3585,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   const char *const rearm = prodigyMasterAuthorityRuntimeStateRetiredRetainedRearmFailure;
   const char *const topology = prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure;
   const char *const tunnelProvider = prodigyMasterAuthorityRuntimeStateRetiredTunnelProviderFailure;
+  const char *const conditionalSlots = prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure;
   auto refusedAs = [&](uint32_t offset, const char *reason) {
     for (const auto& refusal : v36Refusals)
       if (refusal.first == offset) return refusal.second == reason;
@@ -3639,7 +3597,7 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     const auto& refusal = v36Refusals[index];
     onlyRetiredReasons = refusal == v34Refusals[index] &&
         (refusal.second == recovery || refusal.second == rearm || refusal.second == topology ||
-         refusal.second == tunnelProvider);
+         refusal.second == tunnelProvider || refusal.second == conditionalSlots);
   }
   bool recoveryPair = false, rearmTriple = false;
   for (const auto& refusal : v36Refusals)

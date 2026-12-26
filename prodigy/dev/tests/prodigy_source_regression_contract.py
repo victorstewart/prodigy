@@ -347,6 +347,20 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
         rejected = re.findall(r'case ContainerTopic::statefulLocalTopologyHandoff:\s*return false;', validation)
         self.assertEqual(len(rejected), 2, "container topic 35 must be rejected by both container validators")
 
+    CONDITIONAL_SLOT_TOKENS = re.compile(
+        r'ConditionalHandoff|conditionalHandoff|conditionalSlot|ConditionalSlotCapability|conditionalGenesis|'
+        r'initialConditional|conditionalStandby|permitsSubscriptionPairing')
+
+    def test_conditional_slots_stay_removed(self):
+        findings = self.retired_token_findings(self.CONDITIONAL_SLOT_TOKENS)
+        self.assertEqual(findings, [], "\n".join(findings))
+        enums = (ROOT / "enums/datacenter.h").read_text()
+        self.assertIn("reserved92 = 92,", enums)
+        self.assertIn("reserved41 = 41,", enums)
+        validation = (ROOT / "prodigy/ingress.validation.h").read_text()
+        for topic in ("NeuronTopic::reserved92", "ContainerTopic::reserved41"):
+            self.assertEqual(validation.count(f"case {topic}:"), 2, topic)
+
     APPLICATION_SIX_KEY = re.compile(r'applicationID(?:\(\))?\s*==\s*6\b')
     RETIRED_HOST_KEY_TOKENS = re.compile(r'PULSEPAQ|PULSE_BATTERY|pulseBatteryPassMetricKey|0x50554C5345504151|/root/nam[e]tag')
 

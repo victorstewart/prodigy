@@ -36,7 +36,6 @@ pub enum ContainerTopic
    StatefulMemberRetired,
    SingleHolder,
    StatefulShardGroups,
-   ConditionalHandoff,
    CredentialFailing,
    PairingHandover,
 }
@@ -70,7 +69,6 @@ impl ContainerTopic
          ContainerTopic::StatefulMemberRetired => 37,
          ContainerTopic::SingleHolder => 38,
          ContainerTopic::StatefulShardGroups => 39,
-         ContainerTopic::ConditionalHandoff => 41,
          ContainerTopic::CredentialFailing => 42,
          ContainerTopic::PairingHandover => 45,
       }
@@ -104,7 +102,6 @@ impl ContainerTopic
          37 => Ok(ContainerTopic::StatefulMemberRetired),
          38 => Ok(ContainerTopic::SingleHolder),
          39 => Ok(ContainerTopic::StatefulShardGroups),
-         41 => Ok(ContainerTopic::ConditionalHandoff),
          42 => Ok(ContainerTopic::CredentialFailing),
          45 => Ok(ContainerTopic::PairingHandover),
          _ => Err(WireError::UnknownTopic),

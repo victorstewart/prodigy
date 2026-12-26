@@ -378,7 +378,6 @@ impl<D: Dispatch> NeuronHub<D>
          | ContainerTopic::StatefulStoreSourceCut
          | ContainerTopic::StatefulStoreProofRecovery
          | ContainerTopic::StatefulShardGroups
-         | ContainerTopic::ConditionalHandoff
          | ContainerTopic::CredentialFailing => {}
       }
       Ok(self.drain_outbound())

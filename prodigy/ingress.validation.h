@@ -987,8 +987,9 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved78:
     // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
+    // Retired conditional handoff.
+    case NeuronTopic::reserved92:
       return false;
-    case NeuronTopic::conditionalHandoff:
     case NeuronTopic::statefulStoreSourceCut:
       {
         uint128_t containerUUID = 0;
@@ -1465,8 +1466,9 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved78:
     // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
+    // Retired conditional handoff.
+    case NeuronTopic::reserved92:
       return false;
-    case NeuronTopic::conditionalHandoff:
     case NeuronTopic::statefulStoreSourceCut:
       {
         uint128_t containerUUID = 0;
@@ -1907,11 +1909,12 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved33:
     // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
+    // Retired conditional handoff.
+    case ContainerTopic::reserved41:
     // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
-    case ContainerTopic::conditionalHandoff:
     case ContainerTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
@@ -2001,11 +2004,12 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved33:
     // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
+    // Retired conditional handoff.
+    case ContainerTopic::reserved41:
     // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
-    case ContainerTopic::conditionalHandoff:
     case ContainerTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:

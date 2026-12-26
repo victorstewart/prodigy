@@ -206,7 +206,7 @@ class SdkTopicsMatchProdigy(unittest.TestCase):
 
     def test_tables_parsed(self):
         self.assertEqual(self.prodigy[0], "none")
-        self.assertEqual(self.prodigy[41], "conditionalHandoff")
+        self.assertEqual(self.prodigy[41], "reserved41")
         self.assertIn("statefulShardGroups", self.sent)
         for language, table in self.sdks.items():
             with self.subTest(language=language):

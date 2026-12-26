@@ -278,7 +278,6 @@ private:
       case ContainerTopic::panel:
       // The Brain sends these until they are answered, and may have moved on.
       case ContainerTopic::statefulMemberRetired:
-      case ContainerTopic::conditionalHandoff:
         break;
       default:
         {
