@@ -456,6 +456,11 @@ public:
   bool settled() const { return completed; }
 };
 
+// What the operator reads whenever a cluster without a provider would have to
+// grow beyond the machines it lists.
+static constexpr auto prodigyNoProviderToBuyFrom =
+    "this cluster has no provider to buy machines from; add a machine that you own with setClusterMachines"_ctv;
+
 class BrainIaaS {
 protected:
 
@@ -716,6 +721,13 @@ public:
   // Capability mask for supported machine kinds (bit 0 = bareMetal, bit 1 = vm)
   virtual uint32_t supportedMachineKindsMask() const = 0;
   virtual bool supportsAutoProvision() const
+  {
+    return false;
+  }
+  // True only for a cluster made of machines that somebody owns. An adapter
+  // that merely cannot buy, such as the one used before a Brain knows its
+  // environment, leaves this false.
+  virtual bool hasNoProvider(void) const
   {
     return false;
   }

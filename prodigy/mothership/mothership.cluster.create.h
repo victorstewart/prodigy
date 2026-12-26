@@ -222,6 +222,10 @@ static inline bool mothershipBuildClusterRuntimeEnvironment(const MothershipProd
   {
     runtimeEnvironment.kind = ProdigyEnvironmentKind::dev;
   }
+  else if (mothershipClusterHasNoProvider(cluster))
+  {
+    runtimeEnvironment.kind = ProdigyEnvironmentKind::owned;
+  }
   else
   {
     (void)mothershipMapClusterProviderEnvironment(cluster.provider, runtimeEnvironment.kind);

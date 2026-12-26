@@ -12,6 +12,7 @@
 #include <prodigy/iaas/bootstrap/bootstrap.h>
 #include <prodigy/iaas/dev/dev.h>
 #include <prodigy/iaas/gcp/gcp.h>
+#include <prodigy/iaas/owned/owned.h>
 #include <prodigy/iaas/vultr/vultr.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/artifact.io.h>
@@ -47,6 +48,11 @@ static inline std::unique_ptr<BrainIaaS> prodigyCreateProviderBrainIaaS(
     case ProdigyEnvironmentKind::vultr:
       {
         provider = std::make_unique<VultrBrainIaaS>();
+        break;
+      }
+    case ProdigyEnvironmentKind::owned:
+      {
+        provider = std::make_unique<OwnedBrainIaaS>();
         break;
       }
     case ProdigyEnvironmentKind::unknown:
@@ -95,6 +101,7 @@ static inline std::unique_ptr<NeuronIaaS> prodigyCreateProviderNeuronIaaS(
         provider = std::make_unique<VultrNeuronIaaS>();
         break;
       }
+    case ProdigyEnvironmentKind::owned: // the bootstrap adapter does all of it
     case ProdigyEnvironmentKind::unknown:
     default:
       {
@@ -764,6 +771,11 @@ public:
   bool supportsAutoProvision() const override
   {
     return providerDelegate ? providerDelegate->supportsAutoProvision() : bootstrapDelegate.supportsAutoProvision();
+  }
+
+  bool hasNoProvider(void) const override
+  {
+    return providerDelegate && providerDelegate->hasNoProvider();
   }
 };
 

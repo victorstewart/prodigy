@@ -824,7 +824,9 @@ add_executable(prodigy_mothership_management_endpoint_unit ${CMAKE_CURRENT_SOURC
 add_executable(prodigy_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_unit.cpp)
 add_executable(prodigy_mothership_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_unit.cpp)
 add_executable(prodigy_mothership_fleet_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_command_unit.cpp)
+add_executable(prodigy_mothership_owned_cluster_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_owned_cluster_command_unit.cpp)
 target_compile_definitions(prodigy_mothership_fleet_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(prodigy_mothership_owned_cluster_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
 add_executable(prodigy_fleet_client_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_unit.cpp)
 add_executable(prodigy_fleet_client_brain_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_brain_unit.cpp)
 add_executable(prodigy_fleet_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_state_unit.cpp)
@@ -981,6 +983,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_fleet_unit
    prodigy_mothership_fleet_unit
    prodigy_mothership_fleet_command_unit
+   prodigy_mothership_owned_cluster_command_unit
    prodigy_fleet_client_unit
    prodigy_fleet_client_brain_unit
    prodigy_fleet_link_unit
@@ -1835,6 +1838,7 @@ foreach(_prodigy_artifact_test IN ITEMS
 endforeach()
 add_dependencies(prodigy_mothership_cluster_report_unit mothership prodigy_bundle prodigy_bundle_sha256)
 add_dependencies(prodigy_mothership_fleet_command_unit mothership)
+add_dependencies(prodigy_mothership_owned_cluster_command_unit mothership)
 add_dependencies(prodigy_mothership_restart_persistence_unit mothership prodigy_bundle prodigy_bundle_sha256)
 # PRODIGY_TEST_UPGRADE_BUNDLE is read at runtime with its sidecar digest; a
 # stale pair makes the upgrade admission tests check the wrong release.
@@ -3462,7 +3466,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_mothership_fleet_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_unit>)
    set_tests_properties(prodigy_mothership_fleet_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_mothership_fleet_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_command_unit>)
+   add_test(NAME prodigy_mothership_owned_cluster_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_owned_cluster_command_unit>)
    set_tests_properties(prodigy_mothership_fleet_command_unit PROPERTIES TIMEOUT 120)
+   set_tests_properties(prodigy_mothership_owned_cluster_command_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_fleet_client_unit COMMAND $<TARGET_FILE:prodigy_fleet_client_unit>)
    set_tests_properties(prodigy_fleet_client_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_client_brain_unit COMMAND $<TARGET_FILE:prodigy_fleet_client_brain_unit>)

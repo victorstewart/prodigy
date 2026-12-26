@@ -11,6 +11,83 @@ For every adopted machine, Mothership requires:
 - `ssh.hostPublicKeyOpenSSH`, pinned for that exact machine. Add it to the checked-in template before use; current source validation rejects an adopted machine without it.
 - Accurate `addresses.private` and/or `addresses.public` entries when they are the cluster's reachable addresses. Each entry supplies `address`, `cidr`, and `gateway`.
 
-The remote cluster envelope is not provider-free today. Source validation requires `provider` to be `aws`, `gcp`, `azure`, or `vultr`, plus a named provider credential and a supported target architecture, even when the adopted machine itself uses `backing: "owned"`. A cloud-backed adopted machine additionally needs its provider `cloud` identity. This is the current limitation for entirely private, provider-independent inventory.
+A cloud-backed adopted machine additionally needs its provider `cloud` identity, and its cluster a `provider`, a provider credential and a target `architecture`. A cluster whose machines all belong to you needs no provider at all.
+
+## A cluster without a cloud provider
+
+Leave out `provider` and `providerCredentialName`, and list every machine by its SSH address with `"backing": "owned"` and `"lifetime": "owned"`:
+
+```json
+{
+  "name": "homelab",
+  "deploymentMode": "remote",
+  "architecture": "x86_64",
+  "nBrains": 3,
+  "controls": [{ "kind": "unixSocket", "path": "/run/prodigy/control.sock" }],
+  "bootstrapSshUser": "root",
+  "bootstrapSshPrivateKeyPath": "/root/.ssh/homelab_operator",
+  "remoteProdigyPath": "/root/prodigy",
+  "machines": [
+    {
+      "source": "adopted", "backing": "owned", "kind": "bareMetal", "lifetime": "owned", "isBrain": true,
+      "ssh": { "address": "10.0.0.11", "hostPublicKeyOpenSSH": "ssh-ed25519 REPLACE_WITH_HOST_KEY_11" },
+      "addresses": { "private": [{ "address": "10.0.0.11", "cidr": 24, "gateway": "10.0.0.1" }] },
+      "ownership": { "mode": "wholeMachine" }
+    },
+    {
+      "source": "adopted", "backing": "owned", "kind": "bareMetal", "lifetime": "owned", "isBrain": true,
+      "ssh": { "address": "10.0.0.12", "hostPublicKeyOpenSSH": "ssh-ed25519 REPLACE_WITH_HOST_KEY_12" },
+      "addresses": { "private": [{ "address": "10.0.0.12", "cidr": 24, "gateway": "10.0.0.1" }] },
+      "ownership": { "mode": "wholeMachine" }
+    },
+    {
+      "source": "adopted", "backing": "owned", "kind": "bareMetal", "lifetime": "owned", "isBrain": true,
+      "ssh": { "address": "10.0.0.13", "hostPublicKeyOpenSSH": "ssh-ed25519 REPLACE_WITH_HOST_KEY_13" },
+      "addresses": { "private": [{ "address": "10.0.0.13", "cidr": 24, "gateway": "10.0.0.1" }] },
+      "ownership": { "mode": "wholeMachine" }
+    }
+  ],
+  "bgp": { "enabled": true, "peers": [{ "peerASN": 64512, "peerAddress": "10.0.0.1" }] }
+}
+```
+
+- `ssh-keyscan -t ed25519 <address>` prints a machine's host key. Compare it with the key on the machine itself (`/etc/ssh/ssh_host_ed25519_key.pub`) before you use it.
+- `bgp` is optional. It announces the cluster's addresses to your own router; see [machines you own](client-addresses.md#machines-you-own). `providerManagedBGP` is refused, because no provider is there to manage it.
+- DNS and certificates have a provider and a credential of their own. Set `dnsProvider`, `dnsProviderCredentialName` and `acme` as in any other cluster; see [DNS providers](../dns-providers.md).
+- Such a cluster refuses `machineSchemas`, `providerScope`, `providerCredentialName` and `propagateProviderCredentialToProdigy`, since each of them only concerns buying machines. Its environment is `owned`.
+- It is a full member of a [fleet](fleet.md): it joins, serves, holds copies and leaves like a cluster in a cloud.
+
+### When it runs out of room
+
+Prodigy never calls a cloud provider for such a cluster. If an application needs more room than the listed machines have, what runs goes on running, the rest waits, and `applicationReport` and `listIssues` say so:
+
+```text
+No ready machine has room, and this cluster has no provider to buy machines from. Add a machine that you own with setClusterMachines. additionalMachines>=1 ...
+```
+
+Add a machine and the waiting work starts there by itself. `additionalMachines` is a lower bound: how many you need depends on their size. Commands about buying, such as `upsertMachineSchemas` and `deltaMachineBudget`, are refused with the same reason.
+
+### Add and remove machines
+
+`setClusterMachines` takes the complete new list of machines. What is new joins, what is missing leaves, and the rest stays as it is:
+
+```bash
+mothership setClusterMachines homelab @machines.json
+```
+
+```json
+{
+  "machines": [ "every machine that the cluster should have, as in the creation request" ],
+  "nBrains": 3,
+  "bootstrapSshPrivateKeyPath": "/root/.ssh/homelab_operator"
+}
+```
+
+- The operator key is only needed when a machine is new. Mothership uses it once, to install the cluster's own key.
+- `nBrains` is optional and keeps its value when left out.
+- A machine that leaves is stopped and wiped over SSH. If it cannot be reached, the command wipes the others, fails and names it. Make it reachable and repeat the command, or state that it will never return with [`confirmMachineGone`](../reference/cli.md#machines-removed-from-a-cluster-that-lists-its-machines).
+- Remove one machine at a time and wait until `applicationReport` shows every application healthy again before the next. A machine that leaves is treated like one that failed: its containers start elsewhere, and a database copies its data to the new member from the others. Two machines that leave together can take the majority of a database with them.
+
+## Before you create a cluster
 
 The template is a source-backed starting point, not an externally validated private-machine runbook. Fill its `REPLACE_*` values, pin every SSH host key, and review the provider-specific prerequisites before creating a remote cluster. Mothership then owns installation, bootstrap, configuration, deployment, reporting, and removal; do not use the local disposable test launcher to install or mutate the adopted hosts.

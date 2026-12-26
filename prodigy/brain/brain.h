@@ -39866,8 +39866,16 @@ public:
         const auto *demand = deployment->machineCapacityDemand(lifetime);
         if (demand == nullptr) continue;
         String subject = {}, detail = {};
-        subject.snprintf<"{} on {}"_ctv>(name, demand->schema);
-        detail.snprintf<"Needs {itoa} more, the budget has {itoa} left"_ctv>(demand->machinesNeeded, demand->machinesAvailable);
+        if (demand->noProvider)
+        {
+          subject.assign(name);
+          detail.snprintf<"Machines to add: {itoa} or more. This cluster has no provider to buy from, add your own with setClusterMachines"_ctv>(demand->machinesNeeded);
+        }
+        else
+        {
+          subject.snprintf<"{} on {}"_ctv>(name, demand->schema);
+          detail.snprintf<"Needs {itoa} more, the budget has {itoa} left"_ctv>(demand->machinesNeeded, demand->machinesAvailable);
+        }
         add(Kind::machineBudget, applicationID, 10 * 1000, subject, detail);
       }
       const uint32_t healthy = deployment->nHealthy(), wanted = deployment->nWanted();
@@ -42243,6 +42251,20 @@ public:
                                      ApplicationLifetime lifetime, uint32_t members, uint32_t minimum, bool scaling)
   {
     auto& state = masterAuthorityRuntimeState;
+    using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
+    const auto& live = deployment.plan.config;
+    const auto purpose = !scaling ? Purpose::launch :
+        (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB ? Purpose::shard : Purpose::resize);
+    if (iaas && iaas->hasNoProvider())
+    {
+      // Nothing can be bought, now or later. Say what is missing and keep the
+      // work waiting: a machine that the operator adds takes it up.
+      if (thisBrain != this || !isActiveMaster() || !masterAuthorityEpoch || !recoveryAuthoritySnapshotDurable() ||
+          !statefulServingRecoveryReady() || !members || !minimum || minimum > members) return MachineSupply::unknown;
+      if (const auto refused = validateSupplyDemand(deployment, target, lifetime, members, scaling)) return *refused;
+      deployment.setOwnedMachineDemand(lifetime, minimum, target, purpose);
+      return MachineSupply::exhausted;
+    }
     if (thisBrain != this || !isActiveMaster() || !masterAuthorityEpoch || !recoveryAuthoritySnapshotDurable() ||
         !statefulServingRecoveryReady() || !iaas || !iaas->supportsAutoProvision() ||
         !iaas->supportsDurableProvisioningRetryIdentity() || !brainConfig.clusterUUID ||
@@ -42309,10 +42331,6 @@ public:
     if (!selectScaleOutMachineConfig(funded.empty() ? exhausted : funded, target, scaling ? minimum : members,
                                      slug, selected, &count, minimum, &counts))
       return MachineSupply::ineligible;
-    using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
-    const auto& live = deployment.plan.config;
-    const auto purpose = !scaling ? Purpose::launch :
-        (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB ? Purpose::shard : Purpose::resize);
     if (funded.empty())
     {
       deployment.setMachineCapacityDemand(lifetime, 0, slug, count, available[slug], target, purpose);
@@ -42519,7 +42537,7 @@ public:
         return;
       }
 
-      if (!iaas || !iaas->supportsDurableProvisioningRetryIdentity())
+      if (!iaas || (!iaas->supportsDurableProvisioningRetryIdentity() && !iaas->hasNoProvider()))
       {
         basics_log("requestMachines failure reason=provider-lacks-durable-provisioning-retry-identity applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
                    unsigned(config.applicationID),
@@ -61496,6 +61514,12 @@ public:
              instructionIndex < managedWork.createdMachines.size(); ++instructionIndex)
         {
           const CreateMachinesInstruction& instruction = managedWork.createdMachines[instructionIndex];
+          if (iaas->hasNoProvider())
+          {
+            response.failure.assign(prodigyNoProviderToBuyFrom);
+            break;
+          }
+
           if (instruction.backing != ClusterMachineBacking::cloud)
           {
             response.failure.assign("created machine instruction currently requires backing=cloud"_ctv);
@@ -65034,6 +65058,10 @@ public:
           else if (request.patches.empty())
           {
             response.failure.assign("upsertMachineSchemas requires at least one schema patch"_ctv);
+          }
+          else if (iaas != nullptr && iaas->hasNoProvider())
+          {
+            response.failure.assign(prodigyNoProviderToBuyFrom);
           }
           else
           {

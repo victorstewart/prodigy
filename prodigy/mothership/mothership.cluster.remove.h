@@ -1339,7 +1339,8 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   // Never sweep a tag that might still identify an adopted machine.
   Vector<MothershipProdigyClusterMachine> storedAdoptedMachines = {};
   mothershipCollectAdoptedClusterRemoveMachines(storedCluster, storedAdoptedMachines);
-  bool sweepableCluster = storedAdoptedMachines.empty() || storedCluster.provider == MothershipClusterProvider::vultr;
+  bool sweepableCluster = mothershipClusterHasNoProvider(storedCluster) == false &&
+                          (storedAdoptedMachines.empty() || storedCluster.provider == MothershipClusterProvider::vultr);
   for (const MothershipProdigyClusterMachine& machine : storedAdoptedMachines)
   {
     if (mothershipAdoptedMachineProviderTagsClearable(storedCluster, machine) == false) sweepableCluster = false;
@@ -1594,9 +1595,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     String wipeFailure = {};
     if (hooks.stopAndWipeAdoptedMachine(cluster, machine, &wipeFailure) == false)
     {
-      // A local cluster may have lost its Brain by now. One dead machine must
-      // not keep the others from being wiped.
-      if (cluster.deploymentMode == MothershipClusterDeploymentMode::local)
+      // The cluster may have lost its Brain by now. One dead machine must not
+      // keep the others from being wiped.
+      if (mothershipClusterListsItsMachines(cluster))
       {
         MothershipUnwipedMachine& unwiped = summary.unwipedAdoptedMachines.emplace_back();
         unwiped.machine = machine;
@@ -1625,7 +1626,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     summary.wipedAdoptedMachines += 1;
   }
 
-  if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
+  if (!summary.unwipedAdoptedMachines.empty() || cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
   {
     if (summary.unwipedAdoptedMachines.empty()) return true;
     if (failure) mothershipDescribeUnwipedMachines(summary.unwipedAdoptedMachines, cluster.name, *failure);

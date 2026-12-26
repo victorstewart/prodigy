@@ -247,7 +247,7 @@ Signature verification still matters when the transport is private: VPNs and SSH
 Managed remote cluster control is SSH key-only.
 
 - Every cluster that Mothership reaches over SSH gets its own ed25519 bootstrap key, generated at `createCluster`. Mothership and that cluster's Brains use only that key for its machines. `createCluster` rejects a supplied `bootstrapSshKeyPackage`, and accepts `bootstrapSshPrivateKeyPath` only when the cluster declares adopted machines.
-- An adopted machine cannot carry the cluster key before Mothership first reaches it. The request that adopts it (`createCluster` or `setLocalClusterMembership`) may name an operator key, cluster-wide through `bootstrapSshPrivateKeyPath` or per machine through `sshPrivateKeyPath`. Mothership uses that key once, only to append the cluster's public key to the machine's `authorized_keys`, and then checks that the cluster key logs in. The operator key path is not stored in the cluster record and is never sent to the cluster.
+- An adopted machine cannot carry the cluster key before Mothership first reaches it. The request that adopts it (`createCluster`, `setClusterMachines` or `setLocalClusterMembership`) may name an operator key, cluster-wide through `bootstrapSshPrivateKeyPath` or per machine through `sshPrivateKeyPath`. Mothership uses that key once, only to append the cluster's public key to the machine's `authorized_keys`, and then checks that the cluster key logs in. The operator key path is not stored in the cluster record and is never sent to the cluster.
 - Provider-created machines get an sshd drop-in that is read before the distribution's settings:
   - `AuthenticationMethods publickey`;
   - no password, keyboard-interactive or empty-password logins;
