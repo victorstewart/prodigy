@@ -215,9 +215,10 @@ __attribute__((__always_inline__)) static inline int host_egress_route_wormhole(
   // link's for a packet this machine forwards. Tell the sender the path MTU,
   // as a router on the path would; this machine's stack delivers the reply to
   // the local socket or forwards it back toward a remote sender.
-  if (largestInnerPacket > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
+  const __u32 innerMTU = overlayWormholeInnerMTU(route, skb->ifindex);
+  if (largestInnerPacket > innerMTU)
   {
-    return switchboardRefuseOversizedSKB(skb, isIPv6, WORMHOLE_PUBLIC_INGRESS_L3_MTU, SWITCHBOARD_TOO_BIG_TO_LOCAL_STACK);
+    return switchboardRefuseOversizedSKB(skb, isIPv6, innerMTU, SWITCHBOARD_TOO_BIG_TO_LOCAL_STACK);
   }
   if (switchboardEncapWormholeSKB(skb, (__u16)(skb->len - sizeof(struct ethhdr)), isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP,
                                   route, &containerID) == false)
@@ -245,6 +246,7 @@ int host_egress(struct __sk_buff *skb)
     return TC_ACT_OK;
   }
   bool wormhole = false;
+  const __u32 originalBytes = skb->len;
   int result = host_egress_route_wormhole(skb, &wormhole);
   if (wormhole == false)
   {
@@ -259,6 +261,12 @@ int host_egress(struct __sk_buff *skb)
   if (skb->mark == SWITCHBOARD_WORMHOLE_REPLY_VALIDATED_SKB_MARK)
   {
     skb->mark = 0;
+  }
+  // Only an envelope added above grows the packet. The host stack chose this
+  // device for the original destination, not for the envelope's.
+  if (result == TC_ACT_OK && skb->len > originalBytes)
+  {
+    return overlayRedirectToOtherDevice(skb);
   }
   return result;
 }

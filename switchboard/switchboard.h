@@ -42,6 +42,7 @@
 #include <ebpf/interface.h>
 #include <ebpf/common/structs.h>
 
+#include <switchboard/gateway.mac.h>
 #include <prodigy/quic.cid.generator.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/base.h>
@@ -148,48 +149,6 @@ using SwitchboardPortalSet = ska::bytell_hash_set<
   SwitchboardPortalPointerHasher,
   SwitchboardPortalPointerEquals>;
 #endif
-
-static inline bool switchboardAssignDeterministicPortalSlots(
-    Vector<SwitchboardPortal *>& ordered,
-    Vector<uint32_t>& freeSlots)
-{
-  std::sort(ordered.begin(), ordered.end(), [](const SwitchboardPortal *lhs, const SwitchboardPortal *rhs) {
-    int addressOrder = std::memcmp(lhs->address.v6, rhs->address.v6, sizeof(lhs->address.v6));
-    if (addressOrder != 0)
-    {
-      return addressOrder < 0;
-    }
-    if (lhs->address.is6 != rhs->address.is6)
-    {
-      return lhs->address.is6 < rhs->address.is6;
-    }
-    if (lhs->port != rhs->port)
-    {
-      return lhs->port < rhs->port;
-    }
-    if (lhs->proto != rhs->proto)
-    {
-      return lhs->proto < rhs->proto;
-    }
-    return lhs->isQuic < rhs->isQuic;
-  });
-
-  bool changed = false;
-  for (uint32_t index = 0; index < ordered.size(); ++index)
-  {
-    const uint32_t slot = uint32_t(MAX_PORTALS - 1u - index);
-    changed = changed || ordered[index]->slot != slot;
-    ordered[index]->slot = slot;
-  }
-
-  freeSlots.clear();
-  freeSlots.reserve(MAX_PORTALS - ordered.size());
-  for (uint32_t slot = 0; slot < MAX_PORTALS - ordered.size(); ++slot)
-  {
-    freeSlots.push_back(slot);
-  }
-  return changed;
-}
 
 // Wormhole hash-map keys are copied by value through these entries and the
 // reconcile vectors. Copies preserve named members only, so a key with
@@ -480,8 +439,8 @@ static inline void switchboardSyncWormholeEgress4BindingsForProgram(BPFProgram *
 }
 
 struct SwitchboardLocalWormholeOwner {
-  uint128_t containerUUID = 0;
-  uint64_t incarnation = 0;
+  uint128_t containerUUID = 0; // set only with a proven control connection
+  uint64_t incarnation = 0;    // the container's process, unique in this Neuron process
   uint64_t controlGeneration = 0;
   std::weak_ptr<uint8_t> controlConnection;
   local_container_subnet6 subnet = {};
@@ -695,7 +654,10 @@ private:
   bytell_hash_subset<uint32_t, switchboard_runtime::Wormhole *> wormholesByContainer;
   bytell_hash_map<uint32_t, String> wormholeRevisionByContainer;
   bytell_hash_subset<uint32_t, switchboard_runtime::Whitehole *> whiteholesByContainer;
+  // Free slots, and the definition that last held each slot used so far.
   Vector<uint32_t> portalSlots;
+  std::unordered_map<uint32_t, std::string> portalSlotDefinitions;
+  bool inheritedPortalSlotsRead = false;
   // Keep the live kernel routing table until every sealed local owner has
   // reclaimed its endpoint. A fresh userspace table starts empty after exec.
   bytell_hash_set<uint32_t> retainedWorkerWormholeOwners;
@@ -832,14 +794,21 @@ private:
   std::shared_ptr<QuicCidReconcileWakeLifetime> quicCidReconcileWakeLifetime =
       std::make_shared<QuicCidReconcileWakeLifetime>();
 
+  // Resumes one member function on a later Ring turn; `slot` names the member
+  // that holds the pending wake.
   class QuicCidReconcileWake final : public TimeoutDispatcher {
   public:
+    using Slot = QuicCidReconcileWake *Switchboard::*;
     Switchboard *owner = nullptr;
     std::shared_ptr<QuicCidReconcileWakeLifetime> lifetime;
+    Slot slot;
+    void (Switchboard::*resume)(void);
     TimeoutPacket packet = {};
     QuicCidReconcileWake(Switchboard *requestedOwner,
-                          std::shared_ptr<QuicCidReconcileWakeLifetime> requestedLifetime)
-        : owner(requestedOwner), lifetime(std::move(requestedLifetime))
+                          std::shared_ptr<QuicCidReconcileWakeLifetime> requestedLifetime,
+                          Slot requestedSlot = &Switchboard::quicCidReconcileWake,
+                          void (Switchboard::*requestedResume)(void) = &Switchboard::continueQuicCidReconciliation)
+        : owner(requestedOwner), lifetime(std::move(requestedLifetime)), slot(requestedSlot), resume(requestedResume)
     {
       lifetime->pending += 1;
       packet.dispatcher = this;
@@ -855,13 +824,58 @@ private:
     {
       if (completedPacket != &packet) return;
       Switchboard *completedOwner = owner;
-      if (completedOwner) completedOwner->quicCidReconcileWake = nullptr;
+      const Slot completedSlot = slot;
+      const auto completedResume = resume;
+      if (completedOwner) completedOwner->*completedSlot = nullptr;
       if (lifetime && lifetime->pending > 0) lifetime->pending -= 1;
       delete this;
-      if (completedOwner) completedOwner->continueQuicCidReconciliation();
+      if (completedOwner) (completedOwner->*completedResume)();
     }
   };
   QuicCidReconcileWake *quicCidReconcileWake = nullptr;
+  QuicCidReconcileWake *ringRetryWake = nullptr;
+  static constexpr uint32_t ringRetryMs = 5'000;
+
+  void cancelRoutingWakes(void)
+  {
+    for (auto slot : {&Switchboard::quicCidReconcileWake, &Switchboard::ringRetryWake})
+      if (QuicCidReconcileWake *wake = std::exchange(this->*slot, nullptr)) wake->cancel();
+  }
+
+  // The kernel refused a ring, for want of memory for example. Nothing else
+  // asks again when a closing container caused the change.
+  void failRingPreparation(PortalRingState& state)
+  {
+    state.failed = true;
+    if (ringRetryWake != nullptr || resettingRings || ringPreparationQuiescing) return;
+    ringRetryWake = new QuicCidReconcileWake(this, quicCidReconcileWakeLifetime,
+                                             &Switchboard::ringRetryWake, &Switchboard::retryFailedRings);
+    ringRetryWake->packet.setTimeoutMs(ringRetryMs);
+    Ring::queueTimeout(&ringRetryWake->packet);
+  }
+
+  bool anyRingFailed(void) const
+  {
+    for (const auto& [portal, state] : portalRings)
+    {
+      (void)portal;
+      if (state.failed) return true;
+    }
+    return false;
+  }
+
+  void retryFailedRings(void)
+  {
+    if (resettingRings || ringPreparationQuiescing) return;
+    for (auto& [portal, state] : portalRings)
+    {
+      (void)portal;
+      if (state.failed == false) continue;
+      state.generation = nextRingGeneration++;
+      state.failed = false;
+    }
+    preparePendingRings();
+  }
 
   static bool sameRingEndpoints(const std::vector<MaglevHashV2::Endpoint>& a,
                                 const std::vector<MaglevHashV2::Endpoint>& b)
@@ -903,9 +917,9 @@ private:
       if (!state.failed && (!state.prepared || state.prepared->generation != state.generation)) return;
       ok = ok && !state.failed;
     }
-    // A failed asynchronous publication can have reached some programs. It is
-    // not a successful transaction or a proven rollback; force a fresh retry.
-    if (!ok) wormholeRevisionByContainer.clear();
+    // A ring that could not be prepared reached no program, and it is asked for
+    // again. The endpoints stay as applied, so a drain or a worker upgrade
+    // still recognizes them once the ring is there.
     for (uint32_t containerID : runtimeConflictedContainers) wormholeRevisionByContainer.erase(containerID);
     auto ready = std::move(ringWaiters);
     ringWaiters.clear();
@@ -933,7 +947,7 @@ private:
       for (auto& [portal, state] : portalRings)
       {
         (void)portal;
-        if (!state.prepared || state.prepared->generation != state.generation) state.failed = true;
+        if (!state.prepared || state.prepared->generation != state.generation) failRingPreparation(state);
       }
       basics_log("Switchboard ring preparation failed ifidx=%u\n", eth.ifidx);
       requestRuntimeRoutingReconciliation();
@@ -954,7 +968,7 @@ private:
               if (state.generation != result.generation) continue;
               if (!result.prepared())
               {
-                state.failed = true;
+                failRingPreparation(state);
                 basics_log("Switchboard inner ring preparation failed ifidx=%u slot=%u error=%u errno=%d\n",
                            eth.ifidx, unsigned(portal->slot), unsigned(result.error), result.errorNumber);
                 break;
@@ -973,33 +987,56 @@ private:
   }
 
 
-  // Portal slots cross the machine boundary in overlay packets.  They must
-  // therefore depend on the portal set, not on each node's replay order.
-  bool assignDeterministicPortalSlots(void)
+  // A slot is local to this machine: overlay packets name the public tuple and
+  // the container, and the receiver looks up its own slot. A portal keeps its
+  // slot while it exists, because moving one withdraws that portal's
+  // definition until its rows are in place under the new slot.
+  void refreshFreePortalSlots(void)
   {
-    if (!retainedWorkerWormholeOwners.empty())
+    std::array<bool, MAX_PORTALS> occupied = {};
+    for (const auto* portal : portals)
+      if (portal && portal->slot < MAX_PORTALS) occupied[portal->slot] = true;
+    portalSlots.clear();
+    for (uint32_t slot = 0; slot < MAX_PORTALS; ++slot)
+      if (!occupied[slot]) portalSlots.push_back(slot);
+  }
+
+  // The definitions that a predecessor process left serving, read once.
+  void readInheritedPortalSlots(void)
+  {
+    if (inheritedPortalSlotsRead || !inheritedRuntimeAdopting) return;
+    for (BPFProgram *program : {bpf_router, host_ingress, host_egress})
     {
-      std::array<bool, MAX_PORTALS> occupied = {};
-      for (const auto* portal : portals)
-      {
-        if (!portal || portal->slot >= MAX_PORTALS || occupied[portal->slot]) return false;
-        occupied[portal->slot] = true;
-      }
-      portalSlots.clear();
-      for (uint32_t slot = 0; slot < MAX_PORTALS; ++slot)
-        if (!occupied[slot]) portalSlots.push_back(slot);
-      return true;
+      if (!program) continue;
+      program->openMap("ext_portals"_ctv, [&](int fd) {
+        if (fd < 0) return;
+        inheritedPortalSlotsRead = true;
+        portal_definition key = {}, next = {};
+        for (uint32_t row = 0; row < MAX_PORTALS && bpf_map_get_next_key(fd, row ? &key : nullptr, &next) == 0; ++row)
+        {
+          portal_meta meta = {};
+          if (bpf_map_lookup_elem(fd, &next, &meta) == 0 && meta.slot < MAX_PORTALS)
+            portalSlotDefinitions.try_emplace(meta.slot, routingBytes(next));
+          key = next;
+        }
+      });
     }
-    Vector<SwitchboardPortal *> ordered = {};
-    ordered.reserve(portals.size());
-    for (SwitchboardPortal *portal : portals)
+  }
+
+  // A portal that opens again, or that a predecessor's rows still serve, gets
+  // its own slot back. Any other portal takes one that nobody used, if there
+  // is one, so that it does not displace a portal still to be reopened.
+  uint32_t choosePortalSlot(const std::string& definition)
+  {
+    readInheritedPortalSlots();
+    uint32_t unused = MAX_PORTALS;
+    for (uint32_t slot : portalSlots)
     {
-      if (portal != nullptr)
-      {
-        ordered.push_back(portal);
-      }
+      const auto held = portalSlotDefinitions.find(slot);
+      if (held == portalSlotDefinitions.end()) unused = slot;
+      else if (held->second == definition) return slot;
     }
-    return switchboardAssignDeterministicPortalSlots(ordered, portalSlots);
+    return unused < MAX_PORTALS ? unused : portalSlots.back();
   }
 
 #if PRODIGY_DEBUG
@@ -1597,13 +1634,15 @@ private:
     std::array<RuntimeEntries, size_t(RuntimeMap::count)> desired;
     for (auto *portal : portals)
     {
+      // A portal whose next ring could not be prepared keeps serving with the
+      // one it has. A member that left it has no target row and is refused.
       const auto ring = portalRings.find(portal);
-      if (ring == portalRings.end() || ring->second.failed || !ring->second.prepared ||
-          ring->second.prepared->generation != ring->second.generation) continue;
+      if (ring == portalRings.end() || !ring->second.prepared ||
+          (!ring->second.failed && ring->second.prepared->generation != ring->second.generation)) continue;
       // The generation disambiguates an inner FD recycled after an older
       // prepared ring is released. Only the FD prefix is passed to BPF.
       std::string ringValue = routingBytes(ring->second.prepared->innerMapFD);
-      ringValue += routingBytes(ring->second.generation);
+      ringValue += routingBytes(ring->second.prepared->generation);
       desired[size_t(RuntimeMap::rings)].emplace(routingBytes(portal->slot), std::move(ringValue));
       portal_meta meta = {};
       meta.flags = portal->isQuic ? F_QUIC_PORTAL : 0;
@@ -2272,31 +2311,7 @@ private:
       }
     });
 
-    bpf_router->openMap("gw_mac_map"_ctv, [&](int map_fd) -> void {
-      if (map_fd < 0)
-      {
-        basics_log("Switchboard missing gw_mac_map\n");
-        appendAttachLogf("Switchboard missing gw_mac_map ifidx=%u", eth.ifidx);
-        return;
-      }
-
-      if (bpf_map_update_elem(map_fd, &zeroidx, eth.gateway_mac, BPF_ANY) != 0)
-      {
-        basics_log("Switchboard gw_mac_map update failed ifidx=%u errno=%d\n",
-                   eth.ifidx,
-                   errno);
-        appendAttachLogf("Switchboard gw_mac_map update failed ifidx=%u errno=%d",
-                         eth.ifidx,
-                         errno);
-      }
-      else
-      {
-        appendAttachLogf("Switchboard gw_mac_map updated ifidx=%u map_id=%u",
-                         eth.ifidx,
-                         kernelMapIDForFD(map_fd));
-      }
-    });
-
+    syncGatewayMAC();
     syncOwnedRoutablePrefixMaps();
     syncAllPortalQuicCidDecryptStates();
   }
@@ -3188,11 +3203,7 @@ private:
       portalRings.erase(portal);
       delete portal;
       requestQuicCidReconciliation();
-      if (assignDeterministicPortalSlots())
-      {
-        syncPeerProgramRuntimeRouting(bpf_router);
-        syncAllPeerProgramRuntimeRouting();
-      }
+      refreshFreePortalSlots();
     }
     else
     {
@@ -3573,6 +3584,8 @@ public:
     // Each consumer retains only its latest request. Application refreshes
     // must not replace the Brain's independent routing acknowledgment.
     ringWaiters.insert_or_assign(key, std::move(completion));
+    // A new request does not wait out the retry timer of a failed ring.
+    if (anyRingFailed()) retryFailedRings();
     requestRuntimeRoutingReconciliation();
     settleRingWaiters();
   }
@@ -3581,7 +3594,7 @@ public:
   {
     ringPreparationQuiescing = true;
     ringWaiters.clear();
-    if (QuicCidReconcileWake *wake = std::exchange(quicCidReconcileWake, nullptr)) wake->cancel();
+    cancelRoutingWakes();
     const bool preparationQuiesced = !ringPreparation || ringPreparation->quiesceForExec();
     return preparationQuiesced && quicCidReconcileWakeLifetime->pending == 0;
   }
@@ -3603,9 +3616,16 @@ public:
     ringPreparationLifetime.reset();
     ringPreparationQuiescing = true;
     ringWaiters.clear();
-    if (QuicCidReconcileWake *wake = std::exchange(quicCidReconcileWake, nullptr)) wake->cancel();
+    cancelRoutingWakes();
     ringPreparation.reset();
     resetState();
+  }
+
+  // The balancer's copy of the gateway MAC belongs to the machine, not to the
+  // routing state, so it is written even while a predecessor's rows serve.
+  void syncGatewayMAC(void)
+  {
+    switchboardSyncGatewayMAC(bpf_router, eth.gateway_mac);
   }
 
   void setHostEgressRouter(BPFProgram *program)
@@ -4582,7 +4602,7 @@ public:
     out.clear();
     replicated.clear();
     if (!thisNeuron || resettingRings || runtimeRoutingFailed || runtimeRoutingDirty || ringPreparationInFlight ||
-        !ringWaiters.empty()) return false;
+        !ringWaiters.empty() || anyRingFailed()) return false;
     Vector<RetainedWormholeEndpoint> rows;
     bytell_hash_set<uint32_t> capturedOwners;
     auto capture = [&](const auto *endpoint, uint32_t id, const String& revision, Container *container,
@@ -4665,7 +4685,7 @@ public:
     if (!ringPreparationQuiescing && !retainedWorkerWormholeOwners.empty()) retainLocalWormholes = true;
     const bool reconcile = retainLocalWormholes || wormholesByContainer.size() != 0 || host_ingress || host_egress;
     resettingRings = true;
-    if (QuicCidReconcileWake *wake = std::exchange(quicCidReconcileWake, nullptr)) wake->cancel();
+    cancelRoutingWakes();
     runtimeMaps.clear();
     for (auto& desired : runtimeDesired) desired.clear();
     runtimeHeldEgress4.clear();
@@ -4856,7 +4876,8 @@ public:
 
   bool openWormhole(uint32_t containerID, const Wormhole& requestedWormhole,
                     const SwitchboardLocalWormholeOwner& localOwner = {},
-                    const RetainedWormholeEndpoint *retained = nullptr)
+                    const RetainedWormholeEndpoint *retained = nullptr,
+                    uint64_t keptGeneration = 0)
   {
     if (switchboardPacketBudgetExternalIngressUnderlayMTUValid(eth.mtu) == false)
     {
@@ -4880,8 +4901,8 @@ public:
       }
     }
 
-    uint64_t ownerGeneration = retained ? retained->ownerGeneration : 0;
-    if (!retained && switchboardGenerateWormholeOwnerGeneration(ownerGeneration) == false)
+    uint64_t ownerGeneration = retained ? retained->ownerGeneration : keptGeneration;
+    if (ownerGeneration == 0 && switchboardGenerateWormholeOwnerGeneration(ownerGeneration) == false)
     {
       basics_log("Switchboard openWormhole owner generation failed containerID=%u errno=%d\n", containerID, errno);
       return false;
@@ -4941,19 +4962,20 @@ public:
         return false;
       }
 
-      const uint32_t slot = retained ? retained->portalSlot : portalSlots.back();
-      if (retained && std::find(portalSlots.begin(), portalSlots.end(), slot) == portalSlots.end())
+      if (retained && std::find(portalSlots.begin(), portalSlots.end(), retained->portalSlot) == portalSlots.end())
         return false;
       portal = new SwitchboardPortal();
       portal->address = switchboardAddress;
       portal->port = requestedWormhole.externalPort;
       portal->proto = requestedWormhole.layer4;
       portal->isQuic = requestedWormhole.isQuic;
-      portal->slot = slot;
+      const std::string definition = routingBytes(portal->generatePortalDefinition());
+      portal->slot = retained ? retained->portalSlot : choosePortalSlot(definition);
+      portalSlotDefinitions.insert_or_assign(portal->slot, definition);
       applyPortalQuicCidStateFromWormhole(portal, requestedWormhole);
 
       portals.insert(portal);
-      (void)assignDeterministicPortalSlots();
+      refreshFreePortalSlots();
       createdPortal = true;
 
       // The definition is published after the prepared ring and target maps,
@@ -4967,7 +4989,7 @@ public:
         portals.erase(portal);
         portalRings.erase(portal);
         delete portal;
-        (void)assignDeterministicPortalSlots();
+        refreshFreePortalSlots();
         syncPeerProgramRuntimeRouting(bpf_router);
         syncAllPeerProgramRuntimeRouting();
       }
@@ -5005,7 +5027,7 @@ public:
         portals.erase(portal);
         portalRings.erase(portal);
         delete portal;
-        (void)assignDeterministicPortalSlots();
+        refreshFreePortalSlots();
         syncPeerProgramRuntimeRouting(bpf_router);
         syncAllPeerProgramRuntimeRouting();
       }
@@ -5109,6 +5131,7 @@ public:
     if (restarted) closeWormholesToContainer(containerID);
     SwitchboardWormholeDesiredState previous = {};
     SwitchboardLocalWormholeOwner previousOwner;
+    Vector<std::pair<uint64_t, uint64_t>> previousGenerations = {}; // incarnation, owner generation
     if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
     {
       for (const switchboard_runtime::Wormhole *wormhole : existing->second)
@@ -5116,6 +5139,7 @@ public:
         if (wormhole == nullptr) continue;
         previousOwner = wormhole->localOwner;
         previous.wormholes.push_back(wormhole->definition);
+        previousGenerations.push_back({wormhole->localOwner.incarnation, wormhole->ownerGeneration});
       }
     }
     if (!prodigyWormholeDesiredStateValid(previous)) return SwitchboardWormholeOperationStatus::rejected;
@@ -5130,10 +5154,28 @@ public:
         return SwitchboardWormholeOperationStatus::rejected;
     }
 
+    // Established flows name their endpoint's owner generation. A change that
+    // leaves the tuple with the same process, such as a QUIC key rotation,
+    // must keep it, or those flows lose their owner.
+    container_id target = {};
+    const bool local = buildContainerIDStruct(containerID, target) &&
+                       std::memcmp(target.value + 1, subnet.mpfx, sizeof(subnet.mpfx)) == 0;
+    auto keptGeneration = [&](const Wormhole& wormhole, const SwitchboardLocalWormholeOwner& owner) -> uint64_t {
+      for (size_t index = 0; index < previous.wormholes.size(); index += 1)
+      {
+        const Wormhole& prior = previous.wormholes[index];
+        const auto& [incarnation, generation] = previousGenerations[index];
+        if (prior.layer4 == wormhole.layer4 && prior.containerPort == wormhole.containerPort &&
+            prior.externalPort == wormhole.externalPort &&
+            wormholeSwitchboardAddress(prior).equals(wormholeSwitchboardAddress(wormhole)) &&
+            (!local || (incarnation != 0 && incarnation == owner.incarnation))) return generation;
+      }
+      return 0;
+    };
     auto openFrom = [&](const SwitchboardWormholeDesiredState& state, const Wormhole& wormhole,
                         const SwitchboardLocalWormholeOwner& owner) -> bool {
       const auto *saved = retained && &state == &desired ? matchingRetainedEndpoint(*retained, containerID, wormhole) : nullptr;
-      return openWormhole(containerID, wormhole, owner, saved);
+      return openWormhole(containerID, wormhole, owner, saved, keptGeneration(wormhole, owner));
     };
 
     const SwitchboardWormholeOperationStatus status = switchboardReplaceWormholesTransaction(

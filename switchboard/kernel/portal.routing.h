@@ -81,12 +81,43 @@ __attribute__((__always_inline__)) static inline __u32 switchboardPacketHash(str
   return jhash_2words(pckt->flow.src, pckt->flow.ports, INIT_JHASH_SEED);
 }
 
-__attribute__((__always_inline__)) static inline void switchboardConnectionTableLookup(struct container_id *containerID, struct packet_description *pckt)
+__attribute__((__always_inline__)) static inline bool switchboardLookupWormholeTargetPort(__u32 slot, const struct container_id *containerID, __u16 *targetPort)
+{
+  if (containerID == NULL || targetPort == NULL || containerID->hasID == false)
+  {
+    return false;
+  }
+
+  struct switchboard_wormhole_target_key key = {
+      .slot = slot,
+  };
+  bpf_memcpy(key.container, containerID->value, sizeof(key.container));
+
+  // A retired target has no row. Switchboard never publishes a zero port.
+  __u16 *value = bpf_map_lookup_elem(&wh_targets, &key);
+  if (value == NULL)
+  {
+    return false;
+  }
+
+  *targetPort = *value;
+  return true;
+}
+
+// A repeated SYN keeps its first selection only while that container is still
+// a target of the portal. Otherwise the client would retry into a retired
+// container until it gives up, so the ring selects again. Later packets always
+// follow the entry: no other container knows their connection.
+__attribute__((__always_inline__)) static inline void switchboardConnectionTableLookup(struct container_id *containerID,
+                                                                                       struct packet_description *pckt,
+                                                                                       __u32 slot)
 {
   if (pckt->flow.proto != IPPROTO_TCP) return;
   const struct switchboard_tcp_affinity *entry = bpf_map_lookup_elem(&SWITCHBOARD_TCP_AFFINITY, &pckt->flow);
+  __u16 targetPort = 0;
   if (entry != NULL && (!(pckt->flags & F_SYN_SET) ||
-      (entry->saw_syn && entry->initial_sequence == pckt->tcp_sequence)))
+      (entry->saw_syn && entry->initial_sequence == pckt->tcp_sequence &&
+       switchboardLookupWormholeTargetPort(slot, &entry->container, &targetPort))))
   {
     bpf_memcpy(containerID, &entry->container, sizeof(*containerID));
   }
@@ -120,37 +151,15 @@ __attribute__((__always_inline__)) static inline void switchboardSelectContainer
     if (bpf_map_update_elem(&SWITCHBOARD_TCP_AFFINITY, &pckt->flow, &entry, BPF_NOEXIST) != 0)
     {
       // A parallel packet may already have selected the owner. A fresh SYN
-      // may reuse a tuple belonging to an earlier TCP connection.
+      // may reuse a tuple belonging to an earlier TCP connection, and a
+      // repeated one may name a container that retired.
       struct container_id prior = {};
-      switchboardConnectionTableLookup(&prior, pckt);
+      switchboardConnectionTableLookup(&prior, pckt, portalMeta->slot);
       if (prior.hasID) *containerID = prior;
       else if (bpf_map_update_elem(&SWITCHBOARD_TCP_AFFINITY, &pckt->flow, &entry, BPF_ANY) != 0)
         containerID->hasID = false;
     }
   }
-}
-
-__attribute__((__always_inline__)) static inline bool switchboardLookupWormholeTargetPort(__u32 slot, const struct container_id *containerID, __u16 *targetPort)
-{
-  if (containerID == NULL || targetPort == NULL || containerID->hasID == false)
-  {
-    return false;
-  }
-
-  struct switchboard_wormhole_target_key key = {
-      .slot = slot,
-  };
-  bpf_memcpy(key.container, containerID->value, sizeof(key.container));
-
-  // A retired target has no row. Switchboard never publishes a zero port.
-  __u16 *value = bpf_map_lookup_elem(&wh_targets, &key);
-  if (value == NULL)
-  {
-    return false;
-  }
-
-  *targetPort = *value;
-  return true;
 }
 
 __attribute__((__always_inline__)) static inline int switchboardResolveExternalPortalTarget(void *data,
@@ -200,7 +209,7 @@ __attribute__((__always_inline__)) static inline int switchboardResolveExternalP
   }
   else
   {
-    switchboardConnectionTableLookup(containerID, pckt);
+    switchboardConnectionTableLookup(containerID, pckt, portalMeta->slot);
   }
 
   if (containerID->hasID == false)

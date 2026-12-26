@@ -16,6 +16,7 @@
 #include <switchboard/kernel/structs.h>
 #include <switchboard/kernel/maps.h>
 #include <switchboard/kernel/overlay.maps.h>
+#include <switchboard/kernel/overlay.egress.device.h>
 #include <switchboard/kernel/layer4.h>
 #include <switchboard/kernel/encap.h>
 #include <switchboard/kernel/quic.h>
@@ -354,7 +355,7 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
     }
     else
     {
-      switchboardConnectionTableLookup(&containerID, &pckt);
+      switchboardConnectionTableLookup(&containerID, &pckt, portal_meta->slot);
     }
 
     if (containerID.hasID == false)
@@ -416,6 +417,17 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
       return XDP_PASS;
     }
 
+    struct switchboard_overlay_machine_route *overlayRoute = balancerLookupOverlayMachineRouteForContainer(&containerID, localcontainersubnet6);
+
+    // XDP_TX can only answer on the link the packet arrived on, and XDP
+    // redirection depends on transmit queues the other device's driver may not
+    // provide. Host TC resolves the same portal and encapsulates onto whichever
+    // device the route leaves by.
+    if (portal_meta != NULL && overlayOtherEgressDevice(overlayRoute, xdp->ingress_ifindex) != NULL)
+    {
+      return XDP_PASS;
+    }
+
     // Public portals support an ordinary 1500-byte external L3 path. The
     // userspace admission boundary requires another 52 bytes on every host
     // before a wormhole can open; enforce the paired inner bound before the
@@ -426,7 +438,6 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
       return switchboardRefuseOversizedXDP(xdp, is_ipv6, WORMHOLE_PUBLIC_INGRESS_L3_MTU);
     }
 
-    struct switchboard_overlay_machine_route *overlayRoute = balancerLookupOverlayMachineRouteForContainer(&containerID, localcontainersubnet6);
     bool overlayEncapped = false;
     if (overlayRoute != NULL)
     {

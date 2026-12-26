@@ -572,7 +572,15 @@ public:
 class OverlayTestNeuron final : public Neuron {
 public:
 
+  using Neuron::adoptGatewayMAC;
+
   NoopNeuronIaaS localIaaS = {};
+  uint32_t privateOverlayMTUForTest = 0;
+
+  uint32_t readyPrivateOverlayMTU() const override
+  {
+    return privateOverlayMTUForTest;
+  }
 
   OverlayTestNeuron()
   {
@@ -1269,6 +1277,18 @@ static void testContainerNetworkPolicyKeepsPrivateAndPublicStandardUnderlayBudge
                "container_network_policy_accepts_exact_wormhole_standard_underlay_budget");
   suite.expect(policy.interContainerMTU == 1460u,
                "container_network_policy_preserves_exact_wormhole_standard_underlay_budget");
+
+  // Siblings are reached over a private device with a smaller MTU. Public
+  // admission still follows the public device.
+  neuron.privateOverlayMTUForTest = 1450;
+  policy = {};
+  failure.clear();
+  suite.expect(container.buildContainerNetworkPolicy(policy, &failure) && failure.empty() && policy.interContainerMTU == 1410u,
+               "container_network_policy_fits_private_traffic_to_the_private_underlay_device");
+  neuron.privateOverlayMTUForTest = 9000;
+  suite.expect(container.buildContainerNetworkPolicy(policy, &failure) && policy.interContainerMTU == 1460u,
+               "container_network_policy_keeps_the_primary_budget_under_a_larger_private_mtu");
+  neuron.privateOverlayMTUForTest = 0;
 
   neuron.configuredInterContainerMTU = 1461;
   policy = {};
@@ -2091,6 +2111,55 @@ static void testContainerPeerEgressRouterEncapsulatesHostedIngress(TestSuite& su
                   "preserves_payload");
     }
 
+    // Between link-local addresses the same envelope crosses the netkit pair
+    // with the owning machine's name and leaves by the private device.
+    BPFProgram linkProgram = {};
+    expectNamed(linkProgram.load(objectPath, "ct_link_ingress"_ctv), "loads_host_netkit_hook");
+    if (linkProgram.prog_fd >= 0)
+    {
+      const uint8_t siblingMAC[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x0b};
+      const uint8_t privateMAC[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0xaa};
+      route.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC;
+      std::memcpy(route.next_hop_mac, siblingMAC, sizeof(siblingMAC));
+      parseIPv6Bytes("fe80::a", route.source6);
+      parseIPv6Bytes("fe80::b", route.next_hop6);
+      switchboard_overlay_egress_device6_key egressKey = {};
+      std::memcpy(egressKey.source, route.source6, sizeof(egressKey.source));
+      switchboard_overlay_egress_device6_value egress = {};
+      egress.ifindex = 7;
+      std::memcpy(egress.source_mac, privateMAC, sizeof(privateMAC));
+      expectNamed(updateProgramMapElement(peerProgram, "ovl_mach_full"_ctv, routeKey, route) &&
+                      updateProgramMapElement(linkProgram, "ovl_mach_full"_ctv, routeKey, route) &&
+                      updateProgramMapElement(linkProgram, "ovl_egdev6"_ctv, egressKey, egress),
+                  "sets_link_local_route");
+      struct __sk_buff handoff = {};
+      opts.ctx_out = &handoff;
+      opts.ctx_size_out = sizeof(handoff);
+      opts.data_size_out = static_cast<__u32>(output.size());
+      expectNamed(bpf_prog_test_run_opts(peerProgram.prog_fd, &opts) == 0 && opts.retval == NETKIT_PASS &&
+                      handoff.mark == SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK && handoff.priority == machineFragment,
+                  "names_the_owning_machine_to_the_host_end");
+      auto sendWith = [&](uint32_t priority, Vector<uint8_t>& sent) -> uint32_t {
+        sent.resize(output.size());
+        struct __sk_buff context = {};
+        context.mark = SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK;
+        context.priority = priority;
+        LIBBPF_OPTS(bpf_test_run_opts, linkOpts,
+                    .data_in = output.data(), .data_out = sent.data(),
+                    .data_size_in = opts.data_size_out, .data_size_out = static_cast<__u32>(sent.size()),
+                    .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+        return bpf_prog_test_run_opts(linkProgram.prog_fd, &linkOpts) == 0 ? linkOpts.retval : UINT32_MAX;
+      };
+      Vector<uint8_t> sent = {};
+      expectNamed(sendWith(handoff.priority, sent) == TC_ACT_REDIRECT &&
+                      std::memcmp(reinterpret_cast<const ethhdr *>(sent.data())->h_source, privateMAC, sizeof(privateMAC)) == 0 &&
+                      std::memcmp(reinterpret_cast<const ethhdr *>(sent.data())->h_dest, siblingMAC, sizeof(siblingMAC)) == 0,
+                  "leaves_by_the_private_device");
+      expectNamed(sendWith(0, sent) == TC_ACT_SHOT && sendWith(handoff.priority ^ 1u, sent) == TC_ACT_SHOT,
+                  "refuses_an_envelope_without_its_machines_name");
+      linkProgram.close();
+    }
+
     peerProgram.close();
   }
 }
@@ -2449,47 +2518,6 @@ static void testContainerPeerEgressRouterRoutesIPv6QuicHighSlotPortal(TestSuite&
   }
 
   peerProgram.close();
-}
-
-static void testPortalSlotsAreStableAcrossReplayOrder(TestSuite& suite)
-{
-  std::array<SwitchboardPortal, 4> forward = {};
-  std::array<SwitchboardPortal, 4> reverse = {};
-  const char *addresses[4] = {"198.18.0.1", "198.18.0.1", "198.18.0.2", "198.18.0.2"};
-  const uint8_t protocols[4] = {IPPROTO_UDP, IPPROTO_TCP, IPPROTO_TCP, IPPROTO_UDP};
-  for (uint32_t index = 0; index < forward.size(); ++index)
-  {
-    forward[index].address = IPAddress(addresses[index], false);
-    forward[index].port = 443;
-    forward[index].proto = protocols[index];
-    forward[index].isQuic = protocols[index] == IPPROTO_UDP;
-    forward[index].slot = index;
-    reverse[index] = forward[index];
-    reverse[index].slot = uint32_t(100 + index);
-  }
-
-  Vector<SwitchboardPortal *> forwardOrder = {};
-  Vector<SwitchboardPortal *> reverseOrder = {};
-  for (uint32_t index = 0; index < forward.size(); ++index)
-  {
-    forwardOrder.push_back(&forward[index]);
-    reverseOrder.push_back(&reverse[reverse.size() - 1u - index]);
-  }
-  Vector<uint32_t> forwardFree = {};
-  Vector<uint32_t> reverseFree = {};
-  suite.expect(switchboardAssignDeterministicPortalSlots(forwardOrder, forwardFree),
-               "portal_slot_replay_forward_assigns_canonical_slots");
-  suite.expect(switchboardAssignDeterministicPortalSlots(reverseOrder, reverseFree),
-               "portal_slot_replay_reverse_assigns_canonical_slots");
-  for (uint32_t index = 0; index < forward.size(); ++index)
-  {
-    suite.expect(forward[index].slot == reverse[index].slot,
-                 "portal_slot_replay_order_does_not_change_slot");
-  }
-  suite.expect(forwardFree.size() == MAX_PORTALS - forward.size() &&
-                   reverseFree.size() == forwardFree.size() &&
-                   forwardFree.back() == reverseFree.back(),
-               "portal_slot_replay_preserves_identical_free_pool");
 }
 
 static void testDeclaredNetworkIdleTCPFlowReauthorization(TestSuite& suite)
@@ -3092,6 +3120,56 @@ static void testDeclaredNetworkPairingRevocationPreservesUnrelatedFlows(TestSuit
                    lookupProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, retainedAdvertisementService, loaded),
                "declared_pairing_revocation_keeps_unrelated_flows_after_both_roles");
 
+  // A Neuron restart restores the plan of a container that kept running. Its
+  // live connections stay authorized, and only those of a pairing that was
+  // removed meanwhile end.
+  constexpr uint16_t subscribedPort = 43107;
+  const SubscriptionPairing keptSubscription(0x301, retainedPeer, firstService, subscribedPort);
+  const AdvertisementPairing keptAdvertisement(0x302, retainedPeer, firstService);
+  suite.require(container.plan.applySubscriptionPairing(keptSubscription, true) &&
+                    container.plan.applyAdvertisementPairing(keptAdvertisement, true) &&
+                    declaredNetworkPairingsValid(container.plan),
+                "declared_restore_plan_keeps_one_peer");
+  container_service_peer goneTarget = sharedTuple;
+  goneTarget.port = htons(subscribedPort);
+  container_service_peer keptTarget = {}, keptSource = {};
+  std::memcpy(keptTarget.address, &retainedPeer, sizeof(keptTarget.address));
+  keptSource = keptTarget;
+  keptTarget.port = htons(subscribedPort);
+  keptSource.port = htons(sharedPort);
+  const __u8 present = 1;
+  const flow_key served = makeFlow(retainedPeer, sharedPort, 37380);
+  const flow_key consumed = makeFlow(retainedPeer, 37381, subscribedPort);
+  const flow_key undeclared = makeFlow(retainedPeer, 37382, 43999);
+  const flow_key goneServed = makeFlow(revokedPeer, sharedPort, 37383);
+  const flow_key goneConsumed = makeFlow(revokedPeer, 37384, subscribedPort);
+  suite.require(updateProgramMapElement(peerProgram, "ct_sub_targets"_ctv, goneTarget, present) &&
+                    updateProgramMapElement(peerProgram, "ct_sub_targets"_ctv, keptTarget, present) &&
+                    updateProgramMapElement(primaryProgram, "ct_adv_sources"_ctv, sharedTuple, present) &&
+                    updateProgramMapElement(primaryProgram, "ct_adv_sources"_ctv, keptSource, present) &&
+                    updateProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, served, state) &&
+                    updateProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, consumed, state) &&
+                    updateProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, undeclared, state) &&
+                    updateProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, goneServed, state) &&
+                    updateProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, goneConsumed, state),
+                "declared_restore_seeds_the_maps_of_the_previous_neuron");
+  suite.expect(container.syncDeclaredNetworkPolicy(true), "declared_restore_syncs_retained_policy");
+  suite.expect(lookupProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, served, loaded) &&
+                   lookupProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, consumed, loaded),
+               "declared_restore_keeps_flows_of_pairings_that_still_exist");
+  suite.expect(lookupProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, goneServed, loaded) == false &&
+                   lookupProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, goneConsumed, loaded) == false &&
+                   lookupProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, undeclared, loaded) == false,
+               "declared_restore_drops_flows_without_a_pairing");
+  suite.expect(lookupProgramMapElement(peerProgram, "ct_sub_targets"_ctv, keptTarget, installed) &&
+                   lookupProgramMapElement(primaryProgram, "ct_adv_sources"_ctv, keptSource, installed) &&
+                   lookupProgramMapElement(peerProgram, "ct_sub_targets"_ctv, goneTarget, installed) == false &&
+                   lookupProgramMapElement(primaryProgram, "ct_adv_sources"_ctv, sharedTuple, installed) == false,
+               "declared_restore_drops_pairings_removed_meanwhile");
+  suite.expect(container.syncDeclaredNetworkPolicy() &&
+                   lookupProgramMapElement(peerProgram, "ct_tcp_flows"_ctv, served, loaded) == false,
+               "declared_new_container_starts_without_authorized_flows");
+
   container.primary_program = nullptr;
   container.peer_program = nullptr;
   primaryProgram.close();
@@ -3222,6 +3300,197 @@ static void testPrivateSessionExactFlowLease(TestSuite& suite)
   ingress.close(); egress.close();
 }
 
+static void testOverlayEgressDevicesKeepRoutesBesideAnUnresolvedOne(TestSuite& suite)
+{
+  struct Interface {
+    const char *name;
+    uint32_t index;
+    uint8_t mac;
+    const char *address;
+  };
+  const Interface links[] = {{"wan0", 2, 0xa1, "2001:db8:1::a"}, {"vpc0", 3, 0xa2, "fe80::a"},
+                             {"dup0", 4, 0xa3, "fe80::d"}, {"dup1", 5, 0xa4, "fe80::d"}};
+  ifaddrs list[std::size(links) * 2] = {};
+  sockaddr_ll hardware[std::size(links)] = {};
+  sockaddr_in6 addresses[std::size(links)] = {};
+  for (size_t index = 0; index < std::size(links); index += 1)
+  {
+    const Interface& link = links[index];
+    hardware[index].sll_family = AF_PACKET;
+    hardware[index].sll_ifindex = int(link.index);
+    hardware[index].sll_halen = ETH_ALEN;
+    hardware[index].sll_addr[0] = 0x02;
+    hardware[index].sll_addr[5] = link.mac;
+    addresses[index].sin6_family = AF_INET6;
+    parseIPv6Bytes(link.address, addresses[index].sin6_addr.s6_addr);
+    ifaddrs *hardwareEntry = &list[index * 2], *addressEntry = hardwareEntry + 1;
+    hardwareEntry->ifa_name = addressEntry->ifa_name = const_cast<char *>(link.name);
+    hardwareEntry->ifa_addr = reinterpret_cast<sockaddr *>(&hardware[index]);
+    addressEntry->ifa_addr = reinterpret_cast<sockaddr *>(&addresses[index]);
+    hardwareEntry->ifa_next = addressEntry;
+    addressEntry->ifa_next = index + 1 < std::size(links) ? addressEntry + 1 : nullptr;
+  }
+
+  auto route = [](uint32_t machine, const char *source, const char *nextHop) {
+    SwitchboardOverlayMachineRoute value = {};
+    value.machineFragment = switchboardMakeOverlayMachineIdentity(1, machine);
+    value.sourceAddress = IPAddress(source, true);
+    value.nextHop = IPAddress(nextHop, true);
+    value.nextHopMAC = "02:00:00:00:00:bb"_ctv;
+    return value;
+  };
+  auto deviceOf = [](const Vector<ProdigyOverlayEgressDeviceRow>& rows, const char *source) -> uint32_t {
+    uint8_t address[16] = {};
+    parseIPv6Bytes(source, address);
+    for (const auto& [key, device] : rows)
+      if (std::memcmp(key.source, address, sizeof(address)) == 0) return device.ifindex;
+    return 0;
+  };
+
+  auto readMTU = [](const char *name) -> uint32_t { return std::strcmp(name, "vpc0") == 0 ? 1450 : 1500; };
+
+  SwitchboardOverlayRoutingConfig config = {};
+  config.machineRoutes.push_back(route(2, "2001:db8:1::a", "2001:db8:1::b"));
+  config.machineRoutes.push_back(route(3, "2001:db8:9::9", "2001:db8:9::b"));
+  config.machineRoutes.push_back(route(4, "fe80::a", "fe80::b"));
+  ProdigyOverlayEgressDevices devices = prodigyPlanOverlayEgressDevices(config, list, readMTU);
+  suite.expect(devices.complete && devices.rows.size() == 2,
+               "overlay_egress_devices_leave_out_only_the_unresolved_route");
+  suite.expect(deviceOf(devices.rows, "2001:db8:1::a") == 2 && deviceOf(devices.rows, "fe80::a") == 3,
+               "overlay_egress_devices_name_the_interface_holding_each_source");
+  suite.expect(devices.rows.size() == 2 && devices.rows[1].second.source_mac[0] == 0x02 &&
+                   devices.rows[1].second.source_mac[5] == 0xa2,
+               "overlay_egress_devices_carry_the_interface_mac");
+  suite.expect(devices.mtus.size() == 2 && devices.mtus[0] == std::pair<uint32_t, uint32_t>(2, 1500) &&
+                   devices.mtus[1] == std::pair<uint32_t, uint32_t>(3, 1450),
+               "overlay_egress_devices_carry_each_interface_mtu");
+
+  config.machineRoutes.push_back(route(5, "fe80::d", "fe80::e"));
+  devices = prodigyPlanOverlayEgressDevices(config, list, readMTU);
+  suite.expect(devices.complete == false && devices.rows.size() == 2 && deviceOf(devices.rows, "fe80::a") == 3 &&
+                   deviceOf(devices.rows, "fe80::d") == 0,
+               "overlay_egress_devices_report_an_ambiguous_link_local_source_and_keep_the_rest");
+
+  sockaddr_in private4 = {};
+  private4.sin_family = AF_INET;
+  inet_pton(AF_INET, "10.0.0.10", &private4.sin_addr);
+  ifaddrs private4Entry = {};
+  private4Entry.ifa_name = const_cast<char *>("vpc0");
+  private4Entry.ifa_addr = reinterpret_cast<sockaddr *>(&private4);
+  private4Entry.ifa_next = list;
+  config.machineRoutes.clear();
+  config.machineRoutes.push_back(route(6, "2001:db8:1::a", "2001:db8:1::b"));
+  config.machineRoutes[0].sourceAddress = IPAddress("10.0.0.10", false);
+  config.machineRoutes[0].nextHop = IPAddress("10.0.0.11", false);
+  devices = prodigyPlanOverlayEgressDevices(config, &private4Entry, readMTU);
+  suite.expect(devices.rows.size() == 1 && deviceOf(devices.rows, "::ffff:10.0.0.10") == 3,
+               "overlay_egress_devices_map_an_ipv4_source");
+}
+
+static void testGatewayMACQueryReadsOnlyTheGatewaysAnswer(TestSuite& suite)
+{
+  using Query = SwitchboardGatewayMACQuery;
+  const uint8_t own[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x0a}, first[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x01},
+                second[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x02}, none[ETH_ALEN] = {};
+  const uint32_t own4 = htonl(0x0a00000a), gateway4 = htonl(0x0a000001), other4 = htonl(0x0a000002);
+  const Query::Frame asked = Query::request(own, own4, gateway4);
+  suite.expect(asked.destination[0] == 0xff && asked.operation == htons(1) && asked.sender4 == own4 && asked.target4 == gateway4 &&
+                   std::memcmp(asked.source, own, ETH_ALEN) == 0 && std::memcmp(asked.senderMAC, own, ETH_ALEN) == 0,
+               "gateway_mac_query_asks_every_neighbour_for_the_gateway");
+
+  auto answer = [&](uint32_t sender4, const uint8_t (&mac)[ETH_ALEN]) {
+    Query::Frame frame = Query::request(mac, sender4, own4);
+    frame.operation = htons(2);
+    return frame;
+  };
+  // What a gateway query holds after these frames: the MAC, or nothing.
+  auto read = [&](std::initializer_list<Query::Frame> frames, const uint8_t (&current)[ETH_ALEN], uint8_t (&mac)[ETH_ALEN]) {
+    int pair[2] = {-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair) != 0) return false;
+    for (const Query::Frame& frame : frames) (void)::send(pair[1], &frame, sizeof(frame), 0);
+    (void)::send(pair[1], "short", 5, 0);
+    Query query(pair[0]);
+    const bool found = query.answered(gateway4, current, mac);
+    ::close(pair[1]);
+    return found;
+  };
+  uint8_t mac[ETH_ALEN] = {};
+  const uint8_t group[ETH_ALEN] = {0x01, 0, 0x5e, 0, 0, 0x01};
+  suite.expect(read({asked, answer(other4, second), answer(gateway4, none), answer(gateway4, group)}, first, mac) == false &&
+                   std::memcmp(mac, none, ETH_ALEN) == 0,
+               "gateway_mac_query_ignores_requests_other_senders_and_unusable_macs");
+  suite.expect(read({answer(other4, first), answer(gateway4, second)}, first, mac) && std::memcmp(mac, second, ETH_ALEN) == 0,
+               "gateway_mac_query_reads_a_replaced_gateway");
+  suite.expect(read({answer(gateway4, second), answer(gateway4, first)}, first, mac) && std::memcmp(mac, first, ETH_ALEN) == 0,
+               "gateway_mac_query_keeps_the_mac_that_still_answers");
+}
+
+static void testGatewayMACChangeReachesEveryProgram(TestSuite& suite)
+{
+  String directory = {};
+  directory.assign(PRODIGY_TEST_BINARY_DIR);
+  String ingressPath = directory, egressPath = directory;
+  ingressPath.append("/host.ingress.router.ebpf.o"_ctv);
+  egressPath.append("/container.egress.router.ebpf.o"_ctv);
+  BPFProgram ingress = {}, peer = {};
+  if (suite.require(ingress.load(ingressPath, "host_ingress"_ctv) && peer.load(egressPath, "ct_egress"_ctv),
+                    "gateway_mac_change_loads_programs"))
+  {
+    OverlayTestNeuron neuron = {};
+    Container container = {};
+    container.plan.uuid = 0x6A7E;
+    container.peer_program = &peer;
+    neuron.tcx_ingress_program = &ingress;
+    neuron.containers.insert_or_assign(container.plan.uuid, &container);
+    auto copiesAre = [&](const uint8_t (&expected)[ETH_ALEN]) {
+      mac atHost = {}, atContainer = {};
+      ingress.getArrayElement("gw_mac_map"_ctv, 0, atHost);
+      peer.getArrayElement("gw_mac_map"_ctv, 0, atContainer);
+      return std::memcmp(atHost.mac, expected, ETH_ALEN) == 0 && std::memcmp(atContainer.mac, expected, ETH_ALEN) == 0;
+    };
+    const uint8_t first[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x01}, second[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x02}, none[ETH_ALEN] = {};
+    neuron.adoptGatewayMAC(first);
+    suite.expect(copiesAre(first), "gateway_mac_reaches_host_and_container_programs");
+    neuron.adoptGatewayMAC(second);
+    suite.expect(copiesAre(second) && std::memcmp(neuron.eth.gateway_mac, second, ETH_ALEN) == 0,
+                 "gateway_mac_change_reaches_host_and_container_programs");
+    switchboardSyncGatewayMAC(&ingress, none);
+    switchboardSyncGatewayMAC(&peer, none);
+    suite.expect(copiesAre(second), "gateway_mac_unresolved_keeps_the_copies_in_use");
+    neuron.containers.erase(container.plan.uuid);
+    neuron.tcx_ingress_program = nullptr;
+    container.peer_program = nullptr;
+  }
+  ingress.close();
+  peer.close();
+}
+
+// Two machines can have one underlay address, such as a replacement that
+// took a lost machine's address. The peer is recorded once, so removing one
+// of the machines does not remove the peer.
+static void testOverlayIngressPeersSharedByTwoMachines(TestSuite& suite)
+{
+  SwitchboardOverlayRoutingConfig config = {};
+  config.containerNetworkViaOverlay = true;
+  for (const uint32_t fragment : {0x01010011u, 0x01010012u})
+  {
+    SwitchboardOverlayMachineRoute route = {};
+    route.machineFragment = fragment;
+    route.useGatewayMAC = true;
+    route.nextHop = IPAddress("2001:db8::45", true);
+    route.sourceAddress = IPAddress("2001:db8::11", true);
+    config.machineRoutes.push_back(route);
+    route.nextHop = IPAddress("10.0.0.45", false);
+    route.sourceAddress = IPAddress("10.0.0.11", false);
+    config.machineRoutes.push_back(route);
+  }
+  ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer4_key> peers4 = {};
+  ProdigyOverlayPresenceMirror<switchboard_overlay_ingress_peer6_key> peers6 = {};
+  (void)prodigySyncOverlayIngressPeers(nullptr, config, peers4, peers6);
+  suite.expect(peers4.keys.size() == 1 && peers6.keys.size() == 1,
+               "overlay_ingress_peers_shared_by_two_machines_are_recorded_once");
+}
+
 static void testAdoptedHostIngressOverlaySync(TestSuite& suite)
 {
   const char *parentNet = std::getenv("PRODIGY_PACKET_PARENT_NETNS");
@@ -3290,6 +3559,21 @@ static void testAdoptedHostIngressOverlaySync(TestSuite& suite)
                    switchboardMakeOverlayMachineRouteKey(route.machineFragment), site),
                "adopted_ingress_sync_converges_and_installs_site_route");
 
+  // A replacement machine took the address of a lost one that is still
+  // listed: its envelopes stay accepted once the lost machine is removed.
+  switchboard_overlay_ingress_peer6_key peer = {};
+  std::memcpy(peer.source, route.nextHop.v6, sizeof(peer.source));
+  std::memcpy(peer.destination, route.sourceAddress.v6, sizeof(peer.destination));
+  __u8 present = 0;
+  route.machineFragment = switchboardMakeOverlayDatacenterRouteKey(3);
+  config.machineRoutes.push_back(route);
+  const bool shared = prodigySyncOverlayIngressPeers(&adopted, config, peers4, peers6) &&
+      lookupProgramMapElement(adopted, "ovl_peer6"_ctv, peer, present);
+  config.machineRoutes.pop_back();
+  suite.expect(shared && prodigySyncOverlayIngressPeers(&adopted, config, peers4, peers6) &&
+                   lookupProgramMapElement(adopted, "ovl_peer6"_ctv, peer, present),
+               "adopted_ingress_keeps_a_peer_address_two_machines_shared");
+
   String wrongPath = {};
   wrongPath.assign(PRODIGY_TEST_BINARY_DIR);
   wrongPath.append("/container.ingress.router.ebpf.o"_ctv);
@@ -3339,6 +3623,9 @@ static int runOverlaySyncUnit(void)
 
   TestSuite suite = {};
   testDeclaredNetworkSharedPairingReferences(suite);
+  testOverlayEgressDevicesKeepRoutesBesideAnUnresolvedOne(suite);
+  testOverlayIngressPeersSharedByTwoMachines(suite);
+  testGatewayMACQueryReadsOnlyTheGatewaysAnswer(suite);
   testDebugSwitchboardDiagnosticsStayInProcessLog(suite);
   if (const char *allow = std::getenv("PRODIGY_DEV_ALLOW_BPF_ATTACH"); allow == nullptr || std::strcmp(allow, "1") != 0)
   {
@@ -3359,6 +3646,7 @@ static int runOverlaySyncUnit(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   testDeclaredWhiteholeReachesOwnWormholeMachine(suite);
+  testGatewayMACChangeReachesEveryProgram(suite);
   testPairingForwardingTables(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "pairing-forwarding-tables") == 0) {
     testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(suite);
@@ -3399,7 +3687,6 @@ static int runOverlaySyncUnit(void)
   testContainerPeerEgressRouterRewritesIPv4WormholeSource(suite, IPPROTO_UDP);
   testContainerPeerEgressRouterRewritesIPv4WormholeSource(suite, IPPROTO_TCP);
   testContainerPeerEgressRouterRoutesIPv6QuicHighSlotPortal(suite);
-  testPortalSlotsAreStableAcrossReplayOrder(suite);
   testDeclaredNetworkIdleTCPFlowReauthorization(suite);
   testDeclaredNetworkPairingRevocationPreservesUnrelatedFlows(suite);
 

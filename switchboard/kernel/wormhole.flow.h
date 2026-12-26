@@ -285,6 +285,13 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimPendingWor
       (phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING || phase == SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN) &&
       switchboardWormholeFlowMatches(state, &desired->binding, desired->container, desired->disposition))
   {
+    // A datagram toward the owner keeps a UDP row as a reply does, so a stream
+    // nobody answers is not cut off whenever the row would run out. A TCP
+    // handshake keeps its deadline.
+    if (key->proto == IPPROTO_UDP)
+    {
+      (void)switchboardExtendWormholeFlow(state, desired->expiresAtNs);
+    }
     return true;
   }
 
@@ -1029,10 +1036,12 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
     else if (tcpSynAck)
     {
       (void)switchboardExtendWormholeFlow(pending, now + WORMHOLE_FLOW_EMBRYONIC_NS);
-      __u64 pendingTransition = switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_PENDING, 0);
+      // The client acknowledges the server's newest SYN-ACK. An abandoned
+      // handshake on the same tuple can leave an earlier sequence number here,
+      // which would refuse every later attempt from that port.
       __u64 reverseTransition = switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN, expectedAck);
-      __u64 observed = __sync_val_compare_and_swap(&pending->transition, pendingTransition, reverseTransition);
-      valid = observed == pendingTransition || observed == reverseTransition;
+      __u64 observed = __sync_val_compare_and_swap(&pending->transition, transition, reverseTransition);
+      valid = observed == transition || observed == reverseTransition;
     }
     else if (signals & SWITCHBOARD_WORMHOLE_TCP_MARKS)
     {
@@ -1112,13 +1121,22 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
                                                                       sourcePort,
                                                                       ip6h->nexthdr,
                                                                       &exposed);
+  bool identified = switchboardCurrentContainerID(container);
   if (canonicalContainerSource)
   {
+    // Every container's program holds all exposures, and a process can send
+    // from an address its container does not own. Such a packet is no reply:
+    // the caller's source check refuses it. A host program has no container
+    // of its own to compare.
+    if (identified && bpf_memcmp(container, exposed.container, sizeof(container)) != 0)
+    {
+      return SWITCHBOARD_WORMHOLE_REPLY_NONE;
+    }
     bpf_memcpy(container, exposed.container, sizeof(container));
   }
   else
   {
-    if (switchboardCurrentContainerID(container) == false)
+    if (identified == false)
     {
       return SWITCHBOARD_WORMHOLE_REPLY_NONE;
     }

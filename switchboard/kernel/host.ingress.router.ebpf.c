@@ -227,6 +227,22 @@ __attribute__((__always_inline__)) static inline bool overlay_inner_targets_loca
   return false;
 }
 
+// A link-local address identifies a peer only on one physical link, so such an
+// envelope must arrive on the device that holds its outer destination, addressed
+// to that device. True for an envelope between any other addresses.
+__attribute__((__always_inline__)) static inline bool overlayLinkLocalEnvelopeOnLink(const struct __sk_buff *skb,
+                                                                                    const struct ethhdr *eth,
+                                                                                    const struct ipv6hdr *outer)
+{
+  const bool sourceOnLink = overlayLinkLocal(outer->saddr.s6_addr);
+  const bool destinationOnLink = overlayLinkLocal(outer->daddr.s6_addr);
+  if (!sourceOnLink && !destinationOnLink) return true;
+  if (!sourceOnLink || !destinationOnLink) return false;
+  const struct switchboard_overlay_egress_device6_value *device = overlayEgressDevice6Lookup(outer->daddr.s6_addr);
+  return device && device->ifindex && skb->ifindex == device->ifindex &&
+         bpf_memcmp(eth->h_dest, device->source_mac, ETH_ALEN) == 0;
+}
+
 // Peer admission proves that an envelope may arrive on this underlay.
 // Same-site container sources additionally require the reverse machine route.
 // Public clients may be relayed and other sites arrive via their gateways.
@@ -486,7 +502,18 @@ __attribute__((__always_inline__)) static inline int switchboardRefuseTunnelledW
   return TC_ACT_SHOT;
 }
 
-__attribute__((noinline)) static int switchboardRouteSelectedWormhole(struct __sk_buff *skb,
+// Transmits an envelope this hook built. A physical next hop needs transmission
+// from here: passing the rewritten frame up would deliver our own outer source
+// to the host stack.
+__attribute__((noinline)) static int switchboardTransmitFromIngress(struct __sk_buff *skb)
+{
+  const int action = overlayRedirectToOtherDevice(skb);
+  return action == TC_ACT_OK ? bpf_redirect(skb->ifindex, 0) : action;
+}
+
+// TC_ACT_OK once skb holds the envelope, which the caller then transmits. The
+// two steps stay apart: together their frames exceed the BPF stack.
+__attribute__((noinline)) static int switchboardEncapSelectedWormhole(struct __sk_buff *skb,
                                                                      const struct container_id *containerID,
                                                                      bool isIPv6)
 {
@@ -512,17 +539,24 @@ __attribute__((noinline)) static int switchboardRouteSelectedWormhole(struct __s
   // Public ingress arrives sized for an ordinary 1500-byte path. A packet the
   // wormhole envelope cannot carry is answered back out of the interface it
   // arrived on, as a router on the path would.
-  if (largestInnerPacket > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
+  const __u32 innerMTU = overlayWormholeInnerMTU(route, skb->ifindex);
+  if (largestInnerPacket > innerMTU)
   {
-    return switchboardRefuseOversizedSKB(skb, isIPv6, WORMHOLE_PUBLIC_INGRESS_L3_MTU, SWITCHBOARD_TOO_BIG_BACK_OUT);
+    return switchboardRefuseOversizedSKB(skb, isIPv6, innerMTU, SWITCHBOARD_TOO_BIG_BACK_OUT);
   }
   if (switchboardEncapWormholeSKB(skb, innerBytes, isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP, route, containerID) == false)
   {
     return TC_ACT_SHOT;
   }
-  // A physical next hop needs transmission from this ingress hook. Passing
-  // the rewritten frame up would deliver our own outer source to the host stack.
-  return bpf_redirect(skb->ifindex, 0);
+  return TC_ACT_OK;
+}
+
+__attribute__((__always_inline__)) static inline int switchboardForwardSelectedWormhole(struct __sk_buff *skb,
+                                                                                        const struct container_id *containerID,
+                                                                                        bool isIPv6)
+{
+  const int action = switchboardEncapSelectedWormhole(skb, containerID, isIPv6);
+  return action == TC_ACT_OK ? switchboardTransmitFromIngress(skb) : action;
 }
 
 // Beyond the TC actions: the caller sends the packet on to *target.
@@ -646,7 +680,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_
   struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
   if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet) == false)
   {
-    return decapsulated ? switchboardRefuseTunnelledWormholeRelay() : switchboardRouteSelectedWormhole(skb, &containerID, false);
+    return decapsulated ? switchboardRefuseTunnelledWormholeRelay() : switchboardForwardSelectedWormhole(skb, &containerID, false);
   }
 
   __u16 targetPort = 0;
@@ -722,7 +756,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv6_portal_
   struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
   if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet) == false)
   {
-    return decapsulated ? switchboardRefuseTunnelledWormholeRelay() : switchboardRouteSelectedWormhole(skb, &containerID, true);
+    return decapsulated ? switchboardRefuseTunnelledWormholeRelay() : switchboardForwardSelectedWormhole(skb, &containerID, true);
   }
 
   __u16 targetPort = 0;
@@ -881,7 +915,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_wormhole_ove
   if (wireProtocol == BE_ETH_P_IPV6)
   {
     struct ipv6hdr *outer6 = (void *)(outerEth + 1);
-    if ((void *)(outer6 + 1) > data_end ||
+    if ((void *)(outer6 + 1) > data_end || overlayLinkLocalEnvelopeOnLink(skb, outerEth, outer6) == false ||
         overlayIngressPeerAuthorizedIPv6(skb, outer6->saddr.s6_addr, outer6->daddr.s6_addr, localSubnet) == false)
     {
       return TC_ACT_SHOT;
@@ -988,21 +1022,9 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
 
     __u32 zero = 0;
     struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zero);
-    const bool sourceOnLink = ipv6h->saddr.s6_addr[0] == 0xfe &&
-                              (ipv6h->saddr.s6_addr[1] & 0xc0) == 0x80;
-    const bool destinationOnLink = ipv6h->daddr.s6_addr[0] == 0xfe &&
-                                   (ipv6h->daddr.s6_addr[1] & 0xc0) == 0x80;
-    if (sourceOnLink || destinationOnLink)
+    if (overlayLinkLocalEnvelopeOnLink(skb, eth, ipv6h) == false)
     {
-      // A link-local address identifies a peer only on one physical link.
-      // The reverse machine route supplies that peer's authenticated MAC.
-      struct ipv6hdr *inner = (void *)(ipv6h + 1);
-      if (!sourceOnLink || !destinationOnLink || !localSubnet ||
-          ipv6h->nexthdr != IPPROTO_IPV6 || (void *)(inner + 1) > data_end) return false;
-      const struct switchboard_overlay_egress_device6_value *device =
-          overlayEgressDevice6Lookup(ipv6h->daddr.s6_addr);
-      if (!device || !device->ifindex || skb->ifindex != device->ifindex ||
-          bpf_memcmp(eth->h_dest, device->source_mac, ETH_ALEN)) return false;
+      return false;
     }
     if (overlayIngressPeerAuthorizedIPv6(skb, ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr, localSubnet) == false)
     {
@@ -1158,12 +1180,17 @@ __attribute__((__always_inline__)) static inline int maybe_route_hosted_ingress_
       (eth->h_proto == BE_ETH_P_IPV6 && switchboardMaybeRouteHostedIngressIPv6(skb, eth, data_end, &action, SWITCHBOARD_TOO_BIG_BACK_OUT)))
   {
     *handled = true;
-    return action == TC_ACT_OK ? bpf_redirect(skb->ifindex, 0) : action;
+    return action == TC_ACT_OK ? switchboardTransmitFromIngress(skb) : action;
   }
 
   return TC_ACT_OK;
 }
 
+// A container's own IPv6 traffic to a host outside the cluster leaves without
+// an envelope, and that host's answer returns the same way. Every machine wraps
+// or drops what it sends to a container, so a bare packet that claims any
+// container's address as its source is forged. Container policy identifies a
+// peer by that address, so it must not get there.
 __attribute__((__always_inline__)) static inline int maybe_redirect_plain_local_ipv6_packet(struct ethhdr *eth, void *data_end, bool *handled)
 {
   if (handled == NULL)
@@ -1196,6 +1223,11 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_plain_local_
   }
 
   *handled = true;
+  if (switchboardContainerNetworkPrefixMatchesIPv6(ipv6h->saddr.s6_addr))
+  {
+    return TC_ACT_SHOT;
+  }
+
   // netkit_xmit() classifies skb->pkt_type for the destination peer before
   // the primary-attached BPF program runs. Normalize the host NIC Ethernet
   // header here so the receiving peer is PACKET_HOST, not OTHERHOST.
@@ -1432,7 +1464,7 @@ int host_ingress(struct __sk_buff *skb)
     struct container_id target = {};
     bool ipv6 = eth->h_proto == BE_ETH_P_IPV6;
     int action = switchboardRedirectPTB(skb, &target, SWITCHBOARD_PTB_WIRE);
-    if (action == SWITCHBOARD_PTB_ROUTE) return switchboardRouteSelectedWormhole(skb, &target, ipv6);
+    if (action == SWITCHBOARD_PTB_ROUTE) return switchboardForwardSelectedWormhole(skb, &target, ipv6);
     if (action != TC_ACT_OK) return action;
     data_end = (void *)(long)skb->data_end;
     eth = (void *)(long)skb->data;

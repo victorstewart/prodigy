@@ -178,7 +178,15 @@ enum class MothershipTopic : uint16_t {
   // The pages applications add to the operator apps, and their files and data
   // (OperatorPanelExchange). One shared payload for request and reply.
   // Appended so an older Brain rejects the request.
-  panel
+  panel,
+  // Restarts the OS-update rollout after a failed update stopped it. Master
+  // only; one shared payload for request and reply. Appended so an older
+  // Brain rejects the request.
+  resumeOSUpdates,
+  // The operator states that a machine that left the cluster will never
+  // return, so its credentials end. One shared payload for request and reply.
+  // Appended so an older Brain rejects the request.
+  confirmMachineGone
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -271,6 +279,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserved82";
     case MothershipTopic::resolveMachinePurchase:
       return "resolveMachinePurchase";
+    case MothershipTopic::confirmMachineGone:
+      return "confirmMachineGone";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:
@@ -281,6 +291,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "monitorCluster";
     case MothershipTopic::panel:
       return "panel";
+    case MothershipTopic::resumeOSUpdates:
+      return "resumeOSUpdates";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:
@@ -411,7 +423,9 @@ enum class BrainTopic : uint16_t {
   // Authenticated, nonce-bound durable frontier read for master election.
   observeAuthorityElection,
   // Request and response share the application ID enrollment envelope.
-  enrollApplicationIDs
+  enrollApplicationIDs,
+  // Every container the master has, for a peer that reconciled with it.
+  retainContainerRuntimeStates
 };
 
 enum class NeuronTopic : uint16_t {
