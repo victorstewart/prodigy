@@ -94,7 +94,17 @@ bool standing(BPFProgram& program, const flow_key& grant)
   return holdsGrant(program, grant, &expiry) && expiry == CONTAINER_TCP_GRANT_STANDING;
 }
 
+// A provider without BGP: this unit looks at what the Neuron installs.
+class FleetTestProvider final : public NeuronIaaS {
+public:
+
+  void gatherSelfData(CoroutineStack *, uint128_t&, String&, bool&, EthDevice&, IPAddress&) override
+  {}
+};
+
 class FleetTestNeuron final : public Neuron {
+  FleetTestProvider provider;
+
 public:
 
   std::map<std::string, bool> lo; // /128s held on lo
@@ -105,6 +115,7 @@ public:
 
   FleetTestNeuron()
   {
+    iaas = &provider;
     lcsubnet6.dpfx = localTag;
     lcsubnet6.mpfx[2] = 1;
     fleetDatapath.readPath = fakePath;
