@@ -8,6 +8,7 @@
 #include <utility>
 #include <simdjson.h>
 
+#include <prodigy/fleet.client.h>
 #include <prodigy/types.h>
 #include <switchboard/common/constants.h>
 
@@ -1561,6 +1562,49 @@ static inline bool mothershipResolveTlsVaultMode(TlsVaultFactoryUpsertRequest& r
   }
   failure.assign("dropOldAuthority requires mode rotate, or mode import with the new authority"_ctv);
   return false;
+}
+
+// "fleetAddress": "ipv6" or "ipv4" asks for a client address that is the same
+// in every cluster of the fleet. It names the fleet's shared prefix itself, so
+// it needs no routablePrefixUUID, which would differ between clusters.
+static inline bool mothershipParseWormholeFleetAddress(
+    const simdjson::dom::element& value,
+    Wormhole& wormhole,
+    String *failure = nullptr)
+{
+  std::string_view family = {};
+  if (value.get(family) != simdjson::SUCCESS || (family != "ipv6" && family != "ipv4"))
+  {
+    if (failure) failure->assign("wormhole.fleetAddress requires \"ipv6\" or \"ipv4\""_ctv);
+    return false;
+  }
+  wormhole.routablePrefixUUID = family == "ipv6" ? prodigyFleetSharedIPv6UUID : prodigyFleetSharedIPv4UUID;
+  return true;
+}
+
+// Run once every field of the wormhole is read.
+static inline bool mothershipFinishWormholeFleetAddress(
+    Wormhole& wormhole,
+    bool addressWasSet,
+    bool sourceWasSet,
+    bool routablePrefixUUIDWasSet,
+    String *failure = nullptr)
+{
+  const char *problem = nullptr;
+  if (routablePrefixUUIDWasSet) problem = "wormhole.fleetAddress and wormhole.routablePrefixUUID are mutually exclusive";
+  else if (sourceWasSet && wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
+    problem = "wormhole.fleetAddress requires source=registeredRoutablePrefix, or no source";
+  else if (wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0)
+    problem = "wormhole.fleetAddress and wormhole.dns.bindingName are mutually exclusive";
+  else if (addressWasSet && wormhole.externalAddress.is6 != (wormhole.routablePrefixUUID == prodigyFleetSharedIPv6UUID))
+    problem = "wormhole.externalAddress is not of the family wormhole.fleetAddress names";
+  if (problem)
+  {
+    if (failure) failure->assign(problem);
+    return false;
+  }
+  wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+  return true;
 }
 
 static inline bool mothershipParseWormholeQuicCidKeyRotationHours(

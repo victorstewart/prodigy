@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include <prodigy/fleet.client.h>
 #include <prodigy/types.h>
 
 static inline const DistributableExternalSubnet *findRegisteredRoutablePrefix(const Vector<DistributableExternalSubnet>& prefixes, uint128_t uuid)
@@ -11,6 +12,19 @@ static inline const DistributableExternalSubnet *findRegisteredRoutablePrefix(co
     if (uuid != 0 && prefix.uuid == uuid)
     {
       return &prefix;
+    }
+  }
+
+  // A shared client prefix has one name in every cluster of a fleet, also
+  // where the prefix was registered before the fleet and keeps its own UUID.
+  if (prodigyFleetSharedPrefixUUID(uuid))
+  {
+    for (const DistributableExternalSubnet& prefix : prefixes)
+    {
+      if (prefix.usage == ExternalSubnetUsage::fleetShared && prefix.subnet.network.is6 == (uuid == prodigyFleetSharedIPv6UUID))
+      {
+        return &prefix;
+      }
     }
   }
 
@@ -75,6 +89,22 @@ static inline bool routablePrefixAddressAtOffset(const IPPrefix& source, uint64_
   }
 
   return prefix.containsAddress(address);
+}
+
+// The address of an application in a shared client prefix, the same in every
+// cluster because it depends on nothing but the application's ID. Two
+// applications can only meet in a small IPv4 prefix; the second one is then
+// refused, in every cluster alike, until its plan names a free address.
+static inline bool prodigyFleetSharedAddress(const IPPrefix& shared, uint16_t applicationID, IPAddress& address)
+{
+  const uint8_t hostBits = shared.hostBits();
+  if (applicationID == 0 || hostBits < 2)
+  {
+    return false;
+  }
+  // Neither the network's own address nor its broadcast address.
+  const uint64_t usable = hostBits >= 32 ? UINT32_MAX : (uint64_t(1) << hostBits) - 2;
+  return routablePrefixAddressAtOffset(shared, 1 + (uint64_t(applicationID) - 1) % usable, address);
 }
 
 static inline bool wormholeAddressLeaseConflicts(const Vector<RoutableResourceLease> *leases, const RoutableResourceLeaseOwner *owner, uint128_t prefixUUID, const IPAddress& address)
@@ -171,6 +201,7 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
 
     return false;
   }
+  wormhole.routablePrefixUUID = prefix->uuid;
 
   if (distributableExternalSubnetAllowsWormholes(*prefix) == false)
   {
@@ -204,6 +235,29 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
     }
 
     return false;
+  }
+
+  if (prefix->usage == ExternalSubnetUsage::fleetShared)
+  {
+    IPAddress candidate = {};
+    if (owner == nullptr || prodigyFleetSharedAddress(registered, owner->applicationID, candidate) == false)
+    {
+      if (failure)
+      {
+        failure->assign("a wormhole at a shared fleet address requires an application ID"_ctv);
+      }
+      return false;
+    }
+    if (wormholeAddressLeaseConflicts(leases, owner, prefix->uuid, candidate))
+    {
+      if (failure)
+      {
+        failure->assign("the application's shared fleet address is taken by another application; set wormhole.externalAddress to a free address of the shared prefix"_ctv);
+      }
+      return false;
+    }
+    wormhole.externalAddress = candidate;
+    return resolveWormholeDeliveryAddress(*prefix, wormhole, failure);
   }
 
   uint64_t firstOffset = distributableExternalSubnetIsHostPrefix(*prefix) ? 0 : 1;

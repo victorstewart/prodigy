@@ -1393,9 +1393,14 @@ int main(void)
   invalidRemoteOwnedLifetime.name = "remote-owned-lifetime"_ctv;
   invalidRemoteOwnedLifetime.machineSchemas[1].lifetime = MachineLifetime::owned;
 
-  MothershipProdigyCluster invalidRemoteBGP = remoteCreated;
-  invalidRemoteBGP.name = "remote-bgp-invalid"_ctv;
-  invalidRemoteBGP.bgp = localAdopted.bgp;
+  // One configuration for every machine: each uses its own addresses.
+  MothershipProdigyCluster remoteOwnBGP = remoteCreated;
+  remoteOwnBGP.name = "remote-own-bgp"_ctv;
+  remoteOwnBGP.bgp = localAdopted.bgp;
+  remoteOwnBGP.bgp.config.ourBGPID = 0;
+  remoteOwnBGP.bgp.config.nextHop4 = {};
+  remoteOwnBGP.bgp.config.nextHop6 = {};
+  for (NeuronBGPPeerConfig& peer : remoteOwnBGP.bgp.config.peers) peer.sourceAddress = {};
 
   MothershipProdigyCluster invalidACMENoDNS = remoteManagedGcp;
   invalidACMENoDNS.name = "remote-acme-no-dns"_ctv;
@@ -2353,9 +2358,16 @@ int main(void)
     suite.expect(createRemoteOwnedLifetime == false, "create_remote_owned_lifetime_rejected");
     suite.expect(failure.equals("cluster machineSchemas must not use lifetime=owned"_ctv), "create_remote_owned_lifetime_reason");
 
-    bool createRemoteBGP = registry.createCluster(invalidRemoteBGP, nullptr, &failure);
-    suite.expect(createRemoteBGP == false, "create_remote_bgp_rejected");
-    suite.expect(failure.equals("remote cluster provider does not support bgp"_ctv), "create_remote_bgp_reason");
+    MothershipProdigyCluster mixedFamilies = remoteOwnBGP;
+    mixedFamilies.bgp.config.peers[0].sourceAddress = IPAddress("2001:db8::1", true);
+    suite.expect(!registry.createCluster(mixedFamilies, nullptr, &failure) &&
+                     failure.equals("bgp.peers require matching peer and source address families"_ctv),
+                 "create_remote_bgp_source_of_another_family_rejected");
+    MothershipProdigyCluster ownBGP = {};
+    suite.expect(registry.createCluster(remoteOwnBGP, nullptr, &failure) && registry.getCluster(remoteOwnBGP.name, ownBGP, &failure) &&
+                     ownBGP.bgp == remoteOwnBGP.bgp && ownBGP.bgp.config.peers[1].sourceAddress.isNull(),
+                 "create_remote_bgp_with_each_machines_own_addresses");
+    suite.expect(registry.removeCluster(remoteOwnBGP.name, &failure), "remote_own_bgp_cluster_removed");
 
     // The stored peer record has no scope, so accepting this one would turn it
     // into an upstream peer on the next load.

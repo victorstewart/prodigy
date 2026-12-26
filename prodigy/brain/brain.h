@@ -68,6 +68,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/brain/dns.operations.h>
 #include <prodigy/brain/elastic.address.operations.h>
+#include <prodigy/brain/fleet.clients.h>
 #include <prodigy/brain/machine.lifecycle.h>
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
@@ -1760,6 +1761,9 @@ public:
       // An exec that did not happen left it paused.
       wake.arm();
       control.reconcile();
+      // The links tick their users only in a fleet. Outside one, what an
+      // earlier fleet left has to end.
+      if (control.fleetTag() == 0) brain.fleetClients.fleetTick(nowMs);
     }
 
     bool quiesce(void) { return wake.quiesce(); }
@@ -1821,6 +1825,14 @@ public:
       if (told == machine->neuron.ioGeneration) return;
       told = machine->neuron.ioGeneration;
       brain.sendFleetClustersToMachine(machine);
+    }
+
+    void fleetSharedPrefixes(bool& decided, Vector<IPPrefix>& prefixes) const override
+    {
+      ProdigyFleetRouting shared = {};
+      brain.fleetClients.control.fillRouting(shared);
+      decided = shared.sharedDecided;
+      prefixes = std::move(shared.sharedPrefixes);
     }
 
     void fleetContainersOutdated(void) override
@@ -2629,6 +2641,7 @@ public:
   bytell_hash_map<uint64_t, PendingDNSControl> pendingDNSControls;
   bytell_hash_map<uint64_t, PendingContainerLogs> pendingContainerLogs;
   Vector<RoutableResourceLease> appliedDNSRecordLeases;
+  BrainFleetClients fleetClients {*this};
   bytell_hash_set<uint64_t> deploymentsWaitingForDNS;
   uint64_t nextDNSOperationOwner = 1;
   uint64_t nextContainerLogRequestID = 1;
@@ -5604,6 +5617,31 @@ public:
       return true;
     }
 
+    const ProdigyFleetSharedDNS retirement =
+        lease.dnsDeletePending ? fleetClients.retirement(lease, Time::msSinceBoot()) : ProdigyFleetSharedDNS::remove;
+    if (retirement == ProdigyFleetSharedDNS::forget)
+    {
+      // Other clusters keep the record. Only this cluster's claim ends.
+      const uint64_t owner = mintDNSOperationOwner();
+      PendingDNSOperation pending;
+      pending.kind = PendingDNSOperationKind::lease;
+      pending.action = ProdigyBrainDNSOperationCoordinator::Action::remove;
+      pending.controlID = controlID;
+      ownDNSRecordLease(pending.lease, lease);
+      pendingDNSOperations.insert_or_assign(owner, std::move(pending));
+      completeDNSOperation(owner, ProdigyBrainDNSOperationCoordinator::Action::remove, true, {});
+      return true;
+    }
+    if (retirement == ProdigyFleetSharedDNS::wait)
+    {
+      if (controlID == 0)
+      {
+        return true;
+      }
+      failure.assign("another cluster of the fleet may still serve this DNS record; it is removed once every cluster has answered"_ctv);
+      return false;
+    }
+
     ProdigyDNSRecordBinding binding = {};
     if (prodigyBuildDNSRecordBinding(lease, binding, &failure) == false)
     {
@@ -5972,7 +6010,9 @@ public:
     state.lastSuccessMs = std::min(state.lastSuccessMs, std::max<int64_t>(nowMs - 1, 0));
   }
 
-  static uint64_t publicTlsCertificateJitterSeed(const PublicTlsCertificateState& certificate)
+  // Each cluster of a fleet has its own certificate for the same names. Its
+  // tag makes them renew apart, within the issuer's limits.
+  static uint64_t publicTlsCertificateJitterSeed(const PublicTlsCertificateState& certificate, uint8_t fleetTag = 0)
   {
     uint64_t seed = (uint64_t(certificate.spec.applicationID) << 48) ^ certificate.spec.deploymentID;
     seed = certificateLifecycleMix(seed, certificate.spec.wormholeName);
@@ -5980,6 +6020,12 @@ public:
     for (const String& domain : certificate.spec.domains)
     {
       seed = certificateLifecycleMix(seed, domain);
+    }
+    if (fleetTag != 0)
+    {
+      String tag = {};
+      tag.append(fleetTag);
+      seed = certificateLifecycleMix(seed, tag);
     }
     return seed;
   }
@@ -7169,7 +7215,7 @@ public:
         {
           existing->nextRenewAtMs = certificateLifecycleJitteredRenewAtMs(
               prodigyCertificateRenewAtMs(existing->identity.notBeforeMs, existing->identity.notAfterMs, existing->spec.renewAfterLifetimePermille),
-              publicTlsCertificateJitterSeed(*existing));
+              publicTlsCertificateJitterSeed(*existing, fleetClients.control.tag()));
         }
         changed = true;
       }
@@ -7694,7 +7740,7 @@ public:
       state.identity = buildPublicTlsIdentity(state.spec, state.generation, notBeforeMs, notAfterMs,
                                               offered.identity.certPem, offered.identity.keyPem, offered.identity.chainPem);
       state.nextRenewAtMs = certificateLifecycleJitteredRenewAtMs(
-          prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, state.spec.renewAfterLifetimePermille), publicTlsCertificateJitterSeed(state));
+          prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, state.spec.renewAfterLifetimePermille), publicTlsCertificateJitterSeed(state, fleetClients.control.tag()));
       if (state.nextRenewAtMs <= nowMs)
       {
         response.failure.assign("transferred public TLS certificate is due for renewal"_ctv);
@@ -7864,7 +7910,7 @@ public:
       certificate->generation = generation;
       certificate->nextRenewAtMs = certificateLifecycleJitteredRenewAtMs(
           prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, certificate->spec.renewAfterLifetimePermille),
-          publicTlsCertificateJitterSeed(*certificate));
+          publicTlsCertificateJitterSeed(*certificate, fleetClients.control.tag()));
       certificate->lastAttemptMs = attemptedAtMs;
       certificate->lastSuccessMs = attemptedAtMs;
       certificate->failureCount = 0;
@@ -26216,7 +26262,7 @@ public:
     }
     // The first import runs at once. After it fails, retry under the backoff.
     if (certificate.lastFailure.size() > 0 && certificate.lastFailure.equal("certbot completed without importing lineage"_ctv) == false &&
-        certificateLifecycleBackoffActive(nowMs, certificate.lastAttemptMs, certificate.lastSuccessMs, certificate.failureCount, publicTlsCertificateJitterSeed(certificate)))
+        certificateLifecycleBackoffActive(nowMs, certificate.lastAttemptMs, certificate.lastSuccessMs, certificate.failureCount, publicTlsCertificateJitterSeed(certificate, fleetClients.control.tag())))
     {
       return true;
     }
@@ -26266,7 +26312,7 @@ public:
       {
         continue;
       }
-      if (certificateLifecycleBackoffActive(nowMs, certificate.lastAttemptMs, certificate.lastSuccessMs, certificate.failureCount, publicTlsCertificateJitterSeed(certificate)))
+      if (certificateLifecycleBackoffActive(nowMs, certificate.lastAttemptMs, certificate.lastSuccessMs, certificate.failureCount, publicTlsCertificateJitterSeed(certificate, fleetClients.control.tag())))
       {
         continue;
       }
@@ -40391,7 +40437,8 @@ public:
     address.is6 = true;
     std::memcpy(address.v6, config.address.data(), 16);
     for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
-      if (subnet.ingressScope == RoutableIngressScope::switchboardFleet && subnet.subnet.containsAddress(address)) return true;
+      if (subnet.ingressScope == RoutableIngressScope::switchboardFleet && subnet.usage != ExternalSubnetUsage::fleetShared &&
+          subnet.subnet.containsAddress(address)) return true;
     return false;
   }
 
@@ -48929,6 +48976,7 @@ public:
   void cancelPreparedBundleExecInstall(const char *reason)
   {
     if (bundleExecCarrierSealed && thisNeuron) thisNeuron->cancelBrainMachineBundleExecCarrier(reason);
+    if (thisNeuron) thisNeuron->announceFleetSharedAgain();
     bundleExecInstall.reset();
     bundleInstallPreparing = false;
     bundleInstallReady = false;
@@ -49114,6 +49162,12 @@ public:
       }
       bundleExecEnvironmentReady = true;
     }
+    if (!bundleExecCarrierChecked)
+      if (const uint32_t waitMs = thisNeuron ? thisNeuron->withdrawFleetSharedForRestart() : 0; waitMs > 0)
+      {
+        queueBundleExecRetry(waitMs);
+        return;
+      }
     if (!sealBundleExecCarrier())
     {
       cancelPreparedBundleExecInstall("cannot seal the bound exec carrier");
@@ -67358,6 +67412,7 @@ public:
         {
           ProdigyFleetStatus status = {};
           fleet.control.status(status);
+          fleetClients.fillStatus(status);
           String serializedStatus;
           BitseryEngine::serialize(serializedStatus, status);
           Message::construct(mothership->wBuffer, MothershipTopic::pullFleetStatus, serializedStatus);
@@ -68578,6 +68633,12 @@ public:
 
               return;
             }
+          }
+
+          if (String fleetFailure = {}; fleetClients.admits(deployment->plan, fleetFailure) == false)
+          {
+            rejectInvalidPlanFailure(fleetFailure, "shared fleet address refused without detail"_ctv);
+            return;
           }
 
           // Keep admission's static placement math identical to measure(): a
@@ -71990,6 +72051,15 @@ public:
           (void)noteContainerCredentialFailure(container, failure);
           break;
         }
+      case NeuronTopic::fleetAnnouncing:
+        {
+          String serialized = {};
+          Message::extractToStringView(args, serialized);
+          ProdigyFleetAnnouncing announcing = {};
+          if (!neuron || !neuron->machine || neuron != &neuron->machine->neuron || !BitseryEngine::deserializeSafe(serialized, announcing)) break;
+          fleetClients.machineAnnounces(neuron->machine->uuid, std::move(announcing));
+          break;
+        }
       case NeuronTopic::containerControlAbsent:
         {
           // containerUUID(16) reason{4}
@@ -72653,3 +72723,4 @@ public:
 
 #include <prodigy/brain/routable.subnet.control.h>
 #include <prodigy/brain/deployments.h>
+#include <prodigy/brain/fleet.client.control.h>
