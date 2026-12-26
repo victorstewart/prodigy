@@ -29,7 +29,8 @@ enum class NeuronTimeoutFlags : uint64_t {
   healthDeadline,
   recoveryProgressRelay,
   brainControlHandshakeDeadline,
-  unpinnedStateUploadMemberRetry
+  unpinnedStateUploadMemberRetry,
+  reconnectContainerControl
 };
 
 // Cloud BGP cannot be configured until the kernel has installed a usable
@@ -388,6 +389,10 @@ public:
     (void)advertisement;
   }
 
+  virtual void ensureMetricsTickQueued(void)
+  {
+  }
+
   virtual void reportContainerLaunched(uint128_t containerUUID, uint64_t operationID = 0)
   {
     (void)containerUUID;
@@ -592,6 +597,7 @@ public:
 
 
   virtual uint32_t readyPrivateOverlayInterfaceIndex() const { return 0; }
+  virtual uint32_t readyPrivateOverlayMTU() const { return 0; }
 
   virtual const SwitchboardOverlayRoutingConfig *overlayRoutingConfigForContainerNetworking(void) const
   {

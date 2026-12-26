@@ -496,6 +496,30 @@ inline bool prodigyRepinThreadsAt(int leafFD, const std::vector<ProdigyPinnedThr
   return true;
 }
 
+// Let every thread of a container that may run on a CPU other than its cores
+// follow its cpuset again. No thread can ask for such a CPU, but before Linux
+// 7.3.7 and 7.4 an io_uring starts its worker threads on the CPUs its
+// container had when it made the ring, now or years later ("io_uring/io-wq:
+// apply the current cpuset to new workers"). After a move those are cores
+// the container gave up and another may hold. A worker corrected here retires
+// once it idles for five seconds, and the ring starts the next one there again.
+inline bool prodigyReturnStrayThreadsAt(int cgroupFD, const std::vector<uint16_t>& cores, std::string& failure)
+{
+  if (cores.empty()) return true;
+  std::vector<pid_t> tids;
+  if (prodigyReadCgroupThreadIDsAt(cgroupFD, tids, failure) == false) return false;
+  std::vector<ProdigyPinnedThread> stray;
+  for (pid_t tid : tids)
+  {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(tid, sizeof(set), &set) != 0) continue;
+    for (uint16_t core : cores) CPU_CLR(core, &set);
+    if (CPU_COUNT(&set) > 0) stray.push_back({tid, prodigyEveryCore});
+  }
+  return stray.empty() || prodigyRepinThreadsAt(cgroupFD, stray, 0, 0, failure);
+}
+
 // A roaming thread that asked for its container's earlier cores, as every
 // thread of a container started by an earlier Neuron did, is left on the part
 // of them the container still has (prodigyFollowCpuset). Give each one on
@@ -609,6 +633,15 @@ inline bool prodigyMoveDedicatedCoresFrozenAt(int sliceFD, uint16_t from, uint16
   if (leafFD < 0)
   {
     failure = std::string("cannot open leaf cgroup: ") + std::strerror(errno);
+    return false;
+  }
+  // A worker an io_uring started on one core the container gave up earlier
+  // would read as a thread pinned outside its cores, and refuse the move.
+  std::vector<uint16_t> held;
+  for (uint16_t index = 0; index < count; ++index) held.push_back(uint16_t(from + index));
+  if (prodigyReturnStrayThreadsAt(leafFD, held, failure) == false)
+  {
+    close(leafFD);
     return false;
   }
   // On one core every thread looks pinned to it, and pinning a roaming one

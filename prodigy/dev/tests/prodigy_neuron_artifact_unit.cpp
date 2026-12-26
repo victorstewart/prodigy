@@ -640,6 +640,46 @@ public:
   void retainPendingDownload(uint64_t deploymentID)
   {
     pendingContainerDownloads.insert(deploymentID, nullptr);
+    containerDownloadOrder.push_back(deploymentID);
+  }
+
+  void needImages(uint64_t firstDeploymentID, uint32_t count)
+  {
+    pendingContainerDownloads = {};
+    containerDownloadOrder.clear();
+    requestedContainerDownloads = 0;
+    prepareBrainReplyBuffer();
+    for (uint32_t index = 0; index < count; ++index) Neuron::downloadContainer(nullptr, firstDeploymentID + index);
+  }
+
+  void needImageAgain(uint64_t deploymentID) { Neuron::downloadContainer(nullptr, deploymentID); }
+
+  // How often each of these images was asked of the current stream.
+  std::string imageRequests(uint64_t firstDeploymentID, uint32_t count)
+  {
+    std::string requests;
+    for (uint32_t index = 0; index < count; ++index) requests += std::to_string(pendingDownloadRequests(firstDeploymentID + index));
+    return requests;
+  }
+
+  void acceptBrainForImages(bool candidate)
+  {
+    replaceBrainWithoutClosing();
+    brain->transportLifecycleCandidate = candidate;
+    queueReplacementControl();
+  }
+
+  void activateBrainCandidate(void)
+  {
+    brain->transportLifecycleCandidate = false;
+    requestContainerDownloads();
+  }
+
+  void refuseImage(uint64_t deploymentID)
+  {
+    String reply = {}, noImage = {};
+    Message::construct(reply, NeuronTopic::requestContainerBlob, deploymentID, noImage);
+    neuronHandler(reinterpret_cast<Message *>(reply.data()));
   }
 
   bool hasPendingDownload(uint64_t deploymentID)
@@ -1382,7 +1422,74 @@ public:
     result = co_await ContainerManager::allocateCores(container);
     completed = true;
   }
+  void startLaunch(Container *container)
+  {
+    result = co_await ContainerManager::allocateLaunchCores(container);
+    completed = true;
+  }
 };
+
+// The Brain places a launch on the cores of a container it has only just told
+// to stop. The launch waits for that process instead of failing, but never
+// for cores that no stopping container will give back.
+static void testLaunchWaitsForStoppingContainersCores(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  neuron.lcoreCount = nReservedCores + 4;
+  std::memset(neuron.lcores, 0, sizeof(neuron.lcores));
+  Container low = {}, high = {}, small = {}, large = {};
+  uint128_t uuid = 0xc0de;
+  for (Container *container : {&low, &high, &small, &large})
+  {
+    container->plan.uuid = ++uuid;
+    container->plan.config.nLogicalCores = container == &large ? 4 : 2;
+  }
+  uint16_t first = nReservedCores;
+  for (Container *container : {&low, &high})
+  {
+    for (uint16_t index = 0; index < 2; ++index, ++first)
+    {
+      container->lcores[index] = first;
+      neuron.lcores[first] = 2;
+    }
+    container->isolatedCoresHeld = true;
+    neuron.containers.insert_or_assign(container->plan.uuid, container);
+  }
+
+  IsolatedCoreRequest refused = {};
+  refused.startLaunch(&small);
+  suite.expect(refused.completed && !refused.result, "launch_without_cores_fails_while_nothing_is_stopping");
+
+  high.pendingKillAckToBrain = true;
+  IsolatedCoreRequest tooLarge = {};
+  tooLarge.startLaunch(&large);
+  suite.expect(tooLarge.completed && !tooLarge.result, "launch_waits_for_no_cores_that_stopping_containers_do_not_hold");
+
+  IsolatedCoreRequest waiting = {};
+  waiting.startLaunch(&small);
+  suite.expect(!waiting.completed, "launch_waits_for_a_stopping_container");
+  ContainerManager::releaseIsolatedCores(&high);
+  suite.expect(waiting.completed && waiting.result && small.isolatedCoresHeld && small.lcores[0] == nReservedCores + 2 &&
+                   small.lcores[1] == nReservedCores + 3,
+               "launch_takes_the_cores_the_stopping_container_gave_back");
+  ContainerManager::releaseIsolatedCores(&small);
+
+  // Two containers leave, one of them through a drain.
+  for (uint16_t index = 0; index < 2; ++index) neuron.lcores[high.lcores[index]] = 2;
+  high.isolatedCoresHeld = true;
+  low.replacementTCPStopIssued = true;
+  IsolatedCoreRequest both = {};
+  both.startLaunch(&large);
+  ContainerManager::releaseIsolatedCores(&high);
+  suite.expect(!both.completed, "launch_keeps_waiting_until_enough_cores_are_back");
+  ContainerManager::releaseIsolatedCores(&low);
+  suite.expect(both.completed && both.result && large.lcores[0] == nReservedCores && large.lcores[3] == nReservedCores + 3,
+               "launch_takes_the_cores_of_every_container_it_waited_for");
+  neuron.containers.clear();
+  thisNeuron = savedNeuron;
+}
 
 namespace IsolatedDefragLive {
 
@@ -3032,6 +3139,7 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
 // on the grant its quota proves, with its data, and the repeated grow
 // finishes from there. Storage that proves no grant is refused and kept.
 // The backings live on two non-CoW subvolumes of the fixture's own mount.
+// The same backings then check that a replacement hands over every file.
 static void testColdRestartHoldsInterruptedGrow(TestSuite& suite)
 {
   constexpr uint32_t oldMB = 256, newMB = 512;
@@ -3180,9 +3288,71 @@ static void testColdRestartHoldsInterruptedGrow(TestSuite& suite)
     if (live.storageLoopDevices.size()) erase(live);
   }
 
+  // Handed to a successor, every file becomes the successor's host user,
+  // whichever runAsID either of them has.
+  const std::string emptyCgroup = btrfsPath("handoff-cgroup");
+  std::filesystem::create_directory(emptyCgroup);
+  std::ofstream(emptyCgroup + "/cgroup.events") << "populated 0\n";
+  auto identify = [&](Container& member, uint8_t fragment, uint16_t runAsID) -> bool {
+    member.plan.isStateful = true;
+    member.plan.fragment = fragment;
+    member.plan.config.runAsID = runAsID;
+    member.plan.config.containerBlobSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+    member.plan.config.containerBlobBytes = 1234;
+    member.cgroup = ::open(emptyCgroup.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return prodigyDeriveContainerHostIDs(member.plan, member.userID, member.executionHostID);
+  };
+  auto file = [](Container& member) -> std::string { return std::string(member.storagePayloadPath.c_str()) + "/kept"; };
+  auto ownedBy = [](const std::string& path) -> uint32_t {
+    struct stat metadata = {};
+    return ::lstat(path.c_str(), &metadata) == 0 && metadata.st_uid == metadata.st_gid ? uint32_t(metadata.st_uid) : 0;
+  };
+  struct Handoff {
+    const char *name;
+    uint16_t previous, next;
+  };
+  for (const Handoff& handoff : {Handoff {"same", 1000, 1000}, {"from-root", 0, 1000}, {"changed", 1000, 2000}, {"to-root", 1000, 0}})
+  {
+    uuid += 2;
+    String failure;
+    Container live = {}, successor = {};
+    ContainerManager::RetainedStorage retained;
+    bool ready = launch(live, uuid, failure) && identify(live, 1, handoff.previous) &&
+        ::chown(live.storagePayloadPath.c_str(), live.executionHostID, live.executionHostID) == 0 &&
+        ::chown(file(live).c_str(), live.executionHostID, live.executionHostID) == 0 && ::chmod(file(live).c_str(), 0600) == 0;
+    ready = ready && ContainerManager::pinRetainedStorage(live.storageLoopDevices, retained, &failure) && reboot(live) &&
+        ContainerManager::renameContainerStorageArtifacts(uuid, uuid + 1, &failure);
+    retained.runAsID = handoff.previous;
+    seed(successor, uuid + 1, oldMB);
+    ready = identify(successor, 2, handoff.next) && ready &&
+        ContainerManager::prepareGrantedContainerStorage(&successor, &failure, true, &retained);
+    const uint32_t movedTo = ready ? ownedBy(file(successor)) : 0;
+    suite.expect(ready && movedTo == successor.executionHostID && ownedBy(successor.storagePayloadPath.c_str()) == movedTo && kept(successor),
+                 "storage_handoff_gives_every_file_to_the_successor");
+
+    // A container an older Neuron started without that is repaired when it restarts.
+    bool repaired = ready;
+    if (ready && handoff.next)
+    {
+      ProdigyBundleArtifactFD root;
+      root = ::open(successor.storageRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      repaired = root >= 0 && ProdigyStorageOwnership::retireSource(root, uuid + 1, &failure) &&
+          ::chown(file(successor).c_str(), 65'535 + handoff.next, 65'535 + handoff.next) == 0 &&
+          ContainerManager::verifyWarmRestartStorage(&successor, &failure) &&
+          ownedBy(file(successor)) == successor.executionHostID && kept(successor);
+    }
+    std::fprintf(stderr, "STORAGE_HANDOFF runAsID=%s ready=%d movedTo=%u repaired=%d failure=%s\n", handoff.name, ready, movedTo,
+                 repaired, failure.c_str());
+    suite.expect(repaired, "storage_handoff_repairs_files_an_older_neuron_left");
+    for (Container *member : {&live, &successor})
+      if (member->cgroup >= 0) ::close(std::exchange(member->cgroup, -1));
+    if (live.storageLoopDevices.size()) erase(successor.storageLoopDevices.size() ? successor : live);
+  }
+
   ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
   ::unsetenv("PRODIGY_DEV_MODE");
   std::error_code error = {};
+  std::filesystem::remove_all(emptyCgroup, error);
   for (const char *name : volumes)
   {
     std::filesystem::remove_all(btrfsPath(name) + "/.prodigy", error);
@@ -3774,6 +3944,7 @@ int main()
   TestSuite suite = {};
   testBoundedStorageCommands(suite);
   testFramesDeferredBehindRestart(suite);
+  testLaunchWaitsForStoppingContainersCores(suite);
   {
     NeuronContainerBootstrap bootstrap = {};
     auto& plan = bootstrap.plan;
@@ -4411,6 +4582,19 @@ int main()
       suite.expect(neuron.artifactFinished() && neuron.lastArtifactAdopted && neuron.lastArtifactSourceCurrent,
                    "neuron_artifact_current_stream_completes_on_ring_after_durable_adoption");
 
+      // Everything that asked for this image is gone: it is not kept.
+      constexpr uint64_t unwantedDeploymentID = 0xE71F07ULL;
+      neuron.artifactFinishes = 0;
+      const bool previousAutoDestroy = std::exchange(ContainerStore::autoDestroy, true);
+      suite.expect(neuron.submit(unwantedDeploymentID, fixture.substr(0, fixture.size(), Copy::yes)),
+                   "neuron_artifact_queues_image_nothing_waits_for");
+      runRingUntil(ring, [&] { return neuron.artifactFinished(); });
+      ContainerStore::autoDestroy = previousAutoDestroy;
+      suite.expect(ring.timedOut == false && neuron.lastArtifactAdopted && neuron.stored(unwantedDeploymentID, fixture) == false,
+                   "neuron_artifact_image_nothing_waits_for_is_not_kept");
+      ring.timedOut = false;
+      neuron.artifactFinishes = 0;
+
       constexpr uint64_t staleDeploymentID = 0xE71F02ULL;
       ring.timedOut = false;
       neuron.artifactFinishes = 0;
@@ -4478,6 +4662,63 @@ int main()
       suite.expect(ring.timedOut == false && abandonedHeld && neuron.artifactFinishes == 0 &&
                        neuron.stored(abandonedDeploymentID, fixture) == false && neuron.hasPendingDownload(abandonedDeploymentID),
                    "neuron_artifact_waiting_image_of_a_replaced_stream_is_dropped_and_its_request_kept");
+
+      // A machine that needs many images at once asks for two, and for the
+      // next as each is settled, so the images held in memory stay bounded.
+      constexpr uint64_t manyDeploymentID = 0xE71F10ULL;
+      ring.timedOut = false;
+      neuron.needImages(manyDeploymentID, 6);
+      suite.expect(neuron.imageRequests(manyDeploymentID, 6) == "110000", "neuron_artifact_asks_for_two_images_at_once");
+      const bool twoHeld = fillWorker() && neuron.submit(manyDeploymentID, image()) &&
+                           neuron.submit(manyDeploymentID + 1, image()) && neuron.imagesAwaitingAdmission() == 2;
+      suite.expect(twoHeld && neuron.imageRequests(manyDeploymentID, 6) == "110000",
+                   "neuron_artifact_asks_for_no_more_images_while_two_wait_for_the_worker");
+      release.store(true);
+      runRingUntil(ring, workerIdle);
+      suite.expect(ring.timedOut == false && neuron.stored(manyDeploymentID, fixture) && neuron.stored(manyDeploymentID + 1, fixture) &&
+                       neuron.imageRequests(manyDeploymentID, 6) == "111100",
+                   "neuron_artifact_asks_for_the_next_image_as_each_is_stored");
+      neuron.acceptBrainForImages(false);
+      suite.expect(neuron.imageRequests(manyDeploymentID, 6) == "000110",
+                   "neuron_artifact_a_new_stream_asks_for_the_image_that_was_due_after_the_others");
+      neuron.refuseImage(manyDeploymentID + 3);
+      suite.expect(neuron.imageRequests(manyDeploymentID, 6) == "000111" && neuron.hasPendingDownload(manyDeploymentID + 3) == false,
+                   "neuron_artifact_a_refused_image_gives_up_its_turn");
+      neuron.acceptBrainForImages(true);
+      const std::string candidateRequests = neuron.imageRequests(manyDeploymentID, 6);
+      neuron.activateBrainCandidate();
+      suite.expect(candidateRequests == "000000" && neuron.imageRequests(manyDeploymentID, 6) == "001001",
+                   "neuron_artifact_asks_a_candidate_stream_once_it_is_active");
+      for (uint32_t index : {2, 4, 5}) neuron.refuseImage(manyDeploymentID + index);
+      suite.expect(neuron.imageRequests(manyDeploymentID, 6) == "001011" && neuron.brainControlClosing() == false,
+                   "neuron_artifact_every_image_gets_its_turn_on_one_control_stream");
+
+      // A launch that finds its image unusable destroys it and asks for the
+      // same one again. It waits its turn like any other and gets it.
+      constexpr uint64_t replacedDeploymentID = 0xE71F20ULL;
+      const auto arrives = [&](uint64_t deploymentID) {
+        ring.timedOut = false;
+        neuron.artifactFinishes = 0;
+        const bool submitted = neuron.submit(deploymentID, image());
+        runRingUntil(ring, [&] { return neuron.artifactFinished(); });
+        return submitted && ring.timedOut == false && neuron.lastArtifactAdopted && neuron.stored(deploymentID, fixture) &&
+               neuron.hasPendingDownload(deploymentID) == false;
+      };
+      neuron.needImages(replacedDeploymentID, 4);
+      const bool firstArrived = arrives(replacedDeploymentID);
+      ContainerStore::destroy(replacedDeploymentID);
+      suite.expect(firstArrived && neuron.stored(replacedDeploymentID, fixture) == false &&
+                       neuron.imageRequests(replacedDeploymentID, 4) == "1110",
+                   "neuron_artifact_a_settled_image_passes_its_turn_on");
+      neuron.needImageAgain(replacedDeploymentID);
+      suite.expect(neuron.hasPendingDownload(replacedDeploymentID) && neuron.imageRequests(replacedDeploymentID, 4) == "1110",
+                   "neuron_artifact_a_replaced_image_waits_for_its_turn");
+      suite.expect(arrives(replacedDeploymentID + 1) && neuron.imageRequests(replacedDeploymentID, 4) == "1111" &&
+                       arrives(replacedDeploymentID + 2) && neuron.imageRequests(replacedDeploymentID, 4) == "2111",
+                   "neuron_artifact_a_replaced_image_is_asked_for_again_after_those_before_it");
+      suite.expect(arrives(replacedDeploymentID) && arrives(replacedDeploymentID + 3) &&
+                       neuron.imageRequests(replacedDeploymentID, 4) == "2111" && neuron.brainControlClosing() == false,
+                   "neuron_artifact_a_replaced_image_is_stored_like_the_first");
     }
 
     // The Brain answers a request for a culled deployment with no image. Its
@@ -4485,9 +4726,7 @@ int main()
     constexpr uint64_t culledDeploymentID = 0xE71F03ULL;
     neuron.prepareBrainForArtifactTest();
     neuron.retainPendingDownload(culledDeploymentID);
-    String culledReply = {}, noImage = {};
-    Message::construct(culledReply, NeuronTopic::requestContainerBlob, culledDeploymentID, noImage);
-    neuron.neuronHandler(reinterpret_cast<Message *>(culledReply.data()));
+    neuron.refuseImage(culledDeploymentID);
     suite.expect(neuron.hasPendingDownload(culledDeploymentID) == false && neuron.brainControlClosing() == false,
                  "neuron_artifact_culled_image_settles_its_waiters_and_keeps_the_control_stream");
   }

@@ -441,6 +441,20 @@ public:
     containerByPid.clear();
   }
 
+  uint32_t downloadsRequested = 0;
+  void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) override
+  {
+    downloadsRequested += 1;
+    Neuron::downloadContainer(coro, deploymentID);
+  }
+  void imageArrived(uint64_t deploymentID) { resumeStoredContainerDownload(deploymentID); }
+  bool startArtifactWorker(void)
+  {
+    artifactIO = ProdigyArtifactIO::startOwned();
+    return artifactIO != nullptr;
+  }
+  bool artifactWorkerQuiet(void) { return quiesceArtifactIOForBundleExec(); }
+
 protected:
   String containerCgroupInventoryRoot(void) const override { return root; }
 
@@ -841,6 +855,147 @@ static void testAdoptedContainerHoldsItsImage(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+static bool storeImage(uint64_t deploymentID, const char *text)
+{
+  const std::filesystem::path image(ContainerStore::pathForContainerImage(deploymentID).c_str());
+  std::error_code error = {};
+  std::filesystem::create_directories(image.parent_path(), error);
+  std::ofstream(image) << text;
+  return std::filesystem::exists(image);
+}
+
+static bool imageStored(uint64_t deploymentID)
+{
+  return std::filesystem::exists(ContainerStore::pathForContainerImage(deploymentID).c_str());
+}
+
+// A launch owns its image from before the download, so a launch that ends in
+// any way leaves none behind, and an image left by an earlier deployment with
+// the same ID costs it one more download.
+static void testLaunchOwnsItsImageFromTheDownload(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "launch image scratch created") == false) return;
+  ScopedContainerStoreRoot store(String((scratch.root + "/store").c_str()));
+  const bool previousAutoDestroy = std::exchange(ContainerStore::autoDestroy, true);
+  const bool previousSeeded = ContainerManagerStorageTestAccess::setRootCgroupSeeded(true);
+  {
+    RetainedRestoreNeuron neuron = {};
+    NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+    neuron.seed(String((scratch.root + "/cgroup").c_str()));
+    auto launch = [&](uint32_t uuid, uint16_t application) -> uint64_t {
+      ContainerPlan plan = {};
+      plan.uuid = uint128_t(uuid);
+      plan.config.applicationID = application;
+      plan.config.versionID = 1;
+      plan.config.containerBlobBytes = 5;
+      (void)prodigyComputeSHA256Hex("image"_ctv, plan.config.containerBlobSHA256);
+      const uint64_t deploymentID = plan.config.deploymentID();
+      ContainerManager::spinContainer(std::move(plan), 0, {});
+      return deploymentID;
+    };
+
+    const uint64_t cancelled = launch(0x6214'0001u, 0x6214);
+    suite.expect(neuron.downloadsRequested == 1 && ContainerRegistry::referenced(cancelled) &&
+                     ContainerRegistry::heldByContainer(cancelled) == false,
+                 "a launch holds its image while the download runs");
+    suite.require(neuron.retireContainerLaunch(uint128_t(0x6214'0001u)) && storeImage(cancelled, "image"),
+                  "the launch is cancelled before its image arrives");
+    neuron.imageArrived(cancelled);
+    suite.expect(imageStored(cancelled) == false && ContainerRegistry::referenced(cancelled) == false,
+                 "a cancelled launch leaves no image behind");
+
+    suite.require(neuron.startArtifactWorker(), "launch image worker started");
+    neuron.downloadsRequested = 0;
+    neuron.failedReports.clear();
+    ContainerPlan named = {};
+    named.config.applicationID = 0x6215;
+    named.config.versionID = 1;
+    const uint64_t stale = named.config.deploymentID();
+    suite.require(storeImage(stale, "older build"), "an earlier deployment's image is stored");
+    (void)launch(0x6215'0001u, 0x6215);
+    suite.expect(runRingUntil([&] { return neuron.downloadsRequested == 1; }, 5000) && imageStored(stale) == false &&
+                     neuron.failedReports.empty(),
+                 "a stored image that is not the plan's is dropped and downloaded once more");
+    suite.require(storeImage(stale, "still another build"), "a second wrong image arrives");
+    neuron.imageArrived(stale);
+    suite.expect(runRingUntil([&] { return neuron.failedReports.size() == 1; }, 5000) &&
+                     neuron.downloadsRequested == 1 && imageStored(stale) == false,
+                 "a downloaded image that is not the plan's fails the launch without another download");
+
+    neuron.downloadsRequested = 0;
+    neuron.failedReports.clear();
+    suite.require(storeImage(stale, "older build"), "an image a container runs on is stored");
+    ContainerRegistry::retain(stale);
+    (void)launch(0x6215'0002u, 0x6215);
+    suite.expect(runRingUntil([&] { return neuron.failedReports.size() == 1; }, 5000) &&
+                     neuron.downloadsRequested == 0 && imageStored(stale),
+                 "an image a container runs on is never dropped for a launch");
+    ContainerRegistry::release(stale);
+
+    // A Brain's store serves other machines too.
+    ContainerStore::autoDestroy = false;
+    neuron.failedReports.clear();
+    suite.require(storeImage(stale, "older build"), "a Brain machine's image is stored");
+    (void)launch(0x6215'0003u, 0x6215);
+    suite.expect(runRingUntil([&] { return neuron.failedReports.size() == 1; }, 5000) &&
+                     neuron.downloadsRequested == 0 && imageStored(stale),
+                 "a launch on a Brain machine never drops the Brain's image");
+    ContainerStore::autoDestroy = true;
+
+    suite.expect(runRingUntil([&] { return neuron.artifactWorkerQuiet(); }, 5000), "launch image worker stops");
+    neuron.forgetContainers();
+    thisNeuron = previousNeuron;
+  }
+  (void)ContainerManagerStorageTestAccess::setRootCgroupSeeded(previousSeeded);
+  ContainerStore::autoDestroy = previousAutoDestroy;
+  Ring::shutdownForExec();
+}
+
+// Containers that ended while the machine was down never released their
+// images. They go once every container the machine still has is known.
+static void testUnreferencedImagesAreSweptOnceRecoverySettles(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "image sweep scratch created") == false) return;
+  ScopedContainerStoreRoot store(String((scratch.root + "/store").c_str()));
+  const std::string cgroups = scratch.root + "/cgroup";
+  const uint128_t uuid = uint128_t(0x6216'0001u);
+  std::filesystem::create_directories(cgroups);
+  suite.require(writeRetainedCgroup(cgroups, uuid, ::getpid()), "image sweep cgroup written");
+  const bool previousAutoDestroy = ContainerStore::autoDestroy;
+  for (const bool ownsStore : {false, true})
+  {
+    ContainerStore::autoDestroy = ownsStore;
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(cgroups.c_str()));
+    neuron.restore = true;
+    uint64_t running = 0;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrapWith(uuid, 1, [&](ContainerPlan& plan) {
+      plan.config.applicationID = 0x6216;
+      running = plan.config.deploymentID();
+    }));
+    const uint64_t ended = running + 1;
+    const std::filesystem::path foreign = scratch.root + "/store/readme.zst";
+    suite.require(storeImage(running, "image") && storeImage(ended, "image"), "image sweep images stored");
+    std::ofstream(foreign) << "foreign";
+    neuron.receiveUpload(bootstraps);
+    suite.require(neuron.recoverySettled() && neuron.published(uuid), "image sweep recovery settled");
+    suite.expect(imageStored(running) && std::filesystem::exists(foreign),
+                 "the sweep keeps the image of a running container and files that are no image");
+    suite.expect(imageStored(ended) == !ownsStore,
+                 ownsStore ? "an image no container holds is removed once recovery settles"
+                           : "a Brain machine's images are left to the Brain");
+    for (auto& [_, container] : neuron.containers) ContainerRegistry::pop(container);
+    neuron.forgetContainers();
+  }
+  ContainerStore::autoDestroy = previousAutoDestroy;
+  Ring::shutdownForExec();
+}
+
 // A provider can fail one account read (429, 5xx, a timeout). Nothing else
 // asks it again until the control stream or the environment changes, so
 // without a retry the machine never advertises its prefixes.
@@ -1008,6 +1163,54 @@ static void testZeroStorageResizeReachesCPUAndMemory(TestSuite& suite)
                "zero-storage resize is not refused for its storage grant");
   suite.expect(readWholeFile(slice / "cpu.max").rfind(oneCoreQuota, 0) == 0 && container.plan.config.nLogicalCores == 1,
                "failed memory step restores the CPU grant and the plan's cores");
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+}
+
+// A resize that waited for the container's storage while the container was
+// destroyed must not grant anything: destroy has already given its cores back,
+// and the cgroup can outlive it while descendants exit.
+static void testResizeEndsWithItsDestroyedContainer(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "destroyed resize scratch created") == false) return;
+  const std::filesystem::path root = std::filesystem::path(scratch.root) / "containers.slice";
+  const std::filesystem::path slice = root / "71.slice";
+  std::filesystem::create_directories(slice / "leaf");
+  const std::string oneCoreQuota = prodigySharedCPUQuotaString(prodigyCPUUnitsPerCore);
+  std::ofstream(slice / "cpu.max") << oneCoreQuota;
+  std::ofstream(slice / "cpu.weight") << prodigySharedCPUWeightString(prodigyCPUUnitsPerCore);
+  for (const char *limit : {"memory.low", "memory.high", "memory.max"})
+    std::ofstream(slice / limit) << std::to_string(256ull << 20);
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String(root.c_str()));
+
+  // Returns the slice's quota after a resize to two cores that waited behind
+  // another storage step. settled reports whether the resize was answered.
+  auto resizeBehindStorageStep = [&](bool destroyed, bool& settled) {
+    Container container = {};
+    container.plan.uuid = uint128_t(71);
+    container.name.assignItoa(container.plan.uuid);
+    container.plan.config.cpuMode = ApplicationCPUMode::shared;
+    container.plan.config.nLogicalCores = 1;
+    container.plan.config.memoryMB = 256;
+    settled = false;
+    {
+      ContainerManager::StorageTurn step(&container);
+      suite.expect(ContainerManager::tryAcquireStorageTurn(step), "another storage step holds the container's storage");
+      ContainerManager::applyContainerResizeGrant(&container, 2, 256, 0, [&](bool, const String&) { settled = true; });
+      suite.expect(settled == false, "the resize waits for the container's storage");
+      container.pendingDestroy = destroyed;
+    }
+    return std::pair<std::string, uint32_t> {readWholeFile(slice / "cpu.max"), container.plan.config.nLogicalCores};
+  };
+
+  bool settled = false;
+  const auto destroyed = resizeBehindStorageStep(true, settled);
+  suite.expect(destroyed.first.rfind(oneCoreQuota, 0) == 0 && destroyed.second == 1 && settled == false,
+               "a resize grants nothing to a container destroyed while it waited");
+  const auto live = resizeBehindStorageStep(false, settled);
+  suite.expect(live.first.rfind(prodigySharedCPUQuotaString(2 * prodigyCPUUnitsPerCore), 0) == 0 && settled,
+               "a resize that waited still reaches a live container");
   ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
 }
 
@@ -2285,11 +2488,14 @@ int main()
   testMemberIsAdoptedOnTheCoresItHolds(suite);
   testAdoptedStartingMemberKeepsItsHealthDeadline(suite);
   testAdoptedContainerHoldsItsImage(suite);
+  testLaunchOwnsItsImageFromTheDownload(suite);
+  testUnreferencedImagesAreSweptOnceRecoverySettles(suite);
   testFailedBGPProviderRefreshIsRetried(suite);
   testFailedRetainedNetworkRestoreIsWatched(suite);
   testFailedCreateReapsPopulatedCgroupTree(suite);
   testCgroupTreeRemovalSparesReplacementTree(suite);
   testZeroStorageResizeReachesCPUAndMemory(suite);
+  testResizeEndsWithItsDestroyedContainer(suite);
   testStoppingContainerIngressStaysWithdrawn(suite);
   testSpinDuringAnotherStartKeepsTheBrainStream(suite);
   testGrownStorageKeepsItsDeviceLayout(suite);

@@ -16,6 +16,7 @@
 #include <pthread.h>
 #include <sstream>
 #include <string>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -40,7 +41,8 @@
 // an earlier Neuron started did. The kernel narrows each later cpuset to that
 // request, so without the Neuron's help an overlapping move would leave the
 // thread on half its cores and a grow would never reach it. Last, containers
-// started with each mask grow, and a one-core container moves and grows.
+// started with each mask grow, a one-core container moves and grows, and a
+// ring made before a move starts its worker thread after it.
 //
 // Two places to run it, both opt-in with PRODIGY_DEDICATED_CORE_MOVE_CGROUP=1
 // (otherwise it skips with 77, so ctest never runs it):
@@ -159,6 +161,54 @@ static pid_t startPlainContainer(const std::string& leaf, uint16_t first, uint16
     for (;;) pause();
   }
   close(ready[1]);
+  char started = 0;
+  const bool ok = pid > 0 && read(ready[0], &started, 1) == 1;
+  close(ready[0]);
+  return ok ? pid : -1;
+}
+
+// Give the ring one read of an empty pipe that must run on a worker thread.
+static bool blockWorker(int ring, const io_uring_params& params)
+{
+  int empty[2];
+  static char byte;
+  if (pipe(empty) != 0) return false;
+  void *sq = mmap(nullptr, params.sq_off.array + params.sq_entries * sizeof(uint32_t), PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQ_RING);
+  void *entries = mmap(nullptr, params.sq_entries * sizeof(io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                       ring, IORING_OFF_SQES);
+  if (sq == MAP_FAILED || entries == MAP_FAILED) return false;
+  io_uring_sqe& sqe = *static_cast<io_uring_sqe *>(entries);
+  sqe = {};
+  sqe.opcode = IORING_OP_READ;
+  sqe.flags = IOSQE_ASYNC;
+  sqe.fd = empty[0];
+  sqe.addr = uint64_t(uintptr_t(&byte));
+  sqe.len = 1;
+  static_cast<uint32_t *>(static_cast<void *>(static_cast<char *>(sq) + params.sq_off.array))[0] = 0;
+  __atomic_store_n(static_cast<uint32_t *>(static_cast<void *>(static_cast<char *>(sq) + params.sq_off.tail)), 1, __ATOMIC_RELEASE);
+  return syscall(__NR_io_uring_enter, ring, 1, 0, 0, nullptr, 0) == 1;
+}
+
+// A process that makes a ring on the cores it starts on, and its first worker
+// thread when a byte arrives on request.
+static pid_t startRingContainer(const std::string& leaf, int& request)
+{
+  int ready[2], down[2];
+  if (pipe(ready) != 0 || pipe(down) != 0) return -1;
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    io_uring_params params = {};
+    char byte = 1;
+    if (!writeFile(leaf + "/cgroup.procs", "0") || !prodigyFollowCpuset(0)) _exit(1);
+    const int ring = int(syscall(__NR_io_uring_setup, 8, &params));
+    if (ring < 0 || write(ready[1], &byte, 1) != 1 || read(down[0], &byte, 1) != 1 || !blockWorker(ring, params)) _exit(2);
+    for (;;) pause();
+  }
+  close(ready[1]);
+  close(down[0]);
+  request = down[1];
   char started = 0;
   const bool ok = pid > 0 && read(ready[0], &started, 1) == 1;
   close(ready[0]);
@@ -581,6 +631,30 @@ int main()
     expect(holds(prodigyCPURangeText(uint16_t(home - 1), 2)) && affinity(pid) == parseCPUs(prodigyCPURangeText(uint16_t(home - 1), 2)) &&
                affinity(pinned) == std::vector<int> {home - 1},
            "after it gains a core its main thread may use both and its pinned one stays on the first");
+    finish(pid);
+  }
+  {
+    // A ring made on one core starts its worker after the container moved
+    // off that core and grew. Before Linux 7.3.7 the worker starts on the
+    // old core; it must neither stay there nor refuse the next move.
+    int request = -1;
+    std::string failure;
+    const pid_t pid = holds(std::to_string(home)) ? startRingContainer(leaf, request) : -1;
+    const char go = 1;
+    const uint16_t moved = uint16_t(home - 2);
+    pid_t worker = -1;
+    expect(pid > 1 && PRODIGY_TEST_MOVE_DEDICATED_CORES(sliceFD, home, moved, 1, partitions, failure) &&
+               holds(prodigyCPURangeText(moved, 2)) && write(request, &go, 1) == 1,
+           "a container with a ring moves off its one core and grows " + failure);
+    for (int attempt = 0; attempt < 1000 && worker < 0; ++attempt, usleep(1000))
+      for (pid_t tid : threadsOf(leaf))
+        if (commOf(tid).rfind("iou-wrk", 0) == 0) worker = tid;
+    const std::vector<int> cores = affinity(worker);
+    std::printf("  the kernel started the ring's worker on %zu cores from %d\n", cores.size(), cores.empty() ? -1 : cores[0]);
+    expect(worker > 0 && PRODIGY_TEST_MOVE_DEDICATED_CORES(sliceFD, moved, uint16_t(moved - 1), 2, partitions, failure) &&
+               affinity(worker) == parseCPUs(prodigyCPURangeText(uint16_t(moved - 1), 2)),
+           "the container moves again and the ring's worker may use both its cores " + failure);
+    if (request >= 0) close(request);
     finish(pid);
   }
   if (sliceFD >= 0) close(sliceFD);

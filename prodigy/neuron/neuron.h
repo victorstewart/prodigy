@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <services/debug.h>
 #include <chrono>
+#include <deque>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -273,8 +274,11 @@ protected:
   SwitchboardManagementEndpointDelivery managementEndpointDelivery;
   SwitchboardManagementEndpointDelivery installedManagementEndpointAddress;
   ProdigyOverlayPresenceMirror<switchboard_host_management6_key> installedHostManagementKeys;
-  ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key,
-                            switchboard_overlay_egress_device6_value> installedIngressOverlayEgressDevices;
+  ProdigyOverlayEgressDeviceMirror installedIngressOverlayEgressDevices;
+  ProdigyOverlayEgressDeviceMirror installedEgressOverlayEgressDevices;
+  ProdigyOverlayEgressDeviceMirror installedBalancerOverlayEgressDevices;
+  ProdigyOverlayEgressMTUMirror installedIngressOverlayEgressMTUs;
+  ProdigyOverlayEgressMTUMirror installedEgressOverlayEgressMTUs;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix4_key> installedEgressOverlayPrefixes4;
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix6_key> installedEgressOverlayPrefixes6;
   ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route> installedOverlayRouteKeysFull;
@@ -293,6 +297,15 @@ protected:
   ProdigyOverlayValueMirror<portal_definition, switchboard_whitehole_binding> installedEgressWhiteholeBindingKeys;
   bytell_hash_subvector<uint32_t, LocalWhiteholeBindingEntry> whiteholeBindingsByContainer;
   bytell_hash_subvector<uint64_t, CoroutineStack *> pendingContainerDownloads;
+  // The same images in the order they were first needed. The first
+  // requestedContainerDownloads of them have been asked of the Brain; the rest
+  // wait their turn. The Neuron holds each image whole in memory until the
+  // artifact worker has stored it, and the Brain closes a stream it would owe
+  // more than ProdigyBulkTransfer's queue holds. Two keep one on its way while
+  // the other is stored.
+  constexpr static uint32_t maximumRequestedContainerDownloads = 2;
+  std::deque<uint64_t> containerDownloadOrder;
+  uint32_t requestedContainerDownloads = 0;
   std::unique_ptr<ProdigyArtifactIO> artifactIO;
   // Storage accounting walks a container filesystem and can take arbitrarily
   // longer than a metric cadence.  Keep it off both the Ring and the artifact
@@ -893,6 +906,69 @@ protected:
     }
   };
   WormholeFlowGC *wormholeFlowGC = nullptr;
+
+  // Every program forwards with a copy of the gateway's MAC. A replaced
+  // gateway answers with another one, and a gateway that was silent at boot
+  // answers later, so ask again for as long as this Neuron runs.
+  class GatewayMACRefresh final : public TimeoutDispatcher {
+    static constexpr uint32_t intervalMs = 30'000;
+    static constexpr uint32_t retryMs = 5'000;
+    static constexpr uint32_t answerMs = 500;
+
+    Neuron *owner;
+    SwitchboardGatewayMACQuery query;
+    TimeoutPacket tick;
+    bool asked = false;
+
+    void arm(uint32_t delayMs)
+    {
+      tick.clear();
+      tick.dispatcher = this;
+      tick.setTimeoutMs(delayMs);
+      Ring::queueTimeout(&tick);
+    }
+
+  public:
+    explicit GatewayMACRefresh(Neuron *neuron) : owner(neuron)
+    {
+      arm(retryMs);
+    }
+
+    void stop(void)
+    {
+      if (owner)
+      {
+        owner = nullptr;
+        query.close();
+        Ring::queueCancelTimeout(&tick);
+      }
+    }
+
+    void dispatchTimeout(TimeoutPacket *packet) override
+    {
+      if (packet != &tick)
+      {
+        return;
+      }
+      if (owner == nullptr)
+      {
+        delete this;
+        return;
+      }
+      if (asked == false)
+      {
+        asked = query.ask(owner->eth.ifidx, owner->eth.mac, owner->private4.v4, owner->gateway4.v4);
+        arm(asked ? answerMs : retryMs);
+        return;
+      }
+      asked = false;
+      uint8_t mac[ETH_ALEN] = {};
+      const bool answered = query.answered(owner->gateway4.v4, owner->eth.gateway_mac, mac);
+      if (answered) owner->adoptGatewayMAC(mac);
+      arm(answered ? intervalMs : retryMs);
+    }
+  };
+  GatewayMACRefresh *gatewayMACRefresh = nullptr;
   TimeoutPacket failedContainerArtifactGCTick;
   bool failedContainerArtifactGCTickQueued = false;
   bool failedContainerArtifactGCInFlight = false;
@@ -1476,6 +1552,11 @@ protected:
     return privateOverlayHostRoutingReady && privateOverlayEth ? privateOverlayEth->ifidx : 0;
   }
 
+  uint32_t readyPrivateOverlayMTU() const override
+  {
+    return privateOverlayHostRoutingReady && privateOverlayEth ? privateOverlayEth->mtu : 0;
+  }
+
   const SwitchboardOverlayRoutingConfig *overlayRoutingConfigForContainerNetworking(void) const override
   {
     return overlayRoutingConfigReceived ? &overlayRoutingConfig : nullptr;
@@ -1529,6 +1610,16 @@ protected:
       return false;
     }
 
+    // XDP answers on the link a packet arrived on. It needs a row only for a
+    // route that leaves elsewhere, so a machine with one interface has none.
+    auto devices = prodigyReadOverlayEgressDevices(overlayRoutingConfig);
+    if (devices && !additionalIngressEth)
+      devices->rows.erase(std::remove_if(devices->rows.begin(), devices->rows.end(), [&](const auto& row) {
+                            return row.second.ifindex == uint32_t(eth.ifidx);
+                          }), devices->rows.end());
+    const bool devicesReady = prodigySyncOverlayEgressDevices(switchboard->boundaryRouterProgram(), devices,
+                                                              installedBalancerOverlayEgressDevices);
+
     return prodigySyncOverlayEgressRoutingProgram(switchboard->boundaryRouterProgram(),
                                                   overlayRoutingConfig,
                                                   installedBalancerOverlayPrefixes4,
@@ -1537,7 +1628,7 @@ protected:
                                                   installedBalancerOverlayRouteKeysLow8,
                                                   installedBalancerOverlaySiteRouteSets,
                                                   installedBalancerHostedIngressRouteKeys4,
-                                                  installedBalancerHostedIngressRouteKeys6);
+                                                  installedBalancerHostedIngressRouteKeys6) && devicesReady;
   }
 
   static bool hostManagementKeyLess(const switchboard_host_management6_key& lhs, const switchboard_host_management6_key& rhs)
@@ -1667,9 +1758,14 @@ protected:
     const bool ingressPeersReady = prodigySyncOverlayIngressPeers(
         tcx_ingress_program, overlayRoutingConfig, installedIngressOverlayPeers4,
         installedIngressOverlayPeers6);
-    const bool egressReady = prodigySyncOverlayEgressDevices(tcx_ingress_program, overlayRoutingConfig,
-                                                              installedIngressOverlayEgressDevices);
-    bool converged = ingressOverlayRoutesReady && ingressPeersReady && egressReady;
+    const auto egressDevices = prodigyReadOverlayEgressDevices(overlayRoutingConfig);
+    const bool ingressDevicesReady = prodigySyncOverlayEgressDevices(tcx_ingress_program, egressDevices,
+                                                                     installedIngressOverlayEgressDevices,
+                                                                     &installedIngressOverlayEgressMTUs);
+    const bool egressDevicesReady = prodigySyncOverlayEgressDevices(tcx_egress_program, egressDevices,
+                                                                    installedEgressOverlayEgressDevices,
+                                                                    &installedEgressOverlayEgressMTUs);
+    bool converged = ingressOverlayRoutesReady && ingressPeersReady && ingressDevicesReady && egressDevicesReady;
 
     converged = prodigySyncOverlayEgressRoutingProgram(tcx_egress_program,
                                            overlayRoutingConfig,
@@ -1833,8 +1929,30 @@ protected:
 
   bool storageTeardownRecoveryPending = true;
 
+  bool unreferencedImageSweepPending = true;
+
+  // Containers that ended while no Neuron ran left their images behind. Once
+  // each container of this machine is known to hold its own, the rest go. A
+  // Brain machine's store is the Brain's to clean: it serves other machines.
+  void sweepUnreferencedImagesOnceSettled(void)
+  {
+    String failure = {};
+    if (unreferencedImageSweepPending == false || ContainerStore::autoDestroy == false ||
+        retainedRecoverySettled() == false || heldWhiteholeMembers.empty() == false ||
+        ContainerManager::heldInPlaceRecoveries.empty() == false || liveContainerInventoryComplete(failure) == false)
+    {
+      return;
+    }
+    unreferencedImageSweepPending = false;
+    const uint32_t removed = ContainerStore::removeUnreferencedImages([](uint64_t deploymentID) -> bool {
+      return ContainerRegistry::referenced(deploymentID);
+    });
+    if (removed > 0) basics_log("neuron removed %u unreferenced container images\n", removed);
+  }
+
   void sweepRetainedWhiteholesOnceSettled(void)
   {
+    sweepUnreferencedImagesOnceSettled();
     if (storageTeardownRecoveryPending && retainedRecoverySettled())
     {
       storageTeardownRecoveryPending = false;
@@ -2489,6 +2607,10 @@ protected:
     return cadenceMs;
   }
 
+  // How often a container whose cores moved is searched for threads on the
+  // cores it gave up.
+  constexpr static uint32_t strayThreadsCadenceMs = 1000;
+
   uint32_t minimumActiveMetricsCadenceMs(void) const
   {
     uint32_t cadenceMs = 0;
@@ -2496,15 +2618,17 @@ protected:
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
-      if (containerNeedsMetricsTick(container) == false)
+      if (containerNeedsMetricsTick(container))
       {
-        continue;
+        uint32_t candidate = normalizedMetricsCadenceMs(container);
+        if (cadenceMs == 0 || candidate < cadenceMs)
+        {
+          cadenceMs = candidate;
+        }
       }
-
-      uint32_t candidate = normalizedMetricsCadenceMs(container);
-      if (cadenceMs == 0 || candidate < cadenceMs)
+      if (container->isolatedCoresMoved && (cadenceMs == 0 || strayThreadsCadenceMs < cadenceMs))
       {
-        cadenceMs = candidate;
+        cadenceMs = strayThreadsCadenceMs;
       }
     }
 
@@ -2526,7 +2650,7 @@ protected:
     metricsTickQueued = true;
   }
 
-  void ensureMetricsTickQueued(void)
+  void ensureMetricsTickQueued(void) override
   {
     if (metricsTickQueued)
     {
@@ -2548,6 +2672,34 @@ protected:
     {
       wormholeFlowGC = new WormholeFlowGC(uint32_t(eth.ifidx));
     }
+  }
+
+  void ensureGatewayMACRefresh(void)
+  {
+    if (gatewayMACRefresh == nullptr && eth.ifidx != 0 && private4.v4 != 0 && gateway4.v4 != 0)
+    {
+      gatewayMACRefresh = new GatewayMACRefresh(this);
+    }
+  }
+
+  // Writes every copy even when the MAC is unchanged: a container whose
+  // network was being set up during a change took the earlier one.
+  void adoptGatewayMAC(const uint8_t mac[ETH_ALEN])
+  {
+    if (std::memcmp(eth.gateway_mac, mac, sizeof(eth.gateway_mac)) != 0)
+    {
+      basics_log("neuron gateway mac changed ifidx=%d to %02x:%02x:%02x:%02x:%02x:%02x\n",
+                 eth.ifidx, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+      std::memcpy(eth.gateway_mac, mac, sizeof(eth.gateway_mac));
+    }
+    switchboardSyncGatewayMAC(tcx_ingress_program, eth.gateway_mac);
+    switchboardSyncGatewayMAC(tcx_egress_program, eth.gateway_mac);
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container) switchboardSyncGatewayMAC(container->peer_program, eth.gateway_mac);
+    }
+    if (switchboard) switchboard->syncGatewayMAC();
   }
 
   void armFailedContainerArtifactGCTick(void)
@@ -3131,16 +3283,22 @@ protected:
     }
     stream->initialMachineHardwareProfileQueued = false;
     appendInitialBrainControlFrames(stream->wBuffer);
+    // No image an earlier stream was asked for counts on this one. The Brain
+    // closes the stream over an image it cannot read, so the one that was due
+    // goes last: it must not keep the others from their turn.
+    if (requestedContainerDownloads > 0)
+    {
+      containerDownloadOrder.push_back(containerDownloadOrder.front());
+      containerDownloadOrder.pop_front();
+    }
+    requestedContainerDownloads = 0;
+    receivedArtifactsAwaitingAdmission.clear();
     if (stream->transportLifecycleCandidate)
     {
       Ring::queueSend(stream);
       return;
     }
-    for (const auto& [deploymentID, coros] : pendingContainerDownloads)
-    {
-      (void)coros;
-      Message::construct(stream->wBuffer, NeuronTopic::requestContainerBlob, deploymentID);
-    }
+    (void)appendContainerDownloadRequests(stream->wBuffer);
     (void)queueMachineHardwareProfileToBrainIfReady("brain-control-accept");
     (void)appendHealthyContainerFrames(stream->wBuffer);
     if (stream->pendingSend == false)
@@ -3983,6 +4141,23 @@ protected:
     storageTelemetryCursor = selectedUUID;
     storageTelemetryCursorSet = true;
     storageTelemetryInFlight = true;
+  }
+
+  void returnStrayContainerThreads(void)
+  {
+    for (const auto& [uuid, container] : containers)
+    {
+      // A move in progress corrects the threads itself.
+      if (container->isolatedCoresMoved == false || container->isolatedCoresMoving || container->cgroup < 0) continue;
+      std::vector<uint16_t> cores;
+      std::string failure;
+      if (prodigyParseCPUListText(prodigyReadCgroupFileAt(container->cgroup, "../cpuset.cpus.effective"), cores) == false) continue;
+      for (int cgroup : {container->cgroup, container->backgroundChildCgroup})
+      {
+        if (cgroup >= 0 && prodigyReturnStrayThreadsAt(cgroup, cores, failure) == false)
+          basics_log("neuron container %llu keeps threads on cores it gave up: %s\n", (unsigned long long)uuid, failure.c_str());
+      }
+    }
   }
 
   void collectContainerMetricsAndForward(uint64_t sampleTimeNs)
@@ -4999,24 +5174,28 @@ protected:
   {
     if (!brain || !streamIsActive(brain) || !container || container->pendingDestroy ||
         container->pid <= 0 || container->pidfd < 0 || !container->plan.uuid || !container->plan.fragment) return {};
+    if (!container->switchboardRuntimeIncarnation && recordProcess && nextSwitchboardRuntimeIncarnation < UINT64_MAX)
+      container->switchboardRuntimeIncarnation = ++nextSwitchboardRuntimeIncarnation;
+    // Without a proven control connection the endpoint has no retainable
+    // owner, but it still belongs to this process.
+    SwitchboardLocalWormholeOwner unproven = {};
+    unproven.incarnation = container->switchboardRuntimeIncarnation;
     if (isBrain)
     {
       if (brain->transportEncryptionEnabled())
       {
-        if (!brain->isTransportNegotiated() || !brain->tlsPeerVerified) return {};
+        if (!brain->isTransportNegotiated() || !brain->tlsPeerVerified) return unproven;
         // A follower can host a retained endpoint. Its control peer is the
         // elected master, so require the same bound reset and live process
         // that authorize adoption of this machine's exec snapshot.
         if (brain->tlsPeerUUID != uuid &&
             (!currentWorkerBundleResetEvidence() ||
-             !inheritedEndpointProcessStillMatches(container->plan.uuid, observation))) return {};
+             !inheritedEndpointProcessStillMatches(container->plan.uuid, observation))) return unproven;
       }
     }
     else if (!inheritedEndpointProcessStillMatches(container->plan.uuid, observation) ||
         !transportPeerProjectionControlCurrent(brain, brain->ioGeneration, brain->tlsPeerUUID) ||
-        !controlPeerCurrentlyAuthorized(brain->tlsPeerUUID)) return {};
-    if (!container->switchboardRuntimeIncarnation && recordProcess && nextSwitchboardRuntimeIncarnation < UINT64_MAX)
-      container->switchboardRuntimeIncarnation = ++nextSwitchboardRuntimeIncarnation;
+        !controlPeerCurrentlyAuthorized(brain->tlsPeerUUID)) return unproven;
     return {container->plan.uuid, container->switchboardRuntimeIncarnation, brain->ioGeneration, brain->connectionLifetime, lcsubnet6};
   }
 
@@ -5688,7 +5867,7 @@ protected:
     {
       tcx_ingress_program->setArrayElement("lc_subnet"_ctv, 0, lcsubnet6);
       tcx_ingress_program->setArrayElement("mac_map"_ctv, 0, eth.mac);
-      tcx_ingress_program->setArrayElement("gw_mac_map"_ctv, 0, eth.gateway_mac);
+      switchboardSyncGatewayMAC(tcx_ingress_program, eth.gateway_mac);
       tcx_ingress_program->setArrayElement("sb_dev_mtu"_ctv, 0, deviceMTU);
     }
 
@@ -5698,11 +5877,12 @@ protected:
       // this machine from one on another.
       tcx_egress_program->setArrayElement("lc_subnet"_ctv, 0, lcsubnet6);
       tcx_egress_program->setArrayElement("mac_map"_ctv, 0, eth.mac);
-      tcx_egress_program->setArrayElement("gw_mac_map"_ctv, 0, eth.gateway_mac);
+      switchboardSyncGatewayMAC(tcx_egress_program, eth.gateway_mac);
       tcx_egress_program->setArrayElement("sb_dev_mtu"_ctv, 0, deviceMTU);
       (void)switchboardPinWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx);
       (void)switchboardPinWormholeFlowMaps(tcx_egress_program, eth.ifidx);
       ensureWormholeFlowGCTickQueued();
+      ensureGatewayMACRefresh();
     }
 
     // Only adopt a retention operation already established by the lifecycle
@@ -6625,6 +6805,8 @@ public:
               unsigned(projection.operation.lifecyclePhase), (unsigned long long)projection.committedAuthorityGeneration,
               unsigned(revoked));
           reply(true);
+          // A candidate stream's first frames ask for no image.
+          if (!stream->transportLifecycleCandidate && !stream->closeAfterTransportLifecycleAck) requestContainerDownloads();
         });
     if (!admitted) { transportPeerProjectionPersistencePending = false; reply(false); }
   }
@@ -6818,6 +7000,12 @@ public:
       wormholeFlowGC = nullptr;
       gc->stop();
     }
+    if (gatewayMACRefresh)
+    {
+      GatewayMACRefresh *refresh = gatewayMACRefresh;
+      gatewayMACRefresh = nullptr;
+      refresh->stop();
+    }
     detachAdditionalIngressForShutdown();
   }
 
@@ -7004,6 +7192,11 @@ public:
     return running || osUpdateProcess.active;
   }
 
+  virtual int openOSUpdateLauncher(pid_t pid)
+  {
+    return int(syscall(SYS_pidfd_open, pid, 0));
+  }
+
   void clearOSUpdateProcess(void)
   {
     if (osUpdateProcess.fd >= 0)
@@ -7181,18 +7374,27 @@ public:
       return false;
     }
 
-    osUpdateProcess.pid = pid;
-    osUpdateProcess.active = true;
-    osUpdateProcess.pollQueued = false;
-    osUpdateProcess.fd = int(syscall(SYS_pidfd_open, pid, 0));
-    if (osUpdateProcess.fd >= 0)
+    const int processFD = openOSUpdateLauncher(pid);
+    if (processFD < 0)
     {
-      osUpdateProcess.setNonBlocking();
+      // Nothing would report the launcher's end. It only forks the command,
+      // so wait for it here: the command itself holds the lock.
+      int status = 0;
+      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      if (WIFEXITED(status) && WEXITSTATUS(status) == osUpdateLauncherForkFailedStatus)
+      {
+        if (failure) failure->assign("OS update command could not be forked"_ctv);
+        return false;
+      }
     }
-    osUpdateProcess.targetOSID.assign(targetOSIDText);
-    osUpdateProcess.targetOSVersionID.assign(targetOSVersionIDText);
-    if (osUpdateProcess.fd >= 0)
+    else
     {
+      osUpdateProcess.pid = pid;
+      osUpdateProcess.active = true;
+      osUpdateProcess.fd = processFD;
+      osUpdateProcess.setNonBlocking();
+      osUpdateProcess.targetOSID.assign(targetOSIDText);
+      osUpdateProcess.targetOSVersionID.assign(targetOSVersionIDText);
       Ring::queuePollProcessFD(&osUpdateProcess, osUpdateProcess.fd, false, POLLIN);
       osUpdateProcess.pollQueued = true;
     }
@@ -7202,13 +7404,13 @@ public:
                  targetOSIDText.c_str(),
                  targetOSVersionIDText.c_str(),
                  (long long)pid,
-                 osUpdateProcess.fd);
+                 processFD);
     PRODIGY_DEBUG_FLUSH();
     basics_log("neuron updateOS started targetOSID=%s targetOSVersionID=%s launcherPid=%lld pidfd=%d\n",
                targetOSIDText.c_str(),
                targetOSVersionIDText.c_str(),
                (long long)pid,
-               osUpdateProcess.fd);
+               processFD);
     return true;
   }
 
@@ -8394,7 +8596,8 @@ public:
         {
           // The container's answer; ingress refused a request phase.
           ProdigyWire::ResourceDelta answer = {};
-          if (ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), answer) && container->resize.active)
+          if (ProdigyWire::deserializeResourceDelta(args, uint64_t(terminal - args), answer) && container->resize.active &&
+              !container->resizeHeldByUpdate())
             performContainerResizeAction(container, container->resize.current.answer(answer));
           break;
         }
@@ -8498,6 +8701,27 @@ public:
     Ring::queueTimeout(&inventoryRetryTick);
   }
 
+  bool appendContainerDownloadRequests(String& outbound)
+  {
+    bool appended = false;
+    while (requestedContainerDownloads < std::min<size_t>(maximumRequestedContainerDownloads, containerDownloadOrder.size()))
+    {
+      Message::construct(outbound, NeuronTopic::requestContainerBlob, containerDownloadOrder[requestedContainerDownloads]);
+      requestedContainerDownloads += 1;
+      appended = true;
+    }
+    return appended;
+  }
+
+  // Without an active stream, the next one's first frames ask.
+  void requestContainerDownloads(void)
+  {
+    if (brain != nullptr && streamIsActive(brain) && appendContainerDownloadRequests(brain->wBuffer))
+    {
+      Ring::queueSend(brain);
+    }
+  }
+
   void downloadContainer(CoroutineStack *coro, uint64_t deploymentID) override
   {
     bool alreadyPending = pendingContainerDownloads.contains(deploymentID);
@@ -8521,11 +8745,8 @@ public:
                    (brain ? brain->fd : -1),
                    (brain ? brain->fslot : -1));
       PRODIGY_DEBUG_FLUSH();
-      Message::construct(brain->wBuffer, NeuronTopic::requestContainerBlob, deploymentID);
-      if (streamIsActive(brain))
-      {
-        Ring::queueSend(brain);
-      }
+      containerDownloadOrder.push_back(deploymentID);
+      requestContainerDownloads();
     }
   }
 
@@ -8553,6 +8774,13 @@ public:
 
     Vector<CoroutineStack *> toResume = std::move(pendingIt->second);
     pendingContainerDownloads.erase(pendingIt);
+    if (auto turn = std::find(containerDownloadOrder.begin(), containerDownloadOrder.end(), deploymentID);
+        turn != containerDownloadOrder.end())
+    {
+      if (size_t(turn - containerDownloadOrder.begin()) < requestedContainerDownloads) requestedContainerDownloads -= 1;
+      containerDownloadOrder.erase(turn);
+    }
+    requestContainerDownloads();
     bytell_hash_set<CoroutineStack *> resumed;
     for (CoroutineStack *coro : toResume)
     {
@@ -8621,7 +8849,7 @@ public:
   // Images that arrived while other artifacts held the whole worker: at most
   // one per deployment, and only while a launch waits for it. Each came in
   // one control frame, so what is held never exceeds
-  // ProdigyWire::maxControlFrameBytes per image that launches wait for.
+  // maximumRequestedContainerDownloads times ProdigyWire::maxControlFrameBytes.
   bytell_hash_map<uint64_t, std::shared_ptr<PendingReceivedContainerArtifact>> receivedArtifactsAwaitingAdmission;
 
   // Closing the stream would cost the Brain every launch on this machine, and
@@ -8718,11 +8946,13 @@ public:
                         [] {},
                         [operation](std::exception_ptr) {});
                   }
+                  if (operation->prepared.published) ContainerRegistry::destroyUnreferencedImage(operation->deploymentID);
                   finishReceivedContainerArtifact(*operation, false);
                   replayPendingContainerDownloadAfterArtifactFailure(*operation);
                   return;
                 }
                 resumeStoredContainerDownload(operation->deploymentID);
+                ContainerRegistry::destroyUnreferencedImage(operation->deploymentID);
                 finishReceivedContainerArtifact(*operation, true);
               },
               [this, operation](std::exception_ptr) {
@@ -14254,31 +14484,49 @@ public:
                  int(container->pendingSend),
                  int(container->pendingRecv));
 
-      bool processAlive = false;
+      reconnectContainerControl(container);
+    }
+  }
 
-      if (container->pid > 0 && prodigySignalProcess(container->pid, 0) == 0)
-      {
-        processAlive = true;
-      }
+  // The initial container control path can start as a unix socketpair, but
+  // once the process is live the stable reconnect endpoint is the host-owned
+  // runtime listener passed through exec. Reconnect through that addressful
+  // socket for both pair-backed and non-pair streams.
+  //
+  // The first reconnect is immediate and the next ones are spaced: a process
+  // that closed its listener, or that closes each connection at once, would
+  // otherwise keep this loop busy for as long as the process lives.
+  constexpr static int64_t containerControlReconnectIntervalMs = 250;
 
-      if (processAlive)
+  void reconnectContainerControl(Container *container)
+  {
+    if (container->pid <= 0 || prodigySignalProcess(container->pid, 0) != 0 || container->neuronListenerPath.size() == 0)
+    {
+      return;
+    }
+    const int64_t nowMs = int64_t(monotonicNowNs() / 1'000'000ULL);
+    const int64_t elapsedMs = nowMs - container->controlReconnectAtMs;
+    if (container->controlReconnectAtMs > 0 && elapsedMs < containerControlReconnectIntervalMs)
+    {
+      if (container->controlReconnectTimer == nullptr)
       {
-        // The initial container control path can start as a unix socketpair,
-        // but once the process is live the stable reconnect endpoint is the
-        // host-owned runtime listener passed through exec. Reconnect through
-        // that addressful socket for both pair-backed and non-pair streams.
-        if (container->neuronListenerPath.size() == 0)
-        {
-          return;
-        }
-        container->setSocketPath(container->neuronListenerPath.c_str());
-        container->recreateSocket();
-        Ring::installFDIntoFixedFileSlot(container);
-        if (container->isFixedFile && container->fslot >= 0)
-        {
-          Ring::queueConnect(container);
-        }
+        TimeoutPacket *timer = new TimeoutPacket();
+        timer->identifier = container->plan.uuid;
+        timer->flags = uint64_t(NeuronTimeoutFlags::reconnectContainerControl);
+        timer->originator = this;
+        timer->setTimeoutMs(uint64_t(containerControlReconnectIntervalMs - elapsedMs));
+        container->controlReconnectTimer = timer;
+        Ring::queueTimeout(timer);
       }
+      return;
+    }
+    container->controlReconnectAtMs = nowMs;
+    container->setSocketPath(container->neuronListenerPath.c_str());
+    container->recreateSocket();
+    Ring::installFDIntoFixedFileSlot(container);
+    if (container->isFixedFile && container->fslot >= 0)
+    {
+      Ring::queueConnect(container);
     }
   }
 
@@ -14445,6 +14693,13 @@ public:
           it->second->tcpListenerProbeTimer = nullptr;
         }
       }
+      else if (NeuronTimeoutFlags(packet->flags) == NeuronTimeoutFlags::reconnectContainerControl)
+      {
+        if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->controlReconnectTimer == packet)
+        {
+          it->second->controlReconnectTimer = nullptr;
+        }
+      }
       else if (NeuronTimeoutFlags(packet->flags) == NeuronTimeoutFlags::resizeAdoptionTimeout)
       {
         if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->resourceDeltaTimer == packet)
@@ -14488,9 +14743,29 @@ public:
           {
             Container *container = it->second;
             container->resourceDeltaTimer = nullptr;
-            if (container->resize.active)
+            if (container->resize.active && container->resizeHeldByUpdate())
+              armContainerResizeTimer(container, container->resize.current.timeoutSeconds);
+            else if (container->resize.active)
               performContainerResizeAction(container,
                   container->resize.current.timedOut(ContainerManager::containerMemoryCurrentMB(container)));
+          }
+          delete packet;
+          break;
+        }
+      case NeuronTimeoutFlags::reconnectContainerControl:
+        {
+          if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->controlReconnectTimer == packet)
+          {
+            Container *container = it->second;
+            container->controlReconnectTimer = nullptr;
+            // A restart, an update or a destroy may own the stream by now,
+            // and bundle exec leaves the reconnect to the next Neuron.
+            if (container->pendingDestroy == false && container->restartAfterClose == false &&
+                container->resumeAfterControlClose == nullptr && bundleExecQuiescing == false &&
+                Ring::socketIsClosing(container) == false && rawStreamIsActive(container) == false)
+            {
+              reconnectContainerControl(container);
+            }
           }
           delete packet;
           break;
@@ -14590,6 +14865,7 @@ public:
         }
       case NeuronTimeoutFlags::metricsTick:
         {
+          returnStrayContainerThreads();
           uint64_t sampleTimeNs = monotonicNowNs();
           if (sampleTimeNs > 0)
           {

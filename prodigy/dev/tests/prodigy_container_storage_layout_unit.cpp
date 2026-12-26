@@ -17,6 +17,7 @@
 #include <linux/capability.h>
 #include <prodigy/dev/tests/test_btrfs_fixture.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -118,15 +119,223 @@ static void storageOwnershipUnitTests(TestSuite& suite)
   suite.expect(ProdigyStorageOwnership::inspect(copy, 131070, after, false, &error, true) && !after.priorUID,
                "ownership leaves already mapped multi-user application data alone");
   chown((root / "copy/kvdb/value").c_str(), 131070, 131070);
-  suite.expect(!ProdigyStorageOwnership::inspect(copy, 131070, after, false, &error), "ownership rejects symlink traversal during conversion");
+  suite.expect(!ProdigyStorageOwnership::inspect(copy, 131070, after, false, &error) &&
+                   error.equal("storage ownership cannot move /storage/escape: only directories and regular files can change owner"_ctv),
+               "ownership rejects symlink traversal during conversion and names the link");
   unlink((root / "copy/escape").c_str());
   chmod((root / "copy/kvdb/value").c_str(), 0666);
-  suite.expect(!ProdigyStorageOwnership::inspect(copy, 131070, after, false, &error), "ownership rejects foreign-writable file");
+  suite.expect(!ProdigyStorageOwnership::inspect(copy, 131070, after, false, &error) &&
+                   error.equal("storage ownership cannot move /storage/kvdb/value: it is writable by its group or by others"_ctv),
+               "ownership rejects foreign-writable file and names it");
   chmod((root / "copy/kvdb/value").c_str(), 0600);
+
+  // The same question asked of a tree in use, for the next owner.
+  suite.expect(ProdigyStorageOwnership::transferable(copy, 196605, &error), "ownership accepts the storage of a running application");
+  const auto named = root / "copy/kvdb/queue\n";
+  mkfifo(named.c_str(), 0600);
+  chown(named.c_str(), 131070, 131070);
+  suite.expect(!ProdigyStorageOwnership::transferable(copy, 196605, &error) &&
+                   error.equal("storage ownership cannot move /storage/kvdb/queue\\x0a: only directories and regular files can change owner"_ctv),
+               "ownership refuses a named pipe without waiting for its writer");
+  unlink(named.c_str());
+  link((root / "copy/kvdb/value").c_str(), (root / "copy/kvdb/again").c_str());
+  suite.expect(!ProdigyStorageOwnership::transferable(copy, 196605, &error) &&
+                   std::string(error.c_str()).ends_with(": it has more than one hard link"), "ownership refuses a hard link while its owner runs");
+  unlink((root / "copy/kvdb/again").c_str());
+  {
+    const int large = open((root / "copy/kvdb/large").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    chown((root / "copy/kvdb/large").c_str(), 131070, 131070);
+    suite.expect(large >= 0 && !ftruncate(large, off_t(9) << 30) && ProdigyStorageOwnership::transferable(copy, 196605, &error),
+                 "ownership does not count holes as data");
+    uint64_t room = ProdigyStorageOwnership::maximumLogicalBytes - (1U << 20), full = ProdigyStorageOwnership::maximumLogicalBytes;
+    auto walk = [&](uint64_t& used) {
+      return ProdigyStorageOwnership::walkExtents(large, off_t(9) << 30, used, [](off_t, off_t) { return true; });
+    };
+    suite.expect(pwrite(large, "data", 4, off_t(8) << 30) == 4 && walk(room) == nullptr && walk(full) &&
+                     !std::strcmp(walk(full), "the storage holds more than 8 GiB of data"),
+                 "ownership counts the data of a file against its bound");
+    if (large >= 0) close(large);
+    unlink((root / "copy/kvdb/large").c_str());
+  }
+  // A socket holds no data and dies with its process.
+  {
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    const auto socketPath = root / "copy/kvdb/control.sock";
+    const int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const bool named = socketPath.string().size() < sizeof(address.sun_path);
+    if (named) std::strcpy(address.sun_path, socketPath.c_str());
+    suite.expect(listener >= 0 && named && !bind(listener, (sockaddr *)&address, sizeof(address)) &&
+                     !lchown(socketPath.c_str(), 131070, 131070), "ownership creates socket fixture");
+    suite.expect(ProdigyStorageOwnership::transferable(copy, 196605, &error) &&
+                     ProdigyStorageOwnership::inspect(copy, 196605, before, true, &error) &&
+                     ProdigyStorageOwnership::normalize(copy, 131070, 196605, &error) &&
+                     !std::filesystem::exists(std::filesystem::symlink_status(socketPath)) &&
+                     ProdigyStorageOwnership::inspect(copy, 196605, after, true, &error) && !after.priorUID &&
+                     before.manifest == after.manifest && ProdigyStorageOwnership::normalize(copy, 196605, 131070, &error),
+                 "ownership leaves a socket behind and keeps the data");
+    if (listener >= 0) close(listener);
+  }
   chown((root / "copy/kvdb").c_str(), 196605, 196605);
   chown((root / "copy/kvdb/value").c_str(), 262140, 262140);
   suite.expect(!ProdigyStorageOwnership::inspect(copy, 131070, after, false, &error), "ownership rejects ambiguous predecessor identities");
   close(source); close(copy);
+  std::filesystem::remove_all(root);
+}
+// A container with a runAsID owns its files as that one host user. first and
+// second are two files below the top directory.
+static void storageOwnershipRunAsTests(TestSuite& suite)
+{
+  if (geteuid() != 0) { basics_log("SKIP: storage ownership runAsID fixtures require root\n"); return; }
+  std::string pattern = prodigyTestScratchTemplate("prodigy-ownership-run-as-XXXXXX");
+  const char *created = mkdtemp(pattern.data());
+  suite.expect(created != nullptr, "ownership runAsID fixture directory");
+  if (!created) return;
+  const auto root = std::filesystem::path(created);
+  std::filesystem::create_directory(root / "db");
+  for (const char *name : {"db/first", "second"}) std::ofstream(root / name) << "record\n";
+  const int tree = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  constexpr uint32_t one = 65'535, two = 2 * one, three = 3 * one;
+  constexpr const char *mixed = "it does not belong to the user that owns the rest of the storage";
+  constexpr const char *stranger = "it belongs to a user this application did not run as";
+  struct Case {
+    const char *name;
+    uint32_t top, first, second;
+    uint16_t runAsID;
+    int32_t previous;
+    const char *refused = nullptr; // why the entry named by path is not taken
+    const char *path = "/db";
+    mode_t mode = 0600;
+  };
+  constexpr int32_t unknown = ProdigyStorageOwnership::Owners::unknown;
+  const Case cases[] = {
+      {"ownership moves a runAsID to its next host user", one + 1000, one + 1000, one + 1000, 1000, 1000},
+      {"ownership moves container root to a runAsID", one, one, one, 1000, 0},
+      {"ownership moves a runAsID to another runAsID", one + 1000, one + 1000, one + 1000, 2000, 1000},
+      {"ownership moves a runAsID to container root", one + 1000, one + 1000, one + 1000, 0, 1000},
+      {"ownership reads a lost previous runAsID off the top directory", one + 1000, one + 1000, one + 1000, 2000, unknown},
+      {"ownership reads a lost previous runAsID for container root", one + 1000, one + 1000, one + 1000, 0, unknown},
+      {"ownership does not count a later top directory as a second user", two + 1000, one + 1000, one + 1000, 1000, 1000},
+      {"ownership does not count a later root's top directory as a second user", two, one, one, 0, 0},
+      {"ownership moves files that two generations left unconverted", two + 1000, one + 1000, two + 1000, 1000, 1000},
+      {"ownership moves root's files left below a runAsID", two + 1000, one, two + 1000, 1000, 1000},
+      {"ownership moves both back to container root", two + 1000, one, two + 1000, 0, 1000},
+      {"ownership moves files left below the container that runs on them", three + 1000, one + 1000, three + 1000, 1000, unknown},
+      {"ownership takes shared mode bits between single users", one + 1000, one + 1000, one + 1000, 1000, 1000, nullptr, "", 0666},
+      {"ownership refuses shared mode bits of container root", one, one, one, 1000, 0, "it is writable by its group or by others", "/db/first", 0666},
+      {"ownership refuses a user the application did not run as", two + 1000, one + 3000, two + 1000, 1000, 1000, stranger},
+      {"ownership takes that user once it is the next runAsID", two + 1000, one + 3000, two + 1000, 3000, 1000},
+      {"ownership refuses a host user", one + 1000, 1000, one + 1000, 1000, 1000, mixed},
+      {"ownership refuses the last host user below the containers", one, 65'534, one, 0, 0, mixed},
+      {"ownership refuses another user of container root", one, one + 999, one + 999, 0, 0, mixed},
+      {"ownership refuses another user of container root for a runAsID", one, one + 1000, one, 1000, 0, mixed},
+      {"ownership refuses two generations of container root", two, one, two, 0, 0, mixed, "/second"},
+      {"ownership refuses a top directory container root gave away", one + 999, one, one, 0, 0, mixed, ""},
+  };
+  for (const Case& each : cases)
+  {
+    chown(root.c_str(), each.top, each.top);
+    for (const char *name : {"db", "db/first"}) chown((root / name).c_str(), each.first, each.first);
+    chown((root / "second").c_str(), each.second, each.second);
+    for (const char *name : {"db/first", "second"}) chmod((root / name).c_str(), each.mode);
+    chmod((root / "db").c_str(), 0700);
+    const ProdigyStorageOwnership::Owners owners(three + each.runAsID, each.runAsID, each.previous);
+    String error, expected;
+    if (each.refused) expected.snprintf<"storage ownership cannot move /storage{}: {}"_ctv>(String(each.path), String(each.refused));
+    ProdigyStorageOwnership::Tree before, after;
+    const bool taken = ProdigyStorageOwnership::transferable(tree, owners, &error);
+    suite.expect(taken == !each.refused && error.equals(expected), each.name);
+    if (!taken) continue;
+    // Converted once, the storage is entirely the target's.
+    suite.expect(ProdigyStorageOwnership::inspect(tree, owners, before, true, &error) &&
+                     ProdigyStorageOwnership::normalize(tree, before.priorUID, owners, &error) &&
+                     ProdigyStorageOwnership::inspect(tree, owners, after, true, &error) && !after.priorUID &&
+                     before.manifest == after.manifest &&
+                     ProdigyStorageOwnership::inspect(tree, owners, after, false, &error, true) && !after.priorUID,
+                 each.name);
+  }
+  ProdigyStorageOwnership::Tree foreign;
+  String error;
+  for (const char *name : {"", "db", "db/first", "second"}) chown((root / name).c_str(), three + 1000, three + 1000);
+  chown((root / "second").c_str(), three + 2000, three + 2000);
+  suite.expect(ProdigyStorageOwnership::inspect(tree, {three + 1000, 1000}, foreign, false, &error, true) && foreign.priorUID,
+               "ownership converts another user's files in the namespace of a runAsID");
+  close(tree);
+  std::filesystem::remove_all(root);
+}
+// A restart only asks who owns the files, whatever the application stores:
+// any number of files, in directories of any depth.
+static void storageOwnershipAnyTreeTests(TestSuite& suite)
+{
+  if (geteuid() != 0) { basics_log("SKIP: storage ownership tree fixtures require root\n"); return; }
+  std::string pattern = prodigyTestScratchTemplate("prodigy-ownership-tree-XXXXXX");
+  const char *created = mkdtemp(pattern.data());
+  suite.expect(created != nullptr, "ownership tree fixture directory");
+  if (!created) return;
+  const auto root = std::filesystem::path(created);
+  constexpr uint32_t owner = 65'535;
+  constexpr uint32_t levels = 200;
+  const int tree = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  auto file = [](int directory, const char *name) {
+    const int fd = openat(directory, name, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) { fchown(fd, owner, owner); close(fd); }
+    return fd >= 0;
+  };
+  // Every level holds files beside the next directory, so the look has to
+  // return to each level after it has been below.
+  bool ready = tree >= 0 && !chown(root.c_str(), owner, owner);
+  std::string deepest = root.string();
+  for (uint32_t level = 0; ready && level < levels; ++level)
+  {
+    const int directory = open(deepest.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (const char *name : {"a", "b", "y", "z"}) ready = file(directory, name) && ready;
+    deepest += "/m";
+    ready = ready && !mkdirat(directory, "m", 0700) && !chown(deepest.c_str(), owner, owner);
+    if (directory >= 0) close(directory);
+  }
+  suite.expect(ready, "ownership tree fixture created");
+  auto held = [&] {
+    ProdigyStorageOwnership::Tree seen;
+    String error;
+    struct rlimit before = {}, few = {};
+    getrlimit(RLIMIT_NOFILE, &before);
+    few = before;
+    few.rlim_cur = 64;
+    setrlimit(RLIMIT_NOFILE, &few);
+    const bool looked = ProdigyStorageOwnership::inspect(tree, owner, seen, false, &error, true);
+    setrlimit(RLIMIT_NOFILE, &before);
+    if (!looked) std::fprintf(stderr, "ownership look: %s\n", error.c_str());
+    return looked ? int(!seen.priorUID) : -1;
+  };
+  suite.expect(held() == 1, "ownership look takes directories of any depth with few descriptors");
+  // Also where the position in the upper levels is no longer remembered.
+  bool found = true;
+  const size_t remembered = ProdigyStorageOwnership::rememberedLevels;
+  for (uint32_t level : {0U, 1U, 40U, levels - 1})
+  {
+    ProdigyStorageOwnership::rememberedLevels = level == 1 || level == 40 ? 3 : remembered;
+    std::string directory = root.string();
+    for (uint32_t index = 0; index < level; ++index) directory += "/m";
+    for (const char *name : {"/a", "/b", "/m", "/y", "/z"})
+    {
+      const std::string path = directory + name;
+      chown(path.c_str(), 1000, 1000);
+      found = held() == 0 && found;
+      chown(path.c_str(), owner, owner);
+    }
+  }
+  ProdigyStorageOwnership::rememberedLevels = 3;
+  found = held() == 1 && found;
+  ProdigyStorageOwnership::rememberedLevels = remembered;
+  suite.expect(found && held() == 1, "ownership look finds one foreign entry at any depth");
+  std::filesystem::create_directory(root / "many");
+  chown((root / "many").c_str(), owner, owner);
+  const int many = open((root / "many").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  for (size_t index = 0; ready && index <= ProdigyStorageOwnership::maximumEntries; ++index)
+    ready = file(many, std::to_string(index).c_str());
+  if (many >= 0) close(many);
+  suite.expect(ready && held() == 1, "ownership look takes any number of files");
+  close(tree);
   std::filesystem::remove_all(root);
 }
 static bool ownershipSnapshot(const String& source, const String& target, String *error)
@@ -293,6 +502,15 @@ static void ownershipTransferTests(TestSuite& suite, const char *fixture)
     chown((data / "kvdb/value").c_str(), 131071, 131072);
     symlink("value", (data / "kvdb/application-link").c_str());
     lchown((data / "kvdb/application-link").c_str(), 131071, 131072);
+    {
+      auto nested = data;
+      for (uint32_t level = 0; level < 40; ++level)
+      {
+        nested /= "nested";
+        std::filesystem::create_directory(nested);
+        chown(nested.c_str(), 131070, 131070);
+      }
+    }
     suite.expect(ProdigyStorageOwnership::transfer(owner, rootPath, uuid, 666, 131070, artifact, 1234,
                   ownershipSnapshot, &error), "ownership completed receipt permits subsequent application data");
     suite.expect(!ProdigyStorageOwnership::transfer(owner, rootPath, uuid, 666, 131070,
@@ -317,6 +535,126 @@ static void ownershipTransferTests(TestSuite& suite, const char *fixture)
   }
 }
 
+static bool createOwnershipSubvolume(const std::filesystem::path& path)
+{
+  pid_t child = fork();
+  if (!child) { execlp("btrfs", "btrfs", "subvolume", "create", path.c_str(), (char *)nullptr); _exit(127); }
+  int status = 0;
+  pid_t result;
+  do result = waitpid(child, &status, 0); while (result < 0 && errno == EINTR);
+  return child > 0 && result == child && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+// The same transaction for a replacement that starts from, or ends at, a
+// container with a runAsID, and for storage an older Neuron did not convert.
+static void ownershipRunAsTransferTests(TestSuite& suite, const char *fixture)
+{
+  constexpr uint32_t one = 65'535, two = 2 * one, three = 3 * one;
+  constexpr int32_t unknown = ProdigyStorageOwnership::Owners::unknown;
+  const String artifact("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+  struct Case { const char *name; uint32_t top, older, newer; uint16_t runAsID; int32_t previous; };
+  const Case cases[] = {
+      {"same", one + 1000, one + 1000, one + 1000, 1000, 1000},
+      {"from-root", one, one, one, 1000, 0},
+      {"to-root", one + 1000, one + 1000, one + 1000, 0, 1000},
+      {"changed", one + 1000, one + 1000, one + 1000, 2000, 1000},
+      {"generations", two + 1000, one + 1000, two + 1000, 1000, 1000},
+      {"rolled-back", two + 1000, one, two + 1000, 0, 1000},
+  };
+  auto line = [](const std::filesystem::path& path) {
+    std::ifstream in(path);
+    std::string text;
+    std::getline(in, text);
+    return text;
+  };
+  auto ownedBy = [](const std::filesystem::path& path) {
+    struct stat metadata {};
+    return !lstat(path.c_str(), &metadata) && metadata.st_uid == metadata.st_gid ? uint32_t(metadata.st_uid) : 0;
+  };
+  auto prepare = [&](const std::filesystem::path& root, const Case& each) {
+    std::filesystem::create_directory(root);
+    const auto data = root / "data";
+    if (!createOwnershipSubvolume(data)) return -1;
+    std::filesystem::create_directory(data / "db");
+    std::ofstream(data / "db/first") << "first\n";
+    std::ofstream(data / "second") << "second\n";
+    for (const char *name : {"db", "db/first"}) chown((data / name).c_str(), each.older, each.older);
+    chown((data / "second").c_str(), each.newer, each.newer);
+    chown(data.c_str(), each.top, each.top);
+    chmod(data.c_str(), 0755); chmod((data / "db").c_str(), 0700);
+    for (const char *name : {"db/first", "second"}) chmod((data / name).c_str(), 0600);
+    return open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  };
+  uint128_t uuid = 900;
+  for (const Case& each : cases)
+  {
+    for (uint8_t phase = 0; phase != 4; ++phase)
+    {
+      const auto root = std::filesystem::path(fixture) / (std::string("run-as-") + each.name + "-" + std::to_string(phase));
+      const auto data = root / "data";
+      const int owner = prepare(root, each);
+      suite.expect(owner >= 0, "ownership creates runAsID Btrfs fixture");
+      if (owner < 0) continue;
+      String rootPath, error;
+      rootPath.assign(root.string().c_str());
+      const uint32_t target = three + each.runAsID;
+      const std::string kept = ".ownership-" + std::to_string(uint64_t(++uuid));
+      auto transfer = [&](int32_t previous) {
+        return ProdigyStorageOwnership::transfer(owner, rootPath, uuid, 666, {target, each.runAsID, previous}, artifact,
+                                                 1234, ownershipSnapshot, &error);
+      };
+      ProdigyStorageOwnership::interruptAfterPhase = phase;
+      suite.expect(!transfer(each.previous) && ownedBy(root / (phase == 3 ? kept + ".source" : "data") / "db/first") == each.older,
+                   "ownership runAsID interruption keeps the original");
+      // The Neuron that resumes no longer knows the predecessor.
+      suite.expect(transfer(unknown) && ownedBy(data) == target && ownedBy(data / "db") == target &&
+                       ownedBy(data / "db/first") == target && ownedBy(data / "second") == target &&
+                       line(data / "db/first") == "first" && line(data / "second") == "second",
+                   "ownership runAsID resumes and gives every file to its target");
+      suite.expect(ownedBy(root / (kept + ".source/db/first")) == each.older &&
+                       ownedBy(root / (kept + ".source/second")) == each.newer, "ownership runAsID retains the original owners");
+      std::ofstream(data / "db/first") << "changed\n";
+      suite.expect(transfer(unknown) && ProdigyStorageOwnership::retireSource(owner, uuid, &error) &&
+                       !std::filesystem::exists(root / (kept + ".source")) && !std::filesystem::exists(root / (kept + ".v1")) &&
+                       transfer(unknown) && line(data / "db/first") == "changed",
+                   "ownership runAsID retires the original and restarts on the live data");
+      close(owner);
+    }
+  }
+
+  // An older Neuron started the container on files of an earlier generation.
+  const Case running = {"running", three + 1000, one + 1000, three + 1000, 1000, unknown};
+  const ProdigyStorageOwnership::Owners owners(three + 1000, 1000);
+  const auto root = std::filesystem::path(fixture) / "run-as-running";
+  const auto data = root / "data";
+  const int owner = prepare(root, running);
+  suite.expect(owner >= 0, "ownership creates running Btrfs fixture");
+  if (owner < 0) return;
+  String rootPath, error;
+  rootPath.assign(root.string().c_str());
+  const auto receipt = root / ".ownership-800.v1", copy = root / ".ownership-800.source";
+  auto transfer = [&](const ProdigyStorageOwnership::Owners& to) {
+    return ProdigyStorageOwnership::transfer(owner, rootPath, 800, 666, to, artifact, 1234, ownershipSnapshot, &error);
+  };
+  symlink("second", (data / "link").c_str());
+  lchown((data / "link").c_str(), three + 1000, three + 1000);
+  suite.expect(transfer(owners) && ownedBy(data / "db/first") == one + 1000 && !std::filesystem::exists(receipt) &&
+                   !std::filesystem::exists(copy), "ownership restarts a container on files it cannot convert");
+  unlink((data / "link").c_str());
+  // It ignored a conversion that was interrupted, and its application wrote.
+  chown(data.c_str(), one + 1000, one + 1000);
+  chown((data / "second").c_str(), one + 1000, one + 1000);
+  ProdigyStorageOwnership::interruptAfterPhase = 1;
+  suite.expect(!transfer({three + 1000, 1000, 1000}) && std::filesystem::exists(receipt) && std::filesystem::exists(copy),
+               "ownership interrupts a conversion before an older Neuron");
+  chown(data.c_str(), three + 1000, three + 1000);
+  std::ofstream(data / "second") << "newer\n";
+  suite.expect(transfer(owners) && line(data / "second") == "newer" && !std::filesystem::exists(receipt) &&
+                   !std::filesystem::exists(copy), "ownership drops a conversion the application has overtaken");
+  suite.expect(transfer(owners) && line(data / "second") == "newer" && ownedBy(data / "db/first") == three + 1000 &&
+                   ownedBy(data / "second") == three + 1000, "ownership converts the files at the next restart");
+  close(owner);
+}
 
 enum class StorageFixture { combined, receiveOnly, swapOwnership };
 
@@ -326,7 +664,11 @@ static void storageOwnershipBtrfsTests(TestSuite& suite, const char *fixture, St
   const bool ready = testSimpleQuotaBoot(suite, parent);
   suite.expect(ready, "repeat installer run retains simple quotas");
   if (!ready) return;
-  if (mode != StorageFixture::receiveOnly) ownershipTransferTests(suite, fixture);
+  if (mode != StorageFixture::receiveOnly)
+  {
+    ownershipTransferTests(suite, fixture);
+    ownershipRunAsTransferTests(suite, fixture);
+  }
   if (mode == StorageFixture::swapOwnership) return;
   ProdigyBundleArtifactFD pool, store;
   pool = open(fixture, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -568,6 +910,8 @@ int main(int argc, char **argv)
   receiveLockTests(suite);
   receiveCapacityTests(suite);
   storageOwnershipUnitTests(suite);
+  storageOwnershipRunAsTests(suite);
+  storageOwnershipAnyTreeTests(suite);
   storageUsageWalkTests(suite);
   quietBackingRefusalTests(suite);
   if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1], StorageFixture::combined);

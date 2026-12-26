@@ -14,6 +14,7 @@
 #include <prodigy/sdk/cpp/opinionated/aegis_stream.h>
 #include <prodigy/neuron.hub.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -110,15 +111,28 @@ public:
   uint32_t rawPollCompletions = 0;
   uint32_t closeCompletions = 0;
   uint32_t stopAfterCloseCompletions = 0;
+  // Set to count only this socket's closes: earlier cases leave closes of
+  // their own sockets in the shared ring.
+  const void *countedSocket = nullptr;
 
   void closeHandler(void *socket) override
   {
     Neuron::closeHandler(socket);
+    if (countedSocket != nullptr && socket != countedSocket) return;
     closeCompletions += 1;
     if (stopAfterCloseCompletions != 0 && closeCompletions >= stopAfterCloseCompletions)
     {
       Ring::exit = true;
     }
+  }
+
+  bool stopAfterTimeout = false;
+
+  void timeoutHandler(TimeoutPacket *packet, int result) override
+  {
+    const uint64_t packetFlags = packet->flags;
+    Neuron::timeoutHandler(packet, result);
+    if (stopAfterTimeout && NeuronTimeoutFlags(packetFlags) == NeuronTimeoutFlags::reconnectContainerControl) Ring::exit = true;
   }
 
   void rawFDPollHandler(void *owner, uint64_t generation, uint64_t ticket, int result) override
@@ -183,6 +197,11 @@ public:
   void testRecvHandler(void *socket, int result)
   {
     recvHandler(socket, result);
+  }
+
+  void testTimeoutHandler(TimeoutPacket *packet, int result)
+  {
+    timeoutHandler(packet, result);
   }
 
   void testConnectHandler(void *socket, int result)
@@ -845,6 +864,59 @@ static void testNeuronResizeWaitsForPendingLaunch(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// While an in-place update stops a member's process, neither that process's
+// late answer nor the adoption timer may change the grant the update was
+// admitted with: the plan would then name cores the member does not hold.
+static void testNeuronResizeIsHeldWhileAnUpdateStopsTheProcess(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &runtime;
+
+  Container member = {};
+  member.plan.uuid = 0x7a590021;
+  member.plan.config.nLogicalCores = 2;
+  member.plan.config.memoryMB = 1024;
+  member.resizeDeclarationSeen = true;
+  member.resizeDeclaration.acknowledgesResize = true;
+  member.resizeDeclaration.adoptionTimeoutSeconds = 9;
+  runtime.containers.insert_or_assign(member.plan.uuid, &member);
+
+  ProdigyWire::ResourceDelta request = {};
+  request.deltaID = 21;
+  request.nLogicalCores = 1;
+  request.cpuMillis = 1000;
+  request.memoryMB = 512;
+  request.isDownscale = true;
+  (void)member.resize.admit(request, 2);
+  (void)member.resize.current.begin(request, {2, 2000, 1024, 0}, member.resizeDeclaration);
+  member.inPlaceUpdateInProgress = true;
+  member.inPlaceStopNoticeSent = true;
+
+  ProdigyWire::ResourceDelta adopted = request;
+  adopted.phase = ProdigyWire::ResourceDeltaPhase::adopted;
+  String payload = {}, frame = {};
+  suite.expect(ProdigyWire::serializeResourceDelta(payload, adopted) &&
+                   ProdigyWire::constructPackedFrame(frame, ContainerTopic::resourceDelta, payload),
+               "neuron_resize_held_by_update_builds_the_answer");
+  runtime.containerHandler(&member, reinterpret_cast<Message *>(frame.data()));
+  suite.expect(member.resize.active && member.resize.current.stage == ProdigyResizeAdoption::Stage::asking &&
+                   member.plan.config.nLogicalCores == 2 && member.plan.config.memoryMB == 1024,
+               "neuron_resize_answer_of_a_stopping_process_changes_nothing");
+
+  TimeoutPacket *expired = new TimeoutPacket();
+  expired->identifier = member.plan.uuid;
+  expired->flags = uint64_t(NeuronTimeoutFlags::resizeAdoptionTimeout);
+  member.resourceDeltaTimer = expired;
+  runtime.testTimeoutHandler(expired, -ETIME);
+  suite.expect(member.resize.active && member.resourceDeltaTimer != nullptr,
+               "neuron_resize_timeout_waits_for_the_update_to_end");
+  if (member.resourceDeltaTimer) Ring::queueCancelTimeout(std::exchange(member.resourceDeltaTimer, nullptr));
+
+  runtime.containers.erase(member.plan.uuid);
+  thisNeuron = previousNeuron;
+}
+
 static void testNeuronRetiredBrainCloseDoesNotDeleteReplacement(TestSuite& suite)
 {
   TestNeuronControlRuntime runtime = {};
@@ -1053,6 +1125,53 @@ static void testContainerControlExecQuiesce(TestSuite& suite)
   runtime.containers.erase(draining.plan.uuid);
   runtime.containers.erase(pendingDestroy.plan.uuid);
   ::close(socketPair[1]);
+  Ring::interfacer = previousInterfacer;
+  thisNeuron = previousNeuron;
+}
+
+// A live process whose control listener is gone refuses every connection.
+// Reconnects are spaced, and end when the process does.
+static void testContainerControlReconnectIsSpaced(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  NeuronBase *previousNeuron = thisNeuron;
+  RingInterface *previousInterfacer = Ring::interfacer;
+  thisNeuron = &runtime;
+  Ring::interfacer = &runtime;
+
+  Container live = {};
+  live.plan.uuid = 0x7a590022;
+  live.pid = ::getpid();
+  live.neuronListenerPath.assign("/tmp/prodigy-neuron-control-absent-listener-unit"_ctv);
+  runtime.containers.insert_or_assign(live.plan.uuid, &live);
+
+  const auto started = std::chrono::steady_clock::now();
+  runtime.testCloseHandler(&live);
+  suite.expect(runtime.testRawStreamIsActive(&live) && live.controlReconnectTimer == nullptr,
+               "container_control_first_reconnect_is_immediate");
+  runtime.closeCompletions = 0;
+  runtime.countedSocket = static_cast<const void *>(&live);
+  runtime.stopAfterCloseCompletions = 3;
+  Ring::exit = false;
+  Ring::start();
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+  suite.expect(runtime.closeCompletions == 3 && elapsedMs >= 400, "container_control_refused_reconnects_are_spaced");
+  suite.expect(runtime.testRawStreamIsActive(&live) == false && live.controlReconnectTimer != nullptr,
+               "container_control_refused_reconnect_waits_on_its_timer");
+
+  if (live.controlReconnectTimer != nullptr)
+  {
+    live.pid = -1;
+    runtime.stopAfterCloseCompletions = 0;
+    runtime.stopAfterTimeout = true;
+    Ring::exit = false;
+    Ring::start();
+    suite.expect(live.controlReconnectTimer == nullptr && runtime.testRawStreamIsActive(&live) == false,
+                 "container_control_reconnect_ends_with_the_process");
+  }
+  Ring::exit = false;
+
+  runtime.containers.erase(live.plan.uuid);
   Ring::interfacer = previousInterfacer;
   thisNeuron = previousNeuron;
 }
@@ -2232,12 +2351,14 @@ int main(void)
   {
     ScopedRing ring = {};
     testContainerControlExecQuiesce(suite);
+    testContainerControlReconnectIsSpaced(suite);
     testRetainedNonChildPidfdExecQuiesce(suite);
     testNeuronHubCanQueueToNeuron(suite);
     testNeuronHubFlushesBufferedFramesWhenNeuronBecomesSendable(suite);
     testNeuronHubRetainsBuffersUntilCloseRetirement(suite);
     testNeuronResourceObservationReply(suite);
   testNeuronResizeWaitsForPendingLaunch(suite);
+    testNeuronResizeIsHeldWhileAnUpdateStopsTheProcess(suite);
     testNeuronRetiredBrainCloseDoesNotDeleteReplacement(suite);
     testNeuronActiveBrainCloseRetainsPendingStreamUntilRecvDrain(suite);
     testContainerRestartWaitsForControlRetirement(suite);

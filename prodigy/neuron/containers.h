@@ -31,6 +31,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
 #include <linux/if_packet.h>
 #include <algorithm>
 #include <array>
@@ -55,6 +56,7 @@
 #include <prodigy/container.root.files.h>
 #include <prodigy/declared.network.policy.h>
 #include <switchboard/common/public.destination.h>
+#include <switchboard/gateway.mac.h>
 #include <prodigy/machine.hardware.h>
 #include <prodigy/wire.h>
 #include <prodigy/pairing.handover.wire.h>
@@ -714,6 +716,12 @@ static bool prodigySyncOverlayPresenceMap(BPFProgram *program,
                                           Less&& less)
 {
   std::sort(desiredKeys.begin(), desiredKeys.end(), less);
+  // Two machines can name one key, such as a replacement that took a lost
+  // machine's address. A mirror that held the key twice would delete it from
+  // the map once only one of them is left.
+  desiredKeys.resize(uint64_t(std::unique(desiredKeys.begin(), desiredKeys.end(), [&](const Key& a, const Key& b) {
+    return prodigyOverlayKeyEquivalent(a, b, less);
+  }) - desiredKeys.begin()));
 
   if (program == nullptr)
   {
@@ -1158,51 +1166,106 @@ static bool prodigyUsesScopedPrivateOverlay(const SwitchboardOverlayMachineRoute
          linkLocal(route.sourceAddress) && linkLocal(route.nextHop);
 }
 
-static bool prodigySyncOverlayEgressDevices(BPFProgram *program, const SwitchboardOverlayRoutingConfig& config,
-    ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key, switchboard_overlay_egress_device6_value>& installed)
+using ProdigyOverlayEgressDeviceRow = std::pair<switchboard_overlay_egress_device6_key, switchboard_overlay_egress_device6_value>;
+
+struct ProdigyOverlayEgressDevices {
+  Vector<ProdigyOverlayEgressDeviceRow> rows; // route source address -> interface
+  Vector<std::pair<uint32_t, uint32_t>> mtus; // interface index -> MTU
+  // False when a link-local route has no row: its envelopes cannot leave.
+  bool complete = true;
+};
+
+using ProdigyOverlayEgressDeviceMirror =
+    ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key, switchboard_overlay_egress_device6_value>;
+using ProdigyOverlayEgressMTUMirror = ProdigyOverlayValueMirror<uint32_t, uint32_t>;
+
+// Each route's source address names the one interface that may send its
+// envelopes. A route whose address no single interface holds gets no row, and
+// the other routes keep theirs.
+template <typename ReadMTU>
+static ProdigyOverlayEgressDevices prodigyPlanOverlayEgressDevices(const SwitchboardOverlayRoutingConfig& config,
+                                                                   const ifaddrs *interfaces, ReadMTU&& readMTU)
 {
-  using Key = switchboard_overlay_egress_device6_key;
-  using Value = switchboard_overlay_egress_device6_value;
-  Vector<std::pair<Key, Value>> desired = {};
-  ifaddrs *interfaces = nullptr;
-  const bool needed =
-      std::any_of(config.machineRoutes.begin(), config.machineRoutes.end(), prodigyUsesScopedPrivateOverlay);
-  bool valid = !needed || getifaddrs(&interfaces) == 0;
-  if (needed && valid) for (const auto& route : config.machineRoutes)
+  ProdigyOverlayEgressDevices devices = {};
+  for (const auto& route : config.machineRoutes)
   {
-    if (!switchboardOverlayMachineIdentityIsValid(route.machineFragment) || !route.sourceAddress.is6 ||
-        route.sourceAddress.isNull()) continue;
+    if (!switchboardOverlayRouteKeyIsValid(route.machineFragment) || route.sourceAddress.isNull()) continue;
+    const IPAddress& source = route.sourceAddress;
+    auto holdsSource = [&](const sockaddr *address) {
+      if (!address || address->sa_family != (source.is6 ? AF_INET6 : AF_INET)) return false;
+      return source.is6 ? !std::memcmp(&reinterpret_cast<const sockaddr_in6 *>(address)->sin6_addr, source.v6, 16)
+                        : reinterpret_cast<const sockaddr_in *>(address)->sin_addr.s_addr == source.v4;
+    };
     const char *name = nullptr;
+    bool ambiguous = false;
     for (auto *item = interfaces; item; item = item->ifa_next)
     {
-      if (!item->ifa_name || !item->ifa_addr || item->ifa_addr->sa_family != AF_INET6 ||
-          std::memcmp(&reinterpret_cast<sockaddr_in6 *>(item->ifa_addr)->sin6_addr, route.sourceAddress.v6, 16)) continue;
-      if (name && std::strcmp(item->ifa_name, name)) { valid = false; break; }
+      if (!item->ifa_name || !holdsSource(item->ifa_addr)) continue;
+      ambiguous = ambiguous || (name && std::strcmp(item->ifa_name, name));
       name = item->ifa_name;
     }
-    if (!valid || !name) { valid = false; break; }
-    Value device = {};
-    device.ifindex = if_nametoindex(name);
-    for (auto *item = interfaces; item; item = item->ifa_next)
+    switchboard_overlay_egress_device6_value device = {};
+    if (name && !ambiguous) for (auto *item = interfaces; item; item = item->ifa_next)
     {
       if (!item->ifa_name || std::strcmp(name, item->ifa_name) || !item->ifa_addr ||
           item->ifa_addr->sa_family != AF_PACKET) continue;
       const auto *link = reinterpret_cast<const sockaddr_ll *>(item->ifa_addr);
-      if (link->sll_halen == ETH_ALEN) std::memcpy(device.source_mac, link->sll_addr, ETH_ALEN);
+      if (link->sll_halen != ETH_ALEN) continue;
+      device.ifindex = uint32_t(link->sll_ifindex);
+      std::memcpy(device.source_mac, link->sll_addr, ETH_ALEN);
     }
     if (!device.ifindex || std::all_of(device.source_mac, device.source_mac + ETH_ALEN, [](__u8 b) { return !b; }))
     {
-      valid = false; break;
+      devices.complete = devices.complete && !prodigyUsesScopedPrivateOverlay(route);
+      continue;
     }
-    Key key = {};
-    std::memcpy(key.source, route.sourceAddress.v6, 16);
-    desired.emplace_back(key, device);
+    switchboard_overlay_egress_device6_key key = {};
+    if (source.is6) std::memcpy(key.source, source.v6, 16);
+    else
+    {
+      // The IPv4-mapped form.
+      key.source[10] = key.source[11] = 0xff;
+      std::memcpy(key.source + 12, &source.v4, 4);
+    }
+    devices.rows.emplace_back(key, device);
+    if (std::none_of(devices.mtus.begin(), devices.mtus.end(), [&](const auto& row) { return row.first == device.ifindex; }))
+      if (const uint32_t mtu = readMTU(name)) devices.mtus.emplace_back(device.ifindex, mtu);
   }
-  if (interfaces) freeifaddrs(interfaces);
-  if (!valid) desired.clear();
-  return prodigySyncOverlayValueMap(program, "ovl_egdev6"_ctv, installed, desired,
+  return devices;
+}
+
+// Empty when this machine's interfaces cannot be read now.
+static std::optional<ProdigyOverlayEgressDevices> prodigyReadOverlayEgressDevices(const SwitchboardOverlayRoutingConfig& config)
+{
+  ifaddrs *interfaces = nullptr;
+  if (getifaddrs(&interfaces) != 0) return std::nullopt;
+  const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  auto devices = prodigyPlanOverlayEgressDevices(config, interfaces, [fd](const char *name) -> uint32_t {
+    struct ifreq request = {};
+    if (fd < 0 || std::strlen(name) >= sizeof(request.ifr_name)) return 0;
+    std::strcpy(request.ifr_name, name);
+    return ::ioctl(fd, SIOCGIFMTU, &request) == 0 && request.ifr_mtu > 0 ? uint32_t(request.ifr_mtu) : 0;
+  });
+  if (fd >= 0) ::close(fd);
+  freeifaddrs(interfaces);
+  return devices;
+}
+
+static bool prodigySyncOverlayEgressDevices(BPFProgram *program, const std::optional<ProdigyOverlayEgressDevices>& devices,
+                                            ProdigyOverlayEgressDeviceMirror& installed,
+                                            ProdigyOverlayEgressMTUMirror *installedMTUs = nullptr)
+{
+  using Key = switchboard_overlay_egress_device6_key;
+  using Value = switchboard_overlay_egress_device6_value;
+  if (!devices) return false; // the installed rows stay
+  Vector<ProdigyOverlayEgressDeviceRow> rows = devices->rows;
+  Vector<std::pair<uint32_t, uint32_t>> mtus = devices->mtus;
+  // First, so an envelope that a new row redirects finds its MTU.
+  const bool mtusReady = !installedMTUs || prodigySyncOverlayValueMap(program, "ovl_egmtu"_ctv, *installedMTUs, mtus,
+      [](uint32_t a, uint32_t b) { return a < b; }, [](uint32_t a, uint32_t b) { return a == b; });
+  return prodigySyncOverlayValueMap(program, "ovl_egdev6"_ctv, installed, rows,
       [](const Key& a, const Key& b) { return std::memcmp(a.source, b.source, 16) < 0; },
-      [](const Value& a, const Value& b) { return !std::memcmp(&a, &b, sizeof(a)); }) && valid;
+      [](const Value& a, const Value& b) { return !std::memcmp(&a, &b, sizeof(a)); }) && mtusReady && devices->complete;
 }
 
 static bool prodigySyncOverlayIngressPeers(BPFProgram *program,
@@ -1434,6 +1497,34 @@ static bool enableContainerTCPFastOpen(uint64_t containerUUID, String *failureRe
   return false;
 }
 
+// Inside a user namespace of its own a process holds every capability, which
+// opens kernel interfaces that the container keeps from it. The limit belongs
+// to the container's user namespace and stops clone, clone3 and unshare alike,
+// also where a syscall filter cannot read the flags. Raising it again takes
+// CAP_SYS_RESOURCE there, which no application is approved for. Every other
+// namespace type takes CAP_SYS_ADMIN, which a process here can get only from a
+// new user namespace, so this one limit covers them too.
+static bool denyContainerUserNamespaces(uint64_t containerUUID, String *failureReport = nullptr)
+{
+  if (writeProcSysctlValue("/proc/sys/user/max_user_namespaces", "0"))
+  {
+    return true;
+  }
+
+  const int limitErrno = errno;
+  if (failureReport)
+  {
+    failureReport->snprintf<"failed to deny namespaces to container {itoa}"_ctv>(containerUUID);
+  }
+
+  basics_log("container user namespace limit failed uuid=%llu errno=%d(%s)\n",
+             (unsigned long long)containerUUID,
+             limitErrno,
+             strerror(limitErrno));
+  errno = limitErrno;
+  return false;
+}
+
 static std::filesystem::path prodigyFilesystemPathFromString(const String& path)
 {
   String pathText = {};
@@ -1582,6 +1673,9 @@ public:
   // the old and the new cores, and a release waits for the move to finish.
   bool isolatedCoresMoving = false;
   bool isolatedCoresReleaseAfterMove = false;
+  // This process's cores moved, or may have under an earlier Neuron, so its
+  // rings may start threads on cores it gave up (prodigyReturnStrayThreadsAt).
+  bool isolatedCoresMoved = false;
   int cgroup = -1;
   Vector<int> isolatedChildCgroups;
   int backgroundChildCgroup = -1; // `background` beside the leaf when the plan asks for it
@@ -1612,6 +1706,10 @@ public:
   bytell_hash_map<uint64_t, StatefulRetirementNotice> statefulRetirementNotices;
   bool pendingDestroy = false;
   bool restartAfterClose = false;
+  // When the Neuron last dialed the process's listener, and the timer that
+  // dials it again; see Neuron::reconnectContainerControl.
+  int64_t controlReconnectAtMs = 0;
+  TimeoutPacket *controlReconnectTimer = nullptr;
   TimeoutPacket *restartTimer = nullptr;
   // TCP listener proof for one process incarnation (pid). Healthy is held
   // until every declared TCP container port accepts; see
@@ -1733,7 +1831,7 @@ public:
   BPFProgram *peer_program = nullptr;
   BPFProgram *netkit_ingress_program = nullptr;
   BPFProgram *primary_program = nullptr;
-  ProdigyOverlayValueMirror<switchboard_overlay_egress_device6_key, switchboard_overlay_egress_device6_value> installedNetkitIngressEgressDevices = {};
+  ProdigyOverlayEgressDeviceMirror installedNetkitIngressEgressDevices = {};
   ProdigyOverlayValueMirror<switchboard_overlay_machine_route_key, switchboard_overlay_machine_route> installedNetkitIngressRoutesFull = {};
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix4_key> installedPeerOverlayPrefixes4 = {};
   ProdigyOverlayPresenceMirror<switchboard_overlay_prefix6_key> installedPeerOverlayPrefixes6 = {};
@@ -2084,7 +2182,7 @@ public:
     const bool bridgeRoutesReady = prodigySyncOverlayValueMap(netkit_ingress_program, "ovl_mach_full"_ctv,
         installedNetkitIngressRoutesFull, bridgeRoutes, prodigyOverlayMachineRouteKeyLess,
         switchboardOverlayMachineRouteEquals);
-    return prodigySyncOverlayEgressDevices(netkit_ingress_program, directConfig,
+    return prodigySyncOverlayEgressDevices(netkit_ingress_program, prodigyReadOverlayEgressDevices(directConfig),
                                            installedNetkitIngressEgressDevices) && bridgeRoutesReady && routesReady;
   }
 
@@ -2343,6 +2441,29 @@ public:
 
   bool revokeAuthorizedTCPFlows(uint128_t peerAddress, uint16_t servicePort, bool advertisement)
   {
+    return dropAuthorizedTCPFlows([&](const flow_key& flow) -> bool {
+      return authorizedTCPFlowMatchesRevokedPairing(flow, peerAddress, servicePort, advertisement);
+    });
+  }
+
+  // Drops every authorized flow that no declared pairing covers any more.
+  bool dropUndeclaredTCPFlows(const Vector<container_service_peer>& subscriptionTargets,
+                              const Vector<container_service_peer>& advertisementSources)
+  {
+    auto declared = [](const Vector<container_service_peer>& peers, const flow_key& flow, __be16 servicePort) -> bool {
+      return std::any_of(peers.begin(), peers.end(), [&](const container_service_peer& peer) {
+        return peer.port == servicePort && std::memcmp(peer.address, flow.dstv6, sizeof(peer.address)) == 0;
+      });
+    };
+    return dropAuthorizedTCPFlows([&](const flow_key& flow) -> bool {
+      return declared(subscriptionTargets, flow, flow.port16[1]) == false &&
+             declared(advertisementSources, flow, flow.port16[0]) == false;
+    });
+  }
+
+  template <typename Revoked>
+  bool dropAuthorizedTCPFlows(Revoked&& isRevoked)
+  {
     if (peer_program == nullptr)
     {
       return false;
@@ -2359,7 +2480,7 @@ public:
       int result = bpf_map_get_next_key(mapFD, nullptr, &next);
       while (result == 0)
       {
-        if (authorizedTCPFlowMatchesRevokedPairing(next, peerAddress, servicePort, advertisement))
+        if (isRevoked(next))
         {
           revoked.push_back(next);
         }
@@ -2465,7 +2586,9 @@ public:
     denyDeclaredNetwork();
   }
 
-  bool syncDeclaredNetworkPolicy(bool invalidateAuthorizedFlows = true)
+  // A container that kept running keeps the flows its pairings still cover:
+  // the serving side of an idle connection cannot authorize it again itself.
+  bool syncDeclaredNetworkPolicy(bool keepDeclaredFlows = false)
   {
     if (plan.networkAccess != ContainerNetworkAccess::declaredOnly)
     {
@@ -2500,10 +2623,13 @@ public:
       }
     }
 
-    bool ok = (invalidateAuthorizedFlows == false || clearAuthorizedTCPFlows()) &&
-              declaredNetworkPairingsValid(plan) &&
+    // The pairings come first, so that no packet can authorize a revoked flow
+    // again after it was dropped.
+    bool ok = declaredNetworkPairingsValid(plan) &&
               syncBPFSet(peer_program, "ct_sub_targets"_ctv, subscriptionTargets) &&
-              syncBPFSet(primary_program, "ct_adv_sources"_ctv, advertisementSources);
+              syncBPFSet(primary_program, "ct_adv_sources"_ctv, advertisementSources) &&
+              (keepDeclaredFlows ? dropUndeclaredTCPFlows(subscriptionTargets, advertisementSources)
+                                 : clearAuthorizedTCPFlows());
     if (ok == false)
     {
       clearDeclaredNetworkPolicy();
@@ -2592,7 +2718,11 @@ public:
       return 0;
     }
 
-    return configuredMTU != 0 ? configuredMTU : safeMTU;
+    // A sibling reached over the private underlay is limited by that device
+    // too, and clouds often give it a smaller MTU than the public one.
+    const uint32_t mtu = configuredMTU != 0 ? configuredMTU : safeMTU;
+    const uint32_t privateMTU = thisNeuron->readyPrivateOverlayMTU();
+    return privateMTU != 0 ? std::min(mtu, switchboardPacketBudgetRemoteInnerMTU(privateMTU, false)) : mtu;
   }
 
   bool buildContainerNetworkPolicy(struct container_network_policy& networkPolicy, String *failureReport = nullptr) const
@@ -2876,6 +3006,14 @@ public:
         pendingDestroy == false && inPlaceUpdateInProgress == false;
   }
 
+  // From the stop notice until the update ends, nothing answers for the
+  // resize in flight: the old process is leaving, and the CPU and memory
+  // grant must stay as the update admitted it.
+  bool resizeHeldByUpdate(void) const
+  {
+    return inPlaceUpdateInProgress && inPlaceStopNoticeSent;
+  }
+
   void disableKillSwitch(void)
   {
     if (killSwitch)
@@ -3130,7 +3268,7 @@ public:
     }
     peer_program->setArrayElement("lc_subnet"_ctv, 0, thisNeuron->lcsubnet6);
     peer_program->setArrayElement("mac_map"_ctv, 0, thisNeuron->eth.mac);
-    peer_program->setArrayElement("gw_mac_map"_ctv, 0, thisNeuron->eth.gateway_mac);
+    switchboardSyncGatewayMAC(peer_program, thisNeuron->eth.gateway_mac);
     peer_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
     thisNeuron->syncWhiteholeBindingsForContainerPeer(this);
 
@@ -3138,7 +3276,7 @@ public:
     if (!primaryRepaired) primary_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
     if (plan.networkAccess == ContainerNetworkAccess::declaredOnly &&
-        (tcpFlowMapsShared() == false || syncDeclaredNetworkPolicy() == false))
+        (tcpFlowMapsShared() == false || syncDeclaredNetworkPolicy(true) == false))
     {
       if (failureReport)
       {
@@ -3662,7 +3800,7 @@ public:
     prodigyTraceContainerStage("neuron-egress-attached", plan.config.deploymentID(), plan.uuid);
     peer_program->setArrayElement("lc_subnet"_ctv, 0, thisNeuron->lcsubnet6);
     peer_program->setArrayElement("mac_map"_ctv, 0, thisNeuron->eth.mac);
-    peer_program->setArrayElement("gw_mac_map"_ctv, 0, thisNeuron->eth.gateway_mac);
+    switchboardSyncGatewayMAC(peer_program, thisNeuron->eth.gateway_mac);
     peer_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
 
     netkit_ingress_program = switchboardAttachRetainedContainerLinkIngress(host, path);
@@ -4124,12 +4262,55 @@ class ContainerRegistry {
 private:
 
   static inline bytell_hash_map<uint64_t, uint32_t> log;
+  // How many of those references are launches and not containers.
+  static inline bytell_hash_map<uint64_t, uint32_t> launches;
+
+  static void destroyImage(uint64_t deploymentID)
+  {
+    if (ContainerStore::autoDestroy)
+    {
+      ContainerStore::destroy(deploymentID);
+    }
+  }
 
 public:
 
   static void retain(uint64_t deploymentID)
   {
     log[deploymentID] += 1;
+  }
+
+  static void retainForLaunch(uint64_t deploymentID)
+  {
+    launches[deploymentID] += 1;
+    retain(deploymentID);
+  }
+
+  static void releaseLaunch(uint64_t deploymentID)
+  {
+    if (auto held = launches.find(deploymentID); held != launches.end() && --held->second == 0) launches.erase(held);
+    release(deploymentID);
+  }
+
+  static bool referenced(uint64_t deploymentID)
+  {
+    return log.contains(deploymentID);
+  }
+
+  // A container may need its image again for a cold restart. A launch needs
+  // the image its plan names and nothing else.
+  static bool heldByContainer(uint64_t deploymentID)
+  {
+    const auto held = log.find(deploymentID);
+    if (held == log.end()) return false;
+    const auto launching = launches.find(deploymentID);
+    return held->second > (launching == launches.end() ? 0 : launching->second);
+  }
+
+  // An image can arrive after everything that asked for it is gone.
+  static void destroyUnreferencedImage(uint64_t deploymentID)
+  {
+    if (referenced(deploymentID) == false) destroyImage(deploymentID);
   }
 
   static void pop(Container *container)
@@ -4145,15 +4326,13 @@ public:
     held->second -= 1;
     if (held->second > 0) return;
     log.erase(held);
-    if (ContainerStore::autoDestroy)
-    {
-      ContainerStore::destroy(deploymentID);
-    }
+    destroyImage(deploymentID);
   }
 };
 
-// A launch's own hold on its image. The Container it creates takes a
-// reference for itself, so a launch that ends without one leaves none behind.
+// A launch's or in-place update's own hold on its image, from before it is
+// downloaded. The Container that runs on it has a reference of its own, so one
+// that ends without a container leaves no image behind.
 class ContainerRegistryLaunchReference {
 private:
 
@@ -4163,13 +4342,13 @@ public:
 
   explicit ContainerRegistryLaunchReference(uint64_t requestedDeploymentID) : deploymentID(requestedDeploymentID)
   {
-    ContainerRegistry::retain(deploymentID);
+    ContainerRegistry::retainForLaunch(deploymentID);
   }
   ContainerRegistryLaunchReference(const ContainerRegistryLaunchReference&) = delete;
   ContainerRegistryLaunchReference& operator=(const ContainerRegistryLaunchReference&) = delete;
   ~ContainerRegistryLaunchReference()
   {
-    ContainerRegistry::release(deploymentID);
+    ContainerRegistry::releaseLaunch(deploymentID);
   }
 };
 
@@ -5462,6 +5641,16 @@ private:
     auto entryBudget = [&]() -> uint32_t {
       return remainingEntries == 0 ? 0 : remainingBytes / remainingEntries;
     };
+    // A log that cannot be read, such as one that its container replaced by a
+    // link, says so in its own entry and leaves the others readable.
+    uint64_t unreadable = 0;
+    auto reportUnreadable = [&](ContainerLogEntry& entry, uint32_t budget, const String& reason) -> void {
+      unreadable += 1;
+      if (operation.failure.empty()) operation.failure.assign(reason);
+      entry.standardOutput.clear();
+      entry.standardError.snprintf<"prodigy: this log cannot be read: {}"_ctv>(reason);
+      if (entry.standardError.size() > budget) entry.standardError.resize(budget);
+    };
 
     for (Container *container : running)
     {
@@ -5474,11 +5663,8 @@ private:
       entry.containerUUID = container->plan.uuid;
       entry.capturedAtMs = Time::now<TimeResolution::ms>();
       entry.running = true;
-      if (readRunningContainerLogs(container, budget, entry, &operation.failure) == false)
-      {
-        operation.entries.pop_back();
-        return false;
-      }
+      String reason = {};
+      if (readRunningContainerLogs(container, budget, entry, &reason) == false) reportUnreadable(entry, budget, reason);
       remainingBytes -= uint32_t(entry.standardOutput.size() + entry.standardError.size());
       remainingEntries -= 1;
       operation.truncated |= entry.truncated;
@@ -5494,16 +5680,20 @@ private:
       ContainerLogEntry& entry = operation.entries.emplace_back();
       entry.containerUUID = retainedLog.containerUUID;
       entry.capturedAtMs = retainedLog.failureTimeMs;
-      if (readRetainedContainerLogs(retentionRootPath, retainedLog, budget, entry, &operation.failure) == false)
-      {
-        operation.entries.pop_back();
-        return false;
-      }
+      String reason = {};
+      if (readRetainedContainerLogs(retentionRootPath, retainedLog, budget, entry, &reason) == false) reportUnreadable(entry, budget, reason);
       remainingBytes -= uint32_t(entry.standardOutput.size() + entry.standardError.size());
       remainingEntries -= 1;
       operation.truncated |= entry.truncated;
     }
 
+    if (unreadable > 0 && unreadable == operation.entries.size())
+    {
+      operation.entries.clear();
+      if (operation.failure.empty()) operation.failure.assign("container logs cannot be read"_ctv);
+      return false;
+    }
+    operation.failure.clear();
     operation.success = true;
     return true;
   }
@@ -7038,7 +7228,8 @@ private:
       const std::filesystem::path& sourceRoot,
       const char *sourceRelative,
       const std::filesystem::path& destinationPath,
-      String *failureReport = nullptr)
+      String *failureReport = nullptr,
+      bool *notRegular = nullptr)
   {
     const std::filesystem::path sourcePath = sourceRoot / sourceRelative;
     // The container wrote these files and its logs grow without bound, and
@@ -7071,6 +7262,7 @@ private:
     if (source < 0)
     {
       if (openError == ENOENT) return true;
+      if (notRegular) *notRegular = openError == ELOOP || openError == EXDEV;
       if (failureReport && (openError == ELOOP || openError == EXDEV))
       {
         failureReport->snprintf<"failure artifact {} is not a regular file"_ctv>(
@@ -7085,6 +7277,7 @@ private:
     {
       const int error = statted ? EINVAL : errno;
       ::close(source);
+      if (notRegular) *notRegular = statted;
       if (statted && failureReport)
       {
         failureReport->snprintf<"failure artifact {} is not a regular file"_ctv>(
@@ -7262,6 +7455,36 @@ private:
     return true;
   }
 
+  // A container that keeps failing leaves one bundle, with up to several MiB
+  // of its logs, at every restart. One log request returns at most
+  // containerLogsMaximumEntries, newest first, so only that many are kept.
+  static void trimFailedContainerArtifactBundles(const std::filesystem::path& containerPath)
+  {
+    Vector<uint64_t> failureTimes = {};
+    std::error_code error = {};
+    for (std::filesystem::directory_iterator it(containerPath, error), end; !error && it != end; it.increment(error))
+    {
+      const std::string name = it->path().filename().string();
+      uint128_t failureTime = 0;
+      if (prodigyParseDecimal128(name, failureTime) && failureTime <= uint128_t(INT64_MAX))
+      {
+        failureTimes.push_back(uint64_t(failureTime));
+      }
+    }
+    if (failureTimes.size() <= containerLogsMaximumEntries) return;
+    std::sort(failureTimes.begin(), failureTimes.end());
+    for (uint64_t index = 0; index < failureTimes.size() - containerLogsMaximumEntries; index += 1)
+    {
+      std::error_code removeError = {};
+      std::filesystem::remove_all(containerPath / std::to_string(failureTimes[index]), removeError);
+      if (removeError)
+      {
+        basics_log("failed-container artifact trim failed container=%s failureTimeMs=%llu reason=%s\n",
+                   containerPath.c_str(), (unsigned long long)failureTimes[index], removeError.message().c_str());
+      }
+    }
+  }
+
   static bool preserveFailedContainerArtifactsAtPath(
       const String& retentionRootPath,
       const Container *container,
@@ -7294,6 +7517,7 @@ private:
     {
       return false;
     }
+    trimFailedContainerArtifactBundles(bundlePath.parent_path());
 
     String metadata = {};
     metadata.snprintf<
@@ -7340,12 +7564,23 @@ private:
 
     for (const FailedArtifactCopy& copy : copies)
     {
+      String reason = {};
+      bool notRegular = false;
       if (copyRegularFileIfPresent(
               *copy.sourceRoot,
               copy.sourceRelative,
               bundlePath / copy.destinationRelative,
-              failureReport) == false)
+              &reason,
+              &notRegular) == false)
       {
+        // The application chose what lies at this path. A link or a pipe is
+        // left out, and what is left of the failure is still kept.
+        if (notRegular)
+        {
+          basics_log("failed-container artifact left out container=%s reason=%s\n", containerNameText.c_str(), reason.c_str());
+          continue;
+        }
+        if (failureReport) failureReport->assign(reason);
         return false;
       }
     }
@@ -9154,7 +9389,7 @@ private:
   // a predecessor. Each launch owns its path and expected bytes across waits.
   static ProdigyHostTask<bool> verifyCompressedContainerBlobAsync(
       String compressedContainerPath, String expectedDigest, uint64_t expectedBytes,
-      uint128_t containerUUID, uint64_t admissionGeneration, String *failureReport)
+      uint128_t containerUUID, uint64_t admissionGeneration, String *failureReport, bool *imageRefused = nullptr)
   {
     NeuronBase *launchNeuron = thisNeuron;
     co_return co_await verifyCompressedContainerBlobWhileCurrentAsync(
@@ -9162,14 +9397,15 @@ private:
         [launchNeuron, containerUUID, admissionGeneration]() -> bool {
           return launchNeuron != nullptr && launchNeuron->pendingContainerLaunchIsCurrent(containerUUID, admissionGeneration);
         },
-        "container launch retired during artifact verification"_ctv, failureReport);
+        "container launch retired during artifact verification"_ctv, failureReport, imageRefused);
   }
 
   // The same worker verification for any owner that can be retired while the
   // worker runs: `current` is checked before submission and after completion.
+  // imageRefused says that the worker did look at the image.
   static ProdigyHostTask<bool> verifyCompressedContainerBlobWhileCurrentAsync(
       String compressedContainerPath, String expectedDigest, uint64_t expectedBytes,
-      std::function<bool()> current, String retiredReport, String *failureReport)
+      std::function<bool()> current, String retiredReport, String *failureReport, bool *imageRefused = nullptr)
   {
     NeuronBase *neuron = thisNeuron;
     ProdigyArtifactIO *io = nullptr;
@@ -9200,6 +9436,7 @@ private:
 
     struct Result {
       bool verified = false;
+      bool refused = false;
       String failure = {};
     };
     auto result = std::make_shared<Result>();
@@ -9207,6 +9444,7 @@ private:
         [io, path = std::move(compressedContainerPath), digest = std::move(expectedDigest), expectedBytes, result](auto complete) {
           if (!io->submitFinal(0, [path, digest, expectedBytes, result] {
                 result->verified = verifyCompressedContainerBlob(path, digest, expectedBytes, &result->failure);
+                result->refused = !result->verified;
               }, [complete] { complete(true); }, [result, complete](std::exception_ptr) {
                 result->failure.assign("container artifact verification worker failed"_ctv);
                 complete(true);
@@ -9222,6 +9460,7 @@ private:
       co_return false;
     }
     *failureReport = std::move(result->failure);
+    if (imageRefused) *imageRefused = result->refused;
     co_return submitted && result->verified;
   }
 
@@ -10837,10 +11076,11 @@ public:
     return observedCrashBackoffPredecessorCgroupIsEmpty(container, failureReport);
   }
 
-  static bool prepareLoopStorageOwnership(Container *container, String *failureReport = nullptr)
+  // previousRunAsID is the predecessor's, where a replacement still knows it.
+  static bool prepareLoopStorageOwnership(Container *container, String *failureReport = nullptr,
+                                          int32_t previousRunAsID = ProdigyStorageOwnership::Owners::unknown)
   {
-    if (!container || !container->storageUsesLoopFilesystem || !container->plan.isStateful ||
-        container->plan.config.runAsID != 0) return true;
+    if (!container || !container->storageUsesLoopFilesystem || !container->plan.isStateful) return true;
     String expectedName, expectedRoot, expectedPayload;
     expectedName.assignItoa(container->plan.uuid);
     prodigyContainerStorageRootPathForName(expectedName, expectedRoot);
@@ -10858,7 +11098,8 @@ public:
     int storage = open(container->storageRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     const bool imported = storage >= 0 && ProdigyStorageOwnership::transfer(
         storage, container->storageRootPath, container->plan.uuid,
-        container->plan.config.deploymentID(), container->executionHostID,
+        container->plan.config.deploymentID(),
+        ProdigyStorageOwnership::Owners(container->executionHostID, container->plan.config.runAsID, previousRunAsID),
         container->plan.config.containerBlobSHA256, container->plan.config.containerBlobBytes,
         [](const String& source, const String& target, String *error) {
           return snapshotContainerArtifactSubvolume(source, target, error);
@@ -10899,6 +11140,7 @@ public:
   // actual inodes through both waits, including the rename to the new UUID.
   struct RetainedStorage {
     std::vector<int> files;
+    int32_t runAsID = ProdigyStorageOwnership::Owners::unknown; // the predecessor's
     RetainedStorage() = default;
     RetainedStorage(const RetainedStorage&) = delete;
     RetainedStorage& operator=(const RetainedStorage&) = delete;
@@ -11085,6 +11327,7 @@ public:
 
     if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
     bool existingBackend = allBackingExists;
+    const int32_t previousRunAsID = retained ? retained->runAsID : ProdigyStorageOwnership::Owners::unknown;
     // A replacement carries its owner's storage to the successor's grant,
     // which was reserved for it. Every other retained backend starts at the
     // grant it holds.
@@ -11106,7 +11349,7 @@ public:
         return (heldGrant ? proveHeldStorageGrant(container, failureReport)
                           : verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport)) &&
                (!retained || verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) &&
-               finishLoopBackedStorage(container, true, failureReport);
+               finishLoopBackedStorage(container, true, failureReport, previousRunAsID);
       }
     }
     // Keep every verified inode and configured device open through format,
@@ -11119,7 +11362,7 @@ public:
 
     if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
     if (heldGrant && !proveHeldStorageGrant(container, failureReport)) return false;
-    return finishLoopBackedStorage(container, existingBackend, failureReport);
+    return finishLoopBackedStorage(container, existingBackend, failureReport, previousRunAsID);
   }
 
   // Growth extends the files, then the loops, then the Btrfs devices, and
@@ -11146,10 +11389,11 @@ public:
 
   // Runs after the loop filesystem is mounted. Ownership and quota are both
   // launch preconditions: neither failure may leave a usable payload behind.
-  static bool finishLoopBackedStorage(Container *container, bool existingBackend, String *failureReport = nullptr)
+  static bool finishLoopBackedStorage(Container *container, bool existingBackend, String *failureReport = nullptr,
+                                      int32_t previousRunAsID = ProdigyStorageOwnership::Owners::unknown)
   {
     // Import private descendants as well as the root after a UID rotation.
-    if (existingBackend && !prepareLoopStorageOwnership(container, failureReport)) return false;
+    if (existingBackend && !prepareLoopStorageOwnership(container, failureReport, previousRunAsID)) return false;
 
     if (assignContainerStorageOwnership(container->storagePayloadPath, container->executionHostID, failureReport) == false)
     {
@@ -11171,11 +11415,7 @@ public:
     {
       return refuseUnquotedContainerStorage(failureReport);
     }
-    if (container->plan.isStateful && container->plan.config.runAsID == 0 &&
-        prepareLoopStorageOwnership(container, failureReport) == false)
-    {
-      return false;
-    }
+    if (prepareLoopStorageOwnership(container, failureReport) == false) return false;
     return applyLoopBackedStorageQuota(container, container->plan.config.storageMB, failureReport) &&
            verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport);
   }
@@ -11247,12 +11487,33 @@ public:
     if (!verifyMountedStorage(owner->storageRootPath, owner->storageLoopDevices, failureReport) ||
         !enforcePayloadQuota(owner->storageRootPath, owner->storagePayloadPath, owner->plan.config.storageMB, false, failureReport))
       return false;
+    // The successor runs as another host user, so its launch moves every file
+    // to that user. Data it would refuse has to be found while the owner serves.
+    if (owner->plan.uuid != successor.uuid && successor.isStateful)
+    {
+      uint32_t userID = 0, executionID = 0;
+      if (!prodigyDeriveContainerHostIDs(successor, userID, executionID))
+      {
+        failureReport->assign("replacement has no valid host identity"_ctv);
+        return false;
+      }
+      ProdigyBundleArtifactFD payload;
+      payload = open(owner->storagePayloadPath.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (payload < 0)
+      {
+        failureReport->assign("replacement cannot read the current storage"_ctv);
+        return false;
+      }
+      const ProdigyStorageOwnership::Owners owners(executionID, successor.config.runAsID, owner->plan.config.runAsID);
+      if (!ProdigyStorageOwnership::transferable(payload, owners, failureReport)) return false;
+    }
     return target <= owner->plan.config.storageMB || resizeContainerStorage(owner, target, failureReport, true);
   }
 
-  // The reservation may fallocate and fsync the grown grant, so it runs on
-  // the artifact worker against a copy of the owner's storage identity: Ring
-  // keeps the live Container, which a kill may retire meanwhile.
+  // The reservation walks the owner's data and may fallocate and fsync the
+  // grown grant, so it runs on the artifact worker against a copy of the
+  // owner's storage identity: Ring keeps the live Container, which a kill may
+  // retire meanwhile.
   static ProdigyHostTask<bool> reserveReplacementStorageAsync(Container *owner, ContainerPlan successor, String *failure)
   {
     std::unique_ptr<Container> probe = std::make_unique<Container>();
@@ -12552,6 +12813,37 @@ public:
     co_return true;
   }
 
+  // The Brain counts a container's cores as free once it has told it to stop,
+  // so a launch can arrive while that process is still leaving. It waits for
+  // the cores; the stop deadline of the process bounds that.
+  static ProdigyHostTask<bool> allocateLaunchCores(Container *container)
+  {
+    while (co_await allocateCores(container) == false)
+    {
+      if (stoppingContainersFreeEnoughCores(container) == false) co_return false;
+      std::fprintf(stderr, "allocateCores request=%u waits for the cores of stopping containers\n",
+                   unsigned(container->plan.logicalCores()));
+      (void)co_await ProdigyHostCompletion<bool>([](auto wake) { isolatedCoreReleaseWaiters.push_back(std::move(wake)); });
+    }
+    co_return true;
+  }
+
+  static inline std::vector<std::function<void(bool)>> isolatedCoreReleaseWaiters;
+
+  static bool stoppingContainersFreeEnoughCores(const Container *requester)
+  {
+    uint32_t cores = 0, leaving = 0;
+    for (uint16_t index = nReservedCores; index < thisNeuron->lcoreCount; index++) cores += thisNeuron->lcores[index] == 0;
+    for (const auto& [uuid, container] : thisNeuron->containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container == requester || container->isolatedCoresHeld == false) continue;
+      if (container->pendingKillAckToBrain || container->replacementTCPStopIssued || container->pendingDestroy)
+        leaving += container->plan.logicalCores();
+    }
+    return leaving > 0 && cores + leaving >= requester->plan.logicalCores();
+  }
+
   // Books the span findAvailableCoreSpan() just chose. It runs in the same
   // Ring turn as that choice, so no other requester can choose those cores.
   static void bookIsolatedCoreSpan(Container *container)
@@ -12562,6 +12854,7 @@ public:
       thisNeuron->lcores[container->lcores[index]] = requestedCores;
     }
     container->isolatedCoresHeld = true;
+    container->isolatedCoresMoved = false;
   }
 
   // Books the span a retained process already runs on, read back from its
@@ -12570,6 +12863,7 @@ public:
   static void adoptIsolatedCoreSpan(Container *container)
   {
     container->isolatedCoresHeld = true;
+    container->isolatedCoresMoved = true;
     if (thisNeuron == nullptr) return;
     const uint32_t heldCores = container->plan.logicalCores();
     for (uint32_t index = 0; index < heldCores && index < 256; index++)
@@ -12665,6 +12959,11 @@ public:
       }
       owner->isolatedCoresMoving = false;
       prodigyFinishIsolatedCoreMove(thisNeuron->lcores, step, moved);
+      if (moved)
+      {
+        owner->isolatedCoresMoved = true;
+        thisNeuron->ensureMetricsTickQueued();
+      }
       if (owner->isolatedCoresReleaseAfterMove)
       {
         owner->isolatedCoresReleaseAfterMove = false;
@@ -12712,6 +13011,11 @@ public:
         thisNeuron->lcores[lcore] = 0;
       }
     }
+    // Each resumes inline, books its span or waits again. A launch leaves this
+    // Ring turn before its own cgroup claims the cores.
+    auto waiters = std::move(isolatedCoreReleaseWaiters);
+    isolatedCoreReleaseWaiters.clear();
+    for (auto& wake : waiters) wake(true);
   }
 
   static bool openContainerSliceFD(const Container *container, int& sliceFD, String *pathOut = nullptr)
@@ -13358,7 +13662,8 @@ public:
     for (std::filesystem::recursive_directory_iterator it(sourceRoot, error), end; it != end && !error; it.increment(error))
     {
       if (it.depth() > 32 || entries.size() >= 100'000)
-        return fail("legacy storage tree exceeds the bounded handoff contract");
+        return ProdigyStorageOwnership::refuse(failureReport, it->path().lexically_relative(sourceRoot).string(),
+                                               "the storage has too many or too deeply nested entries");
       entries.push_back(it->path());
     }
     if (error) return fail("legacy storage source tree could not be enumerated");
@@ -13370,7 +13675,8 @@ public:
           (metadata.st_mode & 07000) != 0 ||
           metadata.st_uid != sourceIdentity.st_uid || metadata.st_gid != sourceIdentity.st_gid ||
           metadata.st_dev != sourceIdentity.st_dev)
-        return fail("legacy storage contains an unsupported owner, mount or entry");
+        return ProdigyStorageOwnership::refuse(failureReport, entry.lexically_relative(sourceRoot).string(),
+                                               "its type, mode, owner or mount is not supported");
     }
     std::vector<char *> argv = {
         (char *)"timeout", (char *)"--signal=TERM", (char *)"--kill-after=5s", (char *)"120s",
@@ -14434,7 +14740,7 @@ public:
     container->wBuffer.reserve(16_KB);
     if (container->plan.usesIsolatedCPUs())
     {
-      if (co_await allocateCores(container) == false)
+      if (co_await allocateLaunchCores(container) == false)
       {
         if (failure)
         {
@@ -15321,14 +15627,15 @@ public:
       return nullptr;
     }
 
-    auto denySyscallByName = [&](const char *name) -> bool {
+    // With `argument`, only the calls whose argument matches it are denied.
+    auto denySyscallByName = [&](const char *name, const scmp_arg_cmp *argument = nullptr) -> bool {
       int32_t syscallNumber = seccomp_syscall_resolve_name(name);
       if (syscallNumber == __NR_SCMP_ERROR)
       {
         return true;
       }
 
-      int addRuleResult = seccomp_rule_add(seccomp, SCMP_ACT_ERRNO(EPERM), syscallNumber, 0);
+      int addRuleResult = seccomp_rule_add_array(seccomp, SCMP_ACT_ERRNO(EPERM), syscallNumber, argument ? 1 : 0, argument);
       if (addRuleResult != 0)
       {
         basics_log("restrictContainerSyscalls seccomp_rule_add failed uuid=%llu syscall=%s rc=%d\n",
@@ -15376,9 +15683,9 @@ public:
         "fsopen",
         "fsconfig",
         "fsmount",
+        "fspick",
         "mount_setattr",
         "setns",
-        "unshare",
         "userfaultfd",
         "name_to_handle_at",
         "open_by_handle_at",
@@ -15401,6 +15708,43 @@ public:
       {
         seccomp_release(seccomp);
         return nullptr;
+      }
+    }
+
+    // libseccomp may not know the newest of the mount calls by name. Its number
+    // is the same on every architecture.
+    constexpr int openTreeAttrSyscall = 467;
+    if (seccomp_rule_add_array(seccomp, SCMP_ACT_ERRNO(EPERM), openTreeAttrSyscall, 0, nullptr) != 0)
+    {
+      basics_log("restrictContainerSyscalls seccomp_rule_add failed uuid=%llu syscall=open_tree_attr\n",
+                 (unsigned long long)container->plan.uuid);
+      seccomp_release(seccomp);
+      return nullptr;
+    }
+
+    if (container->plan.config.allowNestedNamespaces == false)
+    {
+      // The user namespace limit already refuses these; this layer does not
+      // depend on it. clone3 passes its flags in memory, where a filter cannot
+      // read them, and stays open for threads and CLONE_INTO_CGROUP children.
+      if (denySyscallByName("unshare") == false)
+      {
+        seccomp_release(seccomp);
+        return nullptr;
+      }
+
+      // The flags are clone's first argument on x86_64 and aarch64. A rule
+      // matches one flag, whatever the others are. CLONE_NEWTIME is absent: its
+      // bit belongs to the exit signal here, and clone ignores it as a flag.
+      for (uint64_t flag : {uint64_t(CLONE_NEWNS), uint64_t(CLONE_NEWCGROUP), uint64_t(CLONE_NEWUTS), uint64_t(CLONE_NEWIPC),
+                            uint64_t(CLONE_NEWUSER), uint64_t(CLONE_NEWPID), uint64_t(CLONE_NEWNET)})
+      {
+        const scmp_arg_cmp carriesFlag = SCMP_A0_64(SCMP_CMP_MASKED_EQ, flag, flag);
+        if (denySyscallByName("clone", &carriesFlag) == false)
+        {
+          seccomp_release(seccomp);
+          return nullptr;
+        }
       }
     }
 
@@ -15679,7 +16023,9 @@ public:
   // storage turn, then CPU, then memory, both inline on Ring; Ring never
   // waits on the storage step. done runs on Ring, unless the container is
   // destroyed first. Nothing is booked across the storage step, so a destroy
-  // meanwhile releases exactly what the plan names. A failed CPU or memory
+  // meanwhile releases exactly what the plan names, and the grant ends there:
+  // the cgroup can outlive the destroy while descendants exit, and cores
+  // booked after it would never be returned. A failed CPU or memory
   // step puts CPU back; storage never shrinks (the member may already have
   // written into the grown space), so a grown grant stays grown. The plan
   // always records what the cgroup and the grant hold, including a step
@@ -15701,6 +16047,7 @@ public:
     }
     StorageTurn turn(container);
     if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
+    if (container->pendingDestroy) co_return;
     // An adoption proof that held the turn records the grant it found.
     oldStorageMB = container->plan.config.storageMB;
     if (targetStorageMB != oldStorageMB && container->storageHydrationAwaitsInventory)
@@ -15717,7 +16064,7 @@ public:
       const bool grown = co_await runStorageStepOnWorker(
           [container, targetStorageMB](String *stepFailure) { return resizeContainerStorage(container, targetStorageMB, stepFailure); },
           &failure);
-      if (!turn.alive()) co_return;
+      if (!turn.alive() || container->pendingDestroy) co_return;
       if (!grown)
       {
         turn.release();
@@ -16512,6 +16859,15 @@ public:
         failStartup(ContainerStartupStep::sysctl, fastOpenErrno, "tcp_fastopen", &fastOpenFailure);
       }
 
+      // Before the capabilities go: writing the limit needs CAP_SYS_RESOURCE.
+      String namespaceLimitFailure = {};
+      if (container->plan.config.allowNestedNamespaces == false &&
+          denyContainerUserNamespaces(container->plan.uuid, &namespaceLimitFailure) == false)
+      {
+        const int namespaceLimitErrno = errno;
+        failStartup(ContainerStartupStep::sysctl, namespaceLimitErrno, "max_user_namespaces", &namespaceLimitFailure);
+      }
+
       String policyFailure = {};
       if (applyContainerPostMountExecutionSecurityPolicy(container, &policyFailure, containerSeccomp) == false)
       {
@@ -17196,6 +17552,9 @@ public:
       // Duplicate transport/recovery frames converge on the original launch.
       co_return;
     }
+    // Outlives the scope below, whose end can start the replay of this launch:
+    // the replay takes its own hold before this one goes.
+    ContainerRegistryLaunchReference launchReference(plan.config.deploymentID());
     struct PendingLaunchScope {
       NeuronBase *neuron = nullptr;
       uint128_t uuid = 0;
@@ -17240,40 +17599,49 @@ public:
 
     uint64_t deploymentID = plan.config.deploymentID();
     String compressedContainerPath = ContainerStore::pathForContainerImage(deploymentID);
-    if (ContainerStore::contains(deploymentID) == false)
+    for (bool replaced = false;; replaced = true)
     {
-      CoroutineStack pullWaiter;
-      uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
-      thisNeuron->downloadContainer(&pullWaiter, deploymentID);
-      co_await pullWaiter.suspendAtIndex(suspendIndex);
-    }
+      const bool stored = ContainerStore::contains(deploymentID);
+      if (stored == false)
+      {
+        CoroutineStack pullWaiter;
+        uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
+        thisNeuron->downloadContainer(&pullWaiter, deploymentID);
+        co_await pullWaiter.suspendAtIndex(suspendIndex);
+      }
 
-    // A terminal kill can arrive while the artifact download owns this
-    // suspended launch. Do not resume publication for its retired UUID.
-    if (thisNeuron != nullptr &&
-        thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
-    {
-      co_return;
-    }
+      // A terminal kill can arrive while the artifact download owns this
+      // suspended launch. Do not resume publication for its retired UUID.
+      if (thisNeuron != nullptr &&
+          thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
+      {
+        co_return;
+      }
 
-    if (access(compressedContainerPath.c_str(), R_OK) != 0)
-    {
-      int imageErrno = errno;
-      String report = {};
-      report.snprintf<"missing container image {} errno={itoa}({})"_ctv>(compressedContainerPath, uint64_t(imageErrno), String(strerror(imageErrno)));
-      reportSpinContainerFailure(plan, report, ContainerStartupStep::artifactReceive, imageErrno);
-      co_return;
-    }
+      if (access(compressedContainerPath.c_str(), R_OK) != 0)
+      {
+        int imageErrno = errno;
+        String report = {};
+        report.snprintf<"missing container image {} errno={itoa}({})"_ctv>(compressedContainerPath, uint64_t(imageErrno), String(strerror(imageErrno)));
+        reportSpinContainerFailure(plan, report, ContainerStartupStep::artifactReceive, imageErrno);
+        co_return;
+      }
 
-    String blobVerificationFailure = {};
-    if (co_await verifyCompressedContainerBlobAsync(
-            compressedContainerPath,
-            plan.config.containerBlobSHA256,
-            plan.config.containerBlobBytes,
-            plan.uuid,
-            launchAdmissionGeneration,
-            &blobVerificationFailure) == false)
-    {
+      const ContainerStore::ImageIdentity image = ContainerStore::imageIdentity(deploymentID);
+      bool imageRefused = false;
+      String blobVerificationFailure = {};
+      if (co_await verifyCompressedContainerBlobAsync(
+              compressedContainerPath,
+              plan.config.containerBlobSHA256,
+              plan.config.containerBlobBytes,
+              plan.uuid,
+              launchAdmissionGeneration,
+              &blobVerificationFailure,
+              &imageRefused))
+      {
+        break;
+      }
+
       // A terminal kill or newer control generation can retire this launch
       // while its worker owns the verifier.  That obsolete completion must
       // not report a failure against the newer owner.
@@ -17282,6 +17650,17 @@ public:
       {
         co_return;
       }
+
+      // The image was here before this launch: it is damaged, or an earlier
+      // deployment with this ID left it. Unless a container still runs on it,
+      // or a Brain shares this store, it makes way for one more download.
+      if (stored && imageRefused && replaced == false && ContainerStore::autoDestroy &&
+          ContainerRegistry::heldByContainer(deploymentID) == false)
+      {
+        // Another launch may already have replaced it.
+        if (ContainerStore::imageIdentity(deploymentID) == image) ContainerStore::destroy(deploymentID);
+        continue;
+      }
       if (blobVerificationFailure.size() == 0)
       {
         blobVerificationFailure.assign("container image verification failed"_ctv);
@@ -17289,7 +17668,6 @@ public:
       reportSpinContainerFailure(plan, blobVerificationFailure);
       co_return;
     }
-    ContainerRegistryLaunchReference launchReference(deploymentID);
     prodigyTraceContainerStage("neuron-artifact-verified", deploymentID, plan.uuid);
 
     // Declared storage must be quota-backed. Refuse before stopping any
@@ -17436,6 +17814,7 @@ public:
           reportSpinContainerFailure(plan, replacementFailure);
           co_return;
         }
+        retained.runAsID = old->plan.config.runAsID;
         // Verifying and growing the grant waits on the member's dirty data,
         // so it runs on the artifact worker. Ring keeps serving meanwhile and
         // may retire the predecessor: find it again before relying on it.
@@ -18299,6 +18678,16 @@ public:
       container->inPlaceRetirementOwner = job;
   }
 
+  // The member was killed while an update's process started. The kill saw a
+  // process and asked it to stop, but the start has since ended that process
+  // without ever queueing an exit wait: nothing else would destroy the member
+  // or answer the kill.
+  static void endAbandonedInPlaceUpdate(Container *container)
+  {
+    container->inPlaceUpdateInProgress = false;
+    if (container->pendingDestroy == false) destroyContainer(container);
+  }
+
   static void updateContainerInPlace(uint128_t uuid, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
   {
     const uint64_t requestedDeploymentID = plan.config.deploymentID();
@@ -18433,6 +18822,7 @@ public:
 
     String livePath, stagingName, stagingPath;
     containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
+    ContainerRegistryLaunchReference updateReference(requestedDeploymentID);
     String compressedContainerPath = ContainerStore::pathForContainerImage(requestedDeploymentID);
     if (ContainerStore::contains(requestedDeploymentID) == false)
     {
@@ -18517,6 +18907,16 @@ public:
     if (stillServing() == false)
     {
       (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
+      co_return;
+    }
+
+    // The member served, and may have settled a resize, all this time.
+    if (prodigyContainerInPlaceUpdateAdmissible(container->plan, plan, &refusal) == false)
+    {
+      (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
+      if (stillServing() == false) co_return;
+      container->inPlaceUpdateInProgress = false;
+      receipt(ContainerInPlaceUpdateResult::refused, refusal);
       co_return;
     }
 
@@ -18662,6 +19062,9 @@ public:
           report.assign(storage.growReport);
           return false;
         }
+        // A resize step that was running when the member stopped may have
+        // changed its cores; the plan must name the cores it holds.
+        if (prodigyContainerInPlaceUpdateAdmissible(container->plan, requested, &report) == false) return false;
         if (requested.memoryMB() != container->plan.memoryMB() ||
             requested.config.backgroundChildMemoryPercent != container->plan.config.backgroundChildMemoryPercent)
         {
@@ -18780,17 +19183,26 @@ public:
     const ContainerInPlaceUpdateResult result = co_await prodigyCompleteContainerInPlaceUpdate(steps);
     if (steps.abandoned())
     {
-      // Destroyed or retired while a process started: its lifecycle owns it.
-      // That destroy cannot finish, nor acknowledge its kill, while the
-      // retirement this update enrolled stays unrequested and holds the
-      // machine-wide image lease. Retire the root that is not live, as a
-      // kill during the stop does.
+      // Destroyed or retired while a process started. Its destroy cannot
+      // finish, nor acknowledge its kill, while the retirement this update
+      // enrolled stays unrequested and holds the machine-wide image lease.
+      // Retire the root that is not live, as a kill during the stop does.
       requestContainerInPlaceRetirement(uuid, journal, steps.liveDeploymentID);
-      if (updateLifetime.expired() == false) container->inPlaceUpdateInProgress = false;
+      if (updateLifetime.expired() == false) endAbandonedInPlaceUpdate(container);
       co_return;
     }
     if (updateLifetime.expired()) co_return;
     container->inPlaceUpdateInProgress = false;
+    if (result == ContainerInPlaceUpdateResult::applied)
+    {
+      container->resize.dropForUpdate();
+      container->resizeAwaitingStorageProof = nullptr;
+      if (container->resourceDeltaTimer)
+      {
+        Ring::queueCancelTimeout(container->resourceDeltaTimer);
+        container->resourceDeltaTimer = nullptr;
+      }
+    }
     if (steps.runningDeploymentID)
       requestContainerInPlaceRetirement(uuid, journal, steps.runningDeploymentID);
     if (result == ContainerInPlaceUpdateResult::failed)

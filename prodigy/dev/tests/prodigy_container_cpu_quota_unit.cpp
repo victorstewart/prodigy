@@ -239,7 +239,23 @@ int main()
                  on(survivor.tid) == cpus[1],
              "a live thread named by its own pidfd is pinned");
       if (survivorFD >= 0) close(survivorFD);
-      for (Worker *worker : {&listed, &unlisted, &survivor})
+
+      // A container whose only core is cpus[1]: a listed thread left on
+      // another core follows its cpuset again, one pinned to the container's
+      // core keeps its pin and one outside the cgroup is never touched.
+      Worker stray;
+      start(stray);
+      std::ofstream(dedicated / "cgroup.threads", std::ios::trunc) << stray.tid.load() << "\n" << survivor.tid.load() << "\n";
+      const int strayFD = open(dedicated.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      cpu_set_t followed;
+      CPU_ZERO(&followed);
+      expect(prodigyReturnStrayThreadsAt(strayFD, {to}, failure) && sched_getaffinity(stray.tid, sizeof(followed), &followed) == 0 &&
+                 CPU_EQUAL(&followed, &allowed),
+             "a thread left on a core its container gave up follows the cpuset again");
+      expect(on(survivor.tid) == cpus[1] && on(unlisted.tid) == cpus[0],
+             "a thread pinned inside the container's cores and one outside the container are left alone");
+      if (strayFD >= 0) close(strayFD);
+      for (Worker *worker : {&listed, &unlisted, &survivor, &stray})
       {
         worker->stop = true;
         worker->thread.join();

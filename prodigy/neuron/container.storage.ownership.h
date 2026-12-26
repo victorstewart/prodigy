@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -44,6 +45,7 @@ template <typename S> static void serialize(S&& s, Receipt& r) {
   s.text1b(r.manifest, 64);
 }
 #if defined(PRODIGY_STORAGE_OWNERSHIP_TESTING)
+static size_t rememberedLevels = 65'536;
 static uint8_t interruptAfterPhase = 255;
 static inline bool checkpoint(uint8_t phase) {
   if (interruptAfterPhase != phase) return true;
@@ -51,53 +53,121 @@ static inline bool checkpoint(uint8_t phase) {
   return false;
 }
 #else
+static constexpr size_t rememberedLevels = 65'536;
 static inline bool checkpoint(uint8_t) { return true; }
 #endif
 struct Entry { std::string path; struct stat metadata {}; };
-struct Tree { std::vector<Entry> entries; uint32_t priorUID = 0; String manifest; };
+struct Tree {
+  std::vector<Entry> entries;
+  std::vector<std::string> sockets; // Bound by a process that is gone: not data.
+  uint32_t priorUID = 0; // The first owner to replace, below the top directory if there is one.
+  uint32_t topUID = 0;   // The top directory's owner, if it is to be replaced.
+  String manifest;
+};
+// Whose files may move to the target user. Container root can give files to
+// other users of its namespace: only a tree that is all its own, as one host
+// user, moves. A container with a runAsID has no capability and can only ever
+// have written as that user.
+struct Owners {
+  static constexpr int32_t unknown = -1;
+  uint32_t target;
+  uint16_t runAsID;
+  int32_t previous; // runAsID of the container that last had the storage
+
+  Owners(uint32_t target, uint16_t runAsID = 0, int32_t previous = unknown)
+      : target(target), runAsID(runAsID), previous(previous) {}
+  bool valid() const { return runAsID < 65'535 && target > runAsID && (target - runAsID) % 65'535 == 0; }
+  bool holds(const struct stat& metadata) const {
+    if (runAsID) return metadata.st_uid == target && metadata.st_gid == target;
+    return metadata.st_uid >= target && metadata.st_uid - target < 65'535 &&
+        metadata.st_gid >= target && metadata.st_gid - target < 65'535;
+  }
+  // Prodigy gives the top directory to each container it starts, so without
+  // the previous plan (a restart) its owner still tells that runAsID.
+  void resolve(const struct stat& top) {
+    if (previous == unknown) previous = holds(top) ? runAsID : int32_t(top.st_uid % 65'535);
+  }
+  bool singleUser() const { return runAsID && previous > 0; }
+  // Older Neurons did not convert the files of runAsID containers, so those of
+  // several generations can lie side by side. Each is known by its user inside
+  // the container: root, the previous runAsID or the next one.
+  const char *refusal(uint32_t uid, uint32_t& prior) const {
+    const uint32_t user = uid % 65'535;
+    if (uid < 65'535 || (previous <= 0 && (user || (prior && prior != uid))))
+      return "it does not belong to the user that owns the rest of the storage";
+    if (user && user != uint32_t(previous) && user != runAsID) return "it belongs to a user this application did not run as";
+    if (!prior) prior = uid;
+    return nullptr;
+  }
+};
+// What a conversion takes: it lists every entry and reads all data back.
+static constexpr size_t maximumEntries = 100'000;
+static constexpr uint32_t maximumExtents = 100'000;
+static constexpr uint64_t maximumLogicalBytes = 8ULL << 30;
 static inline bool fail(String *error, const char *message) {
   if (error) error->assign(message);
   return false;
 }
+// Names the refused entry as the application sees it. The application chose
+// the name, so what a report could not print is escaped and a long one is cut.
+static inline bool refuse(String *error, const std::string& path, const char *reason) {
+  if (!error) return false;
+  error->assign("storage ownership cannot move /storage");
+  if (!path.empty()) error->append('/');
+  constexpr char hex[] = "0123456789abcdef";
+  for (size_t index = 0; index < path.size(); ++index) {
+    if (index == 512) { error->append("..."_ctv); break; }
+    const uint8_t byte = uint8_t(path[index]);
+    if (byte >= 0x20 && byte != 0x7f && byte != '\\') { error->append(char(byte)); continue; }
+    error->append("\\x"_ctv); error->append(hex[byte >> 4]); error->append(hex[byte & 15]);
+  }
+  error->append(": "_ctv);
+  error->append(reinterpret_cast<const uint8_t *>(reason), strlen(reason));
+  return false;
+}
+static inline const char *unsafeEntry(const struct stat& metadata, bool singleUser = false) {
+  if (!S_ISDIR(metadata.st_mode) && !S_ISREG(metadata.st_mode)) return "only directories and regular files can change owner";
+  if (metadata.st_mode & 07000) return "it has a set-ID or sticky mode bit";
+  if (!singleUser && metadata.st_mode & 0022) return "it is writable by its group or by others";
+  if (!metadata.st_uid || metadata.st_uid != metadata.st_gid) return "its user and group are not the application's";
+  if (S_ISREG(metadata.st_mode) && metadata.st_nlink > 1) return "it has more than one hard link";
+  return nullptr;
+}
 static inline int openEntry(int root, const std::string& path, bool directory) {
   if (path.empty()) return dup(root);
   open_how how {};
-  how.flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (directory ? O_DIRECTORY : 0);
+  how.flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0); // Never wait for a FIFO's writer.
   how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
   return int(syscall(SYS_openat2, root, path.c_str(), &how, sizeof(how)));
 }
+// live: an application still runs on the tree, so entries come and go.
 static inline bool collect(int root, int directory, const std::string& prefix,
-                           dev_t device, uint32_t target, Tree& tree, String *error, bool ownershipOnly) {
-  if (std::count(prefix.begin(), prefix.end(), '/') > 32 || tree.entries.size() >= 100'000)
-    return fail(error, "storage ownership tree exceeds bounds");
+                           dev_t device, const Owners& owners, Tree& tree, String *error, bool live) {
+  if (std::count(prefix.begin(), prefix.end(), '/') > 32)
+    return refuse(error, prefix, "it is nested too deeply");
+  if (tree.entries.size() >= maximumEntries)
+    return refuse(error, prefix, "the storage has more than 100000 files and directories");
   struct stat metadata {};
   if (fstat(directory, &metadata) || metadata.st_dev != device)
-    return fail(error, "storage ownership tree crosses its private filesystem");
-  if (!ownershipOnly && ((!S_ISDIR(metadata.st_mode) && !S_ISREG(metadata.st_mode)) ||
-      (metadata.st_mode & 07022) || metadata.st_uid != metadata.st_gid || !metadata.st_uid ||
-      (S_ISREG(metadata.st_mode) && metadata.st_nlink != 1)))
-    return fail(error, "storage ownership tree has an unsafe entry");
-  if (!ownershipOnly) {
-    // UID conversion would otherwise silently change named ACL/capability
-    // semantics. Ordinary application-owned trees require no conversion.
-    for (const char *attribute : {"security.capability", "system.posix_acl_access", "system.posix_acl_default"}) {
-      ssize_t bytes = fgetxattr(directory, attribute, nullptr, 0);
-      if (bytes > 0 || (bytes < 0 && errno != ENODATA && errno != ENOTSUP))
-        return fail(error, "storage ownership conversion has unsupported access metadata");
-    }
+    return refuse(error, prefix, "it is not on the storage's own filesystem");
+  if (live && !metadata.st_nlink) return true;
+  if (const char *reason = unsafeEntry(metadata, owners.singleUser())) return refuse(error, prefix, reason);
+  // UID conversion would otherwise silently change named ACL/capability
+  // semantics. Ordinary application-owned trees require no conversion.
+  for (const char *attribute : {"security.capability", "system.posix_acl_access", "system.posix_acl_default"}) {
+    ssize_t bytes = fgetxattr(directory, attribute, nullptr, 0);
+    if (bytes > 0 || (bytes < 0 && errno != ENODATA && errno != ENOTSUP))
+      return refuse(error, prefix, "it has an access control list or file capabilities");
   }
-  if (ownershipOnly) {
-    if (metadata.st_uid < target || metadata.st_uid - target >= 65'535 ||
-        metadata.st_gid < target || metadata.st_gid - target >= 65'535) tree.priorUID = 1;
-  } else if (metadata.st_uid != target) {
-    if (metadata.st_uid % 65'535 || (tree.priorUID && tree.priorUID != metadata.st_uid))
-      return fail(error, "storage ownership tree has multiple predecessor identities");
-    tree.priorUID = metadata.st_uid;
+  if (metadata.st_uid != owners.target) {
+    // The top directory may belong to a later container than the files.
+    if (const char *reason = owners.refusal(metadata.st_uid, prefix.empty() ? tree.topUID : tree.priorUID))
+      return refuse(error, prefix, reason);
   }
   tree.entries.push_back({prefix, metadata});
   if (S_ISREG(metadata.st_mode)) return true;
   DIR *stream = fdopendir(openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-  if (!stream) return fail(error, "storage ownership directory cannot be enumerated");
+  if (!stream) return refuse(error, prefix, "the directory cannot be read");
   std::vector<std::string> names;
   errno = 0;
   while (dirent *entry = readdir(stream)) {
@@ -106,35 +176,118 @@ static inline bool collect(int root, int directory, const std::string& prefix,
   }
   const int readError = errno;
   closedir(stream);
-  if (readError) return fail(error, "storage ownership directory enumeration failed");
+  if (readError) return refuse(error, prefix, "the directory cannot be read");
   std::sort(names.begin(), names.end());
   for (const auto& name : names) {
     std::string path = prefix.empty() ? name : prefix + "/" + name;
-    if (ownershipOnly) {
-      struct stat childMetadata {};
-      if (fstatat(directory, name.c_str(), &childMetadata, AT_SYMLINK_NOFOLLOW))
-        return fail(error, "storage ownership entry metadata is unavailable");
-      if (childMetadata.st_dev != device || (!S_ISDIR(childMetadata.st_mode) && !S_ISREG(childMetadata.st_mode))) {
-        if (childMetadata.st_uid < target || childMetadata.st_uid - target >= 65'535 ||
-            childMetadata.st_gid < target || childMetadata.st_gid - target >= 65'535) tree.priorUID = 1;
-        tree.entries.push_back({path, childMetadata});
-        continue;
-      }
+    struct stat childMetadata {};
+    if (fstatat(directory, name.c_str(), &childMetadata, AT_SYMLINK_NOFOLLOW)) {
+      if (live && errno == ENOENT) continue;
+      return refuse(error, path, "its metadata cannot be read");
     }
+    const bool plain = S_ISDIR(childMetadata.st_mode) || S_ISREG(childMetadata.st_mode);
+    if (S_ISSOCK(childMetadata.st_mode)) { tree.sockets.push_back(path); continue; }
+    if (!plain) return refuse(error, path, unsafeEntry(childMetadata));
     int child = openEntry(root, path, false);
-    if (child < 0) return fail(error, "storage ownership entry cannot be opened without traversal");
-    bool ready = collect(root, child, path, device, target, tree, error, ownershipOnly);
+    if (child < 0) {
+      if (live && errno == ENOENT) continue;
+      return refuse(error, path, "it cannot be opened");
+    }
+    bool ready = collect(root, child, path, device, owners, tree, error, live);
     close(child);
     if (!ready) return false;
   }
   return true;
 }
-static inline bool inspect(int root, uint32_t target, Tree& tree, bool hash, String *error, bool ownershipOnly = false) {
+// Whether the application already owns every entry. Each restart asks this of
+// whatever the application made, so there is no limit on it: one directory is
+// open at a time, and of those above it only the position to go on from is
+// kept. That is kept for the nearest rememberedLevels; further up, the place
+// is found again by the inode of the directory just left.
+static inline bool ownsEverything(int root, const Owners& owners, bool& owned, String *error) {
+  struct Level { ino_t inode; long position; };
+  std::deque<Level> above;
+  size_t depth = 0;
+  struct stat here {};
+  DIR *stream = nullptr;
+  bool ready = !fstat(root, &here);
+  const dev_t device = here.st_dev;
+  auto enter = [&](int directory, ino_t inode) {
+    DIR *opened = directory >= 0 && !fstat(directory, &here) && here.st_dev == device && (!inode || here.st_ino == inode)
+        ? fdopendir(directory) : nullptr;
+    if (!opened && directory >= 0) close(directory);
+    if (stream) closedir(stream);
+    stream = opened;
+    return opened != nullptr;
+  };
+  constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  owned = owners.holds(here);
+  ready = ready && enter(openat(root, ".", flags), here.st_ino);
+  while (ready && owned) {
+    errno = 0;
+    if (dirent *entry = readdir(stream)) {
+      if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+      struct stat metadata {};
+      ready = !fstatat(dirfd(stream), entry->d_name, &metadata, AT_SYMLINK_NOFOLLOW);
+      owned = !ready || owners.holds(metadata);
+      if (!ready || !owned || !S_ISDIR(metadata.st_mode) || metadata.st_dev != device) continue;
+      above.push_back({here.st_ino, telldir(stream)});
+      if (above.size() > rememberedLevels) above.pop_front();
+      ++depth;
+      ready = enter(openat(dirfd(stream), entry->d_name, flags), metadata.st_ino);
+      continue;
+    }
+    ready = !errno;
+    if (!ready || !depth) break;
+    --depth;
+    const ino_t left = here.st_ino;
+    ready = enter(openat(dirfd(stream), "..", flags), above.empty() ? 0 : above.back().inode);
+    if (ready && !above.empty()) {
+      seekdir(stream, above.back().position);
+      above.pop_back();
+    } else if (ready) {
+      dirent *entry;
+      while ((entry = readdir(stream)) && entry->d_ino != left) {}
+      ready = entry != nullptr;
+    }
+  }
+  if (stream) closedir(stream);
+  return ready || fail(error, "storage ownership cannot be read from every directory");
+}
+// Hands each of a file's data extents to visit, within what may be read back.
+template <typename Visit>
+static inline const char *walkExtents(int file, off_t size, uint64_t& logicalBytes, Visit&& visit) {
+  constexpr const char *unreadable = "its data cannot be read back";
+  off_t offset = 0;
+  uint32_t extents = 0;
+  while (offset < size) {
+    errno = 0;
+    const off_t start = lseek(file, offset, SEEK_DATA);
+    if (start >= size || (start < 0 && errno == ENXIO)) return nullptr;
+    const off_t end = start < 0 ? -1 : std::min(lseek(file, start, SEEK_HOLE), size);
+    if (start < offset || end <= start) return unreadable;
+    if (++extents > maximumExtents) return "the file has more than 100000 data extents";
+    if (uint64_t(end - start) > maximumLogicalBytes - logicalBytes) return "the storage holds more than 8 GiB of data";
+    logicalBytes += uint64_t(end - start);
+    if (!visit(start, end)) return unreadable;
+    offset = end;
+  }
+  return nullptr;
+}
+static inline bool inspect(int root, Owners owners, Tree& tree, bool hash, String *error, bool ownershipOnly = false, bool live = false) {
   tree = {};
   struct stat metadata {};
   if (fstat(root, &metadata) || !S_ISDIR(metadata.st_mode))
     return fail(error, "storage ownership payload is not a directory");
-  if (!collect(root, root, "", metadata.st_dev, target, tree, error, ownershipOnly)) return false;
+  if (ownershipOnly) {
+    bool owned = false;
+    if (!ownsEverything(root, owners, owned, error)) return false;
+    tree.priorUID = !owned;
+    return true;
+  }
+  owners.resolve(metadata);
+  if (!collect(root, root, "", metadata.st_dev, owners, tree, error, live)) return false;
+  if (!tree.priorUID) tree.priorUID = tree.topUID;
   if (!hash) return true;
   EVP_MD_CTX *digest = EVP_MD_CTX_new();
   if (!digest) return fail(error, "storage ownership digest allocation failed");
@@ -148,35 +301,25 @@ static inline bool inspect(int root, uint32_t target, Tree& tree, bool hash, Str
         std::to_string(directory ? 0 : entry.metadata.st_size) + (directory ? ":d\n" : ":f\n");
     ready = ready && EVP_DigestUpdate(digest, identity.data(), identity.size()) == 1;
     if (directory) continue;
-    if (entry.metadata.st_size < 0) { ready = false; break; }
     int file = openEntry(root, entry.path, false);
     if (file < 0) { ready = false; break; }
     // HSE reserves very large sparse files. Hash the size and the kernel's
     // data extents, including their offsets; do not materialize or read holes.
-    off_t offset = 0;
-    uint32_t extents = 0;
-    while (ready && offset < entry.metadata.st_size) {
-      errno = 0;
-      off_t start = lseek(file, offset, SEEK_DATA);
-      if (start < 0 && errno == ENXIO) break;
-      off_t end = start < 0 ? -1 : lseek(file, start, SEEK_HOLE);
-      if (start < offset || end <= start || end > entry.metadata.st_size || ++extents > 100'000 ||
-          uint64_t(end - start) > (8ULL << 30) - logicalBytes) { ready = false; break; }
-      logicalBytes += uint64_t(end - start);
+    const char *reason = walkExtents(file, entry.metadata.st_size, logicalBytes, [&](off_t start, off_t end) {
       std::string extent = std::to_string(start) + ":" + std::to_string(end - start) + "\n";
-      ready = EVP_DigestUpdate(digest, extent.data(), extent.size()) == 1;
+      bool same = EVP_DigestUpdate(digest, extent.data(), extent.size()) == 1;
       off_t position = start;
-      while (ready && position < end) {
+      while (same && position < end) {
         ssize_t count = pread(file, bytes.data(), size_t(std::min<off_t>(bytes.size(), end - position)), position);
         if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) { ready = false; break; }
+        if (count <= 0) return false;
         position += count;
-        ready = EVP_DigestUpdate(digest, bytes.data(), size_t(count)) == 1;
+        same = EVP_DigestUpdate(digest, bytes.data(), size_t(count)) == 1;
       }
-      offset = end;
-    }
+      return same;
+    });
     close(file);
-    if (!ready) break;
+    if (reason) { EVP_MD_CTX_free(digest); return refuse(error, entry.path, reason); }
   }
   std::array<uint8_t, 32> hashBytes {};
   unsigned size = 0;
@@ -187,17 +330,48 @@ static inline bool inspect(int root, uint32_t target, Tree& tree, bool hash, Str
   for (uint8_t byte : hashBytes) { tree.manifest.append(hex[byte >> 4]); tree.manifest.append(hex[byte & 15]); }
   return true;
 }
-static inline bool normalize(int root, uint32_t source, uint32_t target, String *error) {
+// Whether transfer() would take this storage, asked while its application
+// still runs: a refusal must come before that application is stopped. A
+// socket is not a refusal, transfer() leaves it behind. Like transfer(), it
+// opens every entry, which takes seconds on a large tree: never on the Ring.
+static inline bool transferable(int root, const Owners& owners, String *error) {
   Tree tree;
-  if (!inspect(root, target, tree, false, error) || (tree.priorUID && tree.priorUID != source))
+  // The first look may lose its way in a changing tree; the second names why.
+  if (inspect(root, owners, tree, false, nullptr, true) && !tree.priorUID) return true;
+  if (!inspect(root, owners, tree, false, error, false, true)) return false;
+  uint64_t logicalBytes = 0;
+  for (const auto& entry : tree.entries) {
+    if (!S_ISREG(entry.metadata.st_mode)) continue;
+    int file = openEntry(root, entry.path, false);
+    if (file < 0 && errno == ENOENT) continue;
+    const char *reason = file < 0 ? "it cannot be opened" :
+        walkExtents(file, entry.metadata.st_size, logicalBytes, [](off_t, off_t) { return true; });
+    if (file >= 0) close(file);
+    if (reason) return refuse(error, entry.path, reason);
+  }
+  return true;
+}
+static inline bool normalize(int root, uint32_t source, const Owners& owners, String *error) {
+  const uint32_t target = owners.target;
+  Tree tree;
+  // The top directory is converted last, so it may be the only one left.
+  if (!inspect(root, owners, tree, false, error) ||
+      (owners.previous <= 0 && tree.priorUID && tree.priorUID != source && tree.priorUID != tree.topUID))
     return fail(error, "storage ownership copy identity differs");
   for (auto it = tree.entries.rbegin(); it != tree.entries.rend(); ++it) {
     int file = openEntry(root, it->path, S_ISDIR(it->metadata.st_mode));
     struct stat now {};
     bool ready = file >= 0 && !fstat(file, &now) && now.st_ino == it->metadata.st_ino &&
-        now.st_dev == it->metadata.st_dev && (now.st_uid == source || now.st_uid == target) &&
+        now.st_dev == it->metadata.st_dev && now.st_uid == it->metadata.st_uid &&
         !fchown(file, target, target) && !fchmod(file, it->metadata.st_mode & 0777) && !fsync(file);
     if (file >= 0) close(file);
+    if (!ready) return fail(error, "storage ownership copy normalization failed");
+  }
+  for (const auto& path : tree.sockets) {
+    const size_t slash = path.rfind('/');
+    int parent = openEntry(root, slash == std::string::npos ? std::string() : path.substr(0, slash), true);
+    bool ready = parent >= 0 && !unlinkat(parent, path.c_str() + (slash == std::string::npos ? 0 : slash + 1), 0) && !fsync(parent);
+    if (parent >= 0) close(parent);
     if (!ready) return fail(error, "storage ownership copy normalization failed");
   }
   return true;
@@ -252,12 +426,12 @@ static inline bool readReceipt(int root, const std::string& name, Receipt& recei
   return BitseryEngine::deserializeSafe(encoded, receipt) || fail(error, "storage ownership receipt is malformed");
 }
 
-// snapshot(source, target) is the existing ContainerManager Btrfs snapshot owner.
-// The caller has already verified the canonical backend and an empty cgroup.
+// ran is set while data is the tree this container, with a runAsID, already ran on.
 template <typename Snapshot>
-static bool transfer(int root, const String& rootPath, uint128_t container, uint64_t deployment,
-                     uint32_t target, const String& artifact, uint64_t artifactBytes, Snapshot&& snapshot, String *error) {
-  if (!container || !deployment || !target || target % 65'535 ||
+static bool convert(int root, const String& rootPath, uint128_t container, uint64_t deployment, Owners owners,
+                    const String& artifact, uint64_t artifactBytes, Snapshot&& snapshot, bool& ran, String *error) {
+  const uint32_t target = owners.target;
+  if (!container || !deployment || !owners.valid() ||
       !prodigyIsSHA256HexDigest(artifact) || !artifactBytes) return fail(error, "storage ownership authority is invalid");
   uint128_t filesystem = 0;
   if (!filesystemID(root, filesystem)) return fail(error, "storage ownership backend is not Btrfs");
@@ -269,13 +443,17 @@ static bool transfer(int root, const String& rootPath, uint128_t container, uint
   const uint64_t dataID = subvolumeID(data);
   Receipt receipt;
   bool exists = false;
-  bool ready = readReceipt(root, receiptName, receipt, exists, error);
+  struct stat top {};
+  bool ready = readReceipt(root, receiptName, receipt, exists, error) &&
+      (!fstat(data, &top) || fail(error, "storage ownership data subvolume is unavailable"));
   if (!ready) { close(data); return false; }
+  ran = owners.runAsID && owners.previous == Owners::unknown && owners.holds(top) && (!exists || receipt.source == dataID);
+  owners.resolve(top); // From here on also for the copy, whose top directory changes.
   if (!exists) {
     Tree tree;
-    ready = inspect(data, target, tree, false, error, true);
+    ready = inspect(data, owners, tree, false, error, true);
     if (!ready || !tree.priorUID) { close(data); return ready; }
-    ready = inspect(data, target, tree, true, error);
+    ready = (!ran || transferable(data, owners, error)) && inspect(data, owners, tree, true, error);
     receipt.container = container; receipt.deployment = deployment; receipt.filesystem = filesystem;
     receipt.artifact = artifact; receipt.artifactBytes = artifactBytes;
     receipt.source = dataID; receipt.sourceUID = tree.priorUID; receipt.targetUID = target; receipt.manifest = tree.manifest;
@@ -299,7 +477,7 @@ static bool transfer(int root, const String& rootPath, uint128_t container, uint
       copy = openat(root, copyName.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     }
     Tree tree;
-    ready = copy >= 0 && inspect(copy, target, tree, true, error) && tree.manifest == receipt.manifest &&
+    ready = copy >= 0 && inspect(copy, owners, tree, true, error) && tree.manifest == receipt.manifest &&
         tree.priorUID == receipt.sourceUID && (receipt.copy = subvolumeID(copy)) != 0 && receipt.copy != receipt.source;
     receipt.phase = 1;
     ready = ready && !fsync(root) && writeReceipt(root, receiptName, receipt, error) && checkpoint(1);
@@ -318,18 +496,22 @@ static bool transfer(int root, const String& rootPath, uint128_t container, uint
     // An exchange can be durable before its final receipt. Once committed,
     // ordinary application writes may change the manifest, never the owner.
     Tree tree;
-    ready = inspect(data, target, tree, receipt.phase != 3, error, receipt.phase == 3) && !tree.priorUID &&
+    ready = inspect(data, owners, tree, receipt.phase != 3, error, receipt.phase == 3) && !tree.priorUID &&
         (receipt.phase == 3 || tree.manifest == receipt.manifest);
     receipt.phase = 3;
     ready = ready && writeReceipt(root, receiptName, receipt, error);
   } else if (currentData == receipt.source && currentCopy == receipt.copy && receipt.phase < 3) {
     Tree sourceTree, copyTree;
-    ready = inspect(data, target, sourceTree, true, error) && sourceTree.manifest == receipt.manifest &&
-        sourceTree.priorUID == receipt.sourceUID && normalize(copy, receipt.sourceUID, target, error) &&
-        inspect(copy, target, copyTree, true, error) && !copyTree.priorUID && copyTree.manifest == receipt.manifest;
+    ready = inspect(data, owners, sourceTree, true, error) && sourceTree.manifest == receipt.manifest &&
+        sourceTree.priorUID == receipt.sourceUID && normalize(copy, receipt.sourceUID, owners, error) &&
+        inspect(copy, owners, copyTree, true, error) && !copyTree.priorUID && copyTree.manifest == receipt.manifest;
     receipt.phase = 2;
     ready = ready && writeReceipt(root, receiptName, receipt, error) && checkpoint(2);
-    if (ready) ready = !renameat2(root, "data", root, copyName.c_str(), RENAME_EXCHANGE) && !fsync(root) && checkpoint(3);
+    if (ready) {
+      ready = !renameat2(root, "data", root, copyName.c_str(), RENAME_EXCHANGE);
+      if (ready) ran = false;
+      ready = ready && !fsync(root) && checkpoint(3);
+    }
     if (ready) { receipt.phase = 3; ready = writeReceipt(root, receiptName, receipt, error); }
   } else ready = false;
   close(data); close(copy);
@@ -376,6 +558,30 @@ static bool retireSource(int root, uint128_t container, String *error) {
   args.flags = BTRFS_SUBVOL_SPEC_BY_ID;
   args.subvolid = sourceID;
   if (ioctl(root, BTRFS_IOC_SNAP_DESTROY_V2, &args) || fsync(root)) return fail(error, "storage ownership source retirement failed");
+  return true;
+}
+
+// snapshot(source, target) is the existing ContainerManager Btrfs snapshot owner.
+// The caller has already verified the canonical backend and an empty cgroup.
+template <typename Snapshot>
+static bool transfer(int root, const String& rootPath, uint128_t container, uint64_t deployment, const Owners& owners,
+                     const String& artifact, uint64_t artifactBytes, Snapshot&& snapshot, String *error) {
+  bool ran = false;
+  String reason;
+  if (convert(root, rootPath, container, deployment, owners, artifact, artifactBytes, snapshot, ran, &reason)) return true;
+  if (!ran) {
+    if (error) *error = std::move(reason);
+    return false;
+  }
+  // An older Neuron started this container without converting its files. If
+  // they cannot be converted, it restarts on them as it did there: only its
+  // successor is refused, while it still serves. The copy was not published,
+  // and is a leftover to retire once its receipt is gone.
+  basics_log("storage ownership left as an older Neuron started it container=%llu reason=%s\n",
+             (unsigned long long)container, reason.c_str());
+  String suffix; suffix.assignItoa(container);
+  (void)unlinkat(root, (".ownership-" + std::string(suffix.c_str()) + ".v1").c_str(), 0);
+  (void)retireSource(root, container, nullptr);
   return true;
 }
 } // namespace ProdigyStorageOwnership
