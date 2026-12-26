@@ -651,6 +651,7 @@ set_target_properties(prodigy_dns_resolver PROPERTIES OUTPUT_NAME prodigy-dns-re
 add_executable(prodigy_ready_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/ready_container.cpp)
 add_executable(prodigy_task_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/task_probe_container.cpp)
 add_executable(prodigy_client_handover_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/client_handover_probe_container.cpp)
+add_executable(prodigy_fleet_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/fleet_probe_container.cpp)
 add_executable(prodigy_pingpong_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_isolation ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_unready ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
@@ -671,6 +672,7 @@ set(
    PRODIGY_RUNTIME_CONTAINER_PROBE_TARGETS
    prodigy_task_probe_container
    prodigy_client_handover_probe_container
+   prodigy_fleet_probe_container
    prodigy_pingpong_container
    prodigy_pingpong_container_isolation
    prodigy_pingpong_container_unready
@@ -825,6 +827,7 @@ add_executable(prodigy_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_flee
 add_executable(prodigy_fleet_pairing_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_pairing_unit.cpp)
 add_executable(prodigy_fleet_growth_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_growth_unit.cpp)
 add_executable(prodigy_fleet_stores_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_stores_unit.cpp)
+add_executable(prodigy_fleet_probe_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_probe_unit.cpp)
 add_executable(prodigy_fleet_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_state_unit.cpp)
 add_executable(prodigy_fleet_link_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_link_unit.cpp)
 add_executable(prodigy_transport_crypto_benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_crypto_benchmark.cpp)
@@ -980,6 +983,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_fleet_pairing_unit
    prodigy_fleet_growth_unit
    prodigy_fleet_stores_unit
+   prodigy_fleet_probe_unit
    prodigy_fleet_link_unit
    prodigy_fleet_state_unit
    prodigy_transport_crypto_benchmark
@@ -1219,6 +1223,7 @@ target_compile_options(prodigy_ready_container PUBLIC -O2)
 target_compile_options(prodigy_dns_resolver PUBLIC -O2)
 target_compile_options(prodigy_task_probe_container PUBLIC -O2)
 target_compile_options(prodigy_client_handover_probe_container PUBLIC -O2)
+target_compile_options(prodigy_fleet_probe_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_isolation PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_unready PUBLIC -O2)
@@ -3460,6 +3465,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_fleet_growth_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_stores_unit COMMAND $<TARGET_FILE:prodigy_fleet_stores_unit>)
    set_tests_properties(prodigy_fleet_stores_unit PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_fleet_probe_unit COMMAND $<TARGET_FILE:prodigy_fleet_probe_unit>)
+   set_tests_properties(prodigy_fleet_probe_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_link_unit COMMAND $<TARGET_FILE:prodigy_fleet_link_unit>)
    set_tests_properties(prodigy_fleet_link_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_state_unit COMMAND $<TARGET_FILE:prodigy_fleet_state_unit>)

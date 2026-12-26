@@ -14995,8 +14995,10 @@ static void testFleetGrowthShortageIsAnOperatorIssue(TestSuite& suite)
     FleetStores stores(brain, &link);
     link.up = true;
     link.growth->fleetPeerUp(2);
-    suite.expect(link.says(applicationID, 1, 2, ProdigyFleetGrowthRoom::machines, 2) && told(2) == 1, "fleet_growth_shortage_names_the_cluster_and_the_machines");
-    suite.expect(link.says(applicationID, 1, 2, ProdigyFleetGrowthRoom::fits) && told(2) == 0, "fleet_growth_shortage_ends_with_the_machines");
+    suite.expect(link.says(applicationID, 1, 1, ProdigyFleetGrowthRoom::machines, 2) && told(2) == 0, "fleet_growth_shortage_matters_only_to_one_that_waits");
+    deployment.wantShardGroupWithFleet();
+    suite.expect(link.says(applicationID, 1, 1, ProdigyFleetGrowthRoom::machines, 2) && told(2) == 1, "fleet_growth_shortage_names_the_cluster_and_the_machines");
+    suite.expect(link.says(applicationID, 1, 1, ProdigyFleetGrowthRoom::fits) && told(2) == 0, "fleet_growth_shortage_ends_with_the_machines");
   }
   brain.deploymentsByApp.erase(applicationID);
   thisBrain = previousBrain;
