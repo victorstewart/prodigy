@@ -224,7 +224,8 @@ static inline void prodigyLogDeployHeapSnapshot(
 #define prodigyLogDeployHeapSnapshot(...) ((void)0)
 #endif
 
-static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
+// It is in service: what it runs serves, whether or not it takes more.
+static inline bool prodigyMachineServes(const Machine *machine)
 {
   if (machine == nullptr || machine->state != MachineState::healthy)
   {
@@ -241,6 +242,11 @@ static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
   }
 
   return BrainBase::neuronControlStreamActive(machine) && machine->runtimeReady;
+}
+
+static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
+{
+  return prodigyMachineServes(machine) && machine->leavingUntilMs == 0;
 }
 
 class MachineResourcesDelta {
@@ -6280,7 +6286,7 @@ public:
       if (member == down) return;
       ++live;
       if (member->state == ContainerState::healthy && member->runtimeReady && !member->recoveryHeld &&
-          !member->processLost && !statefulStoreStale(member) && prodigyMachineReadyForScheduling(member->machine)) ++serving;
+          !member->processLost && !statefulStoreStale(member) && prodigyMachineServes(member->machine)) ++serving;
     });
     if (serving * 2 <= statefulShardGroupReplicaCount)
     {
@@ -8246,7 +8252,7 @@ public:
       });
       if (live == containers.end() || (*live)->machine == nullptr ||
           (*live)->machine->uuid != desired.machineUUID || (*live)->state != ContainerState::healthy ||
-          !(*live)->runtimeReady || !prodigyMachineReadyForScheduling((*live)->machine) ||
+          !(*live)->runtimeReady || !prodigyMachineServes((*live)->machine) ||
           !thisBrain->statefulServingResourceObservationSupported((*live)->machine)) continue;
       ContainerView *container = *live;
       const uint16_t cores = uint16_t(applicationSharedCPUCoreHint(desired.plan.config));
@@ -12611,7 +12617,7 @@ public:
       return true;
     }
 
-    return prodigyMachineReadyForScheduling(container->machine);
+    return prodigyMachineServes(container->machine);
   }
 
   void discardRecoveredStatelessContainersOnUnavailableHosts(const char *reason)
@@ -14766,7 +14772,7 @@ public:
       if (owner) return "registered-routable-prefix-owner-ambiguous";
       owner = candidate;
     }
-    if (!prodigyMachineReadyForScheduling(owner)) return "registered-routable-prefix-owner-unavailable";
+    if (!prodigyMachineServes(owner)) return "registered-routable-prefix-owner-unavailable";
     if (!thisBrain->hasSwitchboardWormholeForwardingPath(owner, backend))
       return "registered-routable-prefix-forwarding-unavailable";
     return nullptr;

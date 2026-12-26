@@ -836,6 +836,7 @@ add_executable(prodigy_mothership_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/p
 add_executable(prodigy_mothership_fleet_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_command_unit.cpp)
 add_executable(prodigy_mothership_fleet_release_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_release_command_unit.cpp)
 target_compile_definitions(prodigy_mothership_fleet_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
+
 add_executable(prodigy_fleet_client_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_unit.cpp)
 add_executable(prodigy_fleet_client_brain_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_brain_unit.cpp)
 target_compile_definitions(prodigy_mothership_fleet_release_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
@@ -1006,6 +1007,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_fleet_probe_unit
    prodigy_mothership_fleet_unit
    prodigy_mothership_fleet_command_unit
+
    prodigy_fleet_client_unit
    prodigy_fleet_client_brain_unit
    prodigy_mothership_fleet_release_command_unit
@@ -3541,6 +3543,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_mothership_fleet_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_command_unit>)
    add_test(NAME prodigy_mothership_fleet_release_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_release_command_unit>)
    set_tests_properties(prodigy_mothership_fleet_command_unit PROPERTIES TIMEOUT 120)
+   set_tests_properties(prodigy_mothership_owned_cluster_command_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_fleet_datapath_unit COMMAND $<TARGET_FILE:prodigy_fleet_datapath_unit>)
    set_tests_properties(prodigy_fleet_datapath_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
    add_test(NAME prodigy_fleet_neuron_unit COMMAND $<TARGET_FILE:prodigy_fleet_neuron_unit>)

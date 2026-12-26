@@ -75,7 +75,7 @@ int main(void)
   MothershipDaemon::installClient(PRODIGY_TEST_BINARY_DIR "/mothership");
   {
     // 127.0.0.13 is a machine that is off.
-    ScopedControlSSHD sshd({"127.0.0.11", "127.0.0.12", "127.0.0.15", "127.0.0.14"}, note.c_str(), "127.0.0.14");
+    ScopedControlSSHD sshd({"127.0.0.11", "127.0.0.12", "127.0.0.15", "127.0.0.14", "127.0.0.16"}, note.c_str(), "127.0.0.14");
     expect(sshd.ready(), "machines_are_reachable", std::string(sshd.failure.c_str()));
     if (!sshd.ready()) return 1;
     StandInBrain brain(scratch + "/one.sock");
@@ -147,8 +147,44 @@ int main(void)
     expect(exitCode == 0 && has(output, "adoptedAdded=1") && has(output, "topologyMachines=5") && has(commands, "127.0.0.14: ") && has(commands, "AUTH=") &&
                !has(commands, "127.0.0.11: "), "a_machine_is_added", output + commands);
 
+    // What runs on it moves off first. If that takes too long it stays.
+    auto forgetRequests = [&](void) {
+      std::lock_guard guard(brain.mutex);
+      brain.leaves.clear();
+      brain.changes.clear();
+    };
+    auto brainSaw = [&](uint32_t drains, uint32_t keeps, uint32_t abandons, std::vector<std::pair<uint32_t, uint32_t>> changes) {
+      std::unique_lock guard(brain.mutex);
+      uint32_t seen[3] = {};
+      for (const ProdigyMachinesLeave& leave : brain.leaves) ++seen[size_t(leave.action)];
+      const bool ok = seen[0] == drains && seen[1] == keeps && seen[2] == abandons && brain.changes == changes;
+      if (!ok) std::fprintf(stderr, "the brain saw drains=%u keeps=%u abandons=%u changes=%zu\n", seen[0], seen[1], seen[2], brain.changes.size());
+      guard.unlock();
+      forgetRequests();
+      return ok;
+    };
+    auto brainWaits = [&](uint32_t looks, ProdigyMachineLeaveState state) {
+      std::lock_guard guard(brain.mutex);
+      brain.busyLooks = looks;
+      brain.leaveState = state;
+    };
+    auto setWith = [&](const std::string& machines, const char *option, const std::string& more = {}) {
+      return run("setClusterMachines homelab '{\"machines\":[" + machines + "]" + more + "}' " + option);
+    };
+    forgetRequests();
+    brainWaits(1000, ProdigyMachineLeaveState::busy);
+    output = setWith(brains + "," + off, "--wait=1");
+    expect(exitCode != 0 && has(output, "no machine was removed") && has(output, "still runs 2 containers: stand-in reason") && has(output, "--now") &&
+               asked().empty() && brainSaw(2, 1, 0, {}), "a_machine_that_does_not_empty_stays", output);
+    output = setWith(brains + "," + off, "--soon");
+    expect(exitCode != 0 && has(output, "--accept-data-loss") && brainSaw(0, 0, 0, {}), "an_unknown_option_is_refused", output);
+    {
+      std::lock_guard guard(brain.mutex);
+      brain.busyLooks = 1;
+    }
     output = set(brains + "," + off);
     commands = asked();
+    expect(brainSaw(2, 0, 0, {{0, 1}}), "a_machine_is_emptied_before_it_leaves", output);
     expect(exitCode == 0 && has(output, "removed=1") && has(output, "topologyMachines=4") && has(commands, "127.0.0.14: ") && has(commands, "rm -rf") &&
                !has(commands, "127.0.0.11: ") && !has(commands, "127.0.0.12: "), "a_machine_that_leaves_is_wiped", output + commands);
 
@@ -167,6 +203,38 @@ int main(void)
     expect(exitCode == 0 && has(output, "success=1") && has(output, "wiped=0"), "it_is_confirmed_gone", output);
     output = set(brains);
     expect(exitCode == 0 && has(output, "topologyMachines=3"), "and_the_removal_ends", output);
+    (void)asked();
+
+    // Without a wait, and with an older Brain that knows none.
+    auto rejoin = [&](void) {
+      output = set(brains + "," + worker, operatorKey);
+      (void)asked();
+      return exitCode == 0;
+    };
+    forgetRequests();
+    bool ready = rejoin();
+    output = setWith(brains, "--now");
+    expect(ready && exitCode == 0 && has(output, "removed=1") && brainSaw(0, 0, 0, {{1, 0}, {0, 1}}), "now_does_not_wait", output);
+    ready = rejoin();
+    output = setWith(brains, "--accept-data-loss");
+    expect(ready && exitCode == 0 && has(output, "removed=1") && brainSaw(0, 0, 1, {{1, 0}, {0, 1}}), "accepted_data_loss_is_told_to_the_brain", output);
+    ready = rejoin();
+    {
+      std::lock_guard guard(brain.mutex);
+      brain.version = ProdigyMachineLeaveMinimumVersion - 1;
+    }
+    output = set(brains);
+    expect(ready && exitCode == 0 && has(output, "removed=1") && has(output, "older Prodigy") && brainSaw(0, 0, 0, {{1, 0}, {0, 1}}), "an_older_brain_removes_as_before", output);
+    {
+      std::lock_guard guard(brain.mutex);
+      brain.version = ProdigyBinaryVersion;
+    }
+    // A machine that replaces another joins before the other one empties.
+    ready = rejoin();
+    output = set(brains + "," + listed("127.0.0.16", false), operatorKey);
+    expect(ready && exitCode == 0 && brainSaw(1, 0, 0, {{1, 0}, {1, 0}, {0, 1}}), "a_replacement_joins_first", output);
+    output = set(brains);
+    expect(exitCode == 0 && brainSaw(1, 0, 0, {{0, 1}}), "the_replacement_leaves_again", output);
     (void)asked();
 
     // Nothing can be bought.

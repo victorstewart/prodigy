@@ -86,7 +86,10 @@ mothership setClusterMachines homelab @machines.json
 - The operator key is only needed when a machine is new. Mothership uses it once, to install the cluster's own key.
 - `nBrains` is optional and keeps its value when left out.
 - A machine that leaves is stopped and wiped over SSH. If it cannot be reached, the command wipes the others, fails and names it. Make it reachable and repeat the command, or state that it will never return with [`confirmMachineGone`](../reference/cli.md#machines-removed-from-a-cluster-that-lists-its-machines).
-- Remove one machine at a time and wait until `applicationReport` shows every application healthy again before the next. A machine that leaves is treated like one that failed: its containers start elsewhere, and a database copies its data to the new member from the others. Two machines that leave together can take the majority of a database with them.
+- A machine that leaves is emptied first. New machines in the same list join before that, so they can take the work. Then the cluster places nothing new on the machine that leaves, moves its containers, and removes it when nothing runs on it. A database gives up one copy at a time, and only while its other copies are healthy.
+- The command waits up to 30 minutes for this, or as long as `--wait=<seconds>` says, and prints what it waits for. If the machine is not empty by then, nothing is removed and the machine takes work again.
+- With three machines and a database that keeps three copies, no other machine has room for the third copy. Use `--now` to remove the machine without waiting: the database runs on its two other copies until another machine joins. A Brain that replaces another one also needs no option. The new machine joins in the same step in which the old one leaves, and what could not move starts there again.
+- The cluster refuses a removal that would leave a database without a healthy majority of its copies, also with `--now`. See [when a removal is refused](../reference/cli.md#when-a-removal-is-refused) for machines that are already dead.
 
 ## Before you create a cluster
 
