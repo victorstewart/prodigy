@@ -64,7 +64,9 @@ public:
   // Whether the application takes client work here. Its pairings with other
   // clusters stay either way.
   virtual void serveClients(uint16_t applicationID, bool serve) = 0;
-  // Stops every container of the application and forgets its deployments.
+  // Goes on stopping every container of the application and forgets its
+  // deployments when they are gone. Called until the application no longer runs;
+  // nothing of it may start meanwhile, on this master or the next.
   virtual void stopApplication(uint16_t applicationID) = 0;
 };
 
@@ -94,7 +96,7 @@ public:
 
 private:
 
-  enum class Step : uint8_t { none, name, credentials, authority, measure, version, admit };
+  enum class Step : uint8_t { none, name, credentials, authority, measure, version, admit, forget };
 
   struct Retry {
     uint64_t generation = 0;
@@ -163,6 +165,11 @@ private:
     note(applicationID, next);
   }
 
+  static uint32_t credentialsKey(uint16_t applicationID)
+  {
+    return (uint32_t(ProdigyFleetEntryKind::credentials) << 16) | applicationID;
+  }
+
   bool due(uint32_t key, uint64_t generation, int64_t nowMs) const
   {
     auto it = retries.find(key);
@@ -181,6 +188,16 @@ private:
   void refuse(const String& reason)
   {
     const uint16_t applicationID = work->entry.applicationID;
+    if (step == Step::forget)
+    {
+      later(credentialsKey(applicationID), work->entry.generation);
+      ProdigyFleetReleaseProgress next = row(applicationID);
+      next.detail.assign("removing its credentials: "_ctv);
+      next.detail.append(reason);
+      note(applicationID, next);
+      finish();
+      return;
+    }
     later(work->entry.key(), work->entry.generation);
     if (work->entry.kind == ProdigyFleetEntryKind::release)
       state(applicationID, work->entry.generation, ProdigyFleetReleaseState::refused, reason);
@@ -406,22 +423,53 @@ private:
     if (clientsRefusedAtMs.erase(applicationID) != 0) host.serveClients(applicationID, true);
   }
 
+  void forgetRow(uint16_t applicationID)
+  {
+    if (progress.erase(applicationID) != 0) dirty = true;
+    clientsRefusedAtMs.erase(applicationID);
+    waits.erase(applicationID);
+    retries.erase(credentialsKey(applicationID));
+  }
+
   // Leaves an application that no longer belongs here. Nothing waits for this,
   // so it takes as long as it takes, and until the end the application can go
   // back to serving if the clusters that were to take over are lost.
-  void leave(uint16_t applicationID, const ProdigyFleetCatalogue::Shared& held)
+  // Returns true when it began a step.
+  bool leave(uint16_t applicationID, const ProdigyFleetCatalogue::Shared& held, int64_t nowMs)
   {
     const ProdigyFleetRelease& release = *held->release;
     const uint64_t generation = held->entry.generation;
     const ProdigyFleetReleaseProgress current = row(applicationID);
     const ProdigyFleetReleasesHost::Running running = host.running(applicationID);
-    // Only what the fleet deployed here is the fleet's to stop.
-    if ((current.runningGeneration == 0 && current.deploymentID == 0) || !running.runs)
+    if (!running.runs)
     {
-      if (progress.erase(applicationID) != 0) dirty = true;
-      clientsRefusedAtMs.erase(applicationID);
-      waits.erase(applicationID);
-      return;
+      const ApplicationApiCredentialSet *credentials = host.credentials(applicationID);
+      if (current.credentialsGeneration == 0 || credentials == nullptr || credentials->credentials.empty())
+      {
+        forgetRow(applicationID);
+        return false;
+      }
+      // The secrets go with the application.
+      state(applicationID, generation, ProdigyFleetReleaseState::stopping, current.detail);
+      if (step != Step::none || !due(credentialsKey(applicationID), generation, nowMs)) return false;
+      work = held;
+      ApiCredentialSetUpsertRequest request = {};
+      request.applicationID = applicationID;
+      request.reason.assign("fleet"_ctv);
+      for (const ApiCredential& credential : credentials->credentials) request.removeCredentialNames.push_back(credential.name);
+      ask(Step::forget, MothershipTopic::upsertApiCredentialSet, request);
+      return true;
+    }
+    // Only what the fleet deployed here is the fleet's to stop.
+    if (current.runningGeneration == 0 && current.deploymentID == 0)
+    {
+      forgetRow(applicationID);
+      return false;
+    }
+    if (current.state == ProdigyFleetReleaseState::stopping)
+    {
+      host.stopApplication(applicationID);
+      return false;
     }
     auto leaving = [&](const String& detail) { state(applicationID, generation, ProdigyFleetReleaseState::leaving, detail); };
     Vector<ProdigyFleetPeerRelease> seen;
@@ -432,14 +480,14 @@ private:
       serveClientsAgain(applicationID);
       waitFor(applicationID, generation, blocker);
       leaving(blocker == 0 ? String("no cluster that is to keep it can be reached"_ctv) : about("waiting for the release to run in cluster", blocker));
-      return;
+      return false;
     }
     if (!release.withdrawn && running.shardGroups != 0 && !release.discardsData)
     {
       if (!release.plan.fleet.replicate)
       {
         leaving("kept: no other cluster has its data"_ctv);
-        return;
+        return false;
       }
       auto refused = clientsRefusedAtMs.find(applicationID);
       if (refused == clientsRefusedAtMs.end())
@@ -450,11 +498,12 @@ private:
       if (!writesReached(applicationID, running.shardGroups, refused->second, release, seen))
       {
         leaving("waiting for another cluster to have its last writes"_ctv);
-        return;
+        return false;
       }
     }
-    leaving("stopping"_ctv);
+    state(applicationID, generation, ProdigyFleetReleaseState::stopping, {});
     host.stopApplication(applicationID);
+    return false;
   }
 
   // Moves one application forward. Returns true when it began a step.
@@ -464,11 +513,26 @@ private:
     const uint64_t generation = held->entry.generation;
     if (!release.runsIn(localTag))
     {
-      if (step == Step::none || work->entry.applicationID != applicationID) leave(applicationID, held);
-      // One that is leaving still takes a rotation until it has stopped.
-      if (!progress.contains(applicationID)) return false;
+      if ((step == Step::none || work->entry.applicationID != applicationID) && leave(applicationID, held, nowMs)) return true;
+      // One that is leaving still takes a rotation until it is being stopped.
+      if (!progress.contains(applicationID) || row(applicationID).state == ProdigyFleetReleaseState::stopping) return false;
     }
     ProdigyFleetReleaseProgress current = row(applicationID);
+    if (current.state == ProdigyFleetReleaseState::stopping)
+    {
+      // It belongs here again, but part of it is gone. It starts afresh.
+      if (host.running(applicationID).runs)
+      {
+        host.stopApplication(applicationID);
+        return false;
+      }
+      current.state = ProdigyFleetReleaseState::waiting;
+      current.generation = 0;
+      current.runningGeneration = 0;
+      current.deploymentID = 0;
+      current.detail.clear();
+      note(applicationID, current);
+    }
     if (step == Step::none)
     {
       const ProdigyFleetCatalogue::Shared credentials = catalogue.find(ProdigyFleetEntryKind::credentials, applicationID);
@@ -994,6 +1058,20 @@ public:
       else if (!response.success) refuse(response.failure);
       else applied(ProdigyFleetEntryKind::credentials);
     }
+    else if (expects(Step::forget, MothershipTopic::upsertApiCredentialSet))
+    {
+      ApiCredentialSetUpsertResponse response = {};
+      if (lost || !read(body, response)) refuse(unanswered());
+      else if (!response.success) refuse(response.failure);
+      else
+      {
+        ProdigyFleetReleaseProgress next = row(work->entry.applicationID);
+        next.credentialsGeneration = 0;
+        next.detail.clear();
+        note(work->entry.applicationID, next);
+        finish();
+      }
+    }
     else if (expects(Step::authority, MothershipTopic::upsertTlsVaultFactory))
     {
       TlsVaultFactoryUpsertResponse response = {};
@@ -1105,6 +1183,13 @@ public:
       if (it != peer.progress.end() && it->second.runningGeneration != 0 && it->second.authorityGeneration < generation) return false;
     }
     return true;
+  }
+
+  // Whether the application is being stopped, so that nothing of it may start.
+  bool stopping(uint16_t applicationID) const
+  {
+    auto it = progress.find(applicationID);
+    return it != progress.end() && it->second.state == ProdigyFleetReleaseState::stopping;
   }
 
   // The fleet deploys this application here, so no single cluster's command may.

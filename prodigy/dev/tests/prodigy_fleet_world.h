@@ -98,6 +98,7 @@ struct Cluster final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks
   bool hangs = false;  // releases never finish here
   bool credentialsRefused = false;
   uint32_t shardGroups = 0;
+  int64_t stopsTakeMs = 0, stoppingSinceMs = 0;
   uint64_t versions = 0;
   String reservedPlan, reservedImage;
   Vector<Deployment> deployments;
@@ -178,7 +179,14 @@ struct Cluster final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks
   void serveClients(uint16_t, bool serve) override { servesClients = serve; }
   void stopApplication(uint16_t) override
   {
-    ++stops;
+    if (deployments.empty()) return;
+    if (stoppingSinceMs == 0)
+    {
+      ++stops;
+      stoppingSinceMs = nowMs();
+    }
+    if (nowMs() - stoppingSinceMs < stopsTakeMs) return;
+    stoppingSinceMs = 0;
     deployments.clear();
   }
 

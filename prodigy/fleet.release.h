@@ -288,7 +288,8 @@ enum class ProdigyFleetReleaseState : uint8_t {
   healthy = 4,   // finished: this cluster runs it
   unhealthy = 5, // failed here, and starts in no other cluster
   refused = 6,   // this cluster has no room or cannot run it; it tries again by itself and holds up nobody
-  leaving = 7    // stops the application, which no longer belongs here, once the others have its last writes
+  leaving = 7,   // stops the application, which no longer belongs here, once the others have its last writes
+  stopping = 8   // is stopping it, from which there is no way back: it ends here even if the release comes to include it again
 };
 
 static inline const char *prodigyFleetReleaseStateName(ProdigyFleetReleaseState state)
@@ -302,6 +303,7 @@ static inline const char *prodigyFleetReleaseStateName(ProdigyFleetReleaseState 
     case ProdigyFleetReleaseState::unhealthy: return "unhealthy";
     case ProdigyFleetReleaseState::refused: return "refused";
     case ProdigyFleetReleaseState::leaving: return "leaving";
+    case ProdigyFleetReleaseState::stopping: return "stopping";
   }
   return "unknown";
 }

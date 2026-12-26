@@ -292,6 +292,56 @@ static void scopes(void)
   expect(world[3].stops == 1 && world[3].releases->progress.empty(), "a_withdrawn_application_stops_everywhere");
 }
 
+// Stopping takes a while, and what comes in between must not leave half an
+// application behind.
+static void leavesForGood(void)
+{
+  World world(2);
+  const String blob = image('p', 1000);
+  ProdigyFleetCredentials set = {};
+  set.credentials.push_back(credential("mail", 10, "one"));
+  world[1].hold(blob);
+  world[1].stopsTakeMs = 60'000;
+  world[1].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 10, release(blob, {}, 10)),
+                    world.mothership.sign(ProdigyFleetEntryKind::credentials, 10, set)});
+  world.until(300, [&] { return world[1].healthy(10) && world[2].healthy(10); });
+  ProdigyFleetRelease moved = release(blob, {2}, 10);
+  moved.leaving.push_back(1);
+  world[1].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 20, moved)});
+  expect(world.until(60, [&] { return world[1].is(ProdigyFleetReleaseState::stopping); }) >= 0 && world[1].releases->stopping(app),
+         "a_cluster_says_that_it_is_stopping");
+  world[1].newMaster();
+  world.connect(1);
+  expect(world[1].releases->stopping(app), "the_next_master_knows_it");
+  // A rotation is not for a cluster that is stopping.
+  set.credentials[0] = credential("mail", 20, "two");
+  world[2].publish({world.mothership.sign(ProdigyFleetEntryKind::credentials, 20, set)});
+  world.run(10);
+  expect(world[1].credentialUpdates == 1 && world[2].credentialUpdates == 2, "it_takes_no_rotation_while_it_stops");
+  world[1].credentialsRefused = true;
+  world.run(120);
+  expect(world[1].deployments.empty() && world[1].is(ProdigyFleetReleaseState::stopping) && !world[1].credentialSet.credentials.empty(),
+         "it_is_not_done_before_its_credentials_are_gone");
+  world[1].credentialsRefused = false;
+  world.run(120);
+  expect(world[1].credentialSet.credentials.empty() && world[1].releases->progress.empty() && world[1].stops == 1 &&
+         world[1].releases->catalogue.entries.size() == 1, "it_keeps_none_of_its_secrets");
+
+  // It is wanted back while it stops: it ends first, then starts afresh.
+  world[2].stopsTakeMs = 60'000;
+  ProdigyFleetRelease back = release(blob, {1}, 10);
+  back.leaving.push_back(2);
+  world[1].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 30, back)});
+  expect(world.until(600, [&] { return world[2].is(ProdigyFleetReleaseState::stopping); }) > 0 && world[1].healthy(30), "it_moves_back");
+  world[2].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 40, release(blob, {}, 10))});
+  world.run(10);
+  expect(world[2].is(ProdigyFleetReleaseState::stopping) && world[2].admissions == 1, "what_is_being_stopped_ends_first");
+  expect(world.until(600, [&] { return world[2].healthy(40); }) > 0 && world[2].admissions == 2 && world[2].servesClients &&
+         world[1].admissions == 2, "then_it_starts_afresh");
+  world.run(60);
+  expect(world[1].healthy(40) && world[1].admissions == 2, "and_the_other_runs_on");
+}
+
 static void plansAlone(void)
 {
   World world(1);
@@ -341,6 +391,7 @@ int main(void)
   secrets();
   forgeries();
   scopes();
+  leavesForGood();
   plansAlone();
   reports();
   std::printf("%s\n", failures == 0 ? "prodigy_fleet_releases_unit: all passed" : "prodigy_fleet_releases_unit: FAILED");
