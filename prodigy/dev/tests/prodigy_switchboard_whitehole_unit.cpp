@@ -3272,6 +3272,52 @@ static void exerciseHostIngressRemoteQuicPortalPagedDatagrams(TestSuite& suite)
   suite.expect(tunnels == datagramCount && others == 0,
                "switchboard_host_ingress_paged_quic_routes_every_datagram_to_remote_server");
 
+  // A datagram relayed by a sibling in plain IPv4-in-IPv6. Only a portal whose
+  // CID was read after decapsulation names the remote server, and only a named
+  // remote server counts as a refused relay. The linear head again ends at the
+  // inner UDP header. A packet socket cannot mark a train as tunnelled, and the
+  // sending interface would fail to segment it, so this is one large datagram.
+  for (const char *name : {"pwhgso0", "pwhgso1"})
+  {
+    struct ifreq link = {};
+    std::snprintf(link.ifr_name, sizeof(link.ifr_name), "%s", name);
+    link.ifr_mtu = 20'000;
+    sockets = sockets && ioctl(capture, SIOCSIFMTU, &link) == 0;
+  }
+  uint8_t siblingUnderlay[16] = {};
+  parseIPv6Bytes("fd00:10::4", siblingUnderlay);
+  std::vector<uint8_t> relayed(packet.size() + sizeof(struct ipv6hdr), 0);
+  std::memcpy(relayed.data(), packet.data(), sizeof(WhiteholeVirtioNetHeader) + sizeof(struct ethhdr));
+  WhiteholeVirtioNetHeader *relayedHeader = reinterpret_cast<WhiteholeVirtioNetHeader *>(relayed.data());
+  *relayedHeader = {};
+  relayedHeader->hdr_len = uint16_t(headerBytes + sizeof(struct ipv6hdr));
+  struct ethhdr *relayedEth = reinterpret_cast<struct ethhdr *>(relayed.data() + sizeof(WhiteholeVirtioNetHeader));
+  relayedEth->h_proto = htons(ETH_P_IPV6);
+  struct ipv6hdr *relayedOuter = reinterpret_cast<struct ipv6hdr *>(relayedEth + 1);
+  relayedOuter->version = 6;
+  relayedOuter->nexthdr = IPPROTO_IPIP;
+  relayedOuter->hop_limit = 64;
+  relayedOuter->payload_len = htons(uint16_t(headerBytes - sizeof(struct ethhdr) + payloadBytes));
+  std::memcpy(relayedOuter->saddr.s6_addr, siblingUnderlay, 16);
+  std::memcpy(relayedOuter->daddr.s6_addr, route.source6, 16);
+  std::memcpy(relayedOuter + 1, ip4, headerBytes - sizeof(struct ethhdr) + payloadBytes);
+  bool counted = false;
+  const uint64_t refusedBefore = sumPerCPUCounter(ingressProgram, "ovl_relay_drop"_ctv, counted);
+  uint64_t refused = 0;
+  if (suite.require(sockets && counted && installOverlayIngressPeerIPv6(ingressProgram, siblingUnderlay, route.source6),
+                    "switchboard_host_ingress_paged_relayed_quic_installs_sibling") &&
+      suite.require(sendto(sender, relayed.data(), relayed.size(), 0, reinterpret_cast<struct sockaddr *>(&senderAddress),
+                           sizeof(senderAddress)) == ssize_t(relayed.size()),
+                    "switchboard_host_ingress_paged_relayed_quic_sends_datagram"))
+  {
+    for (uint32_t attempt = 0; attempt < 30 && refused == 0; ++attempt)
+    {
+      (void)poll(nullptr, 0, 10);
+      refused = sumPerCPUCounter(ingressProgram, "ovl_relay_drop"_ctv, counted) - refusedBefore;
+    }
+  }
+  suite.expect(refused >= 1, "switchboard_host_ingress_paged_relayed_quic_reads_the_connection_id");
+
   if (sender >= 0) close(sender);
   if (capture >= 0) close(capture);
   (void)bpf_prog_detach_opts(ingressProgram.prog_fd, int(hostIfindex), BPF_TCX_INGRESS, nullptr);

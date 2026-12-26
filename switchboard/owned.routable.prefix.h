@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <cstring>
 
 #include <prodigy/types.h>
@@ -98,6 +99,52 @@ static inline bool switchboardReconcileOwnedRoutablePrefixKeys(const Vector<Key>
     ++desiredIt;
   }
 
+  return reconciled;
+}
+
+// next(current, following) steps through the live map: 0 while there is a
+// following key, ENOENT at the end. keys changes only after a complete read.
+template <typename Key, typename Next>
+static inline bool switchboardReadOwnedRoutablePrefixKeys(Vector<Key>& keys, Next&& next)
+{
+  Vector<Key> live = {};
+  Key current = {}, following = {};
+  int result = 0;
+  while ((result = next(live.empty() ? nullptr : &current, following)) == 0)
+  {
+    if (live.size() == MAX_OWNED_ROUTABLE_PREFIXES) return false;
+    live.push_back(following);
+    current = following;
+  }
+  if (result != ENOENT) return false;
+  keys = std::move(live);
+  return true;
+}
+
+// The live map says what is installed, not this process: an adopted balancer
+// holds the entries of an earlier process, and a failed sync leaves a part.
+// Without removeStale the desired keys are only added.
+template <typename Key, typename Less, typename Next, typename Update, typename Remove>
+static inline bool switchboardSyncOwnedRoutablePrefixKeys(Vector<Key>& installedKeys,
+                                                          const Vector<Key>& desiredKeys,
+                                                          bool removeStale,
+                                                          Less&& less,
+                                                          Next&& next,
+                                                          Update&& update,
+                                                          Remove&& remove)
+{
+  (void)switchboardReadOwnedRoutablePrefixKeys(installedKeys, next);
+  const Vector<Key> none = {};
+  const bool reconciled = switchboardReconcileOwnedRoutablePrefixKeys(
+      removeStale ? installedKeys : none, desiredKeys, less, update, remove, /*refreshExisting=*/true);
+  if (reconciled && removeStale)
+  {
+    installedKeys = desiredKeys;
+  }
+  else if (switchboardReadOwnedRoutablePrefixKeys(installedKeys, next) == false && reconciled)
+  {
+    installedKeys = desiredKeys;
+  }
   return reconciled;
 }
 

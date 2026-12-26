@@ -658,10 +658,16 @@ public:
 
   // A base-only Neuron implementation cannot prove that its live containers
   // have no control operations.  Block bundle exec until it has none.
-  virtual bool quiesceContainerControlSocketsForBundleExec(void)
+  virtual bool quiesceContainerControlSocketsForBundleExec(bool successorAdopts)
   {
+    (void)successorAdopts;
     return containers.empty();
   }
+
+  // After quiescence for a successor that adopts them: names the sealed
+  // carrier in the environment and returns the descriptors the final exec
+  // must keep open, or none.
+  virtual void exposeContainerControlsForBundleExec(Vector<int>& descriptors) { descriptors.clear(); }
 
   // A Brain machine's process execs from Brain::transitionToNewBundle with
   // Brain's own prepared install. When this machine's Neuron holds a current

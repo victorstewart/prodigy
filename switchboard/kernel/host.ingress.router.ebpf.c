@@ -370,6 +370,17 @@ __attribute__((__always_inline__)) static inline bool overlay_minimum_linear_byt
     *minimum_bytes = inner_offset + switchboardPTBPrefixBytes(inner_protocol == IPPROTO_IPIP ? BE_ETH_P_IP : BE_ETH_P_IPV6);
     if (*minimum_bytes > skb->len) *minimum_bytes = skb->len;
   }
+  else if (transport_protocol == IPPROTO_UDP)
+  {
+    // A sibling can relay a datagram for a QUIC portal served here. Portal
+    // resolution reads its connection ID after decapsulation, so that prefix
+    // must be linear too. A shorter datagram is pulled whole; a truncated UDP
+    // header still fails the header pull.
+    __u32 routing_bytes = inner_offset + (inner_protocol == IPPROTO_IPIP ? sizeof(struct iphdr) : sizeof(struct ipv6hdr)) +
+                          SWITCHBOARD_PORTAL_ROUTING_L4_BYTES;
+    if (routing_bytes > skb->len) routing_bytes = skb->len;
+    if (routing_bytes > *minimum_bytes) *minimum_bytes = routing_bytes;
+  }
   return *minimum_bytes != 0u;
 }
 

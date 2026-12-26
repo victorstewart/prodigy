@@ -7,7 +7,9 @@
 #include <arpa/inet.h>
 #include <cstring>
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
+#include <vector>
 
 class TestSuite {
 public:
@@ -152,6 +154,69 @@ int main(void)
     suite.expect(secondReconciled, "switchboard_routable_prefix_same_config_retry_reconciles");
     suite.expect(updateAttempts == 2, "switchboard_routable_prefix_same_config_retry_reissues_failed_update");
     suite.expect(installed.size() == 1, "switchboard_routable_prefix_successful_retry_advances_snapshot");
+  }
+
+  {
+    // A restarted process adopts the running balancer with its entries.
+    using Key = switchboard_owned_routable_prefix6_key;
+    auto less = [](const Key& lhs, const Key& rhs) -> bool { return std::memcmp(&lhs, &rhs, sizeof(lhs)) < 0; };
+    Vector<Key> prefixes = {};
+    for (const char *cidr : {"2602:fac0:0:1::/64", "2602:fac0:0:2::/64", "2602:fac0:0:3::/64"})
+      prefixes.push_back(switchboardMakeOwnedRoutablePrefix6Key(makeSubnet("adopted", cidr).subnet));
+    std::vector<Key> live = {prefixes[0], prefixes[1]};
+    bool readable = true;
+    const Key *refused = nullptr;
+    auto find = [&](const Key& key) {
+      return std::find_if(live.begin(), live.end(), [&](const Key& entry) { return switchboardOwnedRoutablePrefix6Equals(entry, key); });
+    };
+    auto next = [&](const Key *current, Key& following) -> int {
+      if (!readable) return EINVAL;
+      auto it = current ? find(*current) : live.begin();
+      if (current && it != live.end()) ++it;
+      if (it == live.end()) return ENOENT;
+      following = *it;
+      return 0;
+    };
+    auto update = [&](const Key& key) -> bool {
+      if (refused && switchboardOwnedRoutablePrefix6Equals(key, *refused)) return false;
+      if (find(key) == live.end()) live.push_back(key);
+      return true;
+    };
+    auto remove = [&](const Key& key) -> bool {
+      if (auto it = find(key); it != live.end()) live.erase(it);
+      return true;
+    };
+    Vector<Key> installed = {}, desired = {};
+    desired.push_back(prefixes[1]);
+    suite.expect(switchboardSyncOwnedRoutablePrefixKeys(installed, desired, false, less, next, update, remove) &&
+                     live.size() == 2 && installed.size() == 2,
+                 "switchboard_routable_prefix_adopted_entries_serve_until_the_configuration_is_complete");
+    suite.expect(switchboardSyncOwnedRoutablePrefixKeys(installed, desired, true, less, next, update, remove) &&
+                     live.size() == 1 && find(prefixes[1]) != live.end() && installed.size() == 1,
+                 "switchboard_routable_prefix_adopted_stale_entry_is_removed");
+
+    // One update fails and the other lands. Both are withdrawn afterwards.
+    desired.clear();
+    desired.push_back(prefixes[0]);
+    desired.push_back(prefixes[2]);
+    refused = &prefixes[2];
+    suite.expect(switchboardSyncOwnedRoutablePrefixKeys(installed, desired, true, less, next, update, remove) == false &&
+                     installed.size() == 1 && switchboardOwnedRoutablePrefix6Equals(installed[0], prefixes[0]),
+                 "switchboard_routable_prefix_partial_sync_records_what_landed");
+    desired.clear();
+    suite.expect(switchboardSyncOwnedRoutablePrefixKeys(installed, desired, true, less, next, update, remove) && live.empty(),
+                 "switchboard_routable_prefix_partial_sync_leaves_no_entry_behind");
+
+    // An unreadable map falls back to what this process installed.
+    refused = nullptr;
+    readable = false;
+    desired.push_back(prefixes[0]);
+    suite.expect(switchboardSyncOwnedRoutablePrefixKeys(installed, desired, true, less, next, update, remove) &&
+                     live.size() == 1 && installed.size() == 1,
+                 "switchboard_routable_prefix_unreadable_map_keeps_the_own_record");
+    desired.clear();
+    suite.expect(switchboardSyncOwnedRoutablePrefixKeys(installed, desired, true, less, next, update, remove) && live.empty(),
+                 "switchboard_routable_prefix_unreadable_map_still_withdraws");
   }
 
   {

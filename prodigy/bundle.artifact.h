@@ -1570,6 +1570,9 @@ public:
   bool published = false;
   bool predecessorRetained = false;
   bool restoreCompleted = false;
+  // The newest container control hand-over the staged image reads, set by
+  // prodigyReadStagedContainerControlHandoff; 0 for one that adopts nothing.
+  uint32_t containerControlHandoffVersion = 0;
 
   ProdigyPreparedBundleInstall() = default;
   ProdigyPreparedBundleInstall(const ProdigyPreparedBundleInstall&) = delete;
@@ -1593,6 +1596,7 @@ static inline void prodigyClearPreparedBundleInstall(ProdigyPreparedBundleInstal
   prepared.stageRootFD = -1;
   prepared.sourceDevice = prepared.sourceInode = prepared.stageDevice = prepared.stageInode = 0;
   prepared.prepared = prepared.published = prepared.predecessorRetained = prepared.restoreCompleted = false;
+  prepared.containerControlHandoffVersion = 0;
 }
 
 static inline bool prodigyPreparedBundleInstallIdentityMatchesPath(

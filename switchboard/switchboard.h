@@ -646,6 +646,9 @@ private:
   Vector<DistributableExternalSubnet> routableSubnets;
   Vector<IPPrefix> hostedIngressPrefixes;
   Vector<IPPrefix> dedicatedHostedAddresses;
+  // The master sends these two lists in separate messages.
+  bool routableSubnetsReceived = false;
+  bool hostedIngressPrefixesReceived = false;
   Vector<switchboard_owned_routable_prefix4_key> installedOwnedRoutablePrefixes4;
   Vector<switchboard_owned_routable_prefix6_key> installedOwnedRoutablePrefixes6;
   Vector<portal_definition> installedWhiteholeBindingKeys;
@@ -2356,7 +2359,6 @@ private:
       return;
     }
 
-    bool reconciled = false;
     bpf_router->openMap(mapName, [&](int map_fd) -> void {
       if (map_fd < 0)
       {
@@ -2374,10 +2376,16 @@ private:
                        unsigned(desiredKeys.size()),
                        unsigned(installedKeys.size()));
 
-      reconciled = switchboardReconcileOwnedRoutablePrefixKeys(
+      // After a restart the entries of the adopted balancer keep serving until
+      // both lists say which of them are stale.
+      (void)switchboardSyncOwnedRoutablePrefixKeys(
           installedKeys,
           desiredKeys,
+          routableSubnetsReceived && hostedIngressPrefixesReceived,
           less,
+          [&](const Key *current, Key& following) -> int {
+            return bpf_map_get_next_key(map_fd, current, &following) == 0 ? 0 : errno;
+          },
           [&](const Key& key) -> bool {
             IPPrefix prefix = {};
             prefix.cidr = key.prefixlen;
@@ -2414,14 +2422,8 @@ private:
                              mapName.c_str(),
                              errno);
             return false;
-          },
-          /*refreshExisting=*/true);
+          });
     });
-
-    if (reconciled)
-    {
-      installedKeys = desiredKeys;
-    }
   }
 
   void syncOwnedRoutablePrefixMaps(void)
@@ -4739,6 +4741,7 @@ public:
   void setRoutableSubnets(const Vector<DistributableExternalSubnet>& desiredSubnets)
   {
     replaceTrackedRoutableSubnets(desiredSubnets);
+    routableSubnetsReceived = true;
     appendAttachLogf("Switchboard setRoutableSubnets ifidx=%u count=%u announcing=%u",
                      eth.ifidx,
                      unsigned(routableSubnets.size()),
@@ -4779,6 +4782,7 @@ public:
   {
     hostedIngressPrefixes = desiredPrefixes;
     dedicatedHostedAddresses = dedicatedAddresses;
+    hostedIngressPrefixesReceived = true;
     appendAttachLogf("Switchboard setHostedIngressPrefixes ifidx=%u count=%u",
                      eth.ifidx,
                      unsigned(hostedIngressPrefixes.size()));

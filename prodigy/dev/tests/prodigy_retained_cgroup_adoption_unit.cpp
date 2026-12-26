@@ -439,6 +439,8 @@ static void testOrphanPrimaryBalancerPinsAreSwept()
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  // An adopted container without a control connection starts a timer.
+  Ring::createRing(64, 64, 32, 32, -1, -1, 0);
   testRetainedIsolatedChildDescriptors();
   testRetainedBackgroundChildDescriptor();
   testThreeNeuronAuthenticatedPendingOwners();

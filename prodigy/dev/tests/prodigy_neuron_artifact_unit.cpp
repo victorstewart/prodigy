@@ -213,6 +213,7 @@ public:
   using Neuron::takeWorkerExecFaultDescriptor;
   using Neuron::postExecDigestFaultDescriptorActive;
   using Neuron::readPostExecDigestFaultDescriptor;
+  using Neuron::deliverMissedContainerState;
 
   bool recordWorkerCarrierRetirementForTest(const ProdigyWorkerBundleTransitionBinding& binding,
                                             uint64_t sequence, bool resumedSource)
@@ -290,6 +291,50 @@ public:
     acceptedWorkerBundleTransitionOperationID = 0;
     bundleExecQuiescing = false;
     transitionToNewBundle();
+  }
+
+  static constexpr std::string_view controlInbound = "0123456789abcdefghijklmnopqrstuv";
+  static constexpr std::string_view controlOutbound = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+  static constexpr uint64_t controlSplit = 10;
+
+  // Tracks a container whose connection stands inside a frame each way.
+  bool holdControlForTest(Container& container, int connection)
+  {
+    container.plan.uuid = 0x7125;
+    container.pid = ::getpid();
+    container.fd = connection;
+    container.rBuffer.reserve(64);
+    if (::recv(connection, container.rBuffer.pTail(), controlSplit, 0) != ssize_t(controlSplit) ||
+        ::send(connection, controlOutbound.data(), controlSplit, MSG_NOSIGNAL) != ssize_t(controlSplit)) return false;
+    container.rBuffer.advance(controlSplit);
+    container.wBuffer.append(controlOutbound.data() + controlSplit, controlOutbound.size() - controlSplit);
+    containers.insert_or_assign(container.plan.uuid, &container);
+    bundleExecKeepsContainerControls = true;
+    return true;
+  }
+
+  // Runs in the image that was started, after its claim.
+  static bool continueControlForTest()
+  {
+    TestNeuron neuron;
+    Container container = {};
+    container.plan.uuid = 0x7125;
+    container.pid = ::getpid();
+    neuron.adoptContainerControl(&container);
+    if (container.fd < 3 || (::fcntl(container.fd, F_GETFD) & FD_CLOEXEC) == 0) return false;
+    std::string received(reinterpret_cast<const char *>(container.controlAdoptedBytes.data()), size_t(container.controlAdoptedBytes.size()));
+    char rest[64];
+    const ssize_t count = ::recv(container.fd, rest, sizeof(rest), MSG_DONTWAIT);
+    if (count > 0) received.append(rest, size_t(count));
+    const uint64_t unsent = container.wBuffer.outstandingBytes();
+    const bool sent = ::send(container.fd, container.wBuffer.pHead(), size_t(unsent), MSG_NOSIGNAL) == ssize_t(unsent);
+    ::close(std::exchange(container.fd, -1));
+    return received == controlInbound && sent;
+  }
+
+  static bool holdsNoInheritedControlForTest()
+  {
+    return inheritedContainerControls.empty();
   }
 
   [[noreturn]] void finishInterruptedWorkerTransition(
@@ -2141,6 +2186,8 @@ static void testNeuronDeferredHardwareInventoryRetryPacing(TestSuite& suite)
 }
 
 static constexpr const char *workerExecFixtureMode = "PRODIGY_TEST_WORKER_EXEC_SUCCESSOR";
+// "adopt", or the descriptor of a connection that must be closed.
+static constexpr const char *workerExecFixtureControls = "PRODIGY_TEST_WORKER_EXEC_CONTROLS";
 static constexpr uint128_t workerExecFixtureWorker = 0x7122;
 static constexpr uint128_t workerExecFixtureCluster = 0x7123;
 
@@ -2192,6 +2239,13 @@ static int verifyWorkerExecSuccessor(const char *mode)
 {
   if (std::strcmp(mode, "second-update") == 0) return verifySecondWorkerUpdate();
   const bool claimed = Neuron::claimInheritedWorkerBundleExecCarrier();
+  if (const char *controls = std::getenv(workerExecFixtureControls))
+  {
+    if (ProdigyContainerControlExecCarrier::selected()) return 25;
+    if (std::strcmp(controls, "adopt") == 0 ? !TestNeuron::continueControlForTest()
+                                            : !TestNeuron::holdsNoInheritedControlForTest() ||
+                                                  ::fcntl(std::atoi(controls), F_GETFD) != -1) return 26;
+  }
   TestNeuron successor;
   successor.controlTransportCredentials.enabled = true;
   successor.controlTransportCredentials.self.clusterUUID = workerExecFixtureCluster;
@@ -2276,16 +2330,24 @@ static void testWorkerExecCarrier(TestSuite& suite)
     }
     suite.expect(!targetExecutableDigest.empty(), "worker_exec_rollback_inputs_are_distinct_approved_bundles");
 
-    auto run = [&](const char *mode) {
+    auto run = [&](const char *mode, const char *controls = nullptr) {
       const bool failedExec = std::strcmp(mode, "target-exec-failed") == 0;
       const bool lateRevocation = std::strcmp(mode, "late-revocation") == 0;
       const bool revokedAfterExchange = std::strcmp(mode, "late-revocation-after-exchange") == 0;
       const bool interrupted = failedExec || lateRevocation || revokedAfterExchange;
       if (interrupted && targetExecutableDigest.empty()) return false;
+      const bool adopted = controls && std::strcmp(controls, "adopt") == 0;
+      int control[2] = {-1, -1};
+      if (controls && (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, control) != 0 ||
+                       ::send(control[1], TestNeuron::controlInbound.data(), TestNeuron::controlInbound.size(), MSG_NOSIGNAL) !=
+                           ssize_t(TestNeuron::controlInbound.size()))) return false;
       const pid_t child = ::fork();
       if (child < 0) return false;
       if (child == 0)
       {
+        Container controlled = {};
+        const std::string expectedControls = adopted ? "adopt" : std::to_string(control[0]);
+        if (controls && ::setenv(workerExecFixtureControls, expectedControls.c_str(), 1) != 0) _exit(12);
         TestNeuron::WorkerExecSnapshot snapshot;
         // Existing fixture modes intentionally exercise the installed v4
         // bootstrap carrier.  A v5 carrier is accepted only with an exact
@@ -2370,16 +2432,35 @@ static void testWorkerExecCarrier(TestSuite& suite)
         {
           if (::setenv(workerExecFixtureMode, "source", 1) != 0) _exit(11);
           TestNeuron worker;
+          if (controls && !worker.holdControlForTest(controlled, control[0])) _exit(13);
           worker.finishInterruptedWorkerTransition(
               std::move(install), fd, executableDigest, failedExec || revokedAfterExchange, failedExec);
         }
         if (!ProdigyWorkerBundleExecCarrier::exposeForExec(fd) ||
             ::setenv(workerExecFixtureMode, mode, 1) != 0) _exit(6);
+        TestNeuron worker;
+        if (controls)
+        {
+          Vector<int> descriptors;
+          if (!worker.holdControlForTest(controlled, control[0])) _exit(13);
+          worker.exposeContainerControlsForBundleExec(descriptors);
+          if (descriptors.size() != 2 || descriptors[1] != control[0] ||
+              (!adopted && ::setenv(ProdigyContainerControlExecCarrierIdentity::selector, "2", 1) != 0)) _exit(14);
+        }
         ::execl(executable.c_str(), executable.c_str(), static_cast<char *>(nullptr));
         _exit(7);
       }
+      if (controls) ::close(control[0]);
       int status = 0;
-      return ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      const bool succeeded = ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      if (!controls) return succeeded;
+      std::string sent;
+      char bytes[64];
+      ssize_t count = 0;
+      while ((count = ::recv(control[1], bytes, sizeof(bytes), 0)) > 0) sent.append(bytes, size_t(count));
+      ::close(control[1]);
+      return succeeded && sent == (adopted ? TestNeuron::controlOutbound
+                                           : TestNeuron::controlOutbound.substr(0, TestNeuron::controlSplit));
     };
     suite.expect(run("positive"), "worker_exec_sealed_single_use_carrier_crosses_exact_exec");
     suite.expect(run("revoke-exposure"), "worker_exec_exposure_can_be_revoked_before_quiescence");
@@ -2390,6 +2471,11 @@ static void testWorkerExecCarrier(TestSuite& suite)
                      ::stat(executable.c_str(), &sourceAfter) == 0 &&
                      sourceBefore.st_dev == sourceAfter.st_dev && sourceBefore.st_ino == sourceAfter.st_ino,
                  "worker_exec_failed_target_restores_and_executes_exact_source");
+    suite.expect(run("positive", "adopt"), "worker_exec_successor_continues_a_control_connection_inside_a_frame");
+    suite.expect(run("positive", "unreadable"), "worker_exec_unreadable_controls_close_every_inherited_connection");
+    suite.expect(run("target-exec-failed", "adopt") &&
+                     ::stat(executable.c_str(), &sourceAfter) == 0 && sourceBefore.st_ino == sourceAfter.st_ino,
+                 "worker_exec_failed_target_leaves_the_source_its_control_connections");
     suite.expect(run("late-revocation") &&
                      ::stat(executable.c_str(), &sourceAfter) == 0 &&
                      sourceBefore.st_dev == sourceAfter.st_dev && sourceBefore.st_ino == sourceAfter.st_ino,
@@ -4545,8 +4631,23 @@ int main()
     auto changedContainerGeneration = neuron.prepareWormholeContainerRefresh(localContainer.get());
     ++localContainer->ioGeneration;
     changedContainerGeneration(true);
-    suite.expect(localContainer->wBuffer.size() == 0,
-                 "neuron_wormhole_refresh_container_generation_change_suppresses_late_frame");
+    receivedWormholes.clear();
+    suite.expect(neuron.readContainerWormholeRefresh(localContainer.get(), receivedWormholes) &&
+                     receivedWormholes == expectedWormholes,
+                 "neuron_wormhole_refresh_reaches_a_connection_opened_meanwhile");
+
+    neuron.prepareContainerReplyBuffer(localContainer.get());
+    auto disconnected = neuron.prepareWormholeContainerRefresh(localContainer.get());
+    const int connection = std::exchange(localContainer->fd, -1);
+    disconnected(true);
+    suite.expect(localContainer->wBuffer.size() == 0 && localContainer->wormholesMissed,
+                 "neuron_wormhole_refresh_without_a_connection_waits_for_the_next");
+    localContainer->fd = connection;
+    neuron.deliverMissedContainerState(localContainer.get());
+    receivedWormholes.clear();
+    suite.expect(neuron.readContainerWormholeRefresh(localContainer.get(), receivedWormholes) &&
+                     receivedWormholes == expectedWormholes && localContainer->wormholesMissed == false,
+                 "neuron_wormhole_refresh_reaches_the_next_connection_once");
 
     neuron.prepareContainerReplyBuffer(localContainer.get());
     auto pendingDestroy = neuron.prepareWormholeContainerRefresh(localContainer.get());

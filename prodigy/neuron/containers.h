@@ -76,6 +76,7 @@
 #include <prodigy/neuron/container.inplace.root.h>
 #include <prodigy/neuron/container.default.route.mtu.h>
 #include <prodigy/neuron/container.whitehole.addresses.h>
+#include <prodigy/neuron/container.control.handover.h>
 #include <switchboard/overlay.route.h>
 #include <switchboard/kernel/structs.h>
 #include <switchboard/whitehole.route.h>
@@ -1710,6 +1711,29 @@ public:
   // dials it again; see Neuron::reconnectContainerControl.
   int64_t controlReconnectAtMs = 0;
   TimeoutPacket *controlReconnectTimer = nullptr;
+  // Why there is no control connection and since when. A process that ended or
+  // never took the connection keeps running. The reason the operator was told
+  // stands until a connection has lasted.
+  ProdigyContainerControlAbsence controlAbsence = ProdigyContainerControlAbsence::none;
+  int controlError = 0;
+  int64_t controlAbsentSinceMs = 0;
+  String controlReportedReason;
+  int64_t controlReportedAtMs = 0;
+  // There was no connection when this Neuron took over from its predecessor.
+  bool controlAbsentBeforeExec = false;
+  // The predecessor passed this connection on, and these bytes come before
+  // whatever the socket still holds. Set until this Neuron reads them.
+  bool controlAdopted = false;
+  String controlAdoptedBytes;
+  // What the last pong on this connection said the Neuron accepts.
+  uint64_t controlCapabilitiesTold = 0;
+  // Changes the process was not told while it had no connection. The next
+  // connection delivers them; a new process starts with them.
+  bool singleHolderMissed = false;
+  bool wormholesMissed = false;
+  Vector<String> statefulShardGroupsMissed;
+  // What an ended connection had not carried to the process.
+  ProdigyContainerControlQueue controlQueue;
   TimeoutPacket *restartTimer = nullptr;
   // TCP listener proof for one process incarnation (pid). Healthy is held
   // until every declared TCP container port accepts; see
@@ -2799,24 +2823,40 @@ public:
       return;
     }
 
-    if (isFixedFile)
-    {
-      if (fslot >= 0)
-      {
-        Ring::queueClose(this);
-      }
-      return;
-    }
+    // fd and fslot are a union: negative means no descriptor of either kind.
+    if (fslot >= 0) Ring::queueClose(this);
+  }
 
-    // fd/fslot are a union; negative slot means no active descriptor.
-    if (fslot < 0)
-    {
-      return;
-    }
+  void consumeSentBytes(uint32_t count, bool zeroIfConsumed) override
+  {
+    controlQueue.sent(wBuffer.pHead(), std::min<uint64_t>(count, wBuffer.outstandingBytes()));
+    UnixStream::consumeSentBytes(count, zeroIfConsumed);
+  }
 
-    basics_log("Container::closeSocket expected fixed-file socket uuid=%llu fd=%d fslot=%d\n",
-               (unsigned long long)plan.uuid, fd, fslot);
-    std::abort();
+  // The Neuron and the ring call this when a connection ends. The frames stay
+  // for the next connection of the same process; reset() forgets them.
+  void clearQueuedSendBytes(void) override
+  {
+    if (controlQueue.ended(wBuffer.pHead(), wBuffer.outstandingBytes()) == false)
+    {
+      singleHolderMissed = wormholesMissed = true;
+      std::fprintf(stderr, "neuron container %s does not read its control connection: dropped the changes queued for it; restart it to renew its state\n",
+                   name.c_str());
+    }
+    UnixStream::clearQueuedSendBytes();
+  }
+
+  // Every whole frame that no connection carried to its end, oldest first.
+  String takeUndeliveredControlFrames(void)
+  {
+    clearQueuedSendBytes();
+    return std::exchange(controlQueue.undelivered, String {});
+  }
+
+  void reset(void) override
+  {
+    controlQueue.clear();
+    UnixStream::reset();
   }
 
   void enableKillSwitch(void)
@@ -4613,11 +4653,11 @@ private:
 
 public:
 
-  // A launch that fails after pushContainer() has already given the Neuron
-  // socket a fixed-file slot. popContainer() removes the multiplexee, so a
-  // queued close would complete unobserved and the container would never
-  // finish destroying; deleting it instead would leak the registered slot.
-  // Release the slot synchronously and leave no descriptor behind.
+  // A launch that fails after pushContainer() has already published the Neuron
+  // socket. popContainer() removes the multiplexee, so a queued close would
+  // complete unobserved and the container would never finish destroying;
+  // deleting it instead would leak the descriptor. Release it synchronously
+  // and leave none behind.
   static void releaseUnpublishedContainerSocket(Container *container)
   {
     if (container == nullptr)
@@ -4633,6 +4673,9 @@ public:
     }
     else if (container->fd >= 0)
     {
+      // A send queued for the descriptor must bind to this socket now, not to
+      // whatever file takes over its number.
+      if (container->pendingSend || container->pendingRecv) Ring::submitPending();
       close(container->fd);
     }
     container->isFixedFile = false;
@@ -16536,6 +16579,9 @@ public:
       }
       co_return false;
     }
+    // The Neuron keeps its half as an ordinary descriptor, so that a bundle
+    // exec can pass it on. No helper or other container may inherit it.
+    (void)fcntl(socs[0], F_SETFD, FD_CLOEXEC);
 
     // The child's one failure packet (step, errno, bounded text) travels on
     // this pair; exec closes the child's end (close-on-exec), so a started
@@ -17394,9 +17440,9 @@ public:
           {
             close(socs[0]);
           }
-          // The container still names this now-closed process fd as its unfixed
-          // pair half. A later destroyContainer would read that union as a live
-          // fixed-file slot and abort the whole Neuron.
+          // The container may still name this now-closed descriptor as its pair
+          // half. A later destroyContainer would close whatever file has
+          // taken over that number.
           if (container->isFixedFile == false && container->fd == socs[0])
           {
             container->fd = -1;
@@ -19971,16 +20017,7 @@ public:
 
     if (Ring::socketIsClosing(container) == false)
     {
-      if (container->isFixedFile == false)
-      {
-        if (container->fslot >= 0)
-        {
-          basics_log("destroyContainer expected fixed-file socket uuid=%llu fd=%d fslot=%d\n",
-                     (unsigned long long)container->plan.uuid, container->fd, container->fslot);
-          std::abort();
-        }
-      }
-      else if (container->fslot >= 0)
+      if (container->fslot >= 0)
       {
         Ring::queueCancelAll(container);
         Ring::queueClose(container);

@@ -365,6 +365,37 @@ static inline bool prodigyApproveBundleUpgradeContract(const String& bundlePath,
   cleanup(); if (!parsed) approved.reset(); return parsed;
 }
 
+// What the contract inside a verified stage says its own executable reads. A
+// bundle from before the field, or a contract for another executable, reads
+// nothing; a newer version than this image knows is still a reader of it.
+static inline uint32_t prodigyContractContainerControlHandoffVersion(const String& contract, const String& executableDigest)
+{
+  simdjson::dom::parser parser;
+  simdjson::dom::element document;
+  std::string_view executable;
+  uint64_t version = 0;
+  if (executableDigest.empty() ||
+      parser.parse(reinterpret_cast<const char *>(contract.data()), size_t(contract.size())).get(document) != simdjson::SUCCESS ||
+      document["prodigySHA256"].get_string().get(executable) != simdjson::SUCCESS ||
+      executable != std::string_view(reinterpret_cast<const char *>(executableDigest.data()), size_t(executableDigest.size())) ||
+      document["containerControlHandoffVersion"].get_uint64().get(version) != simdjson::SUCCESS)
+    return 0;
+  return uint32_t(std::min<uint64_t>(version, UINT32_MAX));
+}
+
+static inline void prodigyReadStagedContainerControlHandoff(ProdigyPreparedBundleInstall& prepared)
+{
+  prepared.containerControlHandoffVersion = 0;
+  constexpr uint64_t maximumContractBytes = 256 * 1024;
+  String path = {}, contract = {};
+  path.assign(prepared.stageRoot);
+  path.append("/containers/plans/upgrade-compatibility.json"_ctv);
+  Filesystem::openReadAtClose(-1, path, contract, maximumContractBytes + 1);
+  if (contract.empty() || contract.size() > maximumContractBytes) return;
+  prepared.containerControlHandoffVersion =
+      prodigyContractContainerControlHandoffVersion(contract, prepared.executableDigest);
+}
+
 // Artifact policy validation is shared by Mothership and Brain. It does not
 // replace a fresh authority observation or the durable admission record.
 static inline bool prodigyValidateSameClusterUpgradeTarget(

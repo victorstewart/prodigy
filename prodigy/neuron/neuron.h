@@ -85,6 +85,7 @@ public:
   bool initialMachineHardwareProfileQueued = false;
   bool hardwareInventoryFailureRequested = false;
   bool credentialFailuresRequested = false;
+  bool controlAbsencesRequested = false;
   String sentHardwareInventoryFailure;
   bool transitionAfterBundleAck = false;
   String durableWorkerBundleStageSHA256;
@@ -118,6 +119,7 @@ public:
     initialMachineHardwareProfileQueued = false;
     hardwareInventoryFailureRequested = false;
     credentialFailuresRequested = false;
+    controlAbsencesRequested = false;
     sentHardwareInventoryFailure.clear();
     transitionAfterBundleAck = false;
     durableWorkerBundleStageSHA256.clear();
@@ -551,6 +553,9 @@ protected:
   std::vector<char *> workerExecEnvironmentPointers;
   bool workerExecResumeSource = false;
   bool workerExecForceTargetExecFailure = false;
+  // The control connections this image's predecessor passed on, each until its
+  // container is adopted.
+  static inline bytell_hash_map<uint128_t, ProdigyContainerControlRecord> inheritedContainerControls;
 
   enum class WorkerExecFault : uint8_t { none, lateRevocation, targetExecFailed };
 
@@ -801,6 +806,15 @@ protected:
     notices.push_back(notice);
   }
 
+  bool knowsSingleHolderNotice(uint128_t containerUUID, const ProdigySingleHolderNotice& notice) const
+  {
+    const auto notices = singleHolderNotices.find(containerUUID);
+    return notices != singleHolderNotices.end() &&
+        std::any_of(notices->second.begin(), notices->second.end(), [&](const ProdigySingleHolderNotice& known) {
+          return known.role == notice.role && known.shardGroup == notice.shardGroup && known.generation >= notice.generation;
+        });
+  }
+
   // Brain sends a new member its status right behind its launch, before the
   // container exists here.  It is kept for a launch that is pending, or whose
   // spin may be waiting behind a restart, and pushContainer replays it.  The
@@ -842,6 +856,7 @@ protected:
     {
       queued = sendSingleHolderNotice(container, notice) || queued;
     }
+    container->singleHolderMissed = false;
     if (queued && streamIsActive(container)) Ring::queueSend(container);
   }
   bytell_hash_map<uint128_t, TaskAttemptJournalRecord> taskAttemptJournal;
@@ -857,8 +872,10 @@ protected:
   TimeoutPacket bundleExecRetryTick;
   bool bundleExecRetryTickQueued = false;
   // Once bundle exec begins, container control sockets must drain without
-  // reconnecting. The replacement Neuron reopens them after stateUpload.
+  // reconnecting. The replacement Neuron adopts them, or reopens them after
+  // stateUpload when it cannot.
   bool bundleExecQuiescing = false;
+  bool bundleExecKeepsContainerControls = false;
   class WormholeFlowGC final : public TimeoutDispatcher {
     SwitchboardWormholeFlowGCPinnedMaps map;
 
@@ -2386,12 +2403,24 @@ protected:
     to.config.storageMB = from.config.storageMB;
   }
 
+  static bool endSeedBootstrap(ContainerPlan& plan)
+  {
+    if (!prodigyStatefulSeededMemberBecomesOrdinary(plan.statefulTopology, plan.subscriptions, plan.advertisements,
+                                                    plan.statefulMeshRoles)) return false;
+    plan.initialEmptyStoreAuthorized = false;
+    return true;
+  }
+
   // Null when both plans describe the same launch; otherwise the name of a
   // field that differs and may not, for the rejection's error line.
   static const char *containerLaunchIdentityMismatch(ContainerPlan admitted, ContainerPlan supplied)
   {
     copyBrainUpdatedLaunchFields(supplied, admitted);
     copyBrainResizedLaunchFields(supplied, admitted);
+    // A repair can finish between two statements of its replacement's launch.
+    if (admitted.statefulTopology.servingMode != supplied.statefulTopology.servingMode)
+      for (ContainerPlan *plan : {&admitted, &supplied})
+        endSeedBootstrap(*plan);
     canonicalizeContainerPlanIdentity(admitted);
     canonicalizeContainerPlanIdentity(supplied);
     String admittedIdentity = {}, suppliedIdentity = {};
@@ -4790,6 +4819,61 @@ protected:
     }
   }
 
+  void sendWormholesRefresh(Container *container)
+  {
+    container->wormholesMissed = false;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, container->plan.wormholes);
+    Message::construct(container->wBuffer, ContainerTopic::wormholesRefresh, serialized);
+  }
+
+  // What Brain sent while this running process had no connection and will not
+  // send again. The frames wait in wBuffer if there is still none.
+  void deliverMissedContainerState(Container *container)
+  {
+    if (container->singleHolderMissed) replaySingleHolderNotices(container);
+    applyPendingPairings(container);
+    applyPendingCredentialRefreshes(container);
+    for (const String& notice : container->statefulShardGroupsMissed)
+      Message::construct(container->wBuffer, ContainerTopic::statefulShardGroups, notice);
+    container->statefulShardGroupsMissed.clear();
+    if (container->wormholesMissed) sendWormholesRefresh(container);
+  }
+
+  // The first frames of a new connection to a process that had an earlier one:
+  // its holder status, what that connection left behind, what came since, and
+  // a stop last, after which the process may read no more.
+  void resumeContainerControl(Container *container)
+  {
+    ProdigyUndeliveredContainerControl left(container->takeUndeliveredControlFrames());
+    for (const ProdigySingleHolderNotice& notice : left.holders)
+    {
+      if (!knowsSingleHolderNotice(container->plan.uuid, notice)) recordSingleHolderNotice(container->plan.uuid, notice);
+      container->singleHolderMissed = true;
+    }
+    Vector<String> since = std::move(container->statefulShardGroupsMissed);
+    container->statefulShardGroupsMissed = std::move(left.shardGroups);
+    for (String& notice : since) prodigyKeepStatefulShardGroupsNotice(container->statefulShardGroupsMissed, std::move(notice));
+
+    if (container->singleHolderMissed) replaySingleHolderNotices(container);
+    container->wBuffer.append(left.changes);
+    if (left.resize.size() > 0 && containerHoldsResizeGrant(container, left.resizeRequest)) container->wBuffer.append(left.resize);
+    if (container->wormholesMissed == false) container->wBuffer.append(left.wormholes);
+    deliverMissedContainerState(container);
+    if (left.stop) Message::construct(container->wBuffer, ContainerTopic::stop);
+  }
+
+  // A process told of a grant it does not have would use what it lost. One
+  // that is still being asked is asked again after its ready frame.
+  static bool containerHoldsResizeGrant(const Container *container, const ProdigyWire::ResourceDelta& request)
+  {
+    const ProdigyResizeGrant held = currentResizeGrant(container);
+    ProdigyResizeGrant told = ProdigyResizeGrant::of(request);
+    // Storage is granted in one direction only.
+    if (told.storageMB <= held.storageMB) told.storageMB = held.storageMB;
+    return told == held;
+  }
+
   bool isTrackedContainerSocket(void *socket) const
   {
     Container *target = static_cast<Container *>(socket);
@@ -5220,22 +5304,24 @@ protected:
   std::function<void(bool)> wormholeContainerRefresh(Container *container)
   {
     const uint128_t containerUUID = container->plan.uuid;
-    const uint64_t containerGeneration = container->ioGeneration;
     NeuronBrainControlStream *requestStream = brain;
     const uint64_t requestGeneration = requestStream ? requestStream->ioGeneration : 0;
     const std::weak_ptr<uint8_t> lifetime = asyncOperationLifetime;
-    return [this, lifetime, container, containerUUID, containerGeneration, requestStream, requestGeneration](bool ready) {
+    return [this, lifetime, container, containerUUID, requestStream, requestGeneration](bool ready) {
       if (lifetime.expired() || !ready || brain != requestStream || requestStream == nullptr ||
           requestStream->ioGeneration != requestGeneration || !streamIsActive(requestStream)) return;
       const auto current = containers.find(containerUUID);
-      if (current == containers.end() || current->second != container || container->pendingDestroy ||
-          container->ioGeneration != containerGeneration || !streamIsActive(container)) return;
+      if (current == containers.end() || current->second != container || container->pendingDestroy) return;
+      if (!streamIsActive(container))
+      {
+        container->wormholesMissed = true;
+        return;
+      }
       // The waiter coalesces newer refreshes for this container. Serialize the
       // current owned plan only after its routing is ready, never retain a
-      // view into the original receive buffer across worker completion.
-      String serialized = {};
-      BitseryEngine::serialize(serialized, container->plan.wormholes);
-      Message::construct(container->wBuffer, ContainerTopic::wormholesRefresh, serialized);
+      // view into the original receive buffer across worker completion. A
+      // connection opened meanwhile has not carried it either.
+      sendWormholesRefresh(container);
       Ring::queueSend(container);
     };
   }
@@ -6217,7 +6303,53 @@ public:
 
   static bool claimInheritedWorkerBundleExecCarrier()
   {
+    claimInheritedContainerControls();
     return ProdigyWorkerBundleExecCarrier::takeInherited(pendingInheritedWorkerExecCarrier);
+  }
+
+  // Before any child exists that could inherit the sockets. Without a readable
+  // carrier no connection can be told from another, so all are closed: the
+  // containers see that and take a new one, as from an older predecessor.
+  static void claimInheritedContainerControls()
+  {
+    if (!ProdigyContainerControlExecCarrier::selected()) return;
+    String encoded;
+    uint64_t startTime = 0;
+    ProdigyContainerControlHandover handover;
+    if (ProdigyContainerControlExecCarrier::takeInherited(encoded) && processStartTime(::getpid(), startTime) &&
+        prodigyDecodeContainerControlHandover(encoded, ::getpid(), startTime, handover))
+    {
+      bool cloaked = true;
+      for (const auto& record : handover.records)
+        if (record.fd >= 0 && ::fcntl(record.fd, F_SETFD, FD_CLOEXEC) != 0) cloaked = false;
+      if (cloaked)
+      {
+        for (auto& record : handover.records)
+          inheritedContainerControls.insert_or_assign(record.containerUUID, std::move(record));
+        return;
+      }
+    }
+    std::fprintf(stderr, "neuron could not read the container control connections of its predecessor; reconnecting\n");
+    closeInheritedSockets();
+  }
+
+  // The predecessor's exec closed every descriptor but the ones it passed on.
+  static void closeInheritedSockets()
+  {
+    DIR *descriptors = ::opendir("/proc/self/fd");
+    if (descriptors == nullptr) return;
+    Vector<int> sockets;
+    while (const struct dirent *entry = ::readdir(descriptors))
+    {
+      int fd = -1;
+      const char *end = entry->d_name + std::strlen(entry->d_name);
+      const auto parsed = std::from_chars(entry->d_name, end, fd);
+      struct stat info = {};
+      if (parsed.ec == std::errc{} && parsed.ptr == end && fd >= 3 && ::fstat(fd, &info) == 0 && S_ISSOCK(info.st_mode))
+        sockets.push_back(fd);
+    }
+    ::closedir(descriptors);
+    for (const int fd : sockets) ::close(fd);
   }
 
   bool verifyInheritedWorkerBundleExecCarrier()
@@ -7639,6 +7771,7 @@ public:
     CoroutineStack *resumeAfterShutdown = nullptr;
 
     Container *container = reinterpret_cast<Container *>(waiter);
+    readExitedAdoptedContainerControl(container);
     siginfo_t infop = container->infop;
     bool pidfdExitStatusUnknown = container->pidfdExitStatusUnknown;
     bool nonRestartableStartupFailure = (pidfdExitStatusUnknown == false && infop.si_code == CLD_EXITED && infop.si_status == containerStartupFailureExitCode);
@@ -8369,6 +8502,17 @@ public:
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
+  static constexpr uint64_t containerControlCapabilities = ProdigyNeuronCapabilityCredentialFailing |
+      ProdigyNeuronCapabilityApplicationMetrics | ProdigyNeuronCapabilityPairingHandover;
+
+  static void appendContainerControlPong(Container *container)
+  {
+    String capabilities = {};
+    ProdigyWire::Writer(capabilities).u64(containerControlCapabilities);
+    (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::pong, capabilities);
+    container->controlCapabilitiesTold = containerControlCapabilities;
+  }
+
   void containerHandler(Container *container, Message *message)
   {
     uint8_t *args = message->args;
@@ -8376,6 +8520,7 @@ public:
 
     if (ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, args, terminal) == false)
     {
+      noteContainerControlAbsent(container, ProdigyContainerControlAbsence::refusedFrame, 0);
       queueCloseIfActive(container);
       return;
     }
@@ -8390,10 +8535,7 @@ public:
     {
       case ContainerTopic::ping:
         {
-          String capabilities = {};
-          ProdigyWire::Writer(capabilities).u64(ProdigyNeuronCapabilityCredentialFailing | ProdigyNeuronCapabilityApplicationMetrics |
-                                                     ProdigyNeuronCapabilityPairingHandover);
-          (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::pong, capabilities);
+          appendContainerControlPong(container);
           if (streamIsActive(container))
           {
             Ring::queueSend(container);
@@ -9002,9 +9144,13 @@ public:
     return artifactsReady && storageTelemetryReady && ringsReady;
   }
 
-  bool quiesceContainerControlSocketsForBundleExec(void) override
+  // The successor adopts the connections when it reads what this image writes:
+  // then only the ring operations end here, and the sockets and their bytes
+  // stay. Otherwise the connections close and the successor dials again.
+  bool quiesceContainerControlSocketsForBundleExec(bool successorAdopts) override
   {
     bundleExecQuiescing = true;
+    bundleExecKeepsContainerControls = successorAdopts;
     bool drained = true;
     for (const auto& [uuid, container] : containers)
     {
@@ -9022,14 +9168,159 @@ public:
       {
         continue;
       }
-      drained = false;
-      if (container->isFixedFile && container->fslot >= 0)
+      // A slot of this ring ends with it; only a descriptor can be passed on.
+      if (successorAdopts && container->isFixedFile == false && container->pendingDestroy == false)
       {
-        Ring::queueCancelAll(container);
+        // Every operation completes with the bytes it moved, or with
+        // -ECANCELED and none. A send queued meanwhile is cancelled again.
+        if (Ring::socketHasLifetimeOperations(dynamic_cast<void *>(container)))
+        {
+          drained = false;
+          Ring::queueCancelAll(container);
+        }
+        continue;
       }
+      drained = false;
+      // The successor learns nothing of what is queued here. The process reads
+      // what its socket takes now before it sees the end of the connection.
+      if (container->isFixedFile == false && container->pendingDestroy == false && container->wBuffer.outstandingBytes() > 0)
+      {
+        if (Ring::socketHasLifetimeOperations(dynamic_cast<void *>(container)))
+        {
+          Ring::queueCancelAll(container);
+          continue;
+        }
+        writeQueuedContainerControl(container);
+      }
+      Ring::queueCancelAll(container);
       Ring::queueClose(container);
     }
     return drained;
+  }
+
+  // No operation of the ring is outstanding, so the head of the queue is exact.
+  static void writeQueuedContainerControl(Container *container)
+  {
+    while (container->wBuffer.outstandingBytes() > 0)
+    {
+      const ssize_t count = ::send(container->fd, container->wBuffer.pHead(), size_t(container->wBuffer.outstandingBytes()),
+                                   MSG_DONTWAIT | MSG_NOSIGNAL);
+      if (count < 0 && errno == EINTR) continue;
+      if (count <= 0) return;
+      container->consumeSentBytes(uint32_t(count), false);
+    }
+  }
+
+  // The exec ends what this image knows of its containers, and a successor
+  // that adopts nothing cannot be told.
+  void reportUndeliveredContainerControls()
+  {
+    for (const auto& [uuid, container] : containers)
+    {
+      if (container == nullptr || container->pendingDestroy || container->pid <= 0) continue;
+      deliverMissedContainerState(container);
+      // The Brain tells the successor the holder status, the shard groups and
+      // the resize again.
+      const ProdigyUndeliveredContainerControl left(container->takeUndeliveredControlFrames());
+      if (left.changes.empty() && left.wormholes.empty()) continue;
+      std::fprintf(stderr, "neuron container %s uuid=%016llx%016llx did not take its latest pairings, credentials or wormholes before the update; restart it to renew them\n",
+                   container->name.c_str(), (unsigned long long)(uuid >> 64), (unsigned long long)uuid);
+    }
+  }
+
+  // After quiescence, in the turn that execs: seals what the successor needs
+  // to continue every control connection and names the descriptors the exec
+  // must keep, the carrier first. Nothing is passed on failure, and the
+  // successor then dials every container.
+  bool passContainerControlsForBundleExec(Vector<int>& descriptors)
+  {
+    descriptors.clear();
+    descriptors.push_back(-1);
+    ProdigyContainerControlHandover handover;
+    handover.pid = ::getpid();
+    if (!bundleExecKeepsContainerControls || !processStartTime(handover.pid, handover.startTime))
+    {
+      descriptors.clear();
+      reportUndeliveredContainerControls();
+      return false;
+    }
+    // Leaves room for the fixed part of every record.
+    uint64_t room = ProdigyContainerControlExecCarrier::maximumBytes / 2;
+    auto add = [&](ProdigyContainerControlRecord&& record) {
+      const uint64_t bytes = record.received.size() + record.unsent.size() + record.sentPart.size() + 256;
+      if (bytes > room || handover.records.size() >= ProdigyContainerControlHandover::maximumRecords) return;
+      room -= bytes;
+      if (record.fd >= 0) descriptors.push_back(record.fd);
+      handover.records.push_back(std::move(record));
+    };
+    for (const auto& [uuid, container] : containers)
+    {
+      ProdigyContainerControlRecord record;
+      if (container == nullptr || container->pendingDestroy) continue;
+      if (!rawStreamIsActive(container)) deliverMissedContainerState(container);
+      if (describeContainerControl(*container, record)) add(std::move(record));
+    }
+    // A container this image never adopted keeps its connection as well.
+    for (const auto& [uuid, inherited] : inheritedContainerControls)
+    {
+      uint64_t startTime = 0;
+      if (!containers.contains(uuid) && processStartTime(inherited.pid, startTime) && startTime == inherited.startTime)
+        add(ProdigyContainerControlRecord(inherited));
+    }
+
+    String encoded;
+    int carrier = -1;
+    bool inheritable = !handover.records.empty() && BitseryEngine::serialize(encoded, handover) &&
+        (carrier = ProdigyContainerControlExecCarrier::create(encoded)) >= 0 &&
+        ProdigyContainerControlExecCarrier::makeInheritable(carrier);
+    descriptors[0] = carrier;
+    for (const int fd : descriptors)
+    {
+      const int flags = inheritable ? ::fcntl(fd, F_GETFD) : -1;
+      if (inheritable && (flags < 0 || ::fcntl(fd, F_SETFD, flags & ~FD_CLOEXEC) != 0)) inheritable = false;
+    }
+    if (!inheritable)
+    {
+      if (!handover.records.empty())
+        std::fprintf(stderr, "neuron could not pass on its container control connections; the successor reconnects\n");
+      descriptors.clear();
+      if (carrier >= 0) ::close(carrier);
+      return false;
+    }
+    return true;
+  }
+
+  void exposeContainerControlsForBundleExec(Vector<int>& descriptors) override
+  {
+    if (passContainerControlsForBundleExec(descriptors) && !ProdigyContainerControlExecCarrier::exposeForExec(descriptors[0]))
+      descriptors.clear();
+  }
+
+  static bool describeContainerControl(Container& container, ProdigyContainerControlRecord& record)
+  {
+    record.containerUUID = container.plan.uuid;
+    record.pid = container.pid;
+    if (!processStartTime(container.pid, record.startTime)) return false;
+    prodigyAppendContainerControlAnnouncements(container, record.received);
+    record.received.append(container.controlAdoptedBytes);
+    record.received.append(container.rBuffer.pHead(), container.rBuffer.outstandingBytes());
+    record.absence = container.controlAbsence;
+    record.error = container.controlError;
+    record.absentSinceMs = container.controlAbsentSinceMs;
+    record.reportedReason.assign(container.controlReportedReason);
+    record.capabilitiesTold = container.controlCapabilitiesTold;
+    if (rawStreamIsActive(&container) == false)
+    {
+      record.unsent = container.takeUndeliveredControlFrames();
+      return true;
+    }
+    record.unsent.append(container.wBuffer.pHead(), container.wBuffer.outstandingBytes());
+    record.sentPart.assign(container.controlQueue.sentPart);
+    struct stat info = {};
+    if (container.isFixedFile || ::fstat(container.fd, &info) != 0) return false;
+    record.fd = container.fd;
+    record.socketInode = uint64_t(info.st_ino);
+    return true;
   }
 
   void queueBundleExecRetry(void)
@@ -9045,15 +9336,29 @@ public:
     bundleExecRetryTickQueued = true;
   }
 
-  bool workerExecContainerControlsReady() const
+  // Whether this Neuron did its part for the container's control connection:
+  // it receives on one, there was none before the exec, or the process itself
+  // refuses it. A fault of this Neuron or of the machine settles nothing.
+  static bool containerControlSettled(Container *container)
+  {
+    return (streamIsActive(container) && container->pendingRecv) || container->controlAbsentBeforeExec ||
+        prodigyContainerControlAbsenceIsTheProcess(container->controlAbsence);
+  }
+
+  Container *unsettledWorkerExecContainerControl() const
   {
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
-      if (container && container->pid > 0 && !container->pendingDestroy &&
-          (!streamIsActive(container) || !container->pendingRecv)) return false;
+      if (container && container->pid > 0 && !container->pendingDestroy && !containerControlSettled(container))
+        return container;
     }
-    return true;
+    return nullptr;
+  }
+
+  bool workerExecContainerControlsReady() const
+  {
+    return unsettledWorkerExecContainerControl() == nullptr;
   }
 
   bool retainBoundWorkerWormholes(const ProdigyBoundWorkerSwitchboardReset& proof)
@@ -9723,8 +10028,10 @@ public:
   static bool prepareWorkerExecInstall(const String& installRoot, const String& expectedBundle,
       const String& expectedExecutable, ProdigyPreparedBundleInstall& install, String *failure)
   {
-    return prodigyPrepareSelfExecBundleInstall(prodigyStagedBundlePath(), installRoot,
-        expectedBundle, expectedExecutable, install, failure, "/proc/self/exe"_ctv);
+    if (!prodigyPrepareSelfExecBundleInstall(prodigyStagedBundlePath(), installRoot,
+        expectedBundle, expectedExecutable, install, failure, "/proc/self/exe"_ctv)) return false;
+    prodigyReadStagedContainerControlHandoff(install);
+    return true;
   }
 
   void prepareProtectedWorkerExec()
@@ -9813,7 +10120,8 @@ public:
     extern char **environ;
     for (char **entry = environ; entry && *entry; ++entry)
       if (std::strncmp(*entry, "LD_LIBRARY_PATH=", sizeof("LD_LIBRARY_PATH=") - 1) != 0 &&
-          !ProdigyWorkerBundleExecCarrier::isExecSelector(*entry))
+          !ProdigyWorkerBundleExecCarrier::isExecSelector(*entry) &&
+          !ProdigyContainerControlExecCarrier::isExecSelector(*entry))
         workerExecEnvironment.emplace_back(*entry);
     workerExecEnvironment.emplace_back(std::string("LD_LIBRARY_PATH=") + paths.libraryDirectory.c_str());
     workerExecEnvironment.emplace_back(selector.c_str());
@@ -9869,12 +10177,23 @@ public:
   [[noreturn]] void execWorkerBundle(bool useTarget)
   {
     auto& install = *workerExecInstall;
+    Vector<int> controls;
+    if (passContainerControlsForBundleExec(controls))
+    {
+      String selector;
+      ProdigyContainerControlExecCarrier::describeExecSelector(controls[0], selector);
+      workerExecEnvironment.emplace_back(selector.c_str());
+      workerExecEnvironmentPointers.clear();
+      for (auto& entry : workerExecEnvironment) workerExecEnvironmentPointers.push_back(entry.data());
+      workerExecEnvironmentPointers.push_back(nullptr);
+    }
     Ring::shutdownForExec();
     long maxFD = sysconf(_SC_OPEN_MAX);
     if (maxFD < 0) maxFD = 4096;
     for (int fd = 3; fd < maxFD; ++fd)
       if (fd != workerExecCarrierFD && fd != workerExecSourceExecutable && fd != workerExecTargetExecutable &&
-          fd != install.sourceRootFD && fd != install.stageRootFD) ::close(fd);
+          fd != install.sourceRootFD && fd != install.stageRootFD &&
+          std::find(controls.begin(), controls.end(), fd) == controls.end()) ::close(fd);
 
     char **argv = workerExecArguments.data();
     char **envp = workerExecEnvironmentPointers.data();
@@ -9944,7 +10263,8 @@ public:
     // The drain owns subsequent turns even when its transition authority is
     // revoked. Revocation chooses the source permanently for this attempt.
     if (!workerBundleTransitionBindingCurrent()) workerExecResumeSource = true;
-    const bool containerControlsQuiesced = quiesceContainerControlSocketsForBundleExec();
+    const bool containerControlsQuiesced =
+        quiesceContainerControlSocketsForBundleExec(prodigyTargetAdoptsContainerControls(workerExecInstall->containerControlHandoffVersion));
     const bool processQuiesced = quiesceProcessForBundleExec();
     const bool artifactIOQuiesced = quiesceArtifactIOForBundleExec();
     if (!containerControlsQuiesced || !processQuiesced || !artifactIOQuiesced)
@@ -10666,10 +10986,14 @@ protected:
     }
 
     String inventoryFailure;
-    // Publishing a retained process only queues its Unix control connect.
-    // The successful connect CQE re-arms receive before releasing inventory.
-    if (inheritedWorkerExecSnapshot && !workerExecContainerControlsReady())
-      inventoryFailure.assign("waiting for retained worker application controls"_ctv);
+    // Publishing a retained process does not read its control connection yet.
+    // The turn that arms the receive releases the inventory.
+    if (Container *waiting = inheritedWorkerExecSnapshot ? unsettledWorkerExecContainerControl() : nullptr)
+    {
+      String reason = prodigyContainerControlAbsenceReason(waiting->controlAbsence, waiting->controlError);
+      if (reason.empty()) reason.assign("not tried yet"_ctv);
+      inventoryFailure.snprintf<"waiting for the control connection of container {}: {}"_ctv>(waiting->name, reason);
+    }
     if (!inventoryFailure.empty() || !liveContainerInventoryComplete(inventoryFailure))
     {
       // Launch completion wakes the withheld reply. A cgroup may also drain
@@ -10711,6 +11035,7 @@ protected:
     }
 
     withheldInventoryStream = nullptr;
+    closeEndedInheritedContainerControls();
     uint32_t headerOffset = Message::appendHeader(brain->wBuffer, NeuronTopic::stateUpload);
     Message::appendAlignedBuffer<Alignment::one>(brain->wBuffer, (uint8_t *)&lcsubnet6, sizeof(struct local_container_subnet6));
     for (const auto& [uuid, container] : containers)
@@ -10746,6 +11071,7 @@ protected:
     Message::finish(brain->wBuffer, headerOffset);
     replayRecoveryStateToBrain();
     replayCredentialFailuresToBrain();
+    replayContainerControlAbsencesToBrain();
     // After the inventory, so the master already knows these containers.
     pruneRefusedPairingActivations();
     for (const auto& [containerUUID, refused] : refusedPairingActivations)
@@ -11020,7 +11346,7 @@ protected:
     restoreLocalIngressAdmission(container);
     pushContainer(container); noteTaskAttemptRunning(container->plan); noteContainerLaunched(containerUUID); queueRestoredStateUploadContainerWaitid(container);
     armAdoptedHealthDeadline(container);
-    Ring::queueConnect(container);
+    openAdoptedContainerControl(container);
     if (resize) resizeContainerFromBrain(container, *resize);
     operation.settled = true;
     if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() &&
@@ -11807,7 +12133,7 @@ public:
               frame.shardGroup != local->plan.shardGroup || frame.groups < local->plan.nShardGroups) break;
           // A restart of this member boots with the current count.
           local->plan.nShardGroups = frame.groups;
-          if (local->pendingDestroy || !streamIsActive(local)) break;
+          if (local->pendingDestroy) break;
           // The member learns only its own group and the count.
           StatefulShardGroupsNotice notice;
           if (frame.version == prodigyStatefulShardGroupsWithdrawnVersion)
@@ -11816,7 +12142,9 @@ public:
           notice.groups = frame.groups;
           String member;
           BitseryEngine::serialize(member, notice);
-          Message::construct(local->wBuffer, ContainerTopic::statefulShardGroups, member);
+          prodigyKeepStatefulShardGroupsNotice(local->statefulShardGroupsMissed, std::move(member));
+          if (!streamIsActive(local)) break;
+          deliverMissedContainerState(local);
           Ring::queueSend(local);
           break;
         }
@@ -11947,6 +12275,16 @@ public:
           {
             brain->credentialFailuresRequested = true;
             replayCredentialFailuresToBrain();
+            if (brain->wBuffer.outstandingBytes() > 0 && streamIsActive(brain)) Ring::queueSend(brain);
+          }
+          break;
+        }
+      case NeuronTopic::containerControlAbsent:
+        {
+          if (brain != nullptr)
+          {
+            brain->controlAbsencesRequested = true;
+            replayContainerControlAbsencesToBrain();
             if (brain->wBuffer.outstandingBytes() > 0 && streamIsActive(brain)) Ring::queueSend(brain);
           }
           break;
@@ -12174,6 +12512,12 @@ public:
               {
                 liveContainer->neuronScalingDimensionsMask = metricPolicy.scalingDimensionsMask;
                 liveContainer->neuronMetricsCadenceMs = metricPolicy.metricsCadenceMs;
+                // The Brain states an ordinary plan once the repair that built
+                // this member is over. The process goes on as it is; a restart
+                // in place must not ask for that repair's seed again.
+                if (liveContainer->plan.state == ContainerState::healthy &&
+                    restoredPlan.statefulTopology.servingMode == StatefulTopologyServingMode::serve)
+                  (void)endSeedBootstrap(liveContainer->plan);
                 // A fresh host router has no static Whitehole bindings. Rehydrate
                 // them from the locally owned live plan before skipping this
                 // idempotent state-upload entry.
@@ -12472,7 +12816,7 @@ public:
               noteContainerLaunched(container->plan.uuid);
               ContainerManager::queueContainerWaitid(container);
               armAdoptedHealthDeadline(container);
-              Ring::queueConnect(container);
+              openAdoptedContainerControl(container);
             }
             else
             {
@@ -13083,7 +13427,8 @@ public:
           if (live->second == nullptr || live->second->pendingDestroy) break;
           recordSingleHolderNotice(containerUUID, notice);
           Container *container = live->second;
-          if (streamIsActive(container) && sendSingleHolderNotice(container, notice)) Ring::queueSend(container);
+          if (!streamIsActive(container)) container->singleHolderMissed = true;
+          else if (sendSingleHolderNotice(container, notice)) Ring::queueSend(container);
           break;
         }
       case NeuronTopic::updateContainerInPlace:
@@ -13727,6 +14072,18 @@ public:
       return;
     }
     stream->pendingRecv = false;
+    if constexpr (std::is_same_v<T, Container>)
+    {
+      // The successor handles what arrives now, together with these bytes. For
+      // one that adopts nothing it is handled here.
+      if (bundleExecQuiescing &&
+          (result == -EINTR ||
+           (bundleExecKeepsContainerControls && result > 0 && uint64_t(result) <= stream->rBuffer.remainingCapacity())))
+      {
+        if (result > 0) stream->rBuffer.advance(result);
+        return;
+      }
+    }
 
     if (result > 0)
     {
@@ -13857,6 +14214,7 @@ public:
                                                  (unsigned long long)stream->rBuffer.outstandingBytes(),
                                                  stream->fd,
                                                  stream->fslot);
+          noteContainerControlAbsent(stream, ProdigyContainerControlAbsence::refusedFrame, 0);
         }
         uint64_t outstanding = stream->rBuffer.outstandingBytes();
         uint32_t peekSize = 0;
@@ -13892,7 +14250,10 @@ public:
         }
       }
 
-      if (streamIsActive(stream))
+      bool receives = streamIsActive(stream);
+      // Nothing more is read once this image is leaving.
+      if constexpr (std::is_same_v<T, Container>) receives = receives && bundleExecQuiescing == false;
+      if (receives)
       {
         Ring::queueRecv(stream);
       }
@@ -13945,6 +14306,7 @@ public:
                    int(stream->pendingSend),
                    int(stream->pendingRecv),
                    unsigned(stream->plan.state));
+        noteContainerControlAbsent(stream, prodigyContainerControlStreamAbsence(result), -result);
       }
       queueCloseIfActive(stream);
     }
@@ -14029,6 +14391,17 @@ public:
     stream->pendingSend = false;
     uint32_t submittedBytes = stream->pendingSendBytes;
     stream->pendingSendBytes = 0;
+    if constexpr (std::is_same_v<T, Container>)
+    {
+      // The successor sends the rest, or the last write before the close does.
+      if (bundleExecQuiescing &&
+          (result == -EINTR || (result > 0 && uint32_t(result) <= submittedBytes)))
+      {
+        if (result > 0) stream->consumeSentBytes(uint32_t(result), false);
+        stream->noteSendCompleted();
+        return;
+      }
+    }
 
     if (result > 0)
     {
@@ -14157,8 +14530,11 @@ public:
         PRODIGY_DEBUG_FLUSH();
       }
       stream->noteSendCompleted();
-      // Do not replay partial frame tails after reconnect.
+      // Do not replay partial frame tails after reconnect. A container's next
+      // connection starts the frame again.
       stream->clearQueuedSendBytes();
+      if constexpr (std::is_same_v<T, Container>)
+        noteContainerControlAbsent(stream, prodigyContainerControlStreamAbsence(result), -result);
       queueCloseIfActive(stream);
     }
   }
@@ -14497,37 +14873,250 @@ public:
   // that closed its listener, or that closes each connection at once, would
   // otherwise keep this loop busy for as long as the process lives.
   constexpr static int64_t containerControlReconnectIntervalMs = 250;
+  // An absence that lasts this long is reported; a connection that lasts this
+  // long ends it. A process that restarts its hub is no news.
+  constexpr static int64_t containerControlReportDelayMs = 5'000;
+
+  static int64_t containerControlNowMs()
+  {
+    return int64_t(monotonicNowNs() / 1'000'000ULL);
+  }
+
+  void armContainerControlTimer(Container *container, int64_t delayMs)
+  {
+    if (container->controlReconnectTimer != nullptr) Ring::queueCancelTimeout(container->controlReconnectTimer);
+    TimeoutPacket *timer = new TimeoutPacket();
+    timer->identifier = container->plan.uuid;
+    timer->flags = uint64_t(NeuronTimeoutFlags::reconnectContainerControl);
+    timer->originator = this;
+    timer->setTimeoutMs(uint64_t(std::max<int64_t>(delayMs, 1)));
+    container->controlReconnectTimer = timer;
+    Ring::queueTimeout(timer);
+  }
 
   void reconnectContainerControl(Container *container)
   {
-    if (container->pid <= 0 || prodigySignalProcess(container->pid, 0) != 0 || container->neuronListenerPath.size() == 0)
+    if (container->pid <= 0 || prodigySignalProcess(container->pid, 0) != 0)
     {
       return;
     }
-    const int64_t nowMs = int64_t(monotonicNowNs() / 1'000'000ULL);
+    if (container->neuronListenerPath.size() == 0)
+    {
+      noteContainerControlAbsent(container, ProdigyContainerControlAbsence::unreachable, ENOENT);
+      return;
+    }
+    const int64_t nowMs = containerControlNowMs();
     const int64_t elapsedMs = nowMs - container->controlReconnectAtMs;
     if (container->controlReconnectAtMs > 0 && elapsedMs < containerControlReconnectIntervalMs)
     {
-      if (container->controlReconnectTimer == nullptr)
-      {
-        TimeoutPacket *timer = new TimeoutPacket();
-        timer->identifier = container->plan.uuid;
-        timer->flags = uint64_t(NeuronTimeoutFlags::reconnectContainerControl);
-        timer->originator = this;
-        timer->setTimeoutMs(uint64_t(containerControlReconnectIntervalMs - elapsedMs));
-        container->controlReconnectTimer = timer;
-        Ring::queueTimeout(timer);
-      }
+      armContainerControlTimer(container, containerControlReconnectIntervalMs - elapsedMs);
       return;
     }
     container->controlReconnectAtMs = nowMs;
-    container->setSocketPath(container->neuronListenerPath.c_str());
-    container->recreateSocket();
-    Ring::installFDIntoFixedFileSlot(container);
-    if (container->isFixedFile && container->fslot >= 0)
+    // The new connection starts with a whole frame.
+    container->rBuffer.clear();
+    container->isPair = false;
+    int connected = -1;
+    const int error = prodigyConnectContainerControl(container->neuronListenerPath, connected);
+    if (error == 0)
     {
-      Ring::queueConnect(container);
+      container->isFixedFile = false;
+      container->fd = connected;
     }
+    connectHandler(container, -error);
+    if (error != 0) armContainerControlTimer(container, containerControlReconnectIntervalMs);
+  }
+
+  void noteContainerControlPresent(Container *container)
+  {
+    container->controlAbsence = ProdigyContainerControlAbsence::none;
+    container->controlError = 0;
+    container->controlAbsentBeforeExec = false;
+    container->controlCapabilitiesTold = 0;
+    if (container->controlAbsentSinceMs > 0) armContainerControlTimer(container, containerControlReportDelayMs);
+  }
+
+  void noteContainerControlAbsent(Container *container, ProdigyContainerControlAbsence absence, int error)
+  {
+    const int64_t nowMs = containerControlNowMs();
+    if (container->controlAbsentSinceMs == 0) container->controlAbsentSinceMs = nowMs;
+    const bool changed = absence != container->controlAbsence || error != container->controlError;
+    container->controlAbsence = absence;
+    container->controlError = error;
+    // A process that is stopping may end its connection first. One that ends
+    // every connection in turn is reported at the same pace, not each time.
+    if (container->killedOnPurpose == false && nowMs - container->controlAbsentSinceMs >= containerControlReportDelayMs &&
+        (container->controlReportedReason.empty() || nowMs - container->controlReportedAtMs >= containerControlReportDelayMs))
+      reportContainerControl(container, prodigyContainerControlAbsenceReason(absence, error));
+    if (changed && inheritedWorkerExecSnapshot && containerControlSettled(container)) pendingContainerInventorySettled();
+  }
+
+  void noteContainerControlLasted(Container *container)
+  {
+    container->controlAbsentSinceMs = 0;
+    reportContainerControl(container, {});
+  }
+
+  // An empty reason: the container has its connection.
+  void reportContainerControl(Container *container, const String& reason)
+  {
+    if (container->controlReportedReason == reason) return;
+    container->controlReportedReason.assign(reason);
+    container->controlReportedAtMs = containerControlNowMs();
+    const bool absent = reason.size() > 0;
+    std::fprintf(stderr, "neuron container %s uuid=%016llx%016llx %s control connection%s%s\n", container->name.c_str(),
+                 (unsigned long long)(container->plan.uuid >> 64), (unsigned long long)container->plan.uuid,
+                 absent ? "has no" : "has its", absent ? ": " : " again",
+                 absent ? container->controlReportedReason.c_str() : "");
+    if (brain == nullptr || brain->controlAbsencesRequested == false) return;
+    appendContainerControlAbsenceRelay(container);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  void appendContainerControlAbsenceRelay(Container *container)
+  {
+    Message::construct(brain->wBuffer, NeuronTopic::containerControlAbsent, container->plan.uuid, container->controlReportedReason);
+  }
+
+  // Once the Brain asks, and after every state upload to it: the state of every
+  // container, so the Brain drops what an earlier Neuron reported.
+  void replayContainerControlAbsencesToBrain(void)
+  {
+    if (brain == nullptr || brain->controlAbsencesRequested == false) return;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container != nullptr && !container->pendingDestroy) appendContainerControlAbsenceRelay(container);
+    }
+  }
+
+  // Takes over the connection the predecessor held to this very process, with
+  // the bytes that belong to it. Whatever it passed on for an earlier process
+  // of the container is closed.
+  void adoptContainerControl(Container *container)
+  {
+    container->controlAdopted = false;
+    container->controlAdoptedBytes.clear();
+    ProdigyContainerControlRecord record;
+    if (const auto found = inheritedContainerControls.find(container->plan.uuid); found != inheritedContainerControls.end())
+    {
+      record = std::move(found->second);
+      inheritedContainerControls.erase(found);
+      uint64_t startTime = 0;
+      if (rawStreamIsActive(container) || record.pid != container->pid ||
+          !processStartTime(container->pid, startTime) || startTime != record.startTime)
+      {
+        if (record.fd >= 0) ::close(record.fd);
+        record = {};
+      }
+    }
+    if (record.containerUUID == 0)
+    {
+      // A started process begins with its own connection.
+      if (rawStreamIsActive(container))
+      {
+        container->controlAbsentSinceMs = 0;
+        noteContainerControlPresent(container);
+        noteContainerControlLasted(container);
+        container->wormholesMissed = false;
+        container->statefulShardGroupsMissed.clear();
+      }
+      return;
+    }
+    container->controlAdopted = true;
+    container->controlAdoptedBytes = std::move(record.received);
+    String queued = {};
+    queued.append(container->wBuffer.pHead(), container->wBuffer.outstandingBytes());
+    container->wBuffer.clear();
+    container->wBuffer.append(record.unsent);
+    container->wBuffer.append(queued);
+    container->controlAbsentSinceMs = std::clamp<int64_t>(record.absentSinceMs, 0, containerControlNowMs());
+    container->controlReportedReason = std::move(record.reportedReason);
+    if (record.fd >= 0)
+    {
+      container->isPair = false;
+      container->isFixedFile = false;
+      container->fd = record.fd;
+      container->controlQueue.sentPart = std::move(record.sentPart);
+      container->controlCapabilitiesTold = record.capabilitiesTold;
+      return;
+    }
+    container->controlAbsentBeforeExec = true;
+    container->controlAbsence = record.absence;
+    container->controlError = record.error;
+  }
+
+  // The connection of a process that ended before its container was adopted.
+  void closeEndedInheritedContainerControls()
+  {
+    for (auto it = inheritedContainerControls.begin(); it != inheritedContainerControls.end();)
+    {
+      uint64_t startTime = 0;
+      if (processStartTime(it->second.pid, startTime) && startTime == it->second.startTime)
+      {
+        ++it;
+        continue;
+      }
+      if (it->second.fd >= 0) ::close(it->second.fd);
+      it = inheritedContainerControls.erase(it);
+    }
+  }
+
+  // On the next turn, when the adoption has settled: read the connection that
+  // was passed on, or dial the process.
+  void openAdoptedContainerControl(Container *container)
+  {
+    armContainerControlTimer(container, 1);
+  }
+
+  void startAdoptedContainerControl(Container *container)
+  {
+    container->controlAdopted = false;
+    String bytes = std::move(container->controlAdoptedBytes);
+    container->controlAdoptedBytes.clear();
+    if (streamIsActive(container))
+    {
+      // The container asks what a Neuron accepts once per connection.
+      if (container->controlCapabilitiesTold != 0 && (containerControlCapabilities & ~container->controlCapabilitiesTold) != 0)
+        appendContainerControlPong(container);
+      if (container->wBuffer.outstandingBytes() > 0) Ring::queueSend(container);
+      if (container->controlAbsentSinceMs > 0) armContainerControlTimer(container, containerControlReportDelayMs);
+    }
+    container->rBuffer.clear();
+    if (bytes.size() > 0 && container->rBuffer.reserve(bytes.size() + 4_KB))
+    {
+      // They are read like a receive that just completed.
+      std::memcpy(container->rBuffer.pTail(), bytes.data(), size_t(bytes.size()));
+      container->pendingRecv = true;
+      recvHandler(static_cast<void *>(container), int(bytes.size()));
+    }
+    else if (streamIsActive(container))
+    {
+      Ring::queueRecv(container);
+    }
+    if (inheritedWorkerExecSnapshot && containerControlSettled(container)) pendingContainerInventorySettled();
+  }
+
+  // A task that exits right after the update may have left its result in a
+  // connection this Neuron has not read yet. Nothing else outlives a process.
+  void readExitedAdoptedContainerControl(Container *container)
+  {
+    if (container->controlAdopted == false) return;
+    if (container->plan.config.type != ApplicationType::task || container->pendingDestroy || bundleExecQuiescing)
+    {
+      container->controlAdopted = false;
+      container->controlAdoptedBytes.clear();
+      return;
+    }
+    if (streamIsActive(container))
+    {
+      uint8_t bytes[16'384];
+      ssize_t count = 0;
+      while (container->controlAdoptedBytes.size() <= ProdigyIngressValidation::maxContainerControlFrameBytes &&
+             ((count = ::recv(container->fd, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0 || (count < 0 && errno == EINTR)))
+        if (count > 0) container->controlAdoptedBytes.append(bytes, uint64_t(count));
+    }
+    startAdoptedContainerControl(container);
   }
 
   void connectHandler(void *socket, int result) override
@@ -14564,20 +15153,18 @@ public:
         Ring::queueRecv(container);
       }
 
+      if (container->pendingSend == false) resumeContainerControl(container);
       if (container->wBuffer.size() > 0 && container->pendingSend == false)
       {
         Ring::queueSend(container);
       }
+      noteContainerControlPresent(container);
       if (inheritedWorkerExecSnapshot && container->pendingRecv)
         pendingContainerInventorySettled();
     }
     else
     {
-      basics_log("neuron container connect failed uuid=%llu result=%d fd=%d fslot=%d\n",
-                 (unsigned long long)container->plan.uuid,
-                 result,
-                 container->fd,
-                 container->fslot);
+      noteContainerControlAbsent(container, prodigyContainerControlConnectAbsence(-result), -result);
       queueCloseIfActive(container);
     }
   }
@@ -14762,9 +15349,15 @@ public:
             // and bundle exec leaves the reconnect to the next Neuron.
             if (container->pendingDestroy == false && container->restartAfterClose == false &&
                 container->resumeAfterControlClose == nullptr && bundleExecQuiescing == false &&
-                Ring::socketIsClosing(container) == false && rawStreamIsActive(container) == false)
+                Ring::socketIsClosing(container) == false)
             {
-              reconnectContainerControl(container);
+              if (container->controlAdopted) startAdoptedContainerControl(container);
+              else if (rawStreamIsActive(container))
+              {
+                noteContainerControlLasted(container);
+              }
+              if (rawStreamIsActive(container) == false && Ring::socketIsClosing(container) == false)
+                reconnectContainerControl(container);
             }
           }
           delete packet;
@@ -15042,13 +15635,9 @@ public:
     // whose revision this one matches; re-evaluate their ring eligibility.
     refreshLocalIngressAdmission(container);
 
-    Ring::installFDIntoFixedFileSlot(container);
-    if (container->isFixedFile == false || container->fslot < 0)
-    {
-      basics_log("neuron pushContainer failed to install fixed slot uuid=%llu fd=%d fslot=%d\n",
-                 (unsigned long long)container->plan.uuid, container->fd, container->fslot);
-      std::abort();
-    }
+    // Before anything is queued for the container: what its predecessor's
+    // connection still has to send comes first.
+    adoptContainerControl(container);
 
     replaySingleHolderNotices(container);
     applyPendingPairings(container);
