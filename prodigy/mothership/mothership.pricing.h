@@ -2873,6 +2873,51 @@ static inline bool mothershipAzureStandardSSDTierCapacityGB(const String& meterN
   return false;
 }
 
+// The "E10 LRS Disk" meter is one whole disk of that tier for a month. The
+// "Disk Mount" meters beside it are what a shared disk costs per attachment.
+static inline bool mothershipAzureStandardSSDTierPrice(simdjson::dom::element item, MothershipStoragePricingTier& tier)
+{
+  tier = {};
+
+  String productName = {};
+  if (mothershipJsonGetString(item, "productName", productName) == false || productName.equal("Standard SSD Managed Disks"_ctv) == false)
+  {
+    return false;
+  }
+
+  String meterName = {};
+  if (mothershipJsonGetString(item, "meterName", meterName) == false || mothershipTextEndsWith(meterName, " LRS Disk") == false)
+  {
+    return false;
+  }
+
+  String unitOfMeasure = {};
+  if (mothershipJsonGetString(item, "unitOfMeasure", unitOfMeasure) == false || unitOfMeasure.equal("1/Month"_ctv) == false)
+  {
+    return false;
+  }
+
+  double retailPrice = 0.0;
+  if (item["retailPrice"].get(retailPrice) != simdjson::SUCCESS)
+  {
+    return false;
+  }
+
+  uint64_t monthlyMicrousd = 0;
+  if (mothershipParseDoubleMicrousd(retailPrice, monthlyMicrousd) == false || monthlyMicrousd == 0)
+  {
+    return false;
+  }
+
+  if (mothershipAzureStandardSSDTierCapacityGB(meterName, tier.capacityGB) == false)
+  {
+    return false;
+  }
+
+  tier.hourlyMicrousd = mothershipPriceMicrousdPerGBHourFromMonthlyRate(monthlyMicrousd);
+  return true;
+}
+
 static inline ProdigyHostTask<bool> mothershipSurveyAzureStorageTiers(
     AzureHttpTransport& transport,
     CoroutineStack *coro,
@@ -2922,63 +2967,23 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureStorageTiers(
     {
       for (auto item : doc["Items"].get_array())
       {
-        String productName = {};
-        if (mothershipJsonGetString(item, "productName", productName) == false || productName.equal("Standard SSD Managed Disks"_ctv) == false)
+        MothershipStoragePricingTier offered = {};
+        if (mothershipAzureStandardSSDTierPrice(item, offered) == false)
         {
           continue;
         }
-
-        String meterName = {};
-        if (mothershipJsonGetString(item, "meterName", meterName) == false)
-        {
-          continue;
-        }
-
-        String upperMeter = {};
-        upperMeter.assign(meterName);
-        mothershipUppercaseInPlace(upperMeter);
-        if (mothershipTextContains(upperMeter, "LRS DISK MOUNT") == false)
-        {
-          continue;
-        }
-
-        String unitOfMeasure = {};
-        if (mothershipJsonGetString(item, "unitOfMeasure", unitOfMeasure) == false || unitOfMeasure.equal("1/Month"_ctv) == false)
-        {
-          continue;
-        }
-
-        double retailPrice = 0.0;
-        if (item["retailPrice"].get(retailPrice) != simdjson::SUCCESS)
-        {
-          continue;
-        }
-
-        uint64_t monthlyMicrousd = 0;
-        if (mothershipParseDoubleMicrousd(retailPrice, monthlyMicrousd) == false || monthlyMicrousd == 0)
-        {
-          continue;
-        }
-
-        uint32_t capacityGB = 0;
-        if (mothershipAzureStandardSSDTierCapacityGB(meterName, capacityGB) == false || capacityGB == 0)
-        {
-          continue;
-        }
-
-        uint64_t hourlyMicrousd = mothershipPriceMicrousdPerGBHourFromMonthlyRate(monthlyMicrousd * uint64_t(capacityGB));
 
         bool merged = false;
         for (MothershipStoragePricingTier& tier : tiers)
         {
-          if (tier.capacityGB != capacityGB)
+          if (tier.capacityGB != offered.capacityGB)
           {
             continue;
           }
 
-          if (tier.hourlyMicrousd == 0 || hourlyMicrousd < tier.hourlyMicrousd)
+          if (tier.hourlyMicrousd == 0 || offered.hourlyMicrousd < tier.hourlyMicrousd)
           {
-            tier.hourlyMicrousd = hourlyMicrousd;
+            tier.hourlyMicrousd = offered.hourlyMicrousd;
           }
           merged = true;
           break;
@@ -2986,10 +2991,7 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureStorageTiers(
 
         if (merged == false)
         {
-          MothershipStoragePricingTier tier = {};
-          tier.capacityGB = capacityGB;
-          tier.hourlyMicrousd = hourlyMicrousd;
-          tiers.push_back(tier);
+          tiers.push_back(offered);
         }
       }
     }
@@ -3729,6 +3731,39 @@ static inline bool mothershipTextContainsWord(const String& haystack, const Stri
   return false;
 }
 
+// AWS and Azure offers carry the first paid tier of a region's Internet
+// traffic. Google prices that traffic by destination too, so take where a
+// region's traffic mostly goes: its own continent, as Google names it. Seoul's
+// home country is priced apart from the rest of Asia.
+static inline const char *mothershipGcpHomeInternetDestination(const String& region)
+{
+  constexpr static struct {
+    const char *region;
+    const char *destination;
+  } mappings[] = {
+      {"us-",             " TO AMERICAS"     },
+      {"northamerica-",   " TO AMERICAS"     },
+      {"southamerica-",   " TO SOUTH AMERICA"},
+      {"europe-",         " TO EMEA"         },
+      {"me-",             " TO MIDDLE EAST"  },
+      {"africa-",         " TO AFRICA"       },
+      {"asia-northeast3", " TO SOUTH KOREA"  },
+      {"asia-",           " TO APAC"         },
+      {"australia-",      " TO AUSTRALIA"    }
+  };
+
+  for (const auto& mapping : mappings)
+  {
+    const size_t length = std::strlen(mapping.region);
+    if (region.size() >= length && std::memcmp(region.data(), mapping.region, length) == 0)
+    {
+      return mapping.destination;
+    }
+  }
+
+  return nullptr;
+}
+
 static inline bool mothershipBuildGcpOffers(
     const MothershipProviderScopeTarget& resolvedTarget,
     const MothershipProviderOfferSurveyRequest& request,
@@ -3783,6 +3818,7 @@ static inline bool mothershipBuildGcpOffers(
   uint64_t storageMicrousdPerGBHour = 0;
   uint64_t ingressMicrousdPerGB = 0;
   uint64_t egressMicrousdPerGB = 0;
+  const char *homeDestination = mothershipGcpHomeInternetDestination(region);
   for (String& billingResponse : billingResponses)
   {
     simdjson::dom::parser billingParser;
@@ -3816,17 +3852,16 @@ static inline bool mothershipBuildGcpOffers(
           continue;
         }
 
+        // Of what a survey prices, only cores and memory have a Spot price.
+        // Disks and traffic cost the On-Demand price for every machine.
         String usageType = {};
-        String expectedUsageType = {};
-        if (request.billingModel == ProviderMachineBillingModel::spot)
+        if (mothershipJsonGetString(sku["category"], "usageType", usageType) == false)
         {
-          expectedUsageType.assign("Preemptible"_ctv);
+          continue;
         }
-        else
-        {
-          expectedUsageType.assign("OnDemand"_ctv);
-        }
-        if (mothershipJsonGetString(sku["category"], "usageType", usageType) == false || usageType.equals(expectedUsageType) == false)
+        const bool onDemand = usageType.equal("OnDemand"_ctv);
+        const bool pricesMachine = request.billingModel == ProviderMachineBillingModel::spot ? usageType.equal("Preemptible"_ctv) : onDemand;
+        if (onDemand == false && pricesMachine == false)
         {
           continue;
         }
@@ -3878,14 +3913,19 @@ static inline bool mothershipBuildGcpOffers(
         uint64_t variableRateMicrousd = 0;
         (void)mothershipGcpSkuMaxNonZeroUnitPriceMicrousdPerGBHour(sku, variableRateMicrousd);
 
-        if ((mothershipTextContains(description, "BALANCED PD CAPACITY") || mothershipTextContains(description, "BALANCED PERSISTENT DISK CAPACITY") || mothershipTextContains(description, "PD BALANCED CAPACITY")) && variableRateMicrousd > 0 && (storageMicrousdPerGBHour == 0 || variableRateMicrousd < storageMicrousdPerGBHour))
+        if (onDemand && (mothershipTextContains(description, "BALANCED PD CAPACITY") || mothershipTextContains(description, "BALANCED PERSISTENT DISK CAPACITY") || mothershipTextContains(description, "PD BALANCED CAPACITY")) && variableRateMicrousd > 0 && (storageMicrousdPerGBHour == 0 || variableRateMicrousd < storageMicrousdPerGBHour))
         {
           storageMicrousdPerGBHour = variableRateMicrousd;
         }
 
-        if (mothershipTextContains(description, "NETWORK INTERNET EGRESS") && mothershipTextContains(description, "WORLDWIDE") && mothershipTextContains(description, "CHINA") == false && mothershipTextContains(description, "AUSTRALIA") == false && mothershipTextContains(description, "INTERCONNECT") == false && mothershipTextContains(description, "VPN") == false && variableRateMicrousd > egressMicrousdPerGB)
+        if (onDemand && mothershipTextContains(description, "NETWORK INTERNET DATA TRANSFER OUT FROM ") && mothershipTextContains(description, homeDestination) && variableRateMicrousd > egressMicrousdPerGB)
         {
           egressMicrousdPerGB = variableRateMicrousd;
+        }
+
+        if (pricesMachine == false)
+        {
+          continue;
         }
 
         constexpr static const char *families[] = {
@@ -3921,6 +3961,12 @@ static inline bool mothershipBuildGcpOffers(
       }
     }
 
+  }
+
+  if (egressMicrousdPerGB == 0)
+  {
+    failure.assign("gcp pricing internet egress price missing"_ctv);
+    return false;
   }
 
   for (String& machineTypeResponse : machineTypeResponses)
@@ -4017,7 +4063,7 @@ static inline bool mothershipBuildGcpOffers(
       offer.extraStorageMicrousdPerGBHour = storageMicrousdPerGBHour;
       offer.ingressMicrousdPerGB = ingressMicrousdPerGB;
       offer.egressMicrousdPerGB = egressMicrousdPerGB;
-      if (storageMicrousdPerGBHour > 0 && egressMicrousdPerGB > 0)
+      if (storageMicrousdPerGBHour > 0)
       {
         offer.priceCompleteness = MothershipProviderOfferPriceCompleteness::computeStorageNetwork;
       }

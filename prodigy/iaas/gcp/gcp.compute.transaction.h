@@ -219,6 +219,11 @@ public:
     {
       return true;
     }
+    // A server error or request timeout can follow a mutation that took effect.
+    if (result.statusCode >= 500 || result.statusCode == 408)
+    {
+      return true;
+    }
     if (result.statusCode >= 300 || result.status == MultiCurlClient::Status::success ||
         result.status == MultiCurlClient::Status::invalidRequest ||
         result.status == MultiCurlClient::Status::unsupportedProtocol ||

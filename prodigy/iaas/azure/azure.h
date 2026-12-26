@@ -3515,6 +3515,8 @@ public:
 
       String vmName = {};
       String providerMachineType = {};
+      // The create went out and ARM did not refuse it.
+      bool mayExist = false;
     };
 
     Vector<PendingMachineProvisioning> pendingMachines = {};
@@ -3537,22 +3539,22 @@ public:
       {
         if (pending.adopted) adoptedVMNames.insert(pending.vmName);
       }
+      Vector<String> abandonedVMs = {};
       for (const PendingCreateSubmission& submission : createRequests)
       {
-        if (submission.vmName.size() > 0 && adoptedVMNames.contains(submission.vmName) == false)
+        if (submission.mayExist && adoptedVMNames.contains(submission.vmName) == false)
         {
-          String url = {};
-          url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup, submission.vmName);
-          String vmID = {};
-          vmID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}"_ctv>(subscriptionID, resourceGroup, submission.vmName);
-          selfDeletedVMs.insert(azureVMKey(vmID));
-          String response = {};
-          String destroyFailure = {};
-          (void)co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, destroyFailure);
+          abandonedVMs.emplace_back().snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}"_ctv>(subscriptionID, resourceGroup, submission.vmName);
         }
       }
       createRequests.clear();
       pendingMachines.clear();
+      String destroyFailure = {};
+      if (co_await destroyMachinesInline(coro, std::move(abandonedVMs), true, destroyFailure) == false)
+      {
+        error.append("; azure VM may still exist: "_ctv);
+        error.append(destroyFailure);
+      }
       co_return true;
     };
 
@@ -3642,7 +3644,7 @@ public:
       }
       body.append(",\"networkProfile\":{\"networkApiVersion\":\"2024-05-01\",\"networkInterfaceConfigurations\":[{\"name\":\"prodigy-nic\",\"properties\":{\"deleteOption\":\"Delete\",\"primary\":true,\"ipConfigurations\":[{\"name\":\"prodigy-ipconfig\",\"properties\":{\"subnet\":{\"id\":"_ctv);
       prodigyAppendEscapedJSONStringLiteral(body, subnetID);
-      body.append("},\"publicIPAddressConfiguration\":{\"name\":\"prodigy-pip\",\"properties\":{\"deleteOption\":\"Delete\",\"publicIPAllocationMethod\":\"Static\"}}}}],\"networkSecurityGroup\":{\"id\":"_ctv);
+      body.append("},\"publicIPAddressConfiguration\":{\"name\":\"prodigy-pip\",\"sku\":{\"name\":\"Standard\"},\"properties\":{\"deleteOption\":\"Delete\",\"publicIPAllocationMethod\":\"Static\"}}}}],\"networkSecurityGroup\":{\"id\":"_ctv);
       prodigyAppendEscapedJSONStringLiteral(body, networkSecurityGroupID);
       body.append("}}}]}"_ctv);
       if (lifetime == MachineLifetime::spot)
@@ -3666,6 +3668,7 @@ public:
       Vector<uint32_t> indices;
       while (waveStart < requests.size() && wave.size() < AzureHttpTransport::maximumRequestsPerWave)
       {
+        createRequests[waveStart].mayExist = true;
         indices.push_back(waveStart);
         wave.push_back(std::move(requests[waveStart++]));
       }
@@ -3685,6 +3688,14 @@ public:
       {
         error.assign("azure create request completion mismatch"_ctv);
         break;
+      }
+      for (uint32_t resultIndex = 0; resultIndex < results.size(); ++resultIndex)
+      {
+        const long statusCode = results[resultIndex].statusCode;
+        if (statusCode >= 300 && azureIsTransientDestroyFailure(statusCode) == false)
+        {
+          createRequests[indices[resultIndex]].mayExist = false;
+        }
       }
       for (uint32_t resultIndex = 0; resultIndex < results.size(); ++resultIndex)
       {
@@ -4084,8 +4095,17 @@ public:
   // still fail. Submit every delete first, then confirm each VM reads 404.
   void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure) override
   {
-    failure.reset();
     const bool roster = cloudIDs.size() > 1;
+    (void)co_await destroyMachinesInline(coro, std::move(cloudIDs), roster, failure);
+  }
+
+private:
+
+  // True once every VM is confirmed gone. With roster set, failure names each
+  // VM that is not.
+  ProdigyHostTask<bool> destroyMachinesInline(CoroutineStack *coro, Vector<String> cloudIDs, bool roster, String& failure)
+  {
+    failure.reset();
     const MultiCurlClient::TimePoint deadline = std::min(providerServices.operationDeadline,
                                                          MultiCurlClient::Clock::now() + azureDestroyTimeout);
     AzureHttpTransport transport(providerServices.http, providerServices.delay, deadline);
@@ -4130,7 +4150,7 @@ public:
         if (httpCode != 404) noteMachineDestroyFailure(failure, id, machineFailure, roster);
         deleting.erase(deleting.begin() + index);
       }
-      if (cloudIDs.empty() && deleting.empty()) co_return;
+      if (cloudIDs.empty() && deleting.empty()) co_return failure.empty();
 
       String waitFailure = {};
       if (MultiCurlClient::Clock::now() + std::chrono::microseconds(azureDestroyPollUs) >= deadline)
@@ -4147,11 +4167,9 @@ public:
       }
       for (const String& id : cloudIDs) noteMachineDestroyFailure(failure, id, waitFailure, roster);
       for (const String& id : deleting) noteMachineDestroyFailure(failure, id, waitFailure, roster);
-      co_return;
+      co_return false;
     }
   }
-
-private:
 
   // One poll interval, and the longest a destroy waits when the host sets no
   // shorter operation deadline.

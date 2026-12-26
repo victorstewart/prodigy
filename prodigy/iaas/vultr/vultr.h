@@ -815,6 +815,22 @@ static inline bool vultrBlockMatchesMachineLabel(simdjson::dom::element block, s
   return false;
 }
 
+// The boot block of some machine provisioned for this cluster: its label
+// begins with the machine's (vultrBuildProvisioningMachineIdentity).
+static inline bool vultrBlockIsClusterBootBlock(simdjson::dom::element block, const String& clusterUUID)
+{
+  std::string_view label = {};
+  if (clusterUUID.empty() || block["label"].get(label))
+  {
+    return false;
+  }
+
+  String prefix = {};
+  prefix.snprintf<"ntg-vultr-{}-"_ctv>(clusterUUID);
+  return label.starts_with(std::string_view(reinterpret_cast<const char *>(prefix.data()), size_t(prefix.size()))) &&
+         label.find("-boot", size_t(prefix.size())) != label.npos;
+}
+
 static inline uint32_t vultrDefaultBlockStorageMB(void)
 {
   return 50u * 1024u;
@@ -2558,14 +2574,17 @@ private:
     }
   };
 
+  // With `clusterUUID`, also the blocks an earlier cleanup left behind: their
+  // machines are gone, so no label in `machineLabels` leads to them.
   ProdigyHostTask<bool> destroyBootBlocksForMachineLabels(CoroutineStack *coro,
                                                           const Vector<String>& machineLabels,
                                                           String& error,
-                                                          ClusterSweepExclusions *skipped = nullptr)
+                                                          ClusterSweepExclusions *skipped = nullptr,
+                                                          const String& clusterUUID = {})
   {
     error.clear();
 
-    if (machineLabels.empty())
+    if (machineLabels.empty() && clusterUUID.empty())
     {
       co_return true;
     }
@@ -2573,6 +2592,7 @@ private:
     // Accumulates across every page: a boot block on a later page must still
     // be deleted, and an attached one anywhere must still be waited for.
     Vector<String> deletableBlockIDs = {};
+    Vector<String> leftoverBlockIDs = {};
     bool hasAttachedBlocks = false;
     auto collectMatchingBlocks = [&](simdjson::dom::element doc) -> bool {
       simdjson::dom::array blocks = {};
@@ -2595,7 +2615,7 @@ private:
           }
         }
 
-        if (matched == false)
+        if (matched == false && vultrBlockIsClusterBootBlock(block, clusterUUID) == false)
         {
           continue;
         }
@@ -2611,7 +2631,7 @@ private:
         std::string_view blockID = {};
         if (!block["id"].get(blockID) && blockID.size() > 0)
         {
-          deletableBlockIDs.push_back(String(blockID));
+          (matched ? deletableBlockIDs : leftoverBlockIDs).push_back(String(blockID));
         }
       }
 
@@ -2625,12 +2645,18 @@ private:
     for (uint32_t attempt = 0; attempt < 30; ++attempt)
     {
       deletableBlockIDs.clear();
+      leftoverBlockIDs.clear();
       hasAttachedBlocks = false;
       error.reset();
       bool requestsSucceeded = co_await visitListPages(coro, "blocks"_ctv, "vultr block list failed"_ctv,
                                                        "vultr block list parse failed"_ctv, collectMatchingBlocks, error);
       Vector<String> blockIDs = std::move(deletableBlockIDs);
       deletableBlockIDs = {};
+      // Beside a skipped machine an unattached block may be its own.
+      if (skipped == nullptr || skipped->seen == false)
+      {
+        blockIDs.insert(blockIDs.end(), leftoverBlockIDs.begin(), leftoverBlockIDs.end());
+      }
 
       if (requestsSucceeded && hasAttachedBlocks == false && blockIDs.empty())
       {
@@ -3177,7 +3203,10 @@ public:
       if (config.kind == MachineConfig::MachineKind::vm && labels.empty() == false)
       {
         String cleanupFailure;
-        (void)(co_await destroyBootBlocksForMachineLabels(coro, labels, cleanupFailure));
+        if (co_await destroyBootBlocksForMachineLabels(coro, labels, cleanupFailure) == false)
+        {
+          basics_log("vultr create rollback left a boot block until the cluster is removed: %s\n", cleanupFailure.c_str());
+        }
       }
       // Every request is accounted for: rejected outright, adopted by the
       // caller (which journaled it when it was reported ready), or created
@@ -3749,8 +3778,8 @@ private:
       }
     }
 
-    if (vmLabels.empty() == false &&
-        co_await destroyBootBlocksForMachineLabels(coro, vmLabels, error, &skipped) == false)
+    if (co_await destroyBootBlocksForMachineLabels(coro, vmLabels, error, &skipped,
+                                                   skipped.seen ? String {} : clusterUUID) == false)
     {
       co_return false;
     }

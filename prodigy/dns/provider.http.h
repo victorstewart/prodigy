@@ -308,6 +308,15 @@ static inline bool prodigyDNSExistingRecordConflict(String& failure)
   return false;
 }
 
+// Reads zero, which no record asks for, when the provider reports no TTL: the
+// caller then writes the one it wants.
+static inline void prodigyDNSReadLiveTTL(simdjson::dom::element row, const char *field, uint32_t& ttl)
+{
+  int64_t live = 0;
+  const bool known = row[field].get(live) == simdjson::SUCCESS && live > 0 && live <= int64_t(UINT32_MAX);
+  ttl = known ? uint32_t(live) : 0;
+}
+
 static inline bool prodigyDNSFindJSONRecord(
     const String& response,
     const char *arrayName,
@@ -317,7 +326,8 @@ static inline bool prodigyDNSFindJSONRecord(
     bool exactOnly,
     ProdigyDNSRecordPresence& presence,
     String& id,
-    String& failure)
+    String& failure,
+    uint32_t *ttl = nullptr)
 {
   presence = ProdigyDNSRecordPresence::missing;
   id.clear();
@@ -365,6 +375,17 @@ static inline bool prodigyDNSFindJSONRecord(
           continue;
         }
         return prodigyDNSExistingRecordConflict(failure);
+      }
+      if (ttl)
+      {
+        prodigyDNSReadLiveTTL(row, "ttl", *ttl);
+        bool proxied = false;
+        if (row["proxied"].get(proxied) == simdjson::SUCCESS && proxied)
+        {
+          // Cloudflare fixes the TTL of a record it proxies and reports 1
+          // whatever was asked, so there is nothing to correct.
+          *ttl = record.ttl;
+        }
       }
       presence = ProdigyDNSRecordPresence::exact;
       id.assign(rowID);
@@ -472,7 +493,7 @@ static inline bool prodigyDNSFindGcpRecord(const String& response, const Prodigy
   return true;
 }
 
-static inline bool prodigyDNSCollectAzureRecordValues(const String& response, const ProdigyDNSRecordBinding& record, Vector<String>& values, bool& found, String& failure)
+static inline bool prodigyDNSCollectAzureRecordValues(const String& response, const ProdigyDNSRecordBinding& record, Vector<String>& values, bool& found, String& failure, uint32_t *ttl = nullptr)
 {
   values.clear();
   found = false;
@@ -501,6 +522,10 @@ static inline bool prodigyDNSCollectAzureRecordValues(const String& response, co
   }
 
   found = true;
+  if (ttl)
+  {
+    prodigyDNSReadLiveTTL(properties, "TTL", *ttl);
+  }
   for (simdjson::dom::element row : rows)
   {
     if (isTXT)

@@ -460,6 +460,31 @@ static void testAmbiguousAndPreflightFailures(TestSuite& suite)
                    ambiguousHttp.requests.size() == 1,
                "gcp_provisioning_reports_ambiguous_create_without_unsafe_delete");
 
+  // A server error can follow a create that took effect; a refusal cannot.
+  for (long statusCode : {500L, 503L, 408L, 403L})
+  {
+    ScriptedHttpClient answeredHttp;
+    answeredHttp.add(MultiCurlClient::Status::success, statusCode,
+                     R"json({"error":{"message":"answered"}})json"_ctv, true);
+    ScriptedDelayQueue answeredDelay;
+    CoroutineStack answeredStack;
+    auto answered = transaction(answeredHttp, answeredDelay);
+    answered.run(&answeredStack, "template"_ctv, specs,
+                 [](uint32_t, const String&, String&) -> bool { return false; },
+                 failure);
+    if (statusCode == 403)
+    {
+      suite.expect(failure == "answered"_ctv && answeredHttp.requests.size() == 1,
+                   "gcp_provisioning_names_no_machine_after_a_refused_create");
+    }
+    else
+    {
+      suite.expect(failure == "answered; gcp provisioning cloud state may be partial for: ambiguous"_ctv &&
+                       answeredHttp.requests.size() == 1,
+                   "gcp_provisioning_reports_create_with_server_error_without_unsafe_delete");
+    }
+  }
+
   ScriptedHttpClient invalidHttp;
   ScriptedDelayQueue invalidDelay;
   CoroutineStack invalidStack;

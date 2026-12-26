@@ -367,6 +367,26 @@ static void testVultrBootBlocksSurviveFailedCleanup(TestSuite& suite)
                  "vultr_cluster_destroy_retries_failed_boot_block_list");
   }
 
+  // An earlier cleanup gave up after its machine was gone. Only the block's
+  // name still says which cluster it belongs to.
+  for (const char *label : {"ntg-vultr-0x1234-7-ab-1-n-0-0", "ntg-vultr-0x12345-7-ab-1-n-0-0", "customer-disk"})
+  {
+    const bool ours = stringContains(String(label), "-0x1234-");
+    VultrBootBlockAccount account = {};
+    account.label.assign(label);
+    account.block = true;
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, account.http, &account.delay);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    account.serve(stack);
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() && destroyed == 0 && account.block != ours,
+                 ours ? "vultr_cluster_destroy_deletes_boot_block_of_an_earlier_failed_cleanup"
+                      : "vultr_cluster_destroy_keeps_boot_blocks_it_does_not_own");
+  }
+
   {
     VultrBootBlockAccount account = {};
     account.blockListFailures = 1;
@@ -531,10 +551,11 @@ static void testVultrPagination(TestSuite& suite)
     mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure);
     http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
     http.ok(R"json({"bare_metals":[],"meta":{"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"blocks":[],"meta":{"links":{"next":""}}})json"_ctv);
     http.ok(R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"links":{"next":"later"}}})json"_ctv);
     http.ok(R"json({"vpcs":[]})json"_ctv);
     suite.expect(!completed && !failure.empty() && !stack.hasSuspendedCoroutines() && !destroyed &&
-                     http.requests.size() == 4 && stringContains(http.last().url, "cursor=later") &&
+                     http.requests.size() == 5 && stringContains(http.last().url, "cursor=later") &&
                      http.count(MultiCurlClient::Method::delete_) == 0,
                  "vultr_missing_meta_on_last_vpc_page_prevents_delete");
     stack.reset();
@@ -564,10 +585,11 @@ static void testVultrPagination(TestSuite& suite)
     provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
     http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
     http.ok(R"json({"bare_metals":[],"meta":{"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"blocks":[],"meta":{"links":{"next":""}}})json"_ctv);
     if (complete) http.ok(R"json({"vpcs":[],"meta":{"links":{"next":""}}})json"_ctv);
     else http.ok(R"json({"vpcs":[]})json"_ctv);
     suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() == complete && !destroyed &&
-                     http.requests.size() == 5 && http.count(MultiCurlClient::Method::delete_) == 0,
+                     http.requests.size() == 6 && http.count(MultiCurlClient::Method::delete_) == 0,
                  complete ? "vultr_explicit_empty_vpc_page_completes_cleanup"
                           : "vultr_missing_meta_cannot_prove_vpc_absence");
   }
@@ -2489,6 +2511,7 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
           deleted.push_back(name);
           return {202, {}};
         }
+        if (std::find(deleted.begin(), deleted.end(), name) != deleted.end()) return {404, {}};
         const bool first = vmNames.size() > 0 && name == vmNames[0];
         String vm = {};
         vm.snprintf<"{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{}\",\"name\":\"{}\",\"location\":\"eastus\",\"properties\":{\"provisioningState\":\"{}\",\"hardwareProfile\":{\"vmSize\":\"Standard_D2s_v5\"},\"networkProfile\":{\"networkInterfaces\":[{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/{}-nic\"}]}}}"_ctv>(
@@ -2511,6 +2534,93 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
                  adopts ? "azure_rollback_keeps_machine_the_caller_adopted"
                         : "azure_rollback_deletes_machine_reported_but_not_adopted");
     for (Machine *machine : machines) delete machine;
+    stack.reset();
+  }
+}
+
+// A failed seed create leaves no record of its VM, so a rollback that cannot
+// confirm the VM is gone must name it and say why.
+static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
+{
+  struct Case {
+    const char *name;
+    long createStatus;
+    long firstDelete;
+    long laterDelete;
+    bool lingers;
+    uint32_t deletes;
+    const char *reason; // nullptr: nothing is left to report
+  };
+  for (const Case& scenario : {
+           Case {"azure_rollback_names_a_vm_whose_delete_was_refused", 201, 401, 401, false, 1, "delete answer [http=401]"},
+           Case {"azure_rollback_names_a_vm_that_outlives_its_accepted_delete", 201, 202, 202, true, 1, "timed out"},
+           Case {"azure_rollback_repeats_a_busy_delete_until_the_vm_is_gone", 201, 409, 202, false, 2, nullptr},
+           Case {"azure_rollback_deletes_a_vm_whose_create_had_no_clear_answer", 503, 202, 202, false, 1, nullptr},
+           Case {"azure_rollback_reports_no_vm_after_a_refused_create", 403, 403, 403, false, 0, nullptr}})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    AzureBrainIaaS provider = {};
+    configureAzure(provider, &http, &delay);
+    if (scenario.lingers)
+    {
+      ProdigyProviderServices services = {};
+      services.http = http.submission();
+      services.delay = delay.submission();
+      services.operationDeadline = MultiCurlClient::Clock::now() + std::chrono::milliseconds(1500);
+      provider.configureProviderServices(services);
+    }
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.providerMachineType = "Standard_D2s_v5"_ctv;
+    config.vmImageURI = "Canonical:ubuntu:24_04-lts:latest"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    String vmURL = {};
+    bool standardAddress = false;
+    bool deleting = false;
+    uint32_t deletes = 0;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, true, machines, failure);
+    serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      if (stringContains(request.url, "/virtualNetworks/") || stringContains(request.url, "/networkSecurityGroups/"))
+        return {200, R"json({"properties":{"provisioningState":"Succeeded"}})json"_ctv};
+      if (stringContains(request.url, "/skus"))
+        return {200, R"json({"value":[{"resourceType":"virtualMachines","name":"Standard_D2s_v5","capabilities":[{"name":"vCPUs","value":"2"},{"name":"MemoryGB","value":"8"}]}]})json"_ctv};
+      if (request.method == MultiCurlClient::Method::put)
+      {
+        vmURL.assign(request.url);
+        simdjson::dom::parser parser;
+        simdjson::dom::element body;
+        std::string_view sku = {};
+        String text = request.body;
+        standardAddress = !parser.parse(text.c_str(), text.size()).get(body) &&
+                          !body.at_pointer("/properties/networkProfile/networkInterfaceConfigurations/0/properties/ipConfigurations/0/properties/publicIPAddressConfiguration/sku/name").get(sku) &&
+                          sku == "Standard";
+        return {scenario.createStatus, "{\"error\":{\"message\":\"create answer\"}}"_ctv};
+      }
+      if (request.method == MultiCurlClient::Method::delete_)
+      {
+        deletes += 1;
+        const long status = deletes == 1 ? scenario.firstDelete : scenario.laterDelete;
+        deleting = status == 202;
+        return {status, "{\"error\":{\"message\":\"delete answer\"}}"_ctv};
+      }
+      if (deleting && !scenario.lingers) return {404, {}};
+      return {200, "{\"properties\":{\"provisioningState\":\"Failed\"}}"_ctv};
+    });
+    String vmID = {};
+    const char *resource = std::strstr(vmURL.c_str(), "/subscriptions/");
+    const char *query = std::strchr(vmURL.c_str(), '?');
+    if (resource && query) vmID.assign(std::string_view(resource, size_t(query - resource)));
+    suite.expect(standardAddress, "azure_seed_vm_requests_a_standard_public_address");
+    suite.expect(!stack.hasSuspendedCoroutines() && machines.empty() && deletes == scenario.deletes && vmID.size() > 0 &&
+                     (scenario.reason ? stringContains(failure, "azure VM may still exist: ") && stringContains(failure, vmID.c_str()) &&
+                                            stringContains(failure, scenario.reason)
+                                      : failure.empty() == false && stringContains(failure, "may still exist") == false),
+                 scenario.name);
     stack.reset();
   }
 }
@@ -2869,6 +2979,7 @@ int main(void)
   testAwsPurchaseWait(suite);
   testSSHReadiness(suite);
   testRollbackKeepsReportedMachines(suite);
+  testAzureRollbackReportsSurvivingVM(suite);
   testVultrCreateRejection(suite);
   testAzureMachineIdentityIgnoresIDCase(suite);
   testAzureTokenRefresh(suite);

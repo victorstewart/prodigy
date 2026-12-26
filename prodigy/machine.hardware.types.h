@@ -747,12 +747,13 @@ static inline String prodigyMachineHostname(const MachineHardwareProfile& profil
   return {};
 }
 
-// A benchmark value is known only when the last attempt succeeded and every
-// figure is positive. A failed or never-run attempt is unknown, never zero:
-// a zero latency must not satisfy maxInternetLatencyMs.
+// A benchmark is known only when the last attempt succeeded with a latency and
+// a download rate. A failed or never-run attempt is unknown, never zero: a zero
+// latency must not satisfy maxInternetLatencyMs. A run stopped at its byte cap
+// before the upload has uploadMbps zero, which means not measured.
 static inline bool prodigyMachineInternetBenchmarkMeasured(const MachineInternetBenchmarkProfile& benchmark)
 {
-  return benchmark.attempted && benchmark.failure.size() == 0 && benchmark.latencyMs > 0 && benchmark.downloadMbps > 0 && benchmark.uploadMbps > 0;
+  return benchmark.attempted && benchmark.failure.size() == 0 && benchmark.latencyMs > 0 && benchmark.downloadMbps > 0;
 }
 
 // A disk entry with this model describes a filesystem the Neuron can give

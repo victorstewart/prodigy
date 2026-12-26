@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 
 class TestSuite {
 public:
@@ -434,6 +436,29 @@ static void testPricingArchitecture(TestSuite& suite)
   suite.expect((mothershipEstimateClusterHourlyCost(estimated, offers, estimate) && estimate.fits) == false, "pricing_estimate_refuses_other_architecture");
 }
 
+// Azure's public price list for eastus.
+static void testAzureDiskTierPrices(TestSuite& suite)
+{
+  simdjson::dom::parser parser;
+  simdjson::dom::element item = {};
+  MothershipStoragePricingTier tier = {};
+  auto priced = [&](const char *product, const char *meter, const char *unit, const char *price) {
+    String json = {};
+    json.snprintf<"{\"productName\":\"{}\",\"meterName\":\"{}\",\"unitOfMeasure\":\"{}\",\"retailPrice\":{}}"_ctv>(
+        String(product), String(meter), String(unit), String(price));
+    return parser.parse(json.c_str(), json.size()).get(item) == simdjson::SUCCESS && mothershipAzureStandardSSDTierPrice(item, tier);
+  };
+  const char *standard = "Standard SSD Managed Disks";
+  suite.expect(priced(standard, "E10 LRS Disk", "1/Month", "9.6") && tier.capacityGB == 128 && tier.hourlyMicrousd == 13'151 &&
+                   priced(standard, "E1 LRS Disk", "1/Month", "0.3") && tier.capacityGB == 4 && tier.hourlyMicrousd == 411,
+               "pricing_azure_disk_tier_costs_one_whole_disk");
+  suite.expect(priced(standard, "E10 LRS Disk Mount", "1/Month", "0.91") == false &&
+                   priced(standard, "E10 LRS Disk Operations", "10K", "0.002") == false &&
+                   priced(standard, "E10 ZRS Disk", "1/Month", "14.4") == false &&
+                   priced("Premium SSD Managed Disks", "P10 LRS Disk", "1/Month", "19.71") == false,
+               "pricing_azure_disk_tier_ignores_other_meters");
+}
+
 static void testGcpOffers(TestSuite& suite)
 {
   Vector<String> machineTypes = {};
@@ -452,7 +477,8 @@ static void testGcpOffers(TestSuite& suite)
   bool first = true;
   for (const auto& [description, nanos] : {std::pair {"N2 Instance Core running in Americas", "40000000"}, std::pair {"N2 Instance Ram running in Americas", "4000000"},
                                            std::pair {"N2D AMD Instance Core running in Americas", "30000000"}, std::pair {"N2D AMD Instance Ram running in Americas", "3000000"},
-                                           std::pair {"T2A Arm Instance Core running in Americas", "20000000"}, std::pair {"T2A Arm Instance Ram running in Americas", "2000000"}})
+                                           std::pair {"T2A Arm Instance Core running in Americas", "20000000"}, std::pair {"T2A Arm Instance Ram running in Americas", "2000000"},
+                                           std::pair {"Network Internet Data Transfer Out from Americas to Americas", "120000000"}})
   {
     if (!first) billing.append(","_ctv);
     first = false;
@@ -481,6 +507,98 @@ static void testGcpOffers(TestSuite& suite)
   suite.expect(n2 && n2->hourlyMicrousd == 224'000 && n2d && n2d->hourlyMicrousd == 168'000, "pricing_gcp_families_do_not_share_prices");
   suite.expect(n2 && n2->architecture == MachineCpuArchitecture::x86_64 && t2a && t2a->architecture == MachineCpuArchitecture::aarch64,
                "pricing_gcp_offers_carry_architecture");
+
+  // A Spot machine takes its cores and memory from the Preemptible SKUs, and
+  // its disk and traffic from the On-Demand ones, which have no other price.
+  auto pricedSku = [](const char *description, const char *usageType, const char *unit, const char *nanos) {
+    String text = {};
+    text.snprintf<"{\"description\":\"{}\",\"serviceRegions\":[\"us-central1\"],\"category\":{\"usageType\":\"{}\"},\"pricingInfo\":[{\"pricingExpression\":{\"usageUnit\":\"{}\",\"tieredRates\":[{\"unitPrice\":{\"units\":\"0\",\"nanos\":{}}}]}}]}"_ctv>(
+        String(description), String(usageType), String(unit), String(nanos));
+    return text;
+  };
+  billing.assign("{\"skus\":["_ctv);
+  billing.append(pricedSku("N2 Instance Core running in Americas", "OnDemand", "h", "40000000"));
+  billing.append(","_ctv);
+  billing.append(pricedSku("N2 Instance Ram running in Americas", "OnDemand", "GiBy.h", "4000000"));
+  billing.append(","_ctv);
+  billing.append(pricedSku("Spot Preemptible N2 Instance Core running in Americas", "Preemptible", "h", "10000000"));
+  billing.append(","_ctv);
+  billing.append(pricedSku("Spot Preemptible N2 Instance Ram running in Americas", "Preemptible", "GiBy.h", "1000000"));
+  billing.append(","_ctv);
+  billing.append(pricedSku("Balanced PD Capacity", "OnDemand", "GiBy.mo", "100000000"));
+  billing.append(","_ctv);
+  billing.append(pricedSku("Network Internet Data Transfer Out from Americas to Americas", "OnDemand", "GiBy", "120000000"));
+  billing.append("]}"_ctv);
+  billingPages.clear();
+  billingPages.push_back(billing);
+  const bool builtHourly = mothershipBuildGcpOffers(target, request, machineTypes, billingPages, offers, failure);
+  n2 = offerNamed("n2-standard-4"_ctv);
+  const uint64_t hourlyMicrousd = n2 ? n2->hourlyMicrousd : 0, storageMicrousd = n2 ? n2->extraStorageMicrousdPerGBHour : 0;
+  request.billingModel = ProviderMachineBillingModel::spot;
+  const bool builtSpot = mothershipBuildGcpOffers(target, request, machineTypes, billingPages, offers, failure);
+  n2 = offerNamed("n2-standard-4"_ctv);
+  suite.expect(builtHourly && hourlyMicrousd == 224'000 && storageMicrousd > 0 && builtSpot && n2 && n2->hourlyMicrousd == 56'000 &&
+                   n2->extraStorageMicrousdPerGBHour == storageMicrousd && n2->egressMicrousdPerGB == 120'000 &&
+                   n2->priceCompleteness == MothershipProviderOfferPriceCompleteness::computeStorageNetwork,
+               "pricing_gcp_spot_offers_price_on_demand_disk_and_traffic");
+}
+
+// The SKU names of Google's public list, with its free first GiB and falling tiers.
+static void testGcpTrafficPrices(TestSuite& suite)
+{
+  Vector<String> machineTypes = {};
+  machineTypes.push_back(R"({"items":[{"name":"n2-standard-4","guestCpus":4,"memoryMb":16384,"architecture":"X86_64"}]})"_ctv);
+  Vector<MothershipProviderMachineOffer> offers = {};
+  String failure = {};
+  auto survey = [&](const char *region, const char *country, std::initializer_list<std::pair<const char *, const char *>> traffic) {
+    String billing = {};
+    billing.assign("{\"skus\":["_ctv);
+    auto add = [&](const char *description, const char *nanos) {
+      billing.snprintf_add<"{\"description\":\"{}\",\"serviceRegions\":[\"{}\"],\"category\":{\"usageType\":\"OnDemand\"},\"pricingInfo\":[{\"pricingExpression\":{\"tieredRates\":["_ctv>(
+          String(description), String(region));
+      billing.append("{\"unitPrice\":{\"units\":\"0\",\"nanos\":0}},"_ctv);
+      billing.snprintf_add<"{\"unitPrice\":{\"units\":\"0\",\"nanos\":{}}},{\"unitPrice\":{\"units\":\"0\",\"nanos\":80000000}}]}}]},"_ctv>(String(nanos));
+    };
+    for (const auto& [description, nanos] : traffic) add(description, nanos);
+    billing.snprintf_add<"{\"description\":\"N2 Instance Core running here\",\"serviceRegions\":[\"{}\"],\"category\":{\"usageType\":\"OnDemand\"},\"pricingInfo\":[{\"pricingExpression\":{\"tieredRates\":[{\"unitPrice\":{\"units\":\"0\",\"nanos\":40000000}}]}}]},"_ctv>(String(region));
+    billing.snprintf_add<"{\"description\":\"N2 Instance Ram running here\",\"serviceRegions\":[\"{}\"],\"category\":{\"usageType\":\"OnDemand\"},\"pricingInfo\":[{\"pricingExpression\":{\"tieredRates\":[{\"unitPrice\":{\"units\":\"0\",\"nanos\":4000000}}]}}]}]}"_ctv>(String(region));
+    Vector<String> billingPages = {};
+    billingPages.push_back(billing);
+    MothershipProviderScopeTarget target = {};
+    target.provider = MothershipClusterProvider::gcp;
+    target.providerScope.snprintf<"projects/p/zones/{}-a"_ctv>(String(region));
+    MothershipProviderOfferSurveyRequest request = {};
+    request.country.assign(country);
+    request.machineKindsMask = providerMachineKindMaskAll();
+    return mothershipBuildGcpOffers(target, request, machineTypes, billingPages, offers, failure);
+  };
+  auto priced = [&](uint64_t microusd) { return offers.size() == 1 && offers[0].egressMicrousdPerGB == microusd; };
+  suite.expect(survey("us-central1", "United States",
+                      {{"Network Internet Data Transfer Out from Americas to China", "230000000"},
+                       {"Network Internet Data Transfer Out from Americas to Americas", "120000000"},
+                       {"Network Internet Data Transfer Out from Americas to South America", "190000000"}}) &&
+                   priced(120'000),
+               "pricing_gcp_traffic_costs_first_paid_tier_to_home_continent");
+  suite.expect(survey("europe-west3", "Germany",
+                      {{"Network Internet Data Transfer Out from Frankfurt to EMEA", "120000000"},
+                       {"Network Internet Data Transfer Out from Frankfurt to Australia", "190000000"}}) &&
+                   priced(120'000) &&
+                   survey("australia-southeast1", "Australia",
+                          {{"Network Internet Data Transfer Out from Sydney to Americas", "120000000"},
+                           {"Network Internet Data Transfer Out from Sydney to Australia", "190000000"}}) &&
+                   priced(190'000) &&
+                   survey("asia-northeast1", "Japan",
+                          {{"Network Internet Data Transfer Out from Tokyo to South Korea", "190000000"},
+                           {"Network Internet Data Transfer Out from Tokyo to Apac(Excluding Korea and Indonesia)", "120000000"}}) &&
+                   priced(120'000) &&
+                   survey("asia-northeast3", "South Korea",
+                          {{"Network Internet Data Transfer Out from Seoul to APAC", "120000000"},
+                           {"Network Internet Data Transfer Out from Seoul to South Korea", "190000000"}}) &&
+                   priced(190'000),
+               "pricing_gcp_traffic_follows_the_region_home");
+  suite.expect(survey("us-central1", "United States", {{"Network Internet Data Transfer Out from Americas to China", "230000000"}}) == false &&
+                   offers.empty() && failure.equal("gcp pricing internet egress price missing"_ctv),
+               "pricing_gcp_survey_refuses_missing_traffic_price");
 }
 
 static bool selectionVectorContainsType(
@@ -847,6 +965,102 @@ static void testCreateClusterRefusalKeepsStoredCredentials(TestSuite& suite)
   std::filesystem::remove_all(created);
 }
 
+// Creation and its resume write the whole cluster record when their stand-up
+// ends, so both hold the cluster's mutation lock for all of it.
+static void testClusterStandUpHoldsMutationLock(TestSuite& suite)
+{
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-standup-lock-XXXXXX");
+  char *created = mkdtemp(scratchPath.data());
+  suite.expect(created != nullptr, "stand_up_lock_mkdtemp_created");
+  if (created == nullptr) return;
+  ScopedEnvVar dbOverride("PRODIGY_MOTHERSHIP_TIDESDB_PATH", created);
+  String failure = {};
+
+  // A leading zero byte is not printed, so a cluster UUID can be this short.
+  const uint128_t clusterUUID = uint128_t(0x2026122501ull);
+  {
+    MothershipClusterRegistry registry = MothershipClusterRegistry();
+    MothershipProdigyCluster cluster = {};
+    cluster.clusterUUID = clusterUUID;
+    cluster.name = "stand-up"_ctv;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    cluster.controls.push_back(MothershipProdigyClusterControl {
+        .kind = MothershipClusterControlKind::unixSocket,
+        .path = "/tmp/prodigy-stand-up.sock"_ctv});
+    MothershipProdigyClusterMachineSchema schema = {};
+    schema.schema = "local-dev"_ctv;
+    schema.kind = MachineConfig::MachineKind::bareMetal;
+    cluster.machineSchemas.push_back(schema);
+    cluster.bgp.specified = true;
+    cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    suite.expect(registry.createCluster(cluster, nullptr, &failure), "stand_up_lock_cluster_created");
+  }
+
+  const std::string logPath = std::string(created) + "/resume.log";
+  pid_t child = -1;
+  int status = 0;
+  bool waited = false;
+  {
+    MothershipClusterRegistry::ClusterMutationLock lock;
+    suite.expect(MothershipClusterRegistry().lockClusterMutation(clusterUUID, lock, &failure), "stand_up_lock_held_by_another_command");
+    child = ::fork();
+    if (child == 0)
+    {
+      ::close(lock.fd);
+      const int log = ::open(logPath.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+      if (log >= 0)
+      {
+        ::dup2(log, STDOUT_FILENO);
+        ::dup2(log, STDERR_FILENO);
+      }
+      char command[] = "resumeClusterCreation";
+      char identity[] = "0x2026122501";
+      char seed[] = "11111111-2222-4333-8444-555555555555";
+      char *argv[] = {command, identity, seed, nullptr};
+      Mothership mothership;
+      mothership.start(3, argv);
+      std::fflush(nullptr);
+      ::_exit(0);
+    }
+    ::usleep(1'500'000);
+    waited = child > 0 && ::waitpid(child, &status, WNOHANG) == 0;
+  }
+  suite.expect(waited, "resume_cluster_creation_waits_for_the_cluster_mutation_lock");
+  if (waited)
+  {
+    std::ostringstream log;
+    const bool exited = ::waitpid(child, &status, 0) == child;
+    log << std::ifstream(logPath).rdbuf();
+    suite.expect(exited && WIFEXITED(status) && WEXITSTATUS(status) != 0 &&
+                     log.str().find("not an eligible incomplete Vultr creation") != std::string::npos,
+                 "resume_cluster_creation_judges_the_record_once_it_holds_the_lock");
+  }
+
+  // createCluster's stand-up reaches a provider or a host, so only its order
+  // is checked here.
+  std::ostringstream text;
+  text << std::ifstream(std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "mothership" / "mothership.cpp").rdbuf();
+  const std::string source = text.str();
+  const size_t stored = source.find("clusterRegistry.createCluster(request, &stored, &failure)");
+  const size_t locked = source.find("lockClusterForMutation(stored, failure)", stored);
+  const size_t standUp = source.find("mothershipStandUpCluster(stored, ", stored);
+  suite.expect(stored != std::string::npos && locked != std::string::npos && standUp != std::string::npos && locked < standUp,
+               "create_cluster_locks_the_new_cluster_before_its_stand_up");
+
+  // A resumed Vultr seed is reached only through a provider and SSH, so what
+  // binds it is checked here too: every provider-created seed is looked up by
+  // the ID the operator named, and its server is checked before the install.
+  const size_t bound = source.find("if (mothershipVultrSeedResumeIsProviderRecovery(cluster)) hooks.requireRecoverySeedID(String(argv[1]));");
+  suite.expect(bound != std::string::npos && source.find("mothershipStandUpCluster(cluster, &credential, hooks, &timing, &failure, dns, true)", bound) != std::string::npos,
+               "resume_cluster_creation_binds_a_created_seed_and_never_destroys_it");
+  const size_t guarded = source.find("if (!recoveryExpectedSeedID.empty()) prodigyRequireFreshRemoteBootstrapGuest(plan);");
+  suite.expect(source.find("seedMachine.cloud.cloudID != recoveryExpectedSeedID") < guarded && guarded != std::string::npos &&
+                   source.find("prodigyExecutePreparedRemoteBootstrapPlanBlocking(prepared, failure)", guarded) != std::string::npos,
+               "resume_cluster_creation_checks_the_seed_server_before_its_install");
+
+  std::filesystem::remove_all(created);
+}
+
 // Budgets and prices past the uint64 microusd range must be rejected, not
 // wrapped into small values, and a storage request bigger than the biggest
 // priced tier must never be priced as that tier.
@@ -925,11 +1139,14 @@ int main(void)
 
   testGcpPricingHttp(suite);
   testPricingArchitecture(suite);
+  testAzureDiskTierPrices(suite);
   testGcpOffers(suite);
+  testGcpTrafficPrices(suite);
   testMachinePurchaseStatus(suite);
   testMachinePurchaseResolutionCli(suite);
   testPricingBounds(suite);
   testCreateClusterRefusalKeepsStoredCredentials(suite);
+  testClusterStandUpHoldsMutationLock(suite);
 
   {
     ProviderMachineOfferSurveyRequest request = {};

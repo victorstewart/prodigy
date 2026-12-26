@@ -811,6 +811,13 @@ private:
     return persistentLocalNodeUUID;
   }
 
+public:
+
+  void setAsyncBootStatePersistence(AsyncBootStatePersistence persistence)
+  {
+    asyncBootStatePersistence = std::move(persistence);
+  }
+
   void persistBootState(void)
   {
     persistentBootState.bootstrapConfig = bootstrapConfig;
@@ -832,13 +839,6 @@ private:
     {
       basics_log("RuntimeAwareNeuronIaaS boot-state persist failed: %s\n", failure.c_str());
     }
-  }
-
-public:
-
-  void setAsyncBootStatePersistence(AsyncBootStatePersistence persistence)
-  {
-    asyncBootStatePersistence = std::move(persistence);
   }
 
   RuntimeAwareNeuronIaaS(ProdigyPersistentStateStore *store,
