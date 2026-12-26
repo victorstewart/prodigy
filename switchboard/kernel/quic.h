@@ -20,6 +20,54 @@ struct {
   __uint(max_entries, MAX_PORTALS * 2);
 } quic_cid_dec SEC(".maps");
 
+// A routing connection ID as it arrived and the address it was sent to.
+struct switchboard_quic_cid {
+  __u8 bytes[16]; // replaced by the plaintext when it opens
+  __be32 address[4]; // IPv4 in the first word
+};
+
+// Decrypts a connection ID and checks that one of the portal's servers issued
+// it for this address and port. Not static: the verifier then proves it once,
+// apart from its callers, instead of once for every path that reaches it.
+__attribute__((noinline)) int switchboardOpenQuicCID(struct switchboard_quic_cid *cid, __u32 portal_slot, __be16 port, bool is_ipv6)
+{
+  if (cid == NULL)
+  {
+    return 0;
+  }
+  __u32 decrypt_index = quicCidPortalDecryptMapIndex(portal_slot, quicCidEncryptedKeyIndex(cid->bytes));
+  struct aes_decrypt_state *aes_state = bpf_map_lookup_elem(&quic_cid_dec, &decrypt_index);
+  if (aes_state == NULL)
+  {
+    return 0;
+  }
+
+  __u8 plain[16];
+  aesDecrypt(aes_state, cid->bytes, plain);
+  if (plain[0] != QUIC_CID_VERSION)
+  {
+    return 0;
+  }
+
+  __u32 nonce = 0;
+  __u8 expected_tag[QUIC_CID_TAG_LEN];
+  __builtin_memcpy(&nonce, plain + QUIC_CID_NONCE_OFFSET, sizeof(nonce));
+  if (is_ipv6)
+  {
+    quicCidDeriveTagForIPv6(expected_tag, plain[0], plain + QUIC_CID_CONTAINER_ID_OFFSET, nonce, cid->address, port, IPPROTO_UDP);
+  }
+  else
+  {
+    quicCidDeriveTagForIPv4(expected_tag, plain[0], plain + QUIC_CID_CONTAINER_ID_OFFSET, nonce, cid->address[0], port, IPPROTO_UDP);
+  }
+  if (quicCidTagMatches(expected_tag, plain + QUIC_CID_TAG_OFFSET) == false)
+  {
+    return 0;
+  }
+  bpf_memcpy(cid->bytes, plain, sizeof(plain));
+  return 1;
+}
+
 __attribute__((__always_inline__)) static inline void parse_quic_route_common(struct quic_route_result *result, __u32 portal_slot, void *data, void *data_end, bool is_ipv6, const struct flow_key *flow)
 {
   if (result == NULL)
@@ -132,51 +180,24 @@ __attribute__((__always_inline__)) static inline void parse_quic_route_common(st
      +-------------------------+
   */
 
-  if (encrypted_cid)
+  if (encrypted_cid && (void *)(encrypted_cid + 16) <= data_end)
   {
-    if ((void *)(encrypted_cid + 16) <= data_end)
+    struct switchboard_quic_cid cid = {};
+    __builtin_memcpy(cid.bytes, encrypted_cid, sizeof(cid.bytes));
+    if (is_ipv6)
     {
-      __u8 key_index = quicCidEncryptedKeyIndex(encrypted_cid);
-      __u32 decrypt_index = quicCidPortalDecryptMapIndex(portal_slot, key_index);
-      struct aes_decrypt_state *aes_state = bpf_map_lookup_elem(&quic_cid_dec, &decrypt_index);
-
-      if (aes_state)
-      {
-        __u8 cid[16];
-        aesDecrypt(aes_state, encrypted_cid, cid);
-
-        __u8 cidv = cid[0];
-
-        if (cidv == QUIC_CID_VERSION)
-        {
-          __u32 nonce = 0;
-          __u8 expected_tag[QUIC_CID_TAG_LEN];
-          const __u8 *cid_tag = cid + QUIC_CID_TAG_OFFSET;
-
-          __builtin_memcpy(&nonce, cid + QUIC_CID_NONCE_OFFSET, sizeof(nonce));
-          if (is_ipv6)
-          {
-            quicCidDeriveTagForIPv6(expected_tag, cidv, cid + QUIC_CID_CONTAINER_ID_OFFSET, nonce, flow->dstv6, flow->port16[1], IPPROTO_UDP);
-          }
-          else
-          {
-            quicCidDeriveTagForIPv4(expected_tag, cidv, cid + QUIC_CID_CONTAINER_ID_OFFSET, nonce, flow->dst, flow->port16[1], IPPROTO_UDP);
-          }
-
-          if (quicCidTagMatches(expected_tag, cid_tag))
-          {
-            // network byte order on purpose
-            result->containerID.value[0] = cid[1];
-            result->containerID.value[1] = cid[2];
-            result->containerID.value[2] = cid[3];
-            result->containerID.value[3] = cid[4];
-            result->containerID.value[4] = cid[5];
-
-            result->containerID.hasID = true;
-            result->had_valid_prodigy_cid = true;
-          }
-        }
-      }
+      bpf_memcpy(cid.address, flow->dstv6, sizeof(cid.address));
+    }
+    else
+    {
+      cid.address[0] = flow->dst;
+    }
+    if (switchboardOpenQuicCID(&cid, portal_slot, flow->port16[1], is_ipv6))
+    {
+      // network byte order on purpose
+      bpf_memcpy(result->containerID.value, cid.bytes + QUIC_CID_CONTAINER_ID_OFFSET, sizeof(result->containerID.value));
+      result->containerID.hasID = true;
+      result->had_valid_prodigy_cid = true;
     }
   }
 

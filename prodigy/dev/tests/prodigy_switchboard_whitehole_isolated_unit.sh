@@ -74,7 +74,8 @@ then
    exit 1
 fi
 
-if [[ -n "$(find /sys/fs/bpf -mindepth 1 -maxdepth 1 -print -quit)" ]]
+# Kernels built with BPF_PRELOAD put two iterators into every new bpffs.
+if [[ -n "$(find /sys/fs/bpf -mindepth 1 -maxdepth 1 ! -name maps.debug ! -name progs.debug -print -quit)" ]]
 then
    echo "FAIL: switchboard whitehole unit private bpffs is not empty" >&2
    exit 1
