@@ -202,7 +202,7 @@ public:
 
   void testAwaitInventoryAfterBundleExec()
   {
-    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot.emplace(WorkerExecSnapshot {});
   }
 
   bool testRetireContainerControlBeforeRestart(Container *container)
@@ -2334,6 +2334,114 @@ static void testNeuronHubDispatchesPairingsByNameAndRole(TestSuite& suite)
   ::close(listener);
 }
 
+// The hub keeps the latest fleet notice, and reports cousin progress only on a
+// connection that has carried one.
+class FleetHubDispatch final : public NeuronHubDispatch {
+public:
+
+  NeuronHub *hub = nullptr;
+  Vector<uint64_t> generations;
+  bool kept = true;
+
+  void beginShutdown(void) override
+  {}
+
+  void fleetClusters(const ProdigyFleetContainerNotice& notice) override
+  {
+    generations.push_back(notice.rosterGeneration);
+    kept = kept && hub->fleetClusters().rosterGeneration == notice.rosterGeneration;
+  }
+};
+
+static void testNeuronHubFleetClusters(TestSuite& suite)
+{
+  int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  std::string pathTemplate = prodigyTestScratchTemplate("prodigy-neuron-hub-fleet-XXXXXX");
+  char *path = pathTemplate.data();
+  int pathFD = ::mkstemp(path);
+  if (pathFD >= 0)
+  {
+    ::close(pathFD);
+    ::unlink(path);
+  }
+  strncpy(address.sun_path, path, sizeof(address.sun_path) - 1);
+  const bool listenerReady = listener >= 0 &&
+      ::bind(listener, reinterpret_cast<struct sockaddr *>(&address), sizeof(address)) == 0 &&
+      ::listen(listener, 4) == 0;
+  suite.expect(listenerReady, "neuron_hub_fleet_creates_listener");
+  if (!listenerReady)
+  {
+    if (listener >= 0) ::close(listener);
+    ::unlink(path);
+    return;
+  }
+  String listenerText = {};
+  listenerText.assignItoa(listener);
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", listenerText.c_str(), 1);
+
+  FleetHubDispatch dispatch = {};
+  NeuronHub hub(&dispatch);
+  dispatch.hub = &hub;
+  hub.neuron.wBuffer.clear();
+  auto deliver = [&](const String& body) {
+    String frame = {};
+    ProdigyWire::constructPackedFrame(frame, ContainerTopic::fleetClusters, body);
+    hub.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  };
+  auto sent = [&]() {
+    String bytes = {};
+    bytes.assign(reinterpret_cast<const char *>(hub.neuron.wBuffer.data()), hub.neuron.wBuffer.size());
+    hub.neuron.wBuffer.clear();
+    return bytes;
+  };
+
+  ProdigyFleetContainerNotice notice = {};
+  notice.localTag = 23;
+  notice.historyPercent = 40;
+  notice.rosterGeneration = 8;
+  notice.clusters.push_back({7, ProdigyFleetClusterState::serving, true, true});
+  notice.clusters.push_back({23, ProdigyFleetClusterState::serving, true, false});
+  String payload = {}, progressPayload = {}, expectedProgress = {};
+  const ProdigyCousinProgress progress = {23, 7, ProdigyCousinStreamState::streaming, 4096, 1500};
+  suite.expect(prodigyEncodeFleetContainerNotice(notice, payload) && prodigyEncodeCousinProgress(progress, progressPayload) &&
+                   ProdigyWire::constructPackedFrame(expectedProgress, ContainerTopic::cousinProgress, progressPayload),
+               "neuron_hub_fleet_fixture");
+
+  suite.expect(hub.fleetClusters().localTag == 0 && hub.reportCousinProgress(progress) && sent().size() == 0,
+               "neuron_hub_reports_no_cousin_progress_before_the_fleet_notice");
+  String truncated = payload;
+  truncated.resize(truncated.size() - 1);
+  deliver(truncated);
+  suite.expect(dispatch.generations.empty() && hub.fleetClusters().localTag == 0 && hub.reportCousinProgress(progress) && sent().size() == 0,
+               "neuron_hub_ignores_a_malformed_fleet_notice");
+
+  deliver(payload);
+  suite.expect(dispatch.generations.size() == 1 && dispatch.kept && hub.fleetClusters().localTag == 23 && hub.fleetClusters().clusters.size() == 2 &&
+                   hub.fleetClusters().clusters[0].tag == 7 && hub.fleetClusters().clusters[0].replicates,
+               "neuron_hub_keeps_the_fleet_notice_and_tells_the_application");
+  suite.expect(hub.reportCousinProgress(progress) && sent().equals(expectedProgress), "neuron_hub_reports_cousin_progress_after_the_fleet_notice");
+  suite.expect(hub.reportCousinProgress({23, 23, ProdigyCousinStreamState::streaming, 0, 0}) == false && sent().size() == 0,
+               "neuron_hub_refuses_malformed_cousin_progress");
+
+  // The connection is lost.
+  hub.closeHandler(&hub.neuron);
+  (void)sent();
+  suite.expect(hub.fleetClusters().rosterGeneration == 8 && hub.reportCousinProgress(progress) && sent().size() == 0,
+               "neuron_hub_keeps_the_fleet_notice_but_not_the_right_to_report_across_connections");
+  notice.rosterGeneration = 9;
+  suite.expect(prodigyEncodeFleetContainerNotice(notice, payload), "neuron_hub_fleet_next_fixture");
+  deliver(payload);
+  suite.expect(dispatch.generations.size() == 2 && dispatch.kept && hub.fleetClusters().rosterGeneration == 9 &&
+                   hub.reportCousinProgress(progress) && sent().equals(expectedProgress),
+               "neuron_hub_reports_cousin_progress_on_the_next_connection");
+
+  ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
+  ::unlink(path);
+  ::close(listener);
+}
+
 // The Neuron frames each pairing for its container by peer name, role and
 // shard groups: the advertiser hears its subscriber's application, a
 // withdrawal repeats the held peer, and a slot-6 pairing is never framed.
@@ -2886,6 +2994,7 @@ int main(void)
     testNeuronStatefulMemberRetirementRelay(suite);
     testNeuronHubStatefulMemberRetired(suite);
     testNeuronHubDispatchesPairingsByNameAndRole(suite);
+    testNeuronHubFleetClusters(suite);
     testNeuronFramesPairingsByName(suite);
   }
   testNeuronHubAcceptedReconnectReplaysLatchedReadiness(suite);

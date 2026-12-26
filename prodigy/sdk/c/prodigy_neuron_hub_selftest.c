@@ -50,6 +50,8 @@ typedef struct callback_state {
   uint8_t last_single_holder_is_holder;
   int pairing_handover_count;
   prodigy_pairing_handover last_pairing_handover;
+  int fleet_clusters_count;
+  const prodigy_cousin_progress *report_from_fleet_clusters;
   int advertisement_pairing_count;
   int subscription_pairing_count;
   prodigy_pairing last_advertisement_pairing;
@@ -353,6 +355,22 @@ static void pairing_handover(
   state->last_pairing_handover.retiring = *retiring;
   state->last_pairing_handover.replacement = *replacement;
   state->last_pairing_handover.deadline_ms = deadline_ms;
+}
+
+static void fleet_clusters(
+    void *context,
+    prodigy_neuron_hub *hub,
+    const prodigy_fleet_clusters *notice)
+{
+  callback_state *state = (callback_state *)context;
+  state->fleet_clusters_count += 1;
+  expect_true(notice == prodigy_neuron_hub_fleet_clusters(hub), "the callback ran before the fleet notice was kept");
+  if (state->report_from_fleet_clusters != NULL)
+  {
+    expect_true(
+        prodigy_neuron_hub_report_cousin_progress(hub, state->report_from_fleet_clusters) == PRODIGY_RESULT_OK,
+        "cousin progress from the callback failed");
+  }
 }
 
 static void advertisement_pairing(
@@ -995,6 +1013,13 @@ static void test_malformed_fixtures(void)
       prodigy_pairing_handover notice;
       result = prodigy_decode_pairing_handover_notice(bytes, size, &notice);
     }
+    else if (strcmp(decoder, "fleetClustersNotice") == 0)
+    {
+      static const prodigy_fleet_clusters zeroed;
+      prodigy_fleet_clusters notice;
+      result = prodigy_decode_fleet_clusters_notice(bytes, size, &notice);
+      expect_true(memcmp(&notice, &zeroed, sizeof(notice)) == 0, "a malformed fleet notice left values behind");
+    }
     else
     {
       fail_message("unknown malformed fixture decoder");
@@ -1428,6 +1453,147 @@ static void test_pairing_handover(void)
       "an empty pairing handover notice was accepted");
   prodigy_neuron_hub_destroy(hub);
   expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "pairing handover cleanup failed");
+}
+
+static void expect_fleet_cluster(
+    const prodigy_fleet_cluster *cluster,
+    uint8_t tag,
+    prodigy_fleet_cluster_state state,
+    uint8_t reachable,
+    uint8_t replicates)
+{
+  expect_true(
+      cluster->tag == tag && cluster->state == state && cluster->reachable == reachable && cluster->replicates == replicates,
+      "fleet cluster mismatch");
+}
+
+/* Cousin progress is sent only once this connection has carried a fleet notice,
+ * and a malformed notice changes nothing. */
+static void test_fleet_clusters(void)
+{
+  const prodigy_cousin_progress progress = {
+      .from_tag = 23u,
+      .to_tag = 7u,
+      .state = PRODIGY_COUSIN_STREAM_STREAMING,
+      .bytes_behind = UINT64_C(0x1112131415161718),
+      .oldest_waiting_ms = 1500u};
+  prodigy_cousin_progress invalid;
+  callback_state state;
+  prodigy_neuron_hub_callbacks callbacks;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_fleet_clusters notice;
+  prodigy_message_frame frame;
+  prodigy_message_frame response;
+  prodigy_bytes frames;
+  uint8_t *payload = NULL;
+  size_t payload_size = 0;
+  unsigned tag = 0;
+  int sockets[2] = {-1, -1};
+
+  payload = read_fixture_named("payload.fleet_clusters.three.bin", &payload_size);
+  expect_true(
+      prodigy_decode_fleet_clusters_notice(payload, payload_size, &notice) == PRODIGY_RESULT_OK && notice.local_tag == 23u &&
+          notice.history_percent == 40u && notice.roster_generation == UINT64_C(0x0102030405060708) && notice.cluster_count == 3u,
+      "fleet notice decode mismatch");
+  expect_fleet_cluster(&notice.clusters[0], 7u, PRODIGY_FLEET_CLUSTER_DRAINING, 0u, 1u);
+  expect_fleet_cluster(&notice.clusters[1], 23u, PRODIGY_FLEET_CLUSTER_SERVING, 1u, 0u);
+  expect_fleet_cluster(&notice.clusters[2], 200u, PRODIGY_FLEET_CLUSTER_JOINING, 1u, 1u);
+  for (tag = 0; tag < 256u; tag += 1)
+  {
+    expect_true(
+        prodigy_fleet_tag_retired(&notice, (uint8_t)tag) == (tag == 1u || tag == 130u || tag == 255u),
+        "retired tag mismatch");
+  }
+  expect_true(
+      prodigy_decode_fleet_clusters_notice(payload, payload_size, NULL) == PRODIGY_RESULT_ARGUMENT &&
+          prodigy_decode_fleet_clusters_notice(NULL, 0u, &notice) == PRODIGY_RESULT_PROTOCOL,
+      "missing fleet notice accepted");
+  free(payload);
+
+  payload = read_fixture_named("payload.fleet_clusters.removed.bin", &payload_size);
+  expect_true(
+      prodigy_decode_fleet_clusters_notice(payload, payload_size, &notice) == PRODIGY_RESULT_OK && notice.local_tag == 23u &&
+          prodigy_fleet_tag_retired(&notice, 23u) && notice.roster_generation == UINT64_C(0x0102030405060709) && notice.cluster_count == 1u,
+      "removed fleet notice decode mismatch");
+  expect_fleet_cluster(&notice.clusters[0], 7u, PRODIGY_FLEET_CLUSTER_SERVING, 1u, 0u);
+  free(payload);
+
+  memset(&state, 0, sizeof(state));
+  memset(&callbacks, 0, sizeof(callbacks));
+  callbacks.fleet_clusters = fleet_clusters;
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "fleet socketpair failed");
+  hub = create_parameters_hub(&state, sockets[0], &callbacks);
+  expect_true(hub != NULL, "fleet hub creation failed");
+  expect_true(prodigy_neuron_hub_fleet_clusters(hub) == NULL && prodigy_neuron_hub_fleet_clusters(NULL) == NULL, "fleet clusters before a notice");
+  expect_true(prodigy_neuron_hub_report_cousin_progress(hub, &progress) == PRODIGY_RESULT_OK, "early cousin progress failed");
+  expect_no_frame(sockets[1], "cousin progress sent before a fleet notice");
+
+  /* The callback may report at once. */
+  state.report_from_fleet_clusters = &progress;
+  write_fixture(sockets[1], "frame.fleet_clusters.three.bin");
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK && state.fleet_clusters_count == 1, "fleet notice rejected");
+  expect_frame_fixture(sockets[1], "frame.cousin_progress.sending.bin", "cousin progress mismatch");
+  state.report_from_fleet_clusters = NULL;
+  expect_true(
+      prodigy_neuron_hub_fleet_clusters(hub) != NULL && prodigy_neuron_hub_fleet_clusters(hub)->cluster_count == 3u,
+      "fleet notice not kept");
+
+  expect_true(prodigy_neuron_hub_report_cousin_progress(hub, NULL) == PRODIGY_RESULT_ARGUMENT, "missing cousin progress accepted");
+  for (tag = 0; tag < 5u; tag += 1)
+  {
+    invalid = progress;
+    switch (tag)
+    {
+      case 0u: invalid.from_tag = 0u; break;
+      case 1u: invalid.to_tag = 0u; break;
+      case 2u: invalid.to_tag = invalid.from_tag; break;
+      case 3u: invalid.state = (prodigy_cousin_stream_state)0; break;
+      default: invalid.state = (prodigy_cousin_stream_state)5; break;
+    }
+    expect_true(prodigy_neuron_hub_report_cousin_progress(hub, &invalid) == PRODIGY_RESULT_ARGUMENT, "malformed cousin progress accepted");
+  }
+  expect_no_frame(sockets[1], "malformed cousin progress sent");
+
+  /* The notice outlives the connection; the right to report does not. */
+  expect_true(prodigy_neuron_hub_build_reattach_frames(hub, &frames) == PRODIGY_RESULT_OK && frames.size == 0u, "fleet reattach failed");
+  expect_true(
+      prodigy_neuron_hub_fleet_clusters(hub) != NULL &&
+          prodigy_neuron_hub_report_cousin_progress(hub, &progress) == PRODIGY_RESULT_OK,
+      "fleet notice lost with the connection");
+  invalid = progress;
+  invalid.to_tag = 0u;
+  expect_true(prodigy_neuron_hub_report_cousin_progress(hub, &invalid) == PRODIGY_RESULT_ARGUMENT, "malformed cousin progress accepted");
+  expect_no_frame(sockets[1], "cousin progress sent to a neuron without a fleet notice");
+  write_fixture(sockets[1], "frame.fleet_clusters.removed.bin");
+  expect_true(
+      prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK && state.fleet_clusters_count == 2 &&
+          prodigy_fleet_tag_retired(prodigy_neuron_hub_fleet_clusters(hub), 23u) &&
+          prodigy_neuron_hub_report_cousin_progress(hub, &progress) == PRODIGY_RESULT_OK,
+      "second fleet notice rejected");
+  expect_frame_fixture(sockets[1], "frame.cousin_progress.sending.bin", "cousin progress mismatch");
+
+  /* It goes only to the Neuron. */
+  write_fixture(sockets[1], "frame.cousin_progress.sending.bin");
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_PROTOCOL, "cousin progress accepted from the neuron");
+  prodigy_neuron_hub_destroy(hub);
+
+  memset(&frame, 0, sizeof(frame));
+  memset(&response, 0, sizeof(response));
+  payload = read_fixture_named("malformed/fleet_clusters.trailing_byte.bin", &payload_size);
+  frame.topic = PRODIGY_CONTAINER_TOPIC_FLEET_CLUSTERS;
+  frame.payload.data = payload;
+  frame.payload.size = payload_size;
+  hub = create_parameters_hub(&state, sockets[0], &callbacks);
+  expect_true(hub != NULL, "fleet hub creation failed");
+  expect_true(
+      prodigy_neuron_hub_handle_message_frame(hub, &frame, &response) == PRODIGY_RESULT_PROTOCOL &&
+          prodigy_neuron_hub_fleet_clusters(hub) == NULL && state.fleet_clusters_count == 2 &&
+          prodigy_neuron_hub_report_cousin_progress(hub, &progress) == PRODIGY_RESULT_OK,
+      "malformed fleet notice accepted");
+  expect_no_frame(sockets[1], "cousin progress sent after a malformed fleet notice");
+  free(payload);
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "fleet cleanup failed");
 }
 
 /* A restarted Neuron connects to the listener named by
@@ -2808,6 +2974,7 @@ int main(void)
   test_malformed_fixtures();
   test_credential_failing();
   test_pairing_handover();
+  test_fleet_clusters();
   test_reattach();
   test_control_payload_tolerance();
   test_utf8_reasons();
