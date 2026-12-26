@@ -592,6 +592,9 @@ struct ProdigyFleetRouting {
   uint8_t tag = 0;
   IPAddress gateway = {}; // accepted by every machine that routes for the cluster
   IPAddress link = {};    // held by this machine, or null: only the master's machine holds it
+  // False while a new master does not know yet whether this cluster should
+  // serve: the machine then goes on announcing exactly what it does.
+  bool sharedDecided = false;
   // The shared client prefixes this cluster advertises now; empty unless it serves.
   Vector<IPPrefix> sharedPrefixes;
   Vector<ProdigyFleetRoute> routes; // every other cluster, ascending by tag
@@ -604,11 +607,13 @@ static void serialize(S&& serializer, ProdigyFleetRouting& routing)
   serializer.value1b(routing.tag);
   serializer.object(routing.gateway);
   serializer.object(routing.link);
+  serializer.value1b(routing.sharedDecided);
   serializer.container(routing.sharedPrefixes, 8);
   serializer.container(routing.routes, UINT8_MAX, [](auto& nested, ProdigyFleetRoute& route) { nested.object(route); });
 }
 
-// Fills everything but the generation, the link and the shared prefixes.
+// Fills everything but the generation, the link and what concerns the shared
+// prefixes.
 static inline bool prodigyBuildFleetRouting(const ProdigyFleetRoster& roster, uint8_t localTag, const std::array<uint8_t, 32>& localPrivateKey,
                                             ProdigyFleetRouting& routing)
 {

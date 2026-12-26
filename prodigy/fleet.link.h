@@ -68,10 +68,13 @@ enum class ProdigyFleetTopic : uint16_t {
   artifactChunk = 11,
   // Whether the sender serves clients, and how much its stores still owe the
   // receiver (prodigy/fleet.client.h).
-  clients = 12
+  clients = 12,
+  // Clusters that copy an application grow it together
+  // (prodigy/brain/fleet.growth.h).
+  growth = 13
 };
 
-static constexpr uint16_t prodigyFleetTopicLast = uint16_t(ProdigyFleetTopic::clients);
+static constexpr uint16_t prodigyFleetTopicLast = uint16_t(ProdigyFleetTopic::growth);
 
 static constexpr int64_t prodigyFleetLinkHeartbeatMs = 5'000;
 static constexpr int64_t prodigyFleetLinkTimeoutMs = 20'000;
