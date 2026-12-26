@@ -27703,7 +27703,7 @@ LOCAL_RUNTIME
     std::string replaceKey;
     if ((argc != 0 && replace == false) || (replace && resolveSecretKey(argv[1], replaceKey) == false))
     {
-      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n");
+      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
@@ -27741,7 +27741,7 @@ LOCAL_RUNTIME
     }
     if (usable == false || (replace && onlyKey.empty()))
     {
-      basics_log("usage: restoreSecretStore [optional clusterUUID|credential/name] [optional --replace]\n");
+      basics_log("usage: restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
@@ -34826,9 +34826,9 @@ int main(int argc, char *argv[])
     message.append("\tremoves one provider credential if no managed cluster still references it\n");
     message.append("configureSecretStore [1Password vault] [optional 1Password account]\n");
     message.append("\tkeeps a copy of every cluster's keys and provider credential in 1Password, creating the vault if needed; needs the 1Password CLI (op)\n");
-    message.append("syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n");
+    message.append("syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
     message.append("\tcopies changed records to 1Password now and finishes deletions; --replace overwrites a copy another Mothership stored\n");
-    message.append("restoreSecretStore [optional clusterUUID|credential/name] [optional --replace]\n");
+    message.append("restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
     message.append("\tbrings clusters and credentials from 1Password into this Mothership\n");
     message.append("createACMEAccount [json|-|@path]\n");
     message.append("\tcreates a named ACME account {name, accountEmail, termsAgreed}; rerunning with the identical contact succeeds\n");

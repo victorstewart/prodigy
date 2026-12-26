@@ -91,8 +91,6 @@ public:
   virtual void fleetSharedPrefixes(bool& decided, Vector<IPPrefix>& prefixes) const { decided = false; prefixes.clear(); }
   // Something that containers are told about changed.
   virtual void fleetContainersOutdated(void) {}
-  // This Brain now holds this roster; localTag is 0 when its cluster is not in it.
-  virtual void fleetRosterTaken(const ProdigyFleetRoster& roster, uint8_t localTag) { (void)roster; (void)localTag; }
   virtual void startFleetWake(int fd) = 0; // call ProdigyFleetControl::drain when it is readable
   virtual void stopFleetWake(void) = 0;
   virtual ProdigyFleetLinkRuntime::Config fleetLinkConfig(const ProdigyFleetRoster& roster, uint8_t localTag) const
@@ -155,6 +153,14 @@ public:
   // Whether this cluster was removed from its fleet and has not been told so
   // by Mothership yet.
   bool removed(void) const { return !roster.clusters.empty() && localTag == 0; }
+
+  // The /64 of this cluster's slice that no application may use, or cidr 0.
+  IPPrefix reservedSubnet(void) const
+  {
+    IPPrefix reserved = {};
+    if (!member() || !prodigyFleetReservedSubnet(roster.aggregate, localTag, reserved)) reserved = {};
+    return reserved;
+  }
 
   // MothershipTopic::configureFleet on the master. Repeating a request is
   // harmless. `done` runs once the state is durable here and the reachable
@@ -543,7 +549,6 @@ private:
     roster = std::move(parsed);
     const ProdigyFleetCluster *self = roster.findUUID(host.fleetClusterUUID());
     localTag = self == nullptr ? 0 : self->tag;
-    host.fleetRosterTaken(roster, localTag);
   }
 
   void adopt(ProdigyFleetState&& next, ProdigyFleetRoster&& parsed)

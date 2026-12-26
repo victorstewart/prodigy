@@ -181,6 +181,8 @@ public:
 
 class TestBrain : public BrainBase {
 public:
+  IPPrefix reservedForFleet = {};
+  IPPrefix fleetReservedSubnet(void) const override { return reservedForFleet; }
   Vector<uint64_t> retiredInPlaceVersions = {};
   void retireHaltedInPlaceVersion(uint64_t deploymentID) override { retiredInPlaceVersions.push_back(deploymentID); }
 
@@ -30509,14 +30511,14 @@ int main(void)
                    "whitehole_registered_prefix_never_equals_host_or_underlay_address");
     }
 
-    brain.fleetReservedSubnet = IPPrefix("2602:fac0:0:12ab::", true, 64);
+    brain.reservedForFleet = IPPrefix("2602:fac0:0:12ab::", true, 64);
     Whitehole inReserved = whitehole6;
     inReserved.address = {};
     inReserved.hasAddress = false;
     suite.expect(ApplicationDeployment::resolveWhiteholeSourceAddressForScheduling(&worker, inReserved, nullptr, nullptr, &owner) == false &&
                      inReserved.hasAddress == false,
                  "whitehole_registered_prefix_leaves_the_fleets_reserved_subnet_alone");
-    brain.fleetReservedSubnet = {};
+    brain.reservedForFleet = {};
 
     // 198.18.1.0/30: .1 is the worker's private4, .2 the peer's underlay,
     // and .3 the broadcast address. Nothing remains to hand out.

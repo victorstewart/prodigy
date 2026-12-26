@@ -1828,11 +1828,6 @@ public:
       for (const auto& [_, container] : brain.containers) brain.sendFleetClusters(container);
     }
 
-    void fleetRosterTaken(const ProdigyFleetRoster& roster, uint8_t localTag) override
-    {
-      if (!prodigyFleetReservedSubnet(roster.aggregate, localTag, brain.fleetReservedSubnet)) brain.fleetReservedSubnet = {};
-    }
-
     void startFleetWake(int fd) override { wake.start(fd); }
     void stopFleetWake(void) override { wake.stop(); }
 
@@ -1846,6 +1841,8 @@ public:
   };
 
   Fleet fleet {*this};
+
+  IPPrefix fleetReservedSubnet(void) const override { return fleet.control.reservedSubnet(); }
 
   // Writes the state on this Brain's disk. A Brain without a store, as in the
   // unit tests, holds it in memory only.
@@ -68538,8 +68535,9 @@ public:
                 return lease.kind == RoutableResourceLeaseKind::wormholeAddress && lease.owner.lineageID == owner.lineageID &&
                        !wormhole.externalAddress.isNull() && lease.address.equals(wormhole.externalAddress);
               });
+              const IPPrefix reserved = fleetReservedSubnet();
               if (resolveWormholeRegisteredRoutablePrefix(brainConfig.distributableExternalSubnets, wormhole, &resolveFailure, &routableResourceLeaseRuntimeState, &owner,
-                                                          heldAddress ? nullptr : &fleetReservedSubnet) == false)
+                                                          heldAddress ? nullptr : &reserved) == false)
               {
                 rejectInvalidPlanFailure(resolveFailure, "wormhole routable prefix resolution failed without detail"_ctv);
                 return;

@@ -671,6 +671,14 @@ static void tags(const std::string& root)
              !s.registry->createFleet(aggregate, IPPrefix("203.0.113.0", false, 24), again, created, &s.failure) && contains(s.failure, "setFleetSharedIPv4") &&
              !s.registry->createFleet(IPPrefix("2602:fb00::", true, 40), {}, again, created, &s.failure), "creating_the_fleet_again_changes_nothing");
 
+  const auto usable = [&](const char *address, uint8_t cidr) {
+    s.failure.clear();
+    return s.registry->requireOutsideFleetAddresses(IPPrefix(address, true, cidr), &s.failure);
+  };
+  expect(!usable("2602:fac0:1:ffff::7", 128) && contains(s.failure, "reserved for the fleet") && !usable("2602:fac0:9:ffff::", 64) &&
+             usable("2602:fac0:1:fffe::7", 128) && usable("2602:fac0:1::", 48) && usable("2001:db8:1:ffff::7", 128),
+         "only_the_last_64_of_a_slice_is_kept_free");
+
   // A second Mothership has the fleet's copy but not every cluster's record.
   Scenario other(root, "other");
   expect(other.registry->restoreFleet(s.record(), &other.failure), "another_mothership_takes_the_fleet");

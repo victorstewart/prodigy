@@ -30,3 +30,6 @@ Read the tag, slice, BGP enablement, and origin authorization with
 site can hold a slice with BGP disabled. For production delivery, verify
 the site's active BGP registration, upstream acceptance, and reachability
 of its gateway before serving public traffic from the site.
+
+To let the clusters reach each other's containers and share data, see
+[join clusters into a fleet](fleet.md).

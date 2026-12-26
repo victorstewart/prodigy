@@ -35550,7 +35550,7 @@ static void testBrainRunsItsFleet(TestSuite& suite)
   acknowledge(peers[1], supported);
   configure(true);
   suite.expect(brain.fleet.control.member() && replies(reply) == 0, "fleet_reply_waits_for_the_other_brains");
-  suite.expect(brain.fleetReservedSubnet.equals(IPPrefix("2602:fd00:4721:ffff::", true, 64)), "fleet_gateway_subnet_is_kept_back");
+  suite.expect(brain.fleetReservedSubnet().equals(IPPrefix("2602:fd00:4721:ffff::", true, 64)), "fleet_reserves_the_last_64_of_the_slice");
   suite.expect(states(peers[0], state) == 1 && states(peers[1], state) == 1, "fleet_state_reaches_every_brain");
   ProdigyFleetState held = {};
   suite.expect(BitseryEngine::deserializeSafe(state, held) && held.configurationGeneration == 1 && held.clusterPrivateKey == local.privateKey,
