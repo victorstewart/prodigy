@@ -74,6 +74,7 @@
 #include <prodigy/mothership/mothership.ssh.h>
 #include <prodigy/mothership/mothership.cluster.bootstrap.key.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
+#include <prodigy/mothership/mothership.fleet.deploy.h>
 #include <prodigy/mothership/mothership.gcp.managed.template.plan.h>
 #include <prodigy/mothership/mothership.pricing.command.helpers.h>
 #include <prodigy/mothership/mothership.pricing.h>
@@ -23403,9 +23404,11 @@ LOCAL_RUNTIME
                              String& deploymentFailure,
                              bool reserve = true,
                              bool *createdVersion = nullptr,
-                             String *reservedArtifactSHA256 = nullptr)
+                             String *reservedArtifactSHA256 = nullptr,
+                             MothershipFleetScopeRequest *fleetScope = nullptr)
   {
     deploymentFailure.clear();
+    if (fleetScope) *fleetScope = {};
     if (createdVersion) *createdVersion = false;
     if (reservedArtifactSHA256) reservedArtifactSHA256->clear();
     preparedPlan = {};
@@ -23468,6 +23471,7 @@ LOCAL_RUNTIME
     bool sawSubnet = false;
     bool statefulSectionPresent = false;
     String applicationName = {};
+    bool sawFleet = false;
     bool writerModePresent = false, legacyWriterModePresent = false;
     bool legacyAllMasters = false;
     debugLog("json_parsed");
@@ -25902,6 +25906,18 @@ LOCAL_RUNTIME
           plan.requiresDatacenterUniqueTag = b;
         }
       }
+      else if (key.equal("fleet"_ctv))
+      {
+        MothershipFleetScopeRequest scope = {};
+        if (sawFleet)
+        {
+          deploymentFailure.assign("the plan has two fleet sections"_ctv);
+          return false;
+        }
+        if (mothershipParseDeploymentPlanFleet(field.value, scope, deploymentFailure) == false) return false;
+        sawFleet = true;
+        if (fleetScope) *fleetScope = scope;
+      }
       else
       {
         basics_log("invalid DeploymentPlan field\n");
@@ -26170,6 +26186,20 @@ LOCAL_RUNTIME
       return false;
     }
 
+    // One cluster cannot stand for the others, nor the fleet guess where a
+    // plan without the section belongs.
+    if (sawFleet && fleetScope == nullptr)
+    {
+      deploymentFailure.assign("the plan has a fleet section, so it goes to the whole fleet: use the target \"fleet\""_ctv);
+      return false;
+    }
+    if (fleetScope && fleetScope->present == false)
+    {
+      deploymentFailure.assign("deploying to the fleet needs a plan with a fleet section, which says in which clusters it runs"_ctv);
+      return false;
+    }
+    if (fleetScope && mothershipFleetScopeFitsPlan(*fleetScope, plan, deploymentFailure) == false) return false;
+
     // Parser validation above is the only plan preparation path.  Artifact
     // contract validation remains with dispatch, immediately before the
     // ordinary control-plane side effect, but a missing artifact stops a
@@ -26209,7 +26239,7 @@ LOCAL_RUNTIME
     }
     warnUndeployedReferencedApplications(plan, applicationName, deferredServiceReferences);
 
-    if (std::strcmp(target, "local") != 0)
+    if (std::strcmp(target, "local") != 0 && fleetScope == nullptr)
     {
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
       MothershipProdigyCluster targetCluster = {};
@@ -26230,7 +26260,8 @@ LOCAL_RUNTIME
     }
 
     // Reserve last, so a plan Mothership itself refuses never consumes an ID.
-    if (reserve)
+    // Each cluster of a fleet reserves its own when it takes the release.
+    if (reserve && fleetScope == nullptr)
     {
       bool created = false;
       if (reserveDeploymentPlanVersionID(plan, containerPath, created, deploymentFailure, reservedArtifactSHA256) == false)
@@ -26304,14 +26335,7 @@ LOCAL_RUNTIME
     DeploymentPlan candidate = {};
     String ignoredArtifactPath = {}, failure = {};
     bool ignoredReturnAfterInitialSpinOkay = false;
-    // Names are looked up and nothing is reserved: a comparison leaves no trace.
-    if (prepareDeploymentPlan(argv[0], argv[1], "/dev/null", candidate, ignoredArtifactPath,
-                              ignoredReturnAfterInitialSpinOkay, failure, false) == false)
-    {
-      if (failure.size() > 0) basics_log("compareDeploymentPlan failed: %s\n", failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-
+    MothershipFleetScopeRequest fleetScope = {};
     const int fd = ::open(argv[2], O_RDONLY | O_CLOEXEC);
     if (fd < 0)
     {
@@ -26349,6 +26373,22 @@ LOCAL_RUNTIME
     {
       basics_log("compareDeploymentPlan accepted plan decode failed\n");
       exit(EXIT_FAILURE);
+    }
+    // Names are looked up and nothing is reserved: a comparison leaves no trace.
+    if (prepareDeploymentPlan(argv[0], argv[1], "/dev/null", candidate, ignoredArtifactPath,
+                              ignoredReturnAfterInitialSpinOkay, failure, false, nullptr, nullptr,
+                              accepted.fleet.absent() ? nullptr : &fleetScope) == false)
+    {
+      if (failure.size() > 0) basics_log("compareDeploymentPlan failed: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+
+    if (fleetScope.present)
+    {
+      // Which clusters it runs in is the fleet's to say, not one cluster's.
+      candidate.fleet = accepted.fleet;
+      candidate.fleet.replicate = fleetScope.replicate;
+      candidate.fleet.historyPercent = fleetScope.historyPercent;
     }
     if (candidate.config.applicationID != accepted.config.applicationID)
     {
@@ -26407,6 +26447,7 @@ LOCAL_RUNTIME
       PRODIGY_COMPARE_PLAN_COMPONENT(advertisements);
       PRODIGY_COMPARE_PLAN_COMPONENT(tlsIssuancePolicy);
       PRODIGY_COMPARE_PLAN_COMPONENT(apiCredentialPolicy);
+      PRODIGY_COMPARE_PLAN_COMPONENT(fleet);
 #undef PRODIGY_COMPARE_PLAN_COMPONENT
       basics_log("compareDeploymentPlan wormholeCounts candidate=%zu accepted=%zu\n",
                  candidate.wormholes.size(), acceptedDeclaration.wormholes.size());
@@ -34361,12 +34402,13 @@ public:
   }
 
   // The deploy command's plan parser, without an artifact or dispatch.
-  bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure, bool reserve = true)
+  bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure, bool reserve = true,
+                                     MothershipFleetScopeRequest *fleetScope = nullptr)
   {
     String ignoredArtifactPath = {};
     bool ignoredReturnAfterInitialSpinOkay = false;
     return prepareDeploymentPlan(target, jsonArgument, "/dev/null", plan, ignoredArtifactPath,
-                                 ignoredReturnAfterInitialSpinOkay, failure, reserve);
+                                 ignoredReturnAfterInitialSpinOkay, failure, reserve, nullptr, nullptr, fleetScope);
   }
 
   static uint32_t unitTestLocalVMClusterLANIPv6ReceiptFailureMask(
