@@ -56,7 +56,7 @@ Magic: `PRDPAR04`
 Public SDKs accept only `PRDPAR04`. The native full serializer uses `PRDPBF04`.
 Both forms include the signed background child descriptor before the Neuron
 descriptor. Readers reject every other tag. Build each launcher and its
-consumers from the same wire definitions; C consumers use ABI 13.
+consumers from the same wire definitions; C consumers use ABI 14.
 
 `low_cpu` and `high_cpu` are the cores a dedicated-CPU container launched on, or -1 for a shared-CPU container. The Neuron may move a dedicated container's cores while it runs: a defrag shifts them, and an in-place step extends them. The Neuron moves each pinned thread to the same index in the new range. A container that pins a thread later reads its current cores from the kernel at that moment, never from these launch values. It does this with a short-lived thread that asks for every CPU and reads back the affinity the kernel grants, which is the container's cpuset. It then pins, reads the range again, and pins again if the range changed. Prodigy's C++ hub exposes this as `NeuronHub::currentCPURange` and `NeuronHub::pinThisThreadToCPUIndex` (`prodigy/container.cpu.range.h`). The SDKs expose the same pair on Linux: C `prodigy_container_current_cpu_range` and `prodigy_pin_this_thread_to_container_cpu_index`; C++ `ProdigySDK::NeuronHub::currentCPURange` and `pinThisThreadToCPUIndex`; Rust `container_current_cpu_range` and `pin_this_thread_to_container_cpu_index`; Go `CurrentContainerCPURange` and `PinThisThreadToContainerCPUIndex` (after `runtime.LockOSThread`); Python `current_container_cpu_range` and `pin_this_thread_to_container_cpu_index`. Node.js has no thread-affinity interface, so the TypeScript SDK offers neither.
 
@@ -531,6 +531,54 @@ The container confirms that it no longer uses the retiring pairing. Payload, exa
 
 Fixtures: `frame.pairing_handover.declare.bin`, `payload.pairing_handover.notice.bin`, `frame.pairing_handover.notice.bin`, `payload.pairing_handover.confirm.bin`, `frame.pairing_handover.confirm.bin` and `frame.pong.capabilities_handover.bin`.
 
+#### `fleetClusters`
+
+Topic value: `46`. Neuron -> container only. The clusters of the container's fleet, whole each time. A container whose plan has a `fleet` section gets it on every Neuron connection and again whenever it changes.
+
+Payload, packed, exactly 44 + 4n bytes:
+
+1. `version: u8`, always `1`
+2. `local_tag: u8`, the datacenter tag of the container's own cluster
+3. `history_percent: u8`, 1 through 100: the most of a store's storage that writes waiting for another cluster may hold
+4. `count: u8`, n
+5. `roster_generation: u64`, never `0`
+6. `retired_tags`: 32 bytes, one bit for each tag whose cluster left the fleet for good; tag `t` is bit `t % 8`, counted from the lowest, of byte `t / 8`
+7. n clusters, ascending by tag, 4 bytes each:
+   - `tag: u8`
+   - `state: u8`: `1` joining, `2` serving, `3` draining
+   - `reachable: u8`, `0` or `1`: whether the container's own cluster can reach it now
+   - `replicates: u8`, `0` or `1`: whether this store exchanges writes with its cousins there
+
+The container's own cluster is in the list and never replicates. Once that cluster was removed from the fleet, one last notice says so: `local_tag` is retired and missing from the list, and no cluster replicates.
+
+Decode is strict. A reader rejects the whole frame, with no event and no state change, when:
+
+- the payload is not exactly 44 + 4n bytes, or `version` is not `1`
+- `local_tag`, `history_percent` or `roster_generation` is `0`, or `history_percent` is above `100`
+- tag `0` is retired or listed, tags are not strictly ascending, or a listed tag is retired
+- a `state` is outside `1`-`3`, or `reachable` or `replicates` is above `1`
+- the own cluster replicates, or is missing without being retired
+- the own cluster is retired and any cluster replicates
+
+Fixtures: `payload.fleet_clusters.three.bin`, `frame.fleet_clusters.three.bin`, `payload.fleet_clusters.removed.bin` and `frame.fleet_clusters.removed.bin`.
+
+#### `cousinProgress`
+
+Topic value: `47`. Container -> Neuron only. How far one stream of writes between this container's shard group and its cousins in another cluster has got. Send it only on a connection that has carried a `fleetClusters`. An older Neuron never sends that notice and closes the stream on this topic.
+
+Payload, packed, exactly 20 bytes:
+
+1. `version: u8`, always `1`
+2. `from_tag: u8`, the cluster that the writes come from
+3. `to_tag: u8`, the cluster that they go to; one of the two is the container's own
+4. `state: u8`: `1` waiting (no cousin of that cluster is connected), `2` copying (taking or giving a full copy), `3` streaming (following writes), `4` behind (past its history, so the cousin must take a fresh copy)
+5. `bytes_behind: u64`, what the other side has not confirmed; only the sending side knows it, a receiver writes `0`
+6. `oldest_waiting_ms: u64`, how long the oldest of those writes has waited; the same
+
+Both tags are nonzero and different. The container reports each stream at most once a second while it changes, and every 30 seconds while it does not.
+
+Fixtures: `payload.cousin_progress.sending.bin` and `frame.cousin_progress.sending.bin`.
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.
@@ -562,6 +610,10 @@ These checks should be enforced even in high-performance implementations.
   `1`-`3`, a non-zero `generation`, a name of 1-256 bytes and a reason of at most 128 bytes
 - `pairingHandover` notices must be exactly 36 bytes with two different non-zero secrets and a `deadline_ms`
   of `1`-`600000`; confirmations are exactly 16 bytes, and builders reject a zero secret
+- `fleetClusters` notices must be exactly 44 + 4n bytes and follow every rule listed under
+  [`fleetClusters`](#fleetclusters)
+- `cousinProgress` payloads are exactly 20 bytes; builders reject a zero tag, two equal tags and a `state`
+  outside `1`-`4`
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob

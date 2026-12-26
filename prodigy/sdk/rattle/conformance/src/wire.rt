@@ -40,6 +40,47 @@ pub fn handover() -> PairingHandover
    PairingHandover { retiring: ascending(0x01), replacement: ascending(0x11), deadline_ms: 30000 }
 }
 
+/// The canonical notice, and the last one of a cluster that was removed.
+pub fn fleet() -> [FleetClusters; 2]
+{
+   // Tags 1, 130 and 255.
+   let mut retired_tags = [0u8; 32];
+   retired_tags[0] = 2;
+   retired_tags[16] = 4;
+   retired_tags[31] = 128;
+   let three = FleetClusters {
+      local_tag: 23,
+      history_percent: 40,
+      roster_generation: 0x0102030405060708,
+      retired_tags,
+      clusters: vec![
+         FleetCluster { tag: 7, state: FleetClusterState::Draining, is_reachable: false, replicates: true },
+         FleetCluster { tag: 23, state: FleetClusterState::Serving, is_reachable: true, replicates: false },
+         FleetCluster { tag: 200, state: FleetClusterState::Joining, is_reachable: true, replicates: true },
+      ],
+   };
+   // And its own tag, 23.
+   retired_tags[2] = 128;
+   let removed = FleetClusters {
+      roster_generation: 0x0102030405060709,
+      retired_tags,
+      clusters: vec![FleetCluster { tag: 7, state: FleetClusterState::Serving, is_reachable: true, replicates: false }],
+      ..three.clone()
+   };
+   [three, removed]
+}
+
+pub fn progress() -> CousinProgress
+{
+   CousinProgress {
+      from_tag: 23,
+      to_tag: 7,
+      state: CousinStreamState::Streaming,
+      bytes_behind: 0x1112131415161718,
+      oldest_waiting_ms: 1500,
+   }
+}
+
 pub fn check(checks: &mut Checks)
 {
    frames(checks);
@@ -52,12 +93,15 @@ pub fn check(checks: &mut Checks)
    names(checks);
 }
 
-const FRAMES: [(&str, ContainerTopic, u16, &str); 24] = [
+const FRAMES: [(&str, ContainerTopic, u16, &str); 27] = [
    ("frame.advertisement_pairing.activate.bin", ContainerTopic::AdvertisementPairing, 4, "payload.advertisement_pairing.activate.bin"),
+   ("frame.cousin_progress.sending.bin", ContainerTopic::CousinProgress, 47, "payload.cousin_progress.sending.bin"),
    ("frame.credential_failing.api.bin", ContainerTopic::CredentialFailing, 42, "payload.credential_failing.api.bin"),
    ("frame.credentials_refresh.full.bin", ContainerTopic::CredentialsRefresh, 12, "payload.credentials_refresh.full.bin"),
    ("frame.credentials_refresh_ack.empty.bin", ContainerTopic::CredentialsRefresh, 12, ""),
    ("frame.datacenter_unique_tag.23.bin", ContainerTopic::DatacenterUniqueTag, 9, "payload.datacenter_unique_tag.23.bin"),
+   ("frame.fleet_clusters.removed.bin", ContainerTopic::FleetClusters, 46, "payload.fleet_clusters.removed.bin"),
+   ("frame.fleet_clusters.three.bin", ContainerTopic::FleetClusters, 46, "payload.fleet_clusters.three.bin"),
    ("frame.healthy.declared.bin", ContainerTopic::Healthy, 6, "payload.healthy.declared.bin"),
    ("frame.healthy.undeclared.bin", ContainerTopic::Healthy, 6, "payload.healthy.undeclared.bin"),
    ("frame.message.demo.bin", ContainerTopic::Message, 7, "-"),
@@ -274,6 +318,20 @@ fn members(checks: &mut Checks)
    checks.that("handover confirmation", pairing_handover_confirm_payload(&handover().retiring) == Ok(bytes));
    checks.that("confirmation of nothing", pairing_handover_confirm_payload(&[0; 16]).is_err());
 
+   let [three, removed] = fleet();
+   checks.that("retired tags", (0..=255u8).all(|tag| three.retired(tag) == (tag == 1 || tag == 130 || tag == 255)));
+   checks.that("the own tag retired", removed.retired(23));
+   let bytes = checks.fixture("payload.fleet_clusters.three.bin");
+   checks.that("fleet clusters", FleetClusters::decode_payload(&bytes) == Ok(three));
+   let bytes = checks.fixture("payload.fleet_clusters.removed.bin");
+   checks.that("a removed cluster", FleetClusters::decode_payload(&bytes) == Ok(removed));
+   let bytes = checks.fixture("payload.cousin_progress.sending.bin");
+   checks.that("cousin progress", cousin_progress_payload(&progress()) == Ok(bytes));
+   for (from_tag, to_tag) in [(0, 7), (23, 0), (23, 23)]
+   {
+      checks.that("progress to nowhere", cousin_progress_payload(&CousinProgress { from_tag, to_tag, ..progress() }).is_err());
+   }
+
    let bytes = checks.fixture("payload.statistics.demo.bin");
    let metrics = [MetricPair { key: 1, value: 2 }, MetricPair { key: 3, value: 4 }];
    checks.that("statistics", statistics_payload(&metrics) == bytes);
@@ -326,7 +384,7 @@ fn startup(checks: &mut Checks)
    checks.that("parameters: the rest", !it.just_crashed && it.datacenter_unique_tag == 23 && it.flags == [44, 55, 66]);
    checks.that("parameters: deployment", it.deployment_id == 0x0005000000000009 && it.task_attempt_number == 1);
    checks.that("parameters: bundle", it.credential_bundle == bundle.ok());
-   checks.that("versions", SDK_VERSION == "2.0.0" && WIRE_SERIES == "WIRE_V3" && WIRE_PROTOCOL_VERSION == 8);
+   checks.that("versions", SDK_VERSION == "2.0.0" && WIRE_SERIES == "WIRE_V3" && WIRE_PROTOCOL_VERSION == 9);
 }
 
 /// A decoder that the manifest names.
@@ -339,6 +397,7 @@ fn is_rejected(decoder: &str, bytes: &[u8]) -> Option<bool>
       "singleHolderNotice" => Some(SingleHolderNotice::decode_payload(bytes).is_err()),
       "statefulMemberRetiredNotice" => Some(decode_retirement(bytes).is_err()),
       "pairingHandoverNotice" => Some(PairingHandover::decode_payload(bytes).is_err()),
+      "fleetClustersNotice" => Some(FleetClusters::decode_payload(bytes).is_err()),
       _ => None,
    }
 }

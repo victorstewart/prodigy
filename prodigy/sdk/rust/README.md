@@ -4,7 +4,7 @@ Rust SDK for the Prodigy neuron/container control protocol and paired-service Ae
 
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `8`
+- Wire protocol version: `9`
 
 The crate keeps transport ownership with the caller by default. Borrowed-fd integration is the primary model; blocking helpers remain optional convenience paths.
 
@@ -25,6 +25,7 @@ Pairings and identity:
 - `ContainerParameters` (startup magic `PRDPAR04`) carries this member's own `application_name`, `own_roles` bitmask (`holds_role(...)`), `shard_group`, `shard_groups` and `own_services`, plus the startup pairing arrays.
 - `Dispatch::single_holder(hub, role, shard_group, generation, is_holder)` reports single-holder status; `NeuronHub::single_holder_state(role, shard_group)` returns the latest.
 - An application can take part in [pairing handovers](../INTERFACES.md#pairing-handover), which let Prodigy move it to another advertiser without cutting off requests in flight. Call `declare_pairing_handover()` once on the hub or on the `TokioNeuronHandle`. When `Dispatch::pairing_handover(hub, retiring, replacement, deadline_ms)` is called, send new work on the replacement, finish what is in flight on the retiring pairing, close that connection, then call `confirm_pairing_handover(retiring)`. Inside a callback, use `queue_pairing_handover_declaration()` and `queue_pairing_handover_confirmation(retiring)`. `PairingBook::apply_pairing_handover(retiring, replacement)` records the notice, and `PairingBook::is_retiring(key)` is then true until either pairing is revoked. This is optional.
+- An application whose plan has a `fleet` section learns the clusters it runs in from the [fleet notice](../INTERFACES.md#fleet-clusters). `Dispatch::fleet_clusters(hub, notice)` reports every change, and `NeuronHub::fleet_clusters()` returns the latest one, or `None` before the first. A store reports how far each stream to or from another cluster has got with `report_cousin_progress(progress)` on the hub or on the `TokioNeuronHandle`; inside a callback, use `queue_cousin_progress(progress)`. Nothing is sent until the connection has carried a notice.
 - Decoders reject malformed or truncated pairing, single-holder and retirement frames with an `io::Error`.
 
 Neuron restarts:
