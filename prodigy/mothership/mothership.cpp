@@ -26130,7 +26130,7 @@ LOCAL_RUNTIME
 
       if (wormholeTargetBindingsUnique(plan.wormholes) == false)
       {
-        basics_log("wormholes require unique containerPort and layer4 targets\n");
+        basics_log("only an IPv4 and an IPv6 wormhole may share a containerPort and layer4\n");
         deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
       }

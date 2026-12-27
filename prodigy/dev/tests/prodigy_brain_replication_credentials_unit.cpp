@@ -17288,6 +17288,31 @@ static void testQuicWormholeRotationAndNoopPaths(TestSuite& suite)
   suite.expect(deployment.plan.wormholes[0].quicCidKeyState.keyMaterialByIndex[0] != slot0BeforeRotation, "quic_wormhole_refresh_rekeys_rotated_slot");
   suite.expect(wormholeQuicCidKeyMaterialPhase(deployment.plan.wormholes[0].quicCidKeyState.keyMaterialByIndex[0]) == 0, "quic_wormhole_refresh_rotated_slot_keeps_phase0");
   suite.expect(brain.persistCalls == 2, "quic_wormhole_refresh_persists_rotated_state");
+
+  // The IPv6 wormhole of the same port follows the IPv4 one; another port has
+  // keys of its own.
+  Wormhole sibling = quic, other = quic;
+  sibling.externalAddress = IPAddress("2001:db8::92", true);
+  sibling.quicCidKeyState.rotationHours = 48;
+  other.containerPort = 8444;
+  deployment.plan.wormholes.push_back(sibling);
+  deployment.plan.wormholes.push_back(other);
+  const auto& states = deployment.plan.wormholes;
+  auto same = [&](uint32_t left, uint32_t right) {
+    const auto &a = states[left].quicCidKeyState, &b = states[right].quicCidKeyState;
+    return a.activeKeyIndex == b.activeKeyIndex && a.rotatedAtMs == b.rotatedAtMs &&
+           a.keyMaterialByIndex[0] == b.keyMaterialByIndex[0] && a.keyMaterialByIndex[1] == b.keyMaterialByIndex[1];
+  };
+  int64_t nowMs = initialNowMs + (2 * 60 * 60 * 1000) + 1;
+  suite.expect(brain.refreshDeploymentWormholeQuicCidState(&deployment, nowMs, false) && same(0, 1) && !same(0, 2) &&
+                   states[1].quicCidKeyState.rotationHours == 48,
+               "quic_wormholes_of_one_port_have_the_same_keys");
+  suite.expect(!brain.refreshDeploymentWormholeQuicCidState(&deployment, nowMs, true), "quic_wormholes_of_one_port_settle");
+  const uint8_t activeBefore = states[0].quicCidKeyState.activeKeyIndex;
+  nowMs += 60 * 60 * 1000;
+  suite.expect(brain.refreshDeploymentWormholeQuicCidState(&deployment, nowMs, true) && same(0, 1) &&
+                   states[1].quicCidKeyState.activeKeyIndex != activeBefore,
+               "quic_wormholes_of_one_port_rotate_together");
 }
 
 static void testWormholeAddressLeasesReserveAndConflict(TestSuite& suite)
@@ -64373,6 +64398,27 @@ static void testNestedNamespacesNeedEveryReader(TestSuite& suite)
   neuron.ioGeneration = 6;
   suite.expect(textContains(refusal(allowed), "update Prodigy on every machine first") && fits(allowed) == 0,
                "nested_namespaces_need_a_version_from_the_live_stream");
+
+  // The same for an IPv4 and an IPv6 wormhole of one port.
+  neuron.ioGeneration = 5;
+  neuron.reportedBinaryVersion = ProdigySharedWormholeTargetMinimumVersion - 1;
+  ApplicationDeployment both = {};
+  both.plan = ordinary.plan;
+  Wormhole wormhole = {};
+  wormhole.containerPort = 8443;
+  wormhole.layer4 = IPPROTO_TCP;
+  wormhole.externalAddress = IPAddress("203.0.113.93", false);
+  both.plan.wormholes.push_back(wormhole);
+  suite.expect(!textContains(refusal(both), "two wormholes"), "one_wormhole_of_a_port_needs_no_reader");
+  wormhole.externalAddress = IPAddress("2001:db8::93", true);
+  both.plan.wormholes.push_back(wormhole);
+  peer.version = ProdigySharedWormholeTargetMinimumVersion - 1;
+  suite.expect(textContains(refusal(both), "update Prodigy on every Brain first"), "two_wormholes_of_a_port_refused_while_a_brain_cannot_read_them");
+  peer.version = ProdigySharedWormholeTargetMinimumVersion;
+  suite.expect(textContains(refusal(both), "update Prodigy on every machine first") && fits(both) == 0,
+               "two_wormholes_of_a_port_refused_while_a_neuron_cannot_read_them");
+  neuron.reportedBinaryVersion = ProdigySharedWormholeTargetMinimumVersion;
+  suite.expect(!textContains(refusal(both), "two wormholes") && fits(both) == 1, "two_wormholes_of_a_port_placed_once_the_neuron_reads_them");
   brain.machines.clear();
   brain.brains.clear();
 }

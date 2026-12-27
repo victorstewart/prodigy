@@ -37,6 +37,14 @@ the same one. Two applications can meet in the small IPv4 prefix. The second
 deployment is then refused until its plan names a free one in
 `externalAddress`.
 
+**IPv4 and IPv6 together.** Many networks still have only one of the two. For
+clients of both, declare two wormholes with the same `containerPort` and
+`layer4`, one with `"fleetAddress": "ipv6"` and one with `"ipv4"`, each with a
+`name` of its own. They can carry the same `dns` name: it then gets an AAAA and
+an A record. The application listens on the port in both families. Two QUIC
+wormholes of one port get the same connection ID keys, so a client keeps its
+connection when it changes from one family to the other.
+
 **Several addresses.** An application that needs more than one shared address,
 for example for two names that both use port 443, adds `fleetAddressIndex`:
 

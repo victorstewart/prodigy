@@ -26,6 +26,7 @@
 #include <prodigy/server.state.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/pairing.wire.h>
+#include <prodigy/fleet.shared.uuid.h>
 #include <macros/datacenter.h>
 #include <switchboard/common/constants.h>
 
@@ -9142,14 +9143,42 @@ static void serialize(S&& serializer, SwitchboardLocalWormholeSnapshot& snapshot
       });
 }
 
+// Whether two wormholes of a container lead to the same port of it.
+static inline bool wormholesShareTarget(const Wormhole& lhs, const Wormhole& rhs)
+{
+  return lhs.containerPort == rhs.containerPort && lhs.layer4 == rhs.layer4;
+}
+
+// A port may have one IPv4 and one IPv6 wormhole: the container's replies tell
+// them apart by their family. A plan gives the family by the address, or by the
+// shared fleet prefix that the address will come from.
+static inline bool wormholeFamiliesDiffer(const Wormhole& lhs, const Wormhole& rhs)
+{
+  auto family = [](const Wormhole& wormhole) -> uint8_t {
+    if (!wormhole.externalAddress.isNull()) return wormhole.externalAddress.is6 ? 6 : 4;
+    if (!prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID)) return 0;
+    return prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID) ? 6 : 4;
+  };
+  const uint8_t left = family(lhs), right = family(rhs);
+  return left != 0 && right != 0 && left != right;
+}
+
+static inline bool wormholeTargetsShared(const Vector<Wormhole>& wormholes)
+{
+  for (uint32_t index = 0; index < wormholes.size(); ++index)
+    for (uint32_t other = index + 1; other < wormholes.size(); ++other)
+      if (wormholesShareTarget(wormholes[index], wormholes[other])) return true;
+  return false;
+}
+
 static inline bool wormholeTargetBindingsUnique(const Vector<Wormhole>& wormholes)
 {
   for (uint32_t index = 0; index < wormholes.size(); ++index)
   {
     for (uint32_t other = index + 1; other < wormholes.size(); ++other)
     {
-      if (wormholes[index].containerPort == wormholes[other].containerPort &&
-          wormholes[index].layer4 == wormholes[other].layer4)
+      if (wormholesShareTarget(wormholes[index], wormholes[other]) &&
+          !wormholeFamiliesDiffer(wormholes[index], wormholes[other]))
       {
         return false;
       }

@@ -45,6 +45,8 @@ constexpr inline uint64_t ProdigyPairingForwardingMinimumVersion = 78;
 constexpr inline uint64_t ProdigyFleetMinimumVersion = 79;
 // An older Brain does not know the drainMachines topic.
 constexpr inline uint64_t ProdigyMachineLeaveMinimumVersion = 79;
+// An older Brain or Neuron refuses an IPv4 and an IPv6 wormhole of one port.
+constexpr inline uint64_t ProdigySharedWormholeTargetMinimumVersion = 79;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is

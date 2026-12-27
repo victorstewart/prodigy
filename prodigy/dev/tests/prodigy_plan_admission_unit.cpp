@@ -986,6 +986,19 @@ static void testFleetSection(TestSuite& suite, Mothership& mothership, FakeBrain
   suite.expect(resolved && plan.wormholes[0].externalPort == plan.wormholes[1].externalPort &&
                    !plan.wormholes[0].externalAddress.equals(plan.wormholes[1].externalAddress),
                "a_plan_serves_two_names_on_one_port_at_two_shared_addresses");
+
+  // An address of each family for one port, under one DNS name.
+  auto families = [&](const char *second) {
+    const std::string common = "\"externalPort\": 443, \"containerPort\": 8443, \"layer4\": \"UDP\", \"isQuic\": true, "
+                               "\"dns\": {\"zone\": \"example.com\", \"name\": \"app.example.com\"}, \"fleetAddress\": ";
+    return prepare(("\"fleet\": {\"clusters\": \"every\"}, \"wormholes\": [{\"name\": \"app\", " + common + "\"ipv6\"}, " +
+                    "{\"name\": \"app-second\", " + common + second + "}]").c_str(),
+                   &scope, plan, failure);
+  };
+  suite.expect(families("\"ipv4\"") && plan.wormholes.size() == 2 && plan.wormholes[0].hasDNSConfig && plan.wormholes[1].hasDNSConfig &&
+                   wormholeTargetsShared(plan.wormholes),
+               "one_port_takes_a_shared_address_of_each_family");
+  suite.expect(!families("\"ipv6\", \"fleetAddressIndex\": 1"), "one_port_refuses_two_shared_addresses_of_one_family");
   suite.expect(!wormholes("\"fleetAddress\": \"ipv6\"", "\"fleetAddress\": \"ipv6\", \"fleetAddressIndex\": 16"), "an_index_past_15_is_refused");
   suite.expect(!wormholes("\"fleetAddress\": \"ipv6\"", "\"source\": \"registeredRoutablePrefix\", \"routablePrefixUUID\": \"dd4401\", \"fleetAddressIndex\": 1"),
                "an_index_without_a_fleet_address_is_refused");

@@ -20798,8 +20798,27 @@ public:
     }
     for (const Machine *machine : machines)
     {
-      if (machine == nullptr || !ApplicationDeployment::neuronLacksNestedNamespaces(machine)) continue;
+      if (machine == nullptr || !ApplicationDeployment::neuronOlderThan(machine, ProdigyNestedNamespacesMinimumVersion)) continue;
       failure.snprintf<"the Neuron on machine {itoa} cannot read config.allowNestedNamespaces, update Prodigy on every machine first"_ctv>(machine->uuid);
+      return false;
+    }
+    return true;
+  }
+
+  // An older Brain or Neuron refuses a set of wormholes in which an IPv4 and an
+  // IPv6 one share a target.
+  bool sharedWormholeTargetReadersCurrent(String& failure) const
+  {
+    for (const BrainView *peer : brains)
+    {
+      if (peer == nullptr || !peer->registrationFresh || peer->version >= ProdigySharedWormholeTargetMinimumVersion) continue;
+      failure.assign("a connected Brain cannot read two wormholes with one target, update Prodigy on every Brain first"_ctv);
+      return false;
+    }
+    for (const Machine *machine : machines)
+    {
+      if (machine == nullptr || !ApplicationDeployment::neuronOlderThan(machine, ProdigySharedWormholeTargetMinimumVersion)) continue;
+      failure.snprintf<"the Neuron on machine {itoa} cannot read two wormholes with one target, update Prodigy on every machine first"_ctv>(machine->uuid);
       return false;
     }
     return true;
@@ -20952,18 +20971,41 @@ public:
     return true;
   }
 
-  bool prepareDeploymentPlanWormholeQuicCidState(DeploymentPlan& plan, int64_t nowMs)
+  // A container answers every QUIC wormhole of one port from one server, which
+  // issues its connection IDs under one key. So an IPv4 and an IPv6 wormhole of
+  // a port have the same keys, those of the first one, and a client keeps its
+  // connection when it moves from one family to the other.
+  bool ensureWormholeQuicCidKeyStates(Vector<Wormhole>& wormholes, int64_t nowMs, bool allowRotation)
   {
     bool changed = false;
-    for (Wormhole& wormhole : plan.wormholes)
+    for (uint32_t index = 0; index < wormholes.size(); ++index)
     {
-      if (ensureWormholeQuicCidKeyState(wormhole, nowMs, false))
+      Wormhole& wormhole = wormholes[index];
+      const Wormhole *first = nullptr;
+      for (uint32_t earlier = 0; earlier < index && first == nullptr; ++earlier)
+        if (wormholeUsesQuicCidEncryption(wormholes[earlier]) && wormholeUsesQuicCidEncryption(wormhole) &&
+            wormholesShareTarget(wormholes[earlier], wormhole)) first = &wormholes[earlier];
+      if (first == nullptr)
       {
-        changed = true;
+        changed |= ensureWormholeQuicCidKeyState(wormhole, nowMs, allowRotation);
+        continue;
       }
+      const Wormhole::QuicCidKeyState& source = first->quicCidKeyState;
+      Wormhole::QuicCidKeyState& state = wormhole.quicCidKeyState;
+      if (wormhole.hasQuicCidKeyState && state.activeKeyIndex == source.activeKeyIndex && state.rotatedAtMs == source.rotatedAtMs &&
+          state.keyMaterialByIndex[0] == source.keyMaterialByIndex[0] && state.keyMaterialByIndex[1] == source.keyMaterialByIndex[1]) continue;
+      const uint32_t rotationHours = state.rotationHours;
+      state = source;
+      state.rotationHours = rotationHours;
+      wormhole.hasQuicCidKeyState = true;
+      changed = true;
     }
-
     return changed;
+  }
+
+  bool prepareDeploymentPlanWormholeQuicCidState(DeploymentPlan& plan, int64_t nowMs)
+  {
+    return ensureWormholeQuicCidKeyStates(plan.wormholes, nowMs, false);
   }
 
   void applyReplicatedDeploymentPlanLiveState(const DeploymentPlan& plan)
@@ -21924,28 +21966,11 @@ public:
       return false;
     }
 
-    if (prepareDeploymentPlanWormholeQuicCidState(deployment->plan, nowMs) == false)
+    const bool prepared = prepareDeploymentPlanWormholeQuicCidState(deployment->plan, nowMs);
+    const bool rotated = ensureWormholeQuicCidKeyStates(deployment->plan.wormholes, nowMs, allowRotation);
+    if (!prepared && !rotated)
     {
-      bool rotated = false;
-      for (Wormhole& wormhole : deployment->plan.wormholes)
-      {
-        if (ensureWormholeQuicCidKeyState(wormhole, nowMs, allowRotation))
-        {
-          rotated = true;
-        }
-      }
-
-      if (rotated == false)
-      {
-        return false;
-      }
-    }
-    else
-    {
-      for (Wormhole& wormhole : deployment->plan.wormholes)
-      {
-        (void)ensureWormholeQuicCidKeyState(wormhole, nowMs, allowRotation);
-      }
+      return false;
     }
 
     return publishDeploymentWormholeState(deployment);
@@ -23006,6 +23031,7 @@ public:
            (!plan.hasGrowthMaximum() || growthMaximumReadersCurrent(failure)) &&
            (plan.panels.empty() || panelReadersCurrent(failure)) &&
            (!plan.config.allowNestedNamespaces || nestedNamespacesReadersCurrent(failure)) &&
+           (!wormholeTargetsShared(plan.wormholes) || sharedWormholeTargetReadersCurrent(failure)) &&
            (plan.fleet.absent() || fleetReadersCurrent(failure));
   }
 
@@ -69032,7 +69058,7 @@ public:
 
           if (wormholeTargetBindingsUnique(deployment->plan.wormholes) == false)
           {
-            rejectInvalidPlan("invalid plan: wormholes require unique containerPort and layer4 targets"_ctv);
+            rejectInvalidPlan("invalid plan: only an IPv4 and an IPv6 wormhole may share a containerPort and layer4"_ctv);
             return;
           }
 

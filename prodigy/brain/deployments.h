@@ -9129,14 +9129,15 @@ public:
            neuron.reportedBinaryVersion >= ProdigyShardWithdrawalMinimumVersion;
   }
 
-  // The Neuron on the live stream would refuse a container whose plan allows
-  // nested namespaces. One that has not reported a version counts as older.
-  static bool neuronLacksNestedNamespaces(const Machine *machine)
+  // The Neuron on the live stream is older than `version`, so it would refuse
+  // what that version brought. One that has not reported a version counts as
+  // older.
+  static bool neuronOlderThan(const Machine *machine, uint64_t version)
   {
     if (!BrainBase::neuronControlStreamActive(machine)) return false;
     const auto& neuron = machine->neuron;
     return neuron.reportedBinaryVersionIOGeneration != neuron.ioGeneration ||
-           neuron.reportedBinaryVersion < ProdigyNestedNamespacesMinimumVersion;
+           neuron.reportedBinaryVersion < version;
   }
 
   // Tell one member the deployment's current group count. Prodigy plans no
@@ -14566,7 +14567,8 @@ public:
       return 0;
     }
 
-    if (config.allowNestedNamespaces && neuronLacksNestedNamespaces(machine))
+    if ((config.allowNestedNamespaces && neuronOlderThan(machine, ProdigyNestedNamespacesMinimumVersion)) ||
+        (neuronOlderThan(machine, ProdigySharedWormholeTargetMinimumVersion) && wormholeTargetsShared(deployment->plan.wormholes)))
     {
       return 0;
     }
