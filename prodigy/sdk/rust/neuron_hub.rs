@@ -1565,6 +1565,10 @@ pub enum ContainerTopic
    // the retiring secret (it no longer uses that pairing). Neuron -> container:
    // a PairingHandover.
    PairingHandover = 45,
+   // Move the clients to other copies before the stop. This SDK does not take
+   // part yet, so the Neuron never asks; it accepts the topic and ignores the
+   // body.
+   ClientHandover = 46,
 }
 
 impl ContainerTopic
@@ -1599,6 +1603,7 @@ impl ContainerTopic
          43 => Ok(Self::ApplicationMetrics),
          44 => Ok(Self::Panel),
          45 => Ok(Self::PairingHandover),
+         46 => Ok(Self::ClientHandover),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -2491,7 +2496,8 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::StatefulShardGroups
          | ContainerTopic::CredentialFailing
          | ContainerTopic::ApplicationMetrics
-         | ContainerTopic::Panel => {}
+         | ContainerTopic::Panel
+         | ContainerTopic::ClientHandover => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));

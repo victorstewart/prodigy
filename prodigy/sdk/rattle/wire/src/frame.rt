@@ -40,6 +40,7 @@ pub enum ContainerTopic
    ApplicationMetrics,
    Panel,
    PairingHandover,
+   ClientHandover,
 }
 
 impl ContainerTopic
@@ -75,6 +76,7 @@ impl ContainerTopic
          ContainerTopic::ApplicationMetrics => 43,
          ContainerTopic::Panel => 44,
          ContainerTopic::PairingHandover => 45,
+         ContainerTopic::ClientHandover => 46,
       }
    }
 
@@ -110,6 +112,7 @@ impl ContainerTopic
          43 => Ok(ContainerTopic::ApplicationMetrics),
          44 => Ok(ContainerTopic::Panel),
          45 => Ok(ContainerTopic::PairingHandover),
+         46 => Ok(ContainerTopic::ClientHandover),
          _ => Err(WireError::UnknownTopic),
       }
    }

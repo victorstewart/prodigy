@@ -544,7 +544,11 @@ export const ContainerTopic =
    Panel: 44,
    // Move from one subscription pairing to another: the container declares that
    // it handles the notice, the Neuron sends it, the container confirms.
-   PairingHandover: 45
+   PairingHandover: 45,
+   // Move the clients to other copies before the stop. This SDK does not take
+   // part yet, so the Neuron never asks; it accepts the topic and ignores the
+   // body.
+   ClientHandover: 46
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -605,6 +609,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.ApplicationMetrics:
       case ContainerTopic.Panel:
       case ContainerTopic.PairingHandover:
+      case ContainerTopic.ClientHandover:
       {
          return value
       }
@@ -2668,6 +2673,7 @@ export class NeuronHub
          case ContainerTopic.StatefulShardGroups:
          case ContainerTopic.ApplicationMetrics:
          case ContainerTopic.Panel:
+         case ContainerTopic.ClientHandover:
          {
             break
          }

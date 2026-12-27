@@ -436,6 +436,10 @@ enum class ContainerTopic : std::uint16_t {
   // Move from one subscription pairing to another: the container declares that
   // it handles the notice, the Neuron sends it, the container confirms.
   pairingHandover = 45,
+  // Move the clients to other copies before the stop. This SDK does not take
+  // part yet, so the Neuron never asks; it accepts the topic and ignores the
+  // body.
+  clientHandover = 46,
 };
 
 // Part of a panel's file, or data the panel asked for. The application gives
@@ -1624,7 +1628,8 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::applicationMetrics) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::panel) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::pairingHandover);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::pairingHandover) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::clientHandover);
 }
 } // namespace Detail
 
@@ -3345,6 +3350,7 @@ public:
       case ContainerTopic::statefulStoreSourceCut:
       case ContainerTopic::statefulShardGroups:
       case ContainerTopic::credentialFailing:
+      case ContainerTopic::clientHandover:
         {
           return Result::ok;
         }

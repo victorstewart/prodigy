@@ -389,7 +389,8 @@ impl<D: Dispatch> NeuronHub<D>
          | ContainerTopic::StatefulShardGroups
           | ContainerTopic::CredentialFailing
           | ContainerTopic::ApplicationMetrics
-          | ContainerTopic::Panel => {}
+          | ContainerTopic::Panel
+          | ContainerTopic::ClientHandover => {}
       }
       Ok(self.drain_outbound())
    }
