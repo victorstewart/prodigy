@@ -15911,6 +15911,18 @@ public:
     return false;
   }
 
+  void drainResumedDeployment(Machine *machine)
+  {
+    if (lifecycleAwaitingPromotionResume())
+    {
+      // Keep the member indexed for the next drain check. Scheduling a
+      // replacement now would use counters that recovery has yet to build.
+      thisBrain->armDeploymentRecoveryRecheck();
+      return;
+    }
+    drainMachine(machine, false);
+  }
+
   // it will first check which deployments were running on that machine
   // there must be some that were not marked for destruction, otherwise this function would've never been called
   void drainMachine(Machine *machine, bool failed, bool scheduledHealthyWaitersOnly = false,

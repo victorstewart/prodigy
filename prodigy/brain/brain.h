@@ -44104,7 +44104,7 @@ public:
     {
       if (auto deployment = deployments.find(deploymentID); deployment != deployments.end() && deployment->second)
       {
-        deployment->second->drainMachine(machine, false);
+        deployment->second->drainResumedDeployment(machine);
       }
     }
   }

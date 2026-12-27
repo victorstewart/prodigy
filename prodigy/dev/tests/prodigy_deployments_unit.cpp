@@ -17994,6 +17994,35 @@ static void testMovingReplicaThatFailsKeepsItsReplacementOnly(TestSuite& suite, 
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+static void testVoluntaryDrainWaitsForPromotion(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'296);
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.moveConstructively = true;
+  Machine *leaving = h.addMachine(MachineLifetime::owned, 1);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(leaving, ApplicationLifetime::base);
+  leaving->state = MachineState::updatingOS;
+  deployment.state = DeploymentState::none;
+  deployment.nDeployedBase = deployment.nHealthyBase = 0;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.ready && h.brain.recoveryRechecks == 1 && leaving->indexedContainerCount() == 1 &&
+                   spare->indexedContainerCount() == 0 && !deployment.nDeployedBase && !deployment.nHealthyBase &&
+                   deployment.toSchedule.empty() && !h.queuedTopic(NeuronTopic::killContainer),
+               "promotion_holds_a_voluntary_drain_before_rebuilding_counters");
+
+  deployment.state = DeploymentState::running;
+  deployment.nDeployedBase = deployment.nHealthyBase = 1;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.markScheduledHealthy() == 1, "resumed_drain_places_the_replacement");
+  h.acknowledgeKills();
+  suite.expect(leaving->indexedContainerCount() == 0 && spare->indexedContainerCount() == 1 &&
+                   deployment.nHealthyBase == 1 && deployment.nDeployedBase == 1,
+               "resumed_drain_finishes_once");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A member leaves a drained machine behind its replacement. A replacement that
 // cannot start, or whose machine is lost, takes no working member with it: the
 // member serves on where it is, and the next drain check moves it again. The
@@ -21958,6 +21987,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   for (bool routesConfirmed : {false, true})
     expectChildScenario(suite, "replica_lost_during_a_restored_route_wait_is_replaced",
                         [=](TestSuite& local) { testReplicaLostDuringARestoredRouteWaitIsReplaced(local, routesConfirmed); });
+  expectChildScenario(suite, "voluntary_drain_waits_for_promotion", testVoluntaryDrainWaitsForPromotion);
   expectChildScenario(suite, "moving_replica_that_fails",
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::running); });
   expectChildScenario(suite, "moving_replica_that_fails_in_a_rollout",
