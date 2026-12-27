@@ -967,6 +967,18 @@ static void testMachineGoneCli(TestSuite& suite)
 static void testMachineRetirementCli(TestSuite& suite)
 {
   static_assert(uint16_t(MothershipTopic::retireMachineType) == 99);
+  for (const auto action : {RetireMachineTypeAction::drain, RetireMachineTypeAction::remove})
+  {
+    RetireMachineType step = {};
+    step.clusterUUID = 1;
+    step.schema.assign("small"_ctv);
+    step.action = action;
+    suite.expect(!prodigyRetireMachineTypeRequestValid(step), "retirement_step_requires_a_worker");
+    step.machineUUID = 7;
+    suite.expect(prodigyRetireMachineTypeRequestValid(step), "retirement_step_names_one_worker");
+    step.action = RetireMachineTypeAction::begin;
+    suite.expect(!prodigyRetireMachineTypeRequestValid(step), "retirement_begin_cannot_choose_a_worker");
+  }
   using Action = RetireMachineTypeAction;
   char cluster[] = "cluster", schema[] = "small", check[] = "--check", cancel[] = "--cancel", wait[] = "--wait=5";
   char now[] = "--now", unsafe[] = "--accept-data-loss", zero[] = "--wait=0";

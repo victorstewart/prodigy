@@ -62,7 +62,7 @@ The command returns once the order is recorded, before the provider has delivere
 
 ## Retiring a machine type
 
-Run `retireMachineType prod small --check` to see whether the other approved types can take the work within their budgets. This prints the plan without changing the cluster. The command requires a remote cluster whose Brains support retirement. It refuses a type that includes a Brain or a provider-created machine. The cluster requires an odd Brain count and this command cannot safely replace a Brain or return a rented server. It also stops if the Brain cannot verify the current placement and capacity.
+Run `retireMachineType prod small --check` to see whether the other approved types can take the work within their budgets. This prints the plan without changing the cluster. The command requires a remote cluster whose Brains support retirement. It refuses a type that includes a Brain. For provider-created machines only the capacity check is available. The cluster requires an odd Brain count and this command cannot safely replace a Brain or return a rented server. It also stops if the Brain cannot verify the current placement and capacity.
 
 Omit `--check` to print the plan and mark the type. The mark prevents new purchases and placements on the type. The command uses `growMachines` for missing capacity and waits for replacements to become ready. It then empties one adopted worker at a time and checks the plan again before removing it. Clients of a moving app server may need to reconnect. An adopted machine leaves the cluster and stays at the provider.
 

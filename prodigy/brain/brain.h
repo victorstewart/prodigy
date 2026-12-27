@@ -43537,6 +43537,7 @@ public:
   }
 
   // prodigy/brain/machine.leave.h: machines that are about to be removed.
+  void advanceRetiringWorker(Mothership *stream, const RetireMachineType& request);
   bool planMachineTypeRetirement(RetireMachineType& reply, bool& commit, String& failure);
   void answerMachinesLeave(const ProdigyMachinesLeave& request, ProdigyMachinesLeave& reply);
   bool recheckLeavingMachines(void);
@@ -68294,6 +68295,11 @@ public:
           }
           String failure = {};
           bool commit = false;
+          if (response.action == RetireMachineTypeAction::drain || response.action == RetireMachineTypeAction::remove)
+          {
+            advanceRetiringWorker(mothership, response);
+            break;
+          }
           response.success = planMachineTypeRetirement(response, commit, failure);
           if (!response.success) refuseAuthorityReply(response, failure);
           // All Brains must hold the mark before the operator proceeds.

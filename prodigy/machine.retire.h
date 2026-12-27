@@ -4,7 +4,7 @@
 
 // Only the mark persists. Each next request recomputes a single safe action
 // from the current master's inventory. No client supplies a placement plan.
-enum class RetireMachineTypeAction : uint8_t { check, begin, cancel, next };
+enum class RetireMachineTypeAction : uint8_t { check, begin, cancel, next, drain, remove };
 
 struct RetireMachineType {
   static constexpr uint32_t failureLimit = 1024;
@@ -39,9 +39,11 @@ static void serialize(S&& serializer, RetireMachineType& payload)
 
 static inline bool prodigyRetireMachineTypeRequestValid(const RetireMachineType& request)
 {
-  return request.clusterUUID && !request.schema.empty() && request.action <= RetireMachineTypeAction::next &&
+  return request.clusterUUID && !request.schema.empty() && request.action <= RetireMachineTypeAction::remove &&
          !request.success && request.failure.empty() && request.plan.empty() && !request.done &&
-         !request.waiting && !request.machineUUID && request.growth.empty();
+         !request.waiting && request.growth.empty() &&
+         ((request.action == RetireMachineTypeAction::drain || request.action == RetireMachineTypeAction::remove) ==
+          bool(request.machineUUID));
 }
 
 static inline bool prodigyRetireMachineTypeReplyValid(const RetireMachineType& request, const RetireMachineType& reply)

@@ -22889,10 +22889,25 @@ LOCAL_RUNTIME
         mothershipRetireMachineType(
             cluster.clusterUUID, argv[1], options,
             [&](MothershipTopic topic, const auto& request, auto& response, String& error) {
+              if constexpr (std::is_same_v<std::decay_t<decltype(request)>, ProdigyMachinesLeave>)
+              {
+                RetireMachineType step = {};
+                step.clusterUUID = cluster.clusterUUID;
+                step.schema.assign(argv[1]);
+                step.action = RetireMachineTypeAction::drain;
+                step.machineUUID = request.machines.front().machineUUID;
+                return requestTopicRoundTrip(MothershipTopic::retireMachineType, step, response, error);
+              }
               return requestTopicRoundTrip(topic, request, response, error);
             },
             [&](const AddMachines& request, AddMachines& response, String& error) {
-              return requestAddMachines(request, response, error);
+              if (request.removedMachines.empty()) return requestAddMachines(request, response, error);
+              RetireMachineType step = {};
+              step.clusterUUID = cluster.clusterUUID;
+              step.schema.assign(argv[1]);
+              step.action = RetireMachineTypeAction::remove;
+              step.machineUUID = request.removedMachines.front().uuid;
+              return requestTopicRoundTrip(MothershipTopic::retireMachineType, step, response, error);
             },
             [](const String& line) { basics_log("%s\n", String(line).c_str()); },
             [] { return int64_t(Time::now<TimeResolution::ms>()); },

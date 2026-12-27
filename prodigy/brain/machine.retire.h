@@ -218,7 +218,13 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
     reply.plan.snprintf_add<"Rent {itoa} of type {}. Monthly price unavailable.\n"_ctv>(uint64_t(placement.rentals[i]), growth.schema);
   }
   if (reply.plan.size() > reply.planLimit || reply.growth.size() > 256) return refuse("the retirement plan exceeds the reply limit"_ctv);
-  if (rented) return refuse("rented machines need journal-first removal recovery before this command can proceed"_ctv);
+  if (rented)
+  {
+    if (reply.action != Action::check)
+      return refuse("rented machines need journal-first removal recovery before this command can proceed"_ctv);
+    reply.plan.append("Capacity check only. Execution awaits journal-first removal recovery.\n"_ctv);
+    if (reply.plan.size() > reply.planLimit) return refuse("the retirement plan exceeds the reply limit"_ctv);
+  }
   std::sort(leaving.begin(), leaving.end(), [](auto *a, auto *b) { return a->uuid < b->uuid; });
   if (reply.growth.empty()) reply.machineUUID = leaving.front()->uuid;
   if (reply.action == Action::begin && !schema->retiring)
@@ -228,4 +234,74 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
   }
   if (reply.action == Action::next && reply.machineUUID) noteHostedShardGroups(leaving.front());
   return true;
+}
+
+// Resolve the worker on the master that admits each step. A cancelled or
+// superseded plan cannot turn a delayed client message into a new removal.
+// Reuse the drain and membership responses, including their refusal details.
+inline void Brain::advanceRetiringWorker(Mothership *stream, const RetireMachineType& request)
+{
+  const uint128_t uuid = request.machineUUID;
+  String failure;
+  ClusterTopology topology = {};
+  const auto& state = masterAuthorityRuntimeState;
+  Machine *machine = findMachineByUUID(uuid);
+  if (!isActiveMaster() || brainConfig.clusterUUID != request.clusterUUID || !machine ||
+      !machineSchemaRetiring(request.schema) || !machine->slug.equals(request.schema) || machine->isBrain ||
+      !budgetAuthorityDurable() || !loadAuthoritativeClusterTopology(topology))
+    failure.assign("the retirement mark or worker is no longer current"_ctv);
+  const auto worker = std::find_if(topology.machines.begin(), topology.machines.end(), [&](const auto& item) {
+    return item.uuid == uuid && !item.isBrain && item.source == ClusterMachineSource::adopted &&
+           item.cloud.schema.equals(request.schema);
+  });
+  if (failure.empty() && worker == topology.machines.end()) failure.assign("the adopted worker has changed"_ctv);
+  if (request.action == RetireMachineTypeAction::drain)
+  {
+    ProdigyMachinesLeave question = {}, answer = {};
+    question.clusterUUID = request.clusterUUID;
+    question.machines.emplace_back().machineUUID = uuid;
+    answer.clusterUUID = request.clusterUUID;
+    if (failure.empty() && (!statefulServingRecoveryReady() || bundleUpdateOwnsMachineSet() ||
+        !masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true)))
+      failure.assign("the retirement is waiting for a ready cluster and Brain receipts"_ctv);
+    if (failure.empty()) answerMachinesLeave(question, answer);
+    else answer.failure = failure;
+    String bytes;
+    BitseryEngine::serialize(bytes, answer);
+    Message::construct(stream->wBuffer, MothershipTopic::retireMachineType, bytes);
+    return;
+  }
+
+  PendingAuthorityReply<AddMachines> result = {};
+  result.stream = stream;
+  result.streamIncarnation = stream->connectionIncarnation;
+  result.authorityEpoch = masterAuthorityEpoch;
+  if (failure.empty())
+  {
+    RetireMachineType check = request;
+    check.action = RetireMachineTypeAction::check;
+    check.machineUUID = 0;
+    bool commit = false;
+    if (!planMachineTypeRetirement(check, commit, failure) || check.machineUUID != uuid ||
+        !machine->leavingUntilMs || machine->leavingUntilMs <= Time::msSinceBoot() ||
+        machineHasRemainingProcesses(machine) || machine->indexedContainerCount() || machine->leavesWithLoss ||
+        !masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true))
+      if (failure.empty()) failure.assign("the retiring worker is no longer confirmed empty and ready to leave"_ctv);
+  }
+  if (!failure.empty())
+  {
+    result.response.failure = failure;
+    sendAuthorityReply(result, MothershipTopic::retireMachineType, "retiring-worker-refused");
+    return;
+  }
+  AddMachines removal = {};
+  removal.clusterUUID = request.clusterUUID;
+  removal.removedMachines.push_back(*worker);
+  const std::weak_ptr<uint8_t> alive = persistenceLifetime;
+  addMachines(nullptr, std::move(removal), {}, nullptr,
+      [this, alive, result = std::move(result)](AddMachines reply) mutable {
+        if (alive.expired() || result.authorityEpoch != masterAuthorityEpoch) return;
+        result.response = std::move(reply);
+        sendAuthorityReply(result, MothershipTopic::retireMachineType, "retiring-worker-removed");
+      });
 }
