@@ -54180,7 +54180,9 @@ struct MasterRemovalFixture : ReturningMachineFixture {
     brain.nBrains = count + 1;
     self.uuid = 0x5251;
     thisNeuron = &self;
-    joinBrain(0x5251, "vm-1"_ctv)->isThisMachine = true;
+    Machine *local = joinBrain(0x5251, "vm-1"_ctv);
+    local->isThisMachine = true;
+    local->runtimeReady = true;
     for (uint32_t index = 0; index < count; ++index)
     {
       BrainView& peer = peers[index];
@@ -54189,6 +54191,7 @@ struct MasterRemovalFixture : ReturningMachineFixture {
       machine->brain = &peer;
       peer.machine = machine;
       peer.uuid = machine->uuid;
+      peer.version = ProdigyBinaryVersion;
       peer.boottimens = 100;
       peer.registrationFresh = true;
       peer.connected = true;
@@ -54263,7 +54266,23 @@ static void testMasterHandsOffBeforeItsOwnRemoval(TestSuite& suite)
     suite.expect(!response.success && textContains(response.failure, "1 of the 2 Brains") && f.brain.weAreMaster &&
                      f.brain.authoritativeTopology.machines.size() == 3,
                  "removal_waits_for_a_majority_that_stays");
-    suite.expect(f.remove({0x5252}).success && f.brain.authoritativeTopology.machines.size() == 2, "removal_of_another_brain_stays_open");
+    response = f.remove({0x5252});
+    const auto& pending = f.brain.masterAuthorityRuntimeState.pendingAddMachinesOperations;
+    suite.expect(!response.success && textContains(response.failure, "1 of the 2 Brains") &&
+                     f.brain.authoritativeTopology.machines.size() == 3 && pending.size() == 1 &&
+                     textContains(pending.front().lastFailure, "1 of the 2 Brains"),
+                 "removal_of_another_brain_waits_for_a_surviving_majority");
+    const uint64_t id = pending.empty() ? 0 : pending.front().operationID;
+    f.peers[1].registrationFresh = true;
+    f.peers[1].machine->state = MachineState::updatingOS;
+    f.brain.resumePendingAddMachinesOperationAsync(id);
+    suite.expect(f.brain.authoritativeTopology.machines.size() == 3 && pending.size() == 1 &&
+                     textContains(pending.front().lastFailure, "operating system"),
+                 "resumed_removal_waits_for_the_staying_brain_to_finish_its_update");
+    f.peers[1].machine->state = MachineState::healthy;
+    f.brain.resumePendingAddMachinesOperationAsync(id);
+    suite.expect(f.brain.authoritativeTopology.machines.size() == 2 && pending.empty(),
+                 "removal_of_another_brain_retries_after_recovery");
   }
   {
     MasterRemovalFixture f(suite, 0);

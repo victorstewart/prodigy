@@ -10899,6 +10899,13 @@ public:
       finish(false);
       co_return;
     }
+    if (!brainRemovalReady(operation, mergedTopology, failure))
+    {
+      (void)co_await persistFailure(failure);
+      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+      finish(false);
+      co_return;
+    }
     const bool topologyDurable = co_await ProdigyHostCompletion<bool>(
         [this, mergedTopology](auto receipt) mutable {
           persistAuthoritativeClusterTopologyAsync(std::move(mergedTopology), std::move(receipt));
@@ -37251,6 +37258,7 @@ public:
       return;
     }
 
+    bool retiresBrain = false;
     bytell_hash_set<uint64_t> present;
     for (const ClusterMachine& machine : topology.machines)
     {
@@ -37260,6 +37268,7 @@ public:
             retiredMachineIdentitiesMatch(machine, retirement.machine))
         {
           present.insert(identityID);
+          retiresBrain |= machine.isBrain;
           (void)mergeRetiredMachineIdentity(retirement, machine);
           retirement.destroyRequired = retirement.destroyRequired ||
                                        retirementDeletesProviderMachine(retirement.machine);
@@ -37299,15 +37308,11 @@ public:
             return false;
           }),
           topology.machines.end());
-      bool retiresBrain = false;
-      for (const auto& [identityID, retirement] : retiredMachineIdentities)
+      String failure;
+      if (retiresBrain && !brainRemovalReady(topology, {}, failure))
       {
-        (void)identityID;
-        retiresBrain = retiresBrain ||
-                       (retirement.authoritySettled == false && retirement.machine.isBrain);
-      }
-      if (retiresBrain && clusterTopologyBrainCount(topology) == 0)
-      {
+        basics_log("machine retirement deferred reason=%.*s\n", int(failure.size()), failure.c_str());
+        armMachineRetirementRecheck();
         return;
       }
       topology.version += 1;
@@ -44531,6 +44536,54 @@ public:
                relayedPeers);
     // The election persists the state this Brain held as master.
     electBrainToMaster(target);
+    return true;
+  }
+
+  // Bootstrap, drain and promotion can all outlive the original handoff check.
+  // Count each connected peer once, excluding even removals deferred to the journal.
+  bool brainRemovalReady(const ClusterTopology& projected, const Vector<ClusterMachine>& removed, String& failure)
+  {
+    uint32_t staying = 0;
+    bool localReady = false;
+    bytell_hash_set<const BrainView *> ready;
+    for (const ClusterMachine& member : projected.machines)
+    {
+      if (!member.isBrain || prodigyFindClusterMachineByIdentity(removed, member)) continue;
+      ++staying;
+      const bool local = clusterMachineMatchesThisBrain(member);
+      BrainView *peer = local ? nullptr : brainPeerForTopologyMember(member);
+      Machine *machine = peer && peer->machine ? peer->machine : findRemovedMachine(member);
+      if (machine && (machine->state == MachineState::updatingOS || machine->osUpdateCommandIssued))
+      {
+        failure.assign("Brain removal waits for a staying machine to finish its operating system update"_ctv);
+        return false;
+      }
+      if (local)
+        localReady = isActiveMaster() && machine && machine->state == MachineState::healthy && machine->runtimeReady;
+      else if (masterHandoffPeerReady(peer))
+        ready.insert(peer);
+    }
+    const uint32_t available = uint32_t(ready.size()) + uint32_t(localReady);
+    if (localReady && available * 2 > staying) return true;
+    failure.snprintf<"Brain removal waits for the master and a ready majority. {itoa} of the {itoa} Brains that stay are ready"_ctv>(
+        uint64_t(available), uint64_t(staying));
+    return false;
+  }
+
+  bool brainRemovalReady(const ProdigyPendingAddMachinesOperation& operation,
+                         const ClusterTopology& projected, String& failure)
+  {
+    const auto& removed = operation.request.removedMachines;
+    if (removed.empty()) return true;
+    ClusterTopology current = {};
+    if (!loadAuthoritativeClusterTopology(current))
+    {
+      failure.assign("authoritative cluster topology unavailable"_ctv);
+      return false;
+    }
+    for (const ClusterMachine& member : current.machines)
+      if (member.isBrain && prodigyFindClusterMachineByIdentity(removed, member))
+        return brainRemovalReady(projected, removed, failure);
     return true;
   }
 
@@ -61338,6 +61391,7 @@ public:
       const auto managedBinding = managedWork.createdMachines.empty()
           ? BrainIaaS::MachineInventoryBinding{} : purchaseBinding();
       bool unsettledProvisioning = false;
+      bool waitingForRemoval = false;
       std::shared_ptr<PurchaseDispatch> indeterminatePurchase;
       Vector<ClusterMachine> machinesToBootstrap;
       Vector<ClusterMachine> startedMachines;
@@ -62639,6 +62693,11 @@ public:
           }
           goto addmachines_finalize;
         }
+        if (!brainRemovalReady(*pendingOperation, reconciledTopology, response.failure))
+        {
+          waitingForRemoval = true;
+          goto addmachines_finalize;
+        }
         targetTopology = std::move(reconciledTopology);
         PRODIGY_DEBUG_LOG( "prodigy mothership addMachines-post-bootstrap started=%u targetMachines=%u currentVersion=%u\n",
                      uint32_t(startedMachines.size()),
@@ -62729,7 +62788,7 @@ public:
         // authenticated bootstrap; explicit revocation is a separate action.
         // Uncertain provider outcomes likewise retain their original idempotency
         // keys and reservations. Discard local copies only.
-        if (pendingAddMachinesOperationID > 0 && (unsettledProvisioning ||
+        if (pendingAddMachinesOperationID > 0 && (waitingForRemoval || unsettledProvisioning ||
             pendingAddMachinesTransportCohortIsLive(pendingAddMachinesOperationID)))
         {
           cleanupProvisionedSnapshots(false);
