@@ -91,7 +91,7 @@ In every cluster, the Brain also refuses a removal after which a shard group of 
 - One dead machine of three is no obstacle. The two other copies are a majority, so the removal goes ahead without an option.
 - If a shard group has already lost its majority to dead machines, repair one of them if you can. If they will never return, their copies are lost anyway: repeat the command with `--accept-data-loss`. Then use [`confirmMachineGone`](#machines-removed-from-a-cluster-that-lists-its-machines) for each machine that cannot be wiped.
 
-A cluster whose master runs a version older than 78 does none of this. The command says so and removes the machine at once.
+A cluster whose master runs a version older than 79 does none of this. The command says so and removes the machine at once.
 
 ## Fleet commands
 

@@ -47,6 +47,7 @@ static inline bool prodigyAddressTowards(const IPAddress& peer, IPAddress& addre
   }
   const int fd = ::socket(storage.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return false;
+#ifdef __linux__
   if (peer.is6)
   {
     // The router knows the machine by its lasting address, not by one that the
@@ -54,6 +55,7 @@ static inline bool prodigyAddressTowards(const IPAddress& peer, IPAddress& addre
     constexpr int preference = 0x0002; // IPV6_PREFER_SRC_PUBLIC; <linux/in6.h> and <netinet/in.h> do not mix
     (void)::setsockopt(fd, IPPROTO_IPV6, IPV6_ADDR_PREFERENCES, &preference, sizeof(preference));
   }
+#endif
   const bool found = ::connect(fd, reinterpret_cast<const sockaddr *>(&storage), length) == 0 &&
                      ::getsockname(fd, reinterpret_cast<sockaddr *>(&storage), &length) == 0;
   ::close(fd);

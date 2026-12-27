@@ -7,9 +7,9 @@
 #include <prodigy/runtime.environment.h>
 #ifdef __linux__
 #include <ebpf/program.h>
+#include <prodigy/neuron/fleet.routing.h>
 #endif
 #include <ebpf/common/structs.h>
-#include <prodigy/neuron/fleet.routing.h>
 
 #pragma once
 
@@ -207,7 +207,9 @@ public:
   TimeoutPacket containerNetworkCleanupTick;
   bool containerNetworkCleanupTickQueued = false;
   struct local_container_subnet6 lcsubnet6 = {};
+#ifdef __linux__
   ProdigyFleetDatapath fleetDatapath;
+#endif
 
   String metro;
   IPAddress private4;
