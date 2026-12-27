@@ -2,7 +2,7 @@
 
 **Result** — Partly done. The device-free inventory regressions passed. Real devices, first boot, the C++ suites and safe automatic retirement during upgrades remain unproven. Do not provision from these results.
 
-**Branch** — prodigy `codex/bare-metal-disks`, base `c0ae978018bbf71f2e90c3b99bc114060bdcdbd5`, last code commit `b28b2295`.
+**Branch** — prodigy `codex/bare-metal-disks`, base `c0ae978018bbf71f2e90c3b99bc114060bdcdbd5`, last code commit `94d22a90`.
 
 ## Changes and origins
 
@@ -104,3 +104,22 @@ Two fresh readers examined the original `git diff 89807bc c0ae978` independently
 - **Performance unknown.** `remote.bootstrap.h:2235,2248` and `neuron/storage.check.h:18,40–48`. A 4 KiB write every 10 s averages about 410 bytes/s per written mount. A fixed offset need not touch every stripe. Flush contention and tail latency require measurement. Compare 64, 128 and 256 KiB stripes with representative mixed reads and durable writes, with and without the probe. Record throughput and p99 and p99.9 read and flush latency before changing the default.
 
 No other bugs seen outside these findings.
+
+## Second reading
+
+The independent branch review found that 93380355 (2026-12-27) compared a possibly anonymous Btrfs mount device number to its physical backing device. 94d22a90 compares canonical block sources and checks for exactly two NVMe disks before checking the data layout. Repeated the fixture syntax checks above with the same output. Documentation still passed 41 pages and `git diff --check c0ae978 HEAD` exited 0 with no output.
+
+The review also confirmed that an unrelated **empty** volume group named prodigy presents the same evidence as a run interrupted after group creation. Even a group with no logical volumes could be allocated. Do not treat the signature checks as ownership proof. Rejecting all such groups would break automatic recovery after group creation. An explicit durable ownership marker and a policy for unmarked groups need agreement under rule 15. The watchdog case checks device presence, reset count, final state and QMP watchdog events. It does not independently prove that the guest armed the watchdog during shutdown.
+
+The plain layout portion of the existing unit also ran on macOS, separately from the Linux-only image cases.
+
+```
+$ here="$PWD/prodigy/dev/tests" work="$PWD/.run" failed=0 bash -c "$(sed -n '/^# "disk speed extents"/,$p' prodigy/dev/tests/prodigy_bare_metal_disk_unit.sh)"; echo "status $?"
+PASS bare_metal_layout_levels_two_equal_disks
+PASS bare_metal_layout_uses_one_disk
+PASS bare_metal_layout_keeps_32_gib_for_images
+PASS bare_metal_layout_stripes_unequal_disks_as_wide_as_it_can
+PASS bare_metal_layout_keeps_images_off_the_fastest_disks
+PASS bare_metal_layout_ignores_a_slow_disk_without_room
+status 0
+```
