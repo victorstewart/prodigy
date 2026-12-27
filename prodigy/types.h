@@ -9046,10 +9046,13 @@ struct Wormhole {
   class QuicCidKeyState {
   public:
 
-    // Switchboard keeps the last two keys, so a connection that keeps its IDs
-    // is cut one to two rotations after it began.
+    // For a QUIC wormhole whose plan names no interval. Switchboard keeps the
+    // last two keys, so a connection that keeps its IDs is cut one to two
+    // rotations after it began.
     constexpr static uint32_t defaultRotationHours = 720;
-    uint32_t rotationHours = defaultRotationHours;
+    // Every wormhole carries this field. Plans without QUIC were always
+    // written with 24 and are another release at any other value.
+    uint32_t rotationHours = 24;
     uint8_t activeKeyIndex = 0;
     int64_t rotatedAtMs = 0;
     uint128_t keyMaterialByIndex[2] = {};

@@ -30089,6 +30089,19 @@ int main(void)
   }
 
   {
+    Wormhole tcp {}, quic {}, chosen {};
+    quic.isQuic = chosen.isQuic = true;
+    chosen.quicCidKeyState.rotationHours = 36;
+    suite.expect(mothershipResolveWormholeQuicCidKeyRotationHours(tcp, false) && tcp.quicCidKeyState.rotationHours == 24,
+                 "mothership_wormhole_without_quic_keeps_its_plan_bytes");
+    suite.expect(mothershipResolveWormholeQuicCidKeyRotationHours(tcp, true) == false, "mothership_wormhole_without_quic_rejects_rotation_hours");
+    suite.expect(mothershipResolveWormholeQuicCidKeyRotationHours(quic, false) && quic.quicCidKeyState.rotationHours == 720,
+                 "mothership_quic_wormhole_rotates_monthly_by_default");
+    suite.expect(mothershipResolveWormholeQuicCidKeyRotationHours(chosen, true) && chosen.quicCidKeyState.rotationHours == 36,
+                 "mothership_quic_wormhole_keeps_its_own_rotation_hours");
+  }
+
+  {
     TlsResumptionWormholeConfig config {};
     String json = {};
     json.assign("{\"sniNames\":[\"api.example.com\"],\"alpns\":[\"h3\"]}"_ctv);
