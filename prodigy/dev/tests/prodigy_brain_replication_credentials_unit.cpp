@@ -14116,7 +14116,16 @@ static void testMachinesLeave(TestSuite& suite)
 
     suite.expect(fx.brain.leavingMachinesRecheckArmed && fx.brain.recheckLeavingMachines(), "leaving_machine_is_rechecked");
     fx.machines[0].leavingUntilMs = Time::msSinceBoot() - 1;
-    suite.expect(!fx.brain.recheckLeavingMachines() && prodigyMachineReadyForScheduling(&fx.machines[0]), "machine_nobody_asks_about_returns_to_work");
+    // Through the timer, which nothing else drives.
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(!fx.brain.leavingMachinesRecheckArmed && prodigyMachineReadyForScheduling(&fx.machines[0]), "machine_nobody_asks_about_returns_to_work");
+    suite.expect(fx.ask({0}) && fx.brain.leavingMachinesRecheckArmed, "machine_that_leaves_again_is_rechecked");
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(fx.brain.leavingMachinesRecheckArmed && !prodigyMachineReadyForScheduling(&fx.machines[0]), "machine_that_leaves_is_rechecked_until_its_time_is_up");
+    suite.expect(fx.ask({0, 1}, ProdigyMachineLeaveAction::abandon), "machines_leave_before_the_role_is_lost");
+    fx.brain.endMachineRecoveriesWithoutRole();
+    suite.expect(fx.machines[0].leavingUntilMs == 0 && !fx.machines[0].leavesWithLoss && fx.machines[1].leavingUntilMs == 0 && !fx.machines[1].leavesWithLoss,
+                 "a_former_master_holds_no_machine_free");
     suite.expect(fx.ask({0}) && !prodigyMachineReadyForScheduling(&fx.machines[0]) && fx.ask({0}, ProdigyMachineLeaveAction::keep) &&
                      prodigyMachineReadyForScheduling(&fx.machines[0]), "kept_machine_returns_to_work_at_once");
   }

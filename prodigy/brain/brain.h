@@ -41279,6 +41279,9 @@ public:
       machine->osUpdateCommandIssued = false;
       machine->sshRestartAttempts = 0;
       machine->bareMetalLostAtMs = 0;
+      // Mothership asks the next master for the machines that leave.
+      machine->leavingUntilMs = 0;
+      machine->leavesWithLoss = false;
       // The next master hears of the drives from here on.
       if (!machine->isThisMachine)
         for (MachineDiskHardwareProfile& disk : machine->hardware.disks) disk.captures.clear();
@@ -46605,6 +46608,12 @@ public:
         {
           removalMasterHandoffArmed = false;
           handOffMasterBeforeRemoval();
+          break;
+        }
+      case BrainTimeoutFlags::leavingMachinesRecheck:
+        {
+          leavingMachinesRecheckArmed = false;
+          if (recheckLeavingMachines()) armLeavingMachinesRecheck();
           break;
         }
       case BrainTimeoutFlags::deploymentRecoveryRecheck:
