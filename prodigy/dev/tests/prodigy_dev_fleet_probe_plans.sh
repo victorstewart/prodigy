@@ -23,19 +23,21 @@ prodigy_dev_fleet_probe_store_plan() {
      canaryCount:0,canariesMustLiveForMinutes:1,moveConstructively:true,requiresDatacenterUniqueTag:false}'
 }
 
-# prodigy_dev_fleet_probe_front_plan APPLICATION STORE ARCHITECTURE ADDRESS PORT
+# prodigy_dev_fleet_probe_front_plan APPLICATION STORE ARCHITECTURE ADDRESS PORT [IPV4_ADDRESS]
 # Takes clients at ADDRESS, one of the fleet's shared IPv6 prefix, on PORT, TCP
-# and UDP, in every cluster.
+# and UDP, in every cluster. With IPV4_ADDRESS, one of the shared IPv4 prefix, it
+# takes them there on the same port too.
 prodigy_dev_fleet_probe_front_plan() {
-  jq -n --arg name "$1" --arg service "\${service:$2/clients}" --arg architecture "$3" --arg address "$4" --argjson port "$5" '
+  jq -n --arg name "$1" --arg service "\${service:$2/clients}" --arg architecture "$3" --arg address "$4" --argjson port "$5" --arg ipv4 "${6-}" '
     {name:$name,
      config:{type:"ApplicationType::stateless",architecture:$architecture,filesystemMB:64,storageMB:64,memoryMB:256,
              isolateCPUs:false,nLogicalCores:0.5,msTilHealthy:2000,sTilHealthcheck:3,sTilKillable:30},
      useHostNetworkNamespace:false,apiCredentials:{requiredCredentialNames:[]},minimumSubscriberCapacity:1024,
      isStateful:false,stateless:{nBase:3,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},
      subscriptions:[{service:$service,startAt:"ContainerState::scheduled",stopAt:"ContainerState::destroying",nature:"SubscriptionNature::all"}],
-     wormholes:[("TCP","UDP") as $layer | {name:("fleet-probe-" + ($layer | ascii_downcase)),fleetAddress:"ipv6",
-                 externalAddress:$address,externalPort:$port,containerPort:$port,layer4:$layer,isQuic:false}],
+     wormholes:[(["ipv6",$address],["ipv4",$ipv4] | select(.[1] != "")) as [$family,$external] | ("TCP","UDP") as $layer |
+                {name:("fleet-probe-" + ($layer | ascii_downcase) + "-" + $family),fleetAddress:$family,
+                 externalAddress:$external,externalPort:$port,containerPort:$port,layer4:$layer,isQuic:false}],
      fleet:{clusters:"every"},
      canaryCount:0,canariesMustLiveForMinutes:1,moveConstructively:true,requiresDatacenterUniqueTag:false}'
 }

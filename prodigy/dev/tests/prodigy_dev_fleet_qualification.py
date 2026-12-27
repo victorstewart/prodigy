@@ -31,6 +31,8 @@ import time
 AGGREGATE = '2602:fdff::/40'
 SHARED = '2602:fdff::/48'
 CLIENTS = '2602:fdff::4650:1', 7400  # the front's address in the shared prefix
+SHARED4 = '192.88.99.0/24'  # public, and nobody's: the retired 6to4 relays had it
+CLIENTS4 = '192.88.99.80', 7400
 STORE, FRONT = 'FleetProbeStore', 'FleetProbeFront'
 CORES = 4
 CONNECTIONS = {'home': (60, 300), 'east': (20, 100), 'west': (80, 200)}  # round trip in ms, and who gets clients first
@@ -271,6 +273,9 @@ class Qualification:
             cluster.internet()
             self.within(30, f'every machine of {name} peers with its site', lambda c=cluster: len(c.router()['sessions']) >= c.machines)
 
+        # A client of the fleet reaches its IPv4 addresses through the simulated internet too.
+        subprocess.run(['ip', 'route', 'replace', SHARED4, 'via', '100.65.0.1', 'dev', 'vdhinternet', 'src', '100.65.0.2'], check=True)
+
     def shell(self, command, *arguments, timeout=30):
         """One of the functions that make the probe application's plans and image."""
         script = f'source "$1/prodigy_dev_discombobulator_artifact_helpers.sh"; source "$1/prodigy_dev_fleet_probe_plans.sh"; shift; {command} "$@"'
@@ -305,6 +310,19 @@ class Qualification:
             recent = [client.answers[-5:] for client in self.clients]
             return all(len(last) == 5 and all(answer[2] == tag for answer in last) for last in recent)
         return self.within(seconds, f'clients are answered in {name}', answered, every=0.1)
+
+    def ipv4_served_by(self, name, seconds=30):
+        """Waits until a client that has only IPv4 is answered in a cluster, over TCP and over UDP."""
+        tag = self.fleet.clusters[name].tag
+
+        def answered(kind):
+            with socket.socket(socket.AF_INET, kind) as client:
+                client.settimeout(2)
+                client.connect(CLIENTS4)
+                client.send(b'read 0\n')
+                return f'holds cluster={tag} ' in client.recv(4096).decode()
+        for kind, transport in ((socket.SOCK_STREAM, 'TCP'), (socket.SOCK_DGRAM, 'UDP')):
+            self.within(seconds, f'an IPv4 client is answered in {name} over {transport}', lambda: answered(kind))
 
     def undisturbed(self, started, seconds, name):
         """No client waited longer than this for an answer since then."""
@@ -350,15 +368,17 @@ class Qualification:
         self.deploy('store-alone', alone, 'home')
         self.within(60, 'the store runs before there is a fleet', lambda: len(home.stores()) == 3)
         before = home.stores()
-        self.mothership('createFleet', AGGREGATE)
+        self.mothership('createFleet', AGGREGATE, SHARED4)
         self.mothership('addFleetCluster', 'home', timeout=120)
         self.within(30, 'every machine of home announces its slice', lambda: home.announces(home.slice) == home.machines)
         self.deploy('store', self.store_plan(grows=False))
         self.within(60, 'the store goes on in the fleet with its data', lambda: home.stores() == before)
-        self.deploy('front', json.loads(self.shell('prodigy_dev_fleet_probe_front_plan', FRONT, STORE, self.architecture, *CLIENTS)))
+        self.deploy('front', json.loads(self.shell('prodigy_dev_fleet_probe_front_plan', FRONT, STORE, self.architecture, *CLIENTS, CLIENTS4[0])))
         self.within(60, 'every machine of home announces the shared prefix', lambda: home.announces(SHARED) == home.machines)
+        self.within(30, 'and the shared IPv4 prefix', lambda: home.announces(SHARED4) == home.machines)
         self.write_to(0)
         self.served_by('home')
+        self.ipv4_served_by('home')
 
     def join(self):
         """Two clusters join, copy what there is and then serve."""
@@ -376,6 +396,7 @@ class Qualification:
             self.mothership('serveFleetCluster', name)
             self.within(90, f'every machine of {name} announces the shared prefix', lambda c=clusters[name]: c.announces(SHARED) == c.machines)
         self.served_by('east')
+        self.ipv4_served_by('east')
         self.undisturbed(started, 5, 'two clusters joined')
         self.expect(all(cluster.router()['refused'] == {} for cluster in clusters.values()), 'no site announces what its provider would refuse')
 
@@ -440,8 +461,9 @@ class Qualification:
         self.served_by('home', 60)
         started = time.monotonic()
         self.mothership('drainFleetCluster', 'home')
-        self.within(30, 'home stops taking clients', lambda: home.announces(SHARED) == 0)
+        self.within(30, 'home stops taking clients', lambda: home.announces(SHARED) == 0 and home.announces(SHARED4) == 0)
         self.served_by('east')
+        self.ipv4_served_by('east')
         self.mothership('removeFleetCluster', 'home', timeout=300)
         self.within(60, 'the fleet goes on without home', lambda: 'home' not in self.fleet.status() and self.fleet.connected(('east', 'west')))
         self.keep(home)
