@@ -1376,11 +1376,52 @@ static void testNvidiaInventoryCreatesUnifiedMemoryDevice(TestSuite& suite)
   fs::remove_all(directory, ignored);
 }
 
+static void testHardwareProbeDeadline(TestSuite& suite)
+{
+  String output, failure;
+  int status = 0;
+  constexpr uint32_t deadlineMs = 250;
+  const int64_t start = prodigyMonotonicNs();
+  // The sleeper holds stdout and inherits ignored TERM. Its own limit
+  // keeps a regression from wedging the test runner.
+  const bool ok = prodigyRunBlockingLocalCommandCaptureStdout(
+      "trap '' TERM; sleep 4 & printf %s $!; wait"_ctv, output, &status, &failure, deadlineMs);
+  suite.expect(prodigyMonotonicNs() - start < (deadlineMs + 2000LL) * 1'000'000,
+               "hardware_probe_bounds_wait_for_inherited_stdout");
+  suite.expect(!ok && status == -1 && stringContains(failure, "timed out"),
+               "hardware_probe_reports_timeout");
+  const pid_t child = std::atoi(output.c_str());
+  for (int i = 0; i < 50 && !prodigyProcessFinished(child); ++i) ::usleep(10'000);
+  suite.expect(child > 1 && prodigyProcessFinished(child), "hardware_probe_kills_pipe_holder");
+
+  suite.expect(prodigyRunBlockingLocalCommandCaptureStdout("printf next"_ctv, output, &status, &failure) &&
+                   output == "next"_ctv && status == 0 && failure.size() == 0,
+               "hardware_probe_runs_again_after_timeout");
+  const int64_t closed = prodigyMonotonicNs();
+  suite.expect(!prodigyRunBlockingLocalCommandCaptureStdout("exec 1>&-; sleep 4"_ctv, output, &status, &failure, deadlineMs) &&
+                   stringContains(failure, "timed out") && prodigyMonotonicNs() - closed < (deadlineMs + 2000LL) * 1'000'000,
+               "hardware_probe_bounds_wait_after_eof");
+  suite.expect(prodigyRunBlockingLocalCommandCaptureStdout("head -c 262144 /dev/zero"_ctv, output) &&
+                   output.size() == 262144, "hardware_probe_drains_more_than_pipe_capacity");
+  suite.expect(prodigyRunBlockingLocalCommandCaptureStdout(":"_ctv, output) && output.size() == 0,
+               "hardware_probe_accepts_empty_output");
+
+  MachineHardwareProfile hardware = {};
+  hardware.cpu.logicalCores = 1;
+  hardware.memory.totalMB = 1024;
+  prodigyRecordMachineToolCapture(hardware.captures, "lsblk"_ctv, "inventory"_ctv, {}, {}, true, false, -1, failure);
+  prodigyRecordMachineToolCapture(hardware.network.captures, "ip"_ctv, "addr-show"_ctv, {}, {}, true, false, -1, failure);
+  prodigyDescribeIncompleteHardwareInventory(hardware, false, false);
+  suite.expect(hardware.inventoryFailure == "hardware inventory incomplete: storage unknown network addressing unknown"_ctv,
+               "hardware_probe_failure_reports_unknown_inventory");
+}
+
 int main(int argc, char *argv[])
 {
   if (argc > 1 && std::strcmp(argv[1], ProdigyDiskWearReader::mode) == 0) return diskWearTestDrive(argc, argv);
   TestSuite suite;
 
+  testHardwareProbeDeadline(suite);
   testInternetBenchmarkPolicyEnvironment(suite);
   testInternetBenchmarkSchedule(suite);
   testInternetBenchmarkMeasurement(suite);
