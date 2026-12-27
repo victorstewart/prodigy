@@ -2,9 +2,6 @@
 
 #include <prodigy/dns/provider.http.h>
 
-#include <map>
-#include <utility>
-
 class CloudflareDNSProvider : public ProdigyHTTPDNSProvider {
 public:
 
@@ -73,9 +70,9 @@ public:
 
 private:
 
-  // The IDs of zones that a record names by their domain, by that name and the
-  // credential that found them.
-  std::map<std::pair<String, String>, String> zoneIDs;
+  // The IDs of zones that a record names by their domain, by the credential
+  // that found them and that name.
+  bytell_hash_map<String, String> zoneIDs;
 
   // An ID is 32 hexadecimal digits and never has a dot; a domain always does.
   static bool namesDomain(const String& zone)
@@ -100,7 +97,8 @@ private:
       co_return true;
     }
     const String domain = cloudflareRecordName(record.zone);
-    const std::pair<String, String> key = {domain, credential.name};
+    String key = {};
+    key.snprintf<"{}\n{}"_ctv>(credential.name, domain);
     if (auto known = zoneIDs.find(key); known != zoneIDs.end())
     {
       record.zone = known->second;
