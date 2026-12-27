@@ -2,7 +2,7 @@
 
 **Result** — Partly done. New plans, scheduling and supply implemented. Live policy-only replacement and Linux verification remain open.
 
-**Branch** — prodigy `codex/prodigy-placement`, base `0e3aa5958d53128a0fab3860ccb63ddbd760c509`, last code commit `c652031f`. Version 82.
+**Branch** — prodigy `codex/prodigy-placement`, base `0e3aa5958d53128a0fab3860ccb63ddbd760c509`, last code commit `1bd31498`. Version 82.
 
 ## Changes
 
@@ -33,3 +33,13 @@ Whitespace check exited 0. Another session held the Linux slot. No pre-edit runt
 The plan's digest is part of a version reservation (`reserveDeploymentVersionID`). A deployment ID binds a retained plan, image and storage identity (`deploymentIDAdmissionAllowed`). The separate committed placement policy is an immutable UUID eligibility list for a specific stateless successor. None provides a mutable, replicated type policy for an existing release. Silently replacing a plan under the same ID would invalidate recovery evidence. Recommend a separately versioned, acknowledged policy change bound to an existing deployment and its release digest. Pending that decision, there is no general live update. Release comparison normalizes resource floors and version metadata but cannot prove equivalence across arbitrary runtime plan rewrites.
 
 No unrelated defects identified. No deployment plan files changed.
+
+## Second reading
+
+An independent review found three issues.
+
+- The policy-only guard refuses rather than installs the new lists. Confirmed. The test covers detection. The persistence and rollout issue above remains unresolved under rule 15.
+- New in 96acf2db (2026-12-27), ranking used the old grant for a proposed resize. Fixed by 5b3c439b, including topology growth and a test that asks for a different storage grant.
+- Pre-existing since 9084b8f5 (2026-12-26), drain callbacks could invalidate the next view or consume a wait before it was set. Fixed in 1bd31498 by recording identities before callbacks, checking lifetime and membership and setting the wait before the call. Added a synchronous callback regression.
+
+Repeated the three local checks above on 1bd31498 with the same output and exit 0. The Linux slot remained occupied, so the C++ regressions have not been run on either revision.
