@@ -379,6 +379,8 @@ public:
   String type;
   String cloudID; // cloud provider resource identifier used by IaaS APIs
   uint8_t topologySource = 0; // ClusterMachineSource
+  // From ClusterMachine::kind. It takes minutes to reboot, not seconds.
+  bool bareMetal = false;
   String region;
   String zone;
   String sshAddress;
@@ -461,6 +463,15 @@ public:
   bool leavesWithLoss = false;
   uint32_t hardRebootAttempts = 0;
   int64_t lastHardRebootMs = 0;
+  // Reboot requests the provider refused since this machine was escalated.
+  uint32_t hardRebootRequestFailures = 0;
+  // When this Brain lost a bare metal server that has not been healthy since,
+  // on its monotonic clock; 0 otherwise.
+  int64_t bareMetalLostAtMs = 0;
+  // Short extensions given since it was healthy because its Neuron is back.
+  uint32_t bareMetalReturnExtensions = 0;
+  // The authority epoch in which this master last accepted its inventory.
+  uint64_t inventoryAcceptedEpoch = 0;
   TimeoutPacket *softWatchdog = nullptr;
   TimeoutPacket *hardRebootWatchdog = nullptr;
   TimeoutPacket *osUpdateCommandWatchdog = nullptr;

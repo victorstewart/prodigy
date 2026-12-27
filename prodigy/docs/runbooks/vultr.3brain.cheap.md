@@ -7,6 +7,8 @@ Validated region: `ewr`
 Validated image: `os:2284`
 Validated auth mode: static Vultr API key in a local ignored environment file
 
+The image was validated before Prodigy required Linux 7.0 and a Btrfs `/containers`. `os:2284` is Ubuntu 24.04, with an older kernel and an ext4 root, so it no longer works. For cloud servers, use a snapshot of a prepared server. For bare metal, see [Bare metal](#bare-metal).
+
 Keep early test runs short. Instances, VPCs, block storage, snapshots, and IP addresses can continue to bill depending on provider behavior.
 
 ## Requirements
@@ -25,6 +27,7 @@ The Prodigy Vultr path needs API access to manage:
 
 ```text
 instances
+bare metal servers, when used
 VPCs / private networking
 SSH keys or bootstrap metadata used by the run
 block storage cleanup checks, when applicable
@@ -98,6 +101,35 @@ time "${MOTHERSHIP}" createCluster "$(cat vultr.cluster.json)"
 "${MOTHERSHIP}" clusterReport "vultr-3brain-${RUN_ID}"
 ```
 
+## Bare metal
+
+Not yet validated on a rented server. Use the same file with this machine schema, and a region that has the plan in stock (`GET https://api.vultr.com/v2/regions/{region}/availability?type=vbm` needs no key). Set `providerScope` and the credential's `scope` to that region. A schema without a `region` gets the same one:
+
+```json
+{
+  "schema": "vbm-6c-32gb",
+  "kind": "bareMetal",
+  "lifetime": "ondemand",
+  "vmImageURI": "os:2760",
+  "providerMachineType": "vbm-6c-32gb",
+  "budget": 3,
+  "deployable": {
+    "logicalCores": 10,
+    "memoryMB": 27000,
+    "artifactMB": 85000,
+    "dataMB": 800000
+  }
+}
+```
+
+`deployable` is the most that one new server of this type offers its containers: its cores and memory after Prodigy's own share (2 cores and 4 GiB), the space of `/containers`, and the space of the data mount. The values above are estimates for 12 threads, 32 GB, and a second disk of 960 GB. If any schema of the cluster has no `deployable`, the cluster replaces lost Brains but buys no machine for a workload.
+
+`os:2760` is Ubuntu 26.04 LTS, which ships Linux 7.0. Its root is ext4, so the plan must have a second, empty disk of at least 64 GiB. Prodigy formats that disk for `/containers` and `/mnt/prodigy-data`; see [Vultr bare metal](../iaas-adapters.md#vultr-bare-metal).
+
+Allow up to an hour for each group of servers, and 20 minutes more for each server that has to restart to join the private network. The first server is created alone, and the others together after it. If creation fails, look for the server IDs that the error names, and check that the servers are gone. `removeCluster` finds servers by their cluster tag, also when the error names none. Bare metal costs far more per hour than the cloud shape above.
+
+If the master changes while it buys a replacement server, the new master does not know the outcome. It then holds the purchase, and buys nothing else, until you decide. `listMachinePurchases` shows it as held. Look for a server with the cluster's tag at Vultr. When there is one, wait until it is active, then run `resolveMachinePurchase <cluster> <operationID> adopt <cloudID>`. When there is none, run it with `release`.
+
 ## Remove cluster
 
 ```bash
@@ -110,7 +142,7 @@ time "${MOTHERSHIP}" removeCluster "vultr-3brain-${RUN_ID}"
 python - <<'PY_VULTR_CLEANUP'
 import os, urllib.request
 key = os.environ['VULTR_API_KEY']
-for path in ['instances', 'blocks', 'vpcs']:
+for path in ['instances', 'bare-metals', 'blocks', 'vpcs']:
     req = urllib.request.Request(
         f'https://api.vultr.com/v2/{path}',
         headers={'Authorization': f'Bearer {key}'},

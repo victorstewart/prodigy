@@ -7250,6 +7250,156 @@ int main(void)
                  "machine_retirement_provider_completion_accepts_exact_identity_once");
   }
 
+  // The provider deletes a server's disks with the server, so a retired one
+  // stays while a database shard group that has served has no healthy member.
+  {
+    TrackingBrainIaaS provider = {};
+    TestBrain brain = {};
+    BrainBase *savedBrain = std::exchange(thisBrain, &brain);
+    brain.iaas = &provider;
+    brain.weAreMaster = true;
+    brain.nBrains = 1;
+    const uint128_t retiredUUID = 0x5602;
+    ClusterMachine identity = makeRetirementIdentity(retiredUUID, "cloud-machine-57", "10.0.0.58", 100);
+    identity.source = ClusterMachineSource::created;
+    suite.expect(installRetirementCarrier(brain, 1, identity, 1, true, true), "machine_retirement_last_copy_installs_carrier");
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    auto& retirement = brain.retiredMachineIdentities[1];
+    retirement.topologyAbsent = true;
+    retirement.topologyObservationEpoch = brain.masterAuthorityEpoch;
+
+    ApplicationDeployment older = {}, head = {};
+    older.plan = makeDeploymentPlan(61'060, 1);
+    head.plan = makeDeploymentPlan(61'060, 2);
+    for (ApplicationDeployment *version : {&older, &head})
+    {
+      version->plan.isStateful = true;
+      version->plan.config.type = ApplicationType::stateful;
+      version->nShardGroups = 2;
+      version->state = DeploymentState::running;
+      brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+    }
+    head.previous = &older;
+    older.next = &head;
+    brain.deploymentsByApp.insert_or_assign(head.plan.config.applicationID, &head);
+    ContainerView members[2] = {};
+    for (uint32_t group = 0; group < 2; ++group)
+    {
+      ApplicationDeployment& version = group == 0 ? head : older;
+      members[group].isStateful = true;
+      members[group].applicationID = version.plan.config.applicationID;
+      members[group].deploymentID = version.plan.config.deploymentID();
+      members[group].shardGroup = group;
+      members[group].lifetime = ApplicationLifetime::base;
+      members[group].state = ContainerState::healthy;
+      members[group].runtimeReady = true;
+      version.containers.insert(&members[group]);
+    }
+
+    members[1].runtimeReady = false;
+    suite.expect(!brain.driveRetiredMachineDestroy(retirement) && !retirement.destroyQueued && retirement.destroyHeldForData,
+                 "machine_retirement_keeps_the_server_while_a_shard_group_has_no_healthy_member");
+    suite.expect(brain.retiredServerHold(head.plan.config.deploymentID()).equals(
+                     "retired server cloud-machine-57 is not deleted and is still billed: shard group 1 has no healthy member, and the server may hold its last copy; to give up that data, run confirmMachineGone for machine 0x5602"_ctv),
+                 "machine_retirement_reports_the_kept_server");
+
+    // Only a server that had a member of the unhealthy group waits for it.
+    Machine lost = {};
+    lost.uuid = retiredUUID;
+    ContainerView hostedMember = {};
+    hostedMember.isStateful = true;
+    hostedMember.applicationID = head.plan.config.applicationID;
+    hostedMember.shardGroup = 0;
+    lost.upsertContainerIndexEntry(head.plan.config.deploymentID(), &hostedMember);
+    brain.noteHostedShardGroups(&lost);
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_assumes_the_worst_without_the_servers_inventory");
+    lost.inventoryAcceptedEpoch = brain.masterAuthorityEpoch;
+    brain.recoveringPersistedNeuronInventory = true;
+    brain.noteHostedShardGroups(&lost);
+    brain.recoveringPersistedNeuronInventory = false;
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_assumes_the_worst_before_recovery_ends");
+    brain.noteHostedShardGroups(&lost);
+    suite.expect(!brain.serverMayHoldLastCopy(retiredUUID) && brain.retiredServerHold(head.plan.config.deploymentID()).empty(),
+                 "machine_retirement_last_copy_ignores_a_server_without_a_member_of_the_group");
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID + 1), "machine_retirement_last_copy_knows_each_server_apart");
+    hostedMember.shardGroup = 1;
+    brain.noteHostedShardGroups(&lost);
+    lost.containersByDeploymentID.clear();
+    brain.noteHostedShardGroups(&lost);
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_remembers_a_member_that_was_drained");
+    brain.advanceMasterAuthorityEpoch();
+    suite.expect(brain.hostedShardGroups.empty() && brain.serverMayHoldLastCopy(retiredUUID),
+                 "machine_retirement_last_copy_starts_unknown_for_each_master");
+    retirement.topologyObservationEpoch = brain.masterAuthorityEpoch;
+    older.state = DeploymentState::failed;
+    brain.servedDeploymentHistoryKnown = true;
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_counts_the_running_version");
+    head.state = DeploymentState::failed;
+    suite.expect(!brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_ignores_a_version_that_never_served");
+    brain.noteDeploymentServed(older.plan.config.deploymentID());
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_counts_a_failed_version_that_served");
+    // An upgrade puts the old version in the state of a removed one while the
+    // new version, which has served nobody yet, starts.
+    older.nShardGroups = head.nShardGroups = 1;
+    members[0].runtimeReady = false;
+    older.state = DeploymentState::decommissioning;
+    head.state = DeploymentState::deploying;
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_counts_the_version_being_replaced");
+    members[0].runtimeReady = true;
+    suite.expect(!brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_accepts_the_replacing_versions_member");
+
+    // A new master has not counted the groups of a version it could not resume.
+    older.nShardGroups = head.nShardGroups = 0;
+    older.state = head.state = DeploymentState::none;
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_counts_a_version_not_resumed_yet");
+    brain.servedDeploymentIDs.clear();
+    suite.expect(!brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_ignores_a_first_version_not_resumed_yet");
+    ProdigyStatefulServingAuthority record = {};
+    record.applicationID = head.plan.config.applicationID;
+    record.deploymentID = head.plan.config.deploymentID();
+    brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(record);
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_counts_a_serving_record_not_resumed_yet");
+    brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
+    brain.noteDeploymentServed(older.plan.config.deploymentID());
+    older.nShardGroups = head.nShardGroups = 2;
+
+    older.state = head.state = DeploymentState::decommissioning;
+    suite.expect(!brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_last_copy_ignores_a_removed_application");
+    older.state = head.state = DeploymentState::running;
+    brain.recoveringPersistedNeuronInventory = true;
+    members[1].runtimeReady = true;
+    suite.expect(brain.serverMayHoldLastCopy(retiredUUID), "machine_retirement_keeps_the_server_until_the_inventory_is_back");
+    brain.recoveringPersistedNeuronInventory = false;
+    suite.expect(provider.destroyCalls == 0 && brain.driveRetiredMachineDestroy(retirement) && !retirement.destroyHeldForData &&
+                     provider.destroyCalls == 1 && provider.destroyedCloudID == "cloud-machine-57"_ctv,
+                 "machine_retirement_deletes_the_server_once_every_shard_group_is_healthy");
+
+    // Only the operator can decide that the data is lost or not needed.
+    members[1].runtimeReady = false;
+    retirement.destroyQueued = retirement.destroySucceeded = false;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    ConfirmMachineGone gone = {};
+    gone.clusterUUID = brain.brainConfig.clusterUUID;
+    gone.machineUUID = retiredUUID + 1;
+    bool commit = false;
+    String refusal = {};
+    suite.expect(!brain.driveRetiredMachineDestroy(retirement) && retirement.destroyHeldForData &&
+                     !brain.applyMachineGone(gone, commit, refusal) && !retirement.dataGivenUp,
+                 "machine_retirement_keeps_the_server_when_another_machine_is_confirmed_gone");
+    gone.machineUUID = retiredUUID;
+    suite.expect(brain.applyMachineGone(gone, commit, refusal) && !commit && brain.driveRetiredMachineDestroy(retirement) &&
+                     !retirement.destroyHeldForData && provider.destroyCalls == 2,
+                 "machine_retirement_deletes_the_server_whose_data_the_operator_gave_up");
+
+    head.containers.clear();
+    older.containers.clear();
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+    thisBrain = savedBrain;
+  }
+
   {
     TrackingBrainIaaS provider = {};
     TestBrain brain = {};

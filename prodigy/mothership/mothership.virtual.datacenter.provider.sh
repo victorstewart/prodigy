@@ -2962,6 +2962,13 @@ site_router_process()
    [[ "${arguments[0]:-}" == python3 && "${arguments[1]:-}" == - && "${arguments[2]:-}" == prodigy-site-router && "${arguments[3]:-}" == "${workspace}" ]]
 }
 
+site_router_signal()
+{
+   local signal_name="$1" router="$2" workspace="$3"
+   site_router_process "${router}" "${workspace}" && [[ "${router}" -gt 1 ]] || return 1
+   kill "-${signal_name}" "${router}" 2>/dev/null
+}
+
 # Runs in the parent namespace of a cluster until it is stopped.
 site_router()
 {
@@ -3398,7 +3405,7 @@ print(int(held["up"]), held["delayMs"], held["lossPermille"])' "${state}")
       ${internet} link set "${site_link}" down
    fi
    # A link that went down took the site's routes with it.
-   kill -HUP "$(<"${workspace}/virtual-datacenter.site-router.pid")"
+   site_router_signal HUP "$(<"${workspace}/virtual-datacenter.site-router.pid")" "${workspace}"
    printf 'fault-site domain=%s up=%s delayMs=%s lossPermille=%s atMs=%s monotonicMs=%s\n' "${site_domain}" "${up}" "${delay}" "${loss}" \
       "$(date +%s%3N)" "$(fault_monotonic_ms)" >> "${workspace}/fault-events.log"
 }
@@ -3434,20 +3441,20 @@ test_internet_leave_locked()
    local workspace="$1" control_socket_path="$2" internet="ip -n ${test_internet_ns}" router=""
    test_internet_site "$(network_fragment_from_control_socket_path "${control_socket_path}")" || return 2
    router="$(cat "${workspace}/virtual-datacenter.site-router.pid" 2>/dev/null)" || true
-   if site_router_process "${router}" "${workspace}"
+   if site_router_signal TERM "${router}" "${workspace}"
    then
-      kill -TERM "${router}" 2>/dev/null || true
       for _ in $(seq 1 50)
       do
          site_router_process "${router}" "${workspace}" || break
          sleep .1
       done
-      ! site_router_process "${router}" "${workspace}" || kill -KILL "${router}" 2>/dev/null || true
+      site_router_signal KILL "${router}" "${workspace}" || true
    fi
    test_internet_exists || return 0
    if [[ "$(${internet} -o link show dev "${site_link}" 2>/dev/null)" == *"alias ${workspace}"* ]]
    then
-      ${internet} link del "${site_link}" || return 1
+      # The link goes by itself while the kernel clears a dead provider's namespace.
+      ${internet} link del "${site_link}" 2>/dev/null || ! ${internet} link show dev "${site_link}" >/dev/null 2>&1 || return 1
       while ${internet} -6 rule del priority "$((1000 + site_domain))" 2>/dev/null; do :; done
       while ${internet} -6 rule del priority "$((2000 + site_domain))" 2>/dev/null; do :; done
       while ${internet} rule del priority "$((1000 + site_domain))" 2>/dev/null; do :; done

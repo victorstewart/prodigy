@@ -17206,6 +17206,8 @@ public:
       }
       parameters.wormholes = container->plan.wormholes;
       parameters.whiteholes = container->plan.whiteholes;
+      // Also sent as a message, which may come after the container's first work.
+      if (container->plan.requiresDatacenterUniqueTag) parameters.datacenterUniqueTag = thisNeuron->datacenterUniqueTag();
       parameters.statefulTopology = container->plan.statefulTopology;
       for (const IPPrefix& address : container->plan.addresses)
       {

@@ -4456,6 +4456,23 @@ public:
                                       statefulMeshRolesForShardGroup(shardGroup).client) != nullptr;
   }
 
+  // Whether clients may have written to this group. A removed application's
+  // data is not needed, a failed first rollout has none, and a group that is
+  // still being added gets its data from the others. A version that a live one
+  // replaces is also decommissioning, and holds the data until that one does.
+  bool shardGroupMayHoldData(uint32_t shardGroup) const
+  {
+    if (plan.isStateful == false || (state == DeploymentState::decommissioning &&
+                                     (next == nullptr || next->state == DeploymentState::decommissioning))) return false;
+    if (state == DeploymentState::failed && lostMemberThatServed == false &&
+        thisBrain->deploymentMayHaveServed(plan.config.deploymentID()) == false) return false;
+    if (shardGroupsCounted() && (shardGroup >= nShardGroups || (shardGrowthRecorded() && shardGroup + 1 == nShardGroups))) return false;
+    return recoveryNeedsSeed(shardGroup);
+  }
+
+  // A new master counts the groups of a version only when it resumes it.
+  bool shardGroupsCounted(void) const { return nShardGroups > 0; }
+
   // Both members of a repair are gone, a member with a stale store, or one that
   // cannot start again. The holders of the group's data seed a new member, as
   // for any lost one.
@@ -23737,6 +23754,7 @@ public:
                               thisBrain->staleServingMemberHold(plan.config.deploymentID()),
                               thisBrain->memberWithoutListenerHold(plan.config.deploymentID()),
                               thisBrain->servingClientHold(plan.config.deploymentID()),
+                              thisBrain->retiredServerHold(plan.config.deploymentID()),
                               thisBrain->memberMoveHold(plan.config.deploymentID()),
                               thisBrain->topologyUpgradeHold(plan.config.deploymentID())};
       for (const String& hold : holds)

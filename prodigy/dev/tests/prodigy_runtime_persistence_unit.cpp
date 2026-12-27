@@ -3254,6 +3254,24 @@ static void testVolatileStatelessPlannerReservationRecoveryBarrier(TestSuite& su
   brain.persistedMachineInventoryUploaded.erase(thirdMachine.uuid);
   suite.expect(!brain.volatileStatelessPlannerReservationInventoryCurrent(reservation),
                "runtime_recovery_failed_machine_does_not_exempt_missing_inventory");
+  // A lost bare metal server can take half an hour to return, and a
+  // reservation that was never sent does not wait for it, also not its own.
+  thirdMachine.state = MachineState::unresponsive;
+  thirdMachine.neuron.connected = thirdMachine.neuron.isFixedFile = false;
+  thirdMachine.neuron.fslot = -1;
+  thirdMachine.bareMetalLostAtMs = 1;
+  suite.expect(!brain.volatileStatelessPlannerReservationInventoryCurrent(reservation),
+               "runtime_recovery_reservation_waits_for_a_lost_cloud_server");
+  thirdMachine.bareMetal = true;
+  BrainReplicatedContainerRuntimeState awayReservation = reservation;
+  awayReservation.machineUUID = thirdMachine.uuid;
+  suite.expect(brain.volatileStatelessPlannerReservationInventoryCurrent(reservation) &&
+                   brain.volatileStatelessPlannerReservationInventoryCurrent(awayReservation),
+               "runtime_recovery_reservation_does_not_wait_for_a_lost_bare_metal_server");
+  thirdMachine.bareMetal = false;
+  thirdMachine.bareMetalLostAtMs = 0;
+  thirdMachine.neuron.connected = thirdMachine.neuron.isFixedFile = true;
+  thirdMachine.neuron.fslot = 3;
   thirdMachine.state = MachineState::healthy;
   brain.persistedMachineInventoryUploaded.insert(thirdMachine.uuid);
 

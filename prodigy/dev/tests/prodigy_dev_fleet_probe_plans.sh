@@ -20,7 +20,7 @@ prodigy_dev_fleet_probe_store_plan() {
      verticalScalers:[{name:"runtime.container.cpu_util_pct",resource:"ScalingDimension::cpu",increment:1,percentile:50,
                        lookbackSeconds:15,minEvaluationIntervalSeconds:15,threshold:0.000001,direction:"upscale"}],
      fleet:{clusters:"every",replicate:true},
-     canaryCount:0,canariesMustLiveForMinutes:1,moveConstructively:true,requiresDatacenterUniqueTag:false}'
+     canaryCount:0,canariesMustLiveForMinutes:1,moveConstructively:true,requiresDatacenterUniqueTag:true}'
 }
 
 # prodigy_dev_fleet_probe_front_plan APPLICATION STORE ARCHITECTURE ADDRESS PORT [IPV4_ADDRESS]

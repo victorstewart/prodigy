@@ -545,6 +545,11 @@ static inline void mothershipRefreshMachineSchemaPatches(
       patch.hasCpu = true;
       patch.cpu = schema.cpu;
       patch.deployable = schema.deployable;
+      if (schema.region.size())
+      {
+        patch.hasRegion = true;
+        patch.region = schema.region;
+      }
       requested = true;
     }
     if (requested) continue;
@@ -787,9 +792,48 @@ static inline uint32_t mothershipClusterPurchasesBeyondSeed(const MothershipProd
 
 // The provider bounds its readiness wait by the provisioning timeout. The job
 // around it also prepares the provider's network and, when the wait runs out,
-// deletes the machine it bought, so it lasts longer.
-constexpr inline std::chrono::milliseconds mothershipSeedProvisioningJobTimeout =
-    std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs) + std::chrono::minutes(5);
+// deletes the machine it bought, so it lasts longer. A bare metal server takes
+// far longer to install, can need one restart to join its private network, and
+// takes longer to delete.
+constexpr static inline std::chrono::milliseconds mothershipSeedProvisioningJobTimeout(MachineConfig::MachineKind kind)
+{
+  return kind == MachineConfig::MachineKind::bareMetal
+             ? std::chrono::milliseconds(prodigyBareMetalProvisioningTimeoutMs) + std::chrono::milliseconds(prodigyBrainBareMetalRebootWatchdogMs) + std::chrono::minutes(35)
+             : std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs) + std::chrono::minutes(5);
+}
+
+// The cluster answers a schema request only after it has bought and installed
+// its remaining Brains, one schema after the other. When the request ends
+// first, cluster creation fails and deletes every server, so it must outlast
+// the slowest bare metal purchase of each schema, one restart of each server,
+// and Prodigy's own install.
+// 0 leaves the ordinary request budget, which cloud servers fit into.
+static inline uint64_t mothershipBrainPurchaseBudgetMs(const MothershipProdigyCluster& cluster)
+{
+  uint64_t bareMetalPurchases = 0;
+  for (const MothershipProdigyClusterMachineSchema& schema : cluster.machineSchemas)
+    bareMetalPurchases += schema.budget > 0 && schema.kind == MachineConfig::MachineKind::bareMetal;
+  const uint64_t servers = mothershipClusterPurchasesBeyondSeed(cluster);
+  bareMetalPurchases = std::min(bareMetalPurchases, servers);
+  if (bareMetalPurchases == 0) return 0;
+  return bareMetalPurchases * prodigyBareMetalProvisioningTimeoutMs + servers * prodigyBrainBareMetalRebootWatchdogMs + uint64_t(Time::minsToMs(30));
+}
+
+// Where a cluster in creation stands with the Brains it buys for itself.
+enum class MothershipBrainPurchase : uint8_t {
+  complete,
+  running,
+  held, // Only an operator can decide about it.
+  ended // Nothing is bought or installed any more, and Brains are missing.
+};
+
+static inline MothershipBrainPurchase mothershipBrainPurchaseState(const MothershipProdigyCluster& cluster, const FreezeProvisioning& report)
+{
+  if (clusterTopologyBrainCount(report.topology) >= cluster.nBrains) return MothershipBrainPurchase::complete;
+  for (const ListMachinePurchases::Row& row : report.purchases)
+    if (row.reason != ListMachinePurchases::pending) return MothershipBrainPurchase::held;
+  return report.purchases.empty() && report.pendingMachines.empty() ? MothershipBrainPurchase::ended : MothershipBrainPurchase::running;
+}
 
 static inline void mothershipProvisionCreatedSeedMachine(
     CoroutineStack *coro,
@@ -1809,6 +1853,12 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     ProdigyTimingAttribution stageTiming = {};
     if (hooks.upsertMachineSchemas(cluster, patches, finalTopology, &stageTiming, &localFailure) == false)
     {
+      return failWithCleanup(localFailure);
+    }
+    if (clusterTopologyBrainCount(finalTopology) < cluster.nBrains)
+    {
+      localFailure.snprintf<"cluster has {itoa} of its {itoa} Brains"_ctv>(
+          uint64_t(clusterTopologyBrainCount(finalTopology)), uint64_t(cluster.nBrains));
       return failWithCleanup(localFailure);
     }
 

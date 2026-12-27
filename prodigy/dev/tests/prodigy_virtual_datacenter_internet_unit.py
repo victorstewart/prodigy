@@ -17,6 +17,8 @@ import sys
 import threading
 import time
 
+from prodigy_test_signal import signal_group
+
 AGGREGATE = '2602:fdff::/40'
 SHARED = '2602:fdff:0::/48'
 WORKSPACES = '/var/lib/prodigy-test-clusters'
@@ -272,7 +274,7 @@ def test(provider):
     leave = lambda site: site.call('--internet-leave')
     leave(first)
     expect('pvd-internet' in run('ip', 'netns', 'list').stdout and ask('2602:fdff:2::7') == 'site2', 'the other site stays when one leaves')
-    os.killpg(second.process.pid, 9)
+    signal_group(second.process.pid, 9)
     second.process.wait()
     leave(second)
     expect('pvd-internet' not in run('ip', 'netns', 'list').stdout and not os.path.exists('/sys/class/net/vdhinternet') and
@@ -280,7 +282,7 @@ def test(provider):
     expect('error' not in first.log() + second.log(), 'no router command failed')
     if 'error' in first.log() + second.log():
         print(first.log(), second.log())
-    os.killpg(first.process.pid, 9)
+    signal_group(first.process.pid, 9)
 
 
 def main():
