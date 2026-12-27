@@ -1612,7 +1612,7 @@ static void testWornMachineKeepsTheLastCopy(TestSuite& suite)
     f.brain.statefulCopyRecords[0].endedAtMs -= 2 * 60 * 1000;
     f.look();
     expect(f.idle() && textContains(f.stuckIssue(), "10.6.1.14 replacement: Replacement waits: the worn machine still has data of ") &&
-               textContains(f.stuckIssue(), " shard group 2, extract or delete it: "),
+               textContains(f.stuckIssue(), " shard group 2, delete it with deleteStatefulCopy (extractStatefulCopy saves it first): its shard group lost a majority"),
            "last_copy_is_an_issue_for_the_operator");
     f.wear(f.thirdUUID, 91);
     f.look();
@@ -1621,10 +1621,30 @@ static void testWornMachineKeepsTheLastCopy(TestSuite& suite)
     f.brain.statefulCopyRecords[0].machineUUID = f.thirdUUID;
     (void)f.offer(true);
     f.look();
-    expect(f.record().step == Step::order && f.record().orderID == 0 && f.iaas.spinCalls == 0 && f.waits("extract or delete it"), "last_copy_holds_the_order_back");
+    expect(f.record().step == Step::order && f.record().orderID == 0 && f.iaas.spinCalls == 0 && f.waits("delete it with deleteStatefulCopy"), "last_copy_holds_the_order_back");
     f.brain.statefulCopyRecords.clear();
     f.look();
     expect(f.iaas.spinCalls == 1, "machine_without_a_last_copy_is_ordered_for");
+  }
+  // Its shard group is not whole yet. That ends without the operator, and only
+  // a copy that nothing else ends may be deleted.
+  {
+    WornMachineFixture f;
+    ApplicationDeployment store = {};
+    store.plan = makeDeploymentPlan(uint16_t(deploymentID >> 48), 1);
+    store.plan.isStateful = true;
+    store.nShardGroups = 3;
+    store.state = DeploymentState::running;
+    f.brain.deployments.insert_or_assign(deploymentID, &store);
+    f.brain.deploymentsByApp.insert_or_assign(uint16_t(deploymentID >> 48), &store);
+    f.wear(f.workerUUID, 95);
+    leave(f, f.workerUUID, 5 * hourMs);
+    f.brain.statefulCopyRecords[0].doubt = ProdigyStatefulCopyDoubt::none;
+    f.look();
+    suite.expect((f.idle() && f.waits(" shard group 2: shard group 2 has 0 healthy members") && f.stuckIssue().empty()) || f.print("copy_that_is_still_needed_is_not_for_the_operator"),
+                 "copy_that_is_still_needed_is_not_for_the_operator");
+    f.brain.deploymentsByApp.erase(uint16_t(deploymentID >> 48));
+    f.brain.deployments.erase(deploymentID);
   }
   // One is left there while it is emptied. The machine lists more than the
   // Brains know of.
@@ -1636,7 +1656,7 @@ static void testWornMachineKeepsTheLastCopy(TestSuite& suite)
   };
   (void)f.reach(f.thirdUUID, Step::move);
   leave(f, f.thirdUUID, 2 * hourMs);
-  stays("extract or delete it: its shard group lost a majority", "worn_machine_stays_while_it_has_the_last_copy");
+  stays("saves it first): its shard group lost a majority", "worn_machine_stays_while_it_has_the_last_copy");
   expect(!f.stuckIssue().empty(), "last_copy_on_an_empty_machine_is_an_issue");
   f.brain.statefulCopyRecords.clear();
   Machine *worn = f.at(f.thirdUUID);
@@ -1652,7 +1672,7 @@ static void testWornMachineKeepsTheLastCopy(TestSuite& suite)
   copy.deploymentID = deploymentID;
   copy.storageMB = 64;
   copy.sinceMs = Time::now<TimeResolution::ms>() - 2 * hourMs;
-  stays("shard group 0, extract or delete it: no Brain has a record", "worn_machine_stays_while_it_has_data_that_no_brain_knows");
+  stays("saves it first): no Brain has a record", "worn_machine_stays_while_it_has_data_that_no_brain_knows");
   copy.deleting = true;
   f.finish();
   expect(f.idle() && !f.member(f.thirdUUID) && f.destroyed({"i-3"}), "worn_machine_leaves_once_its_last_copy_is_deleted");
@@ -1749,11 +1769,12 @@ static void testReplacementKeepsRoomForVolumes(TestSuite& suite)
 }
 
 // A plan that only moves members while they serve, for a store that can not.
-static void testStoreThatCannotLeaveIsNamed(TestSuite& suite)
+static void testStoreThatCannotLeaveIsNamed(TestSuite& suite, bool before)
 {
   WornMachineFixture f;
   const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
-  (void)f.reach(f.workerUUID, ProdigyMachineReplacement::Step::move);
+  if (before) f.wear(f.workerUUID, 95);
+  else (void)f.reach(f.workerUUID, ProdigyMachineReplacement::Step::move);
   ApplicationDeployment store = {};
   store.plan = makeDeploymentPlan(62'194, 1);
   store.plan.isStateful = true;
@@ -1772,10 +1793,13 @@ static void testStoreThatCannotLeaveIsNamed(TestSuite& suite)
   f.brain.containers.insert_or_assign(member.uuid, &member);
   f.brain.masterAuthorityRuntimeState.statefulServingAuthorities.emplace_back().deploymentID = deploymentID;
   f.look();
-  expect(f.waits("the worn machine still runs 1 containers: ") && f.waits(" moves a member only while it serves"), "store_that_cannot_leave_is_named");
+  expect(f.waits(" cannot move that way") && textContains(f.stuckIssue(), "moveConstructively set to false") &&
+             (before ? f.idle() && f.iaas.spinCalls == 0 : f.waits("the worn machine still runs 1 containers: ")),
+         before ? "no_machine_is_rented_for_a_store_that_cannot_leave" : "store_that_cannot_leave_is_named");
   store.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   f.look();
-  expect(f.waits("the worn machine still runs 1 containers") && !f.waits("only while it serves"), "store_that_can_leave_is_not_named");
+  expect(before ? !f.idle() : f.waits("the worn machine still runs 1 containers") && !f.waits("cannot move that way") && f.stuckIssue().empty(),
+         before ? "machine_is_rented_for_a_store_that_can_leave" : "store_that_can_leave_is_not_named");
   f.brain.containers.erase(member.uuid);
   f.brain.deployments.erase(deploymentID);
 }
@@ -1968,7 +1992,7 @@ static void testMachineReplacement(TestSuite& suite)
   testWornMachineIsEmptiedFirst(suite);
   testWornMachineKeepsTheLastCopy(suite);
   testReplacementKeepsRoomForVolumes(suite);
-  testStoreThatCannotLeaveIsNamed(suite);
+  for (bool before : {true, false}) testStoreThatCannotLeaveIsNamed(suite, before);
   testMachinesThatOnlyWarn(suite);
   testReplacementAndTheBudget(suite);
   testMachineStaysFreeUntilItIsRemoved(suite);

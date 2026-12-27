@@ -389,7 +389,7 @@ private:
     const ClusterMachine *worn = nullptr;
     uint32_t most = 0;
     // One that has to wait for the operator holds up no other.
-    String data = {};
+    String held = {};
     bool lasting = false;
     for (const ClusterMachine& member : topology.machines)
     {
@@ -397,18 +397,18 @@ private:
       const uint32_t used = machine != nullptr ? usedPercent(*machine) : 0;
       if (used < MachineDiskWear::replacePercent || refusal(member, topology).size() > 0) continue;
       bool lasts = false;
-      const String kept = keptData(machine, "the worn machine"_ctv, lasts);
-      if (worn != nullptr && (kept.empty() != data.empty() ? data.empty() : used < most || (used == most && worn->uuid < member.uuid))) continue;
+      const String holds = cannotLeave(machine, lasts);
+      if (worn != nullptr && (holds.empty() != held.empty() ? held.empty() : used < most || (used == most && worn->uuid < member.uuid))) continue;
       worn = &member;
       most = used;
-      data = kept;
+      held = holds;
       lasting = lasts;
     }
     if (worn == nullptr) return rests();
     const String name = shortened(Brain::operatorMachineName(*brain.findMachineByUUID(worn->uuid)));
     brain.machineReplacementWatch.name = name;
     if (const String why = unrest(topology); why.size() > 0) return waits(why);
-    if (data.size() > 0) return waits(data, lasting);
+    if (held.size() > 0) return waits(held, lasting);
 
     Record record = {};
     record.wornUUID = worn->uuid;
@@ -435,7 +435,7 @@ private:
     // unknown. This one would have to come later anyway.
     if (brain.clusterMachineMatchesThisBrain(*worn)) return handOver(record, topology, *worn);
     bool lasting = false;
-    if (const String data = keptData(machine, "the worn machine"_ctv, lasting); data.size() > 0) return waits(data, lasting);
+    if (const String held = cannotLeave(machine, lasting); held.size() > 0) return waits(held, lasting);
 
     AddMachines request = {};
     Brain::ManagedAddMachinesWork work = {};
@@ -739,7 +739,7 @@ private:
       if (left.containers < watch.fewestContainers) watch.fewestContainers = left.containers, watch.progressMs = nowMs();
       if (left.reason.empty()) why.snprintf<"{} still runs {itoa} containers"_ctv>(which, left.containers);
       else why.snprintf<"{} still runs {itoa} containers: {}"_ctv>(which, left.containers, left.reason);
-      return waits(why);
+      return waits(why, left.reason.size() > 0 && left.reason.equals(BrainMachineLeave {brain}.storeThatStays(machine)));
     }
     if (disturbed.size() > 0) return waits(disturbed);
     if (member.isBrain && clusterTopologyBrainCount(topology) <= brainsNeeded()) return waits("the cluster would be short of a Brain"_ctv);
@@ -755,10 +755,21 @@ private:
     brain.decommissionMachine(machine);
   }
 
+  // Why the worn machine could not leave, asked before one is rented for it.
+  String cannotLeave(const Machine *machine, bool& lasting) const
+  {
+    String why = keptData(machine, "the worn machine"_ctv, lasting);
+    if (why.size() > 0) return why;
+    why = BrainMachineLeave {brain}.storeThatStays(machine);
+    lasting = why.size() > 0;
+    return why;
+  }
+
   // Data that a former member left on this machine and that Prodigy does not
   // delete by itself, because it may be nowhere else (Brain::statefulCopyHold).
   // Most reasons end soon, such as a group that is not whole yet. The others
-  // end only when the operator deletes the data: `lasting`.
+  // end only when the operator deletes the data: `lasting`, after an hour in
+  // which a new master can still learn of a record.
   String keptData(const Machine *machine, const String& which, bool& lasting) const
   {
     String why = {};
@@ -770,10 +781,10 @@ private:
       return why;
     }
     const auto kept = [&](const ProdigyStatefulCopyName& copy, int64_t endedAtMs) {
-      const String hold = brain.statefulCopyHold(machine->uuid, copy);
+      const String hold = brain.statefulCopyHold(machine->uuid, copy, &lasting);
       if (hold.empty()) return false;
-      lasting = nowMs() - endedAtMs >= hourMs;
-      const String next(std::string_view(lasting ? ", extract or delete it" : ""));
+      lasting = lasting && nowMs() - endedAtMs >= hourMs;
+      const String next(std::string_view(lasting ? ", delete it with deleteStatefulCopy (extractStatefulCopy saves it first)" : ""));
       why.snprintf<"{} still has data of {} shard group {itoa}{}: {}"_ctv>(
           which, brain.operatorApplicationName(uint16_t(copy.deploymentID >> 48)), uint64_t(copy.shardGroup), next, hold);
       return true;

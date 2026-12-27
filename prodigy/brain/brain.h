@@ -15897,7 +15897,7 @@ public:
     if (!record.allMasters && stale.advertiseClient) return {"it still has the client role", true};
     if (!owner->second->canReplaceStaleMember(&view))
       return {"its deployment is still being changed", !owner->second->failedVersionsHoldMembers()};
-    if (!relocationMachineServes(view.machine))
+    if (!prodigyMachineServesOn(view.machine))
       return {"its machine cannot confirm that it stops", machineReturnsOrGoesMissing(view.machine)};
     return {};
   }
@@ -16816,15 +16816,6 @@ public:
         });
   }
 
-  // A member of a moving group serves on while its machine is drained, for a
-  // removal, an OS update or a replacement. It can be the next one to move.
-  static bool relocationMachineServes(const Machine *machine)
-  {
-    return prodigyMachineServes(machine) ||
-        (machine != nullptr && machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued &&
-         machine->runtimeReady && neuronControlStreamActive(machine));
-  }
-
   static void sortServingMembers(ProdigyStatefulServingAuthority& authority)
   {
     std::sort(authority.members.begin(), authority.members.end(), [](const auto& lhs, const auto& rhs) {
@@ -16888,12 +16879,16 @@ public:
       affected.push_back(machine);
     }
     bytell_hash_map<Machine *, uint32_t> survivors;
+    // No member grows on a machine that is emptied. A move at the grant that
+    // the members have can start beside one: it may be the next to move.
+    const bool grows = !prodigyStatefulServingApplicationConfigEqual(target, config);
     for (ContainerView *container : deployment->containers)
     {
       if (!container || !container->machine || !machines.contains(container->machine) ||
           !brainConfig.configBySlug.contains(container->machine->slug) || container->plannedWork ||
           container->lifetime != ApplicationLifetime::base || container->state != ContainerState::healthy ||
-          !container->runtimeReady || !relocationMachineServes(container->machine) ||
+          !container->runtimeReady ||
+          !(grows && container != source ? prodigyMachineReadyForScheduling(container->machine) : prodigyMachineServesOn(container->machine)) ||
           !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container))
         return false;
       // Every member serves at the plan's grant, except a source whose
@@ -17740,7 +17735,7 @@ public:
       auto *container = live->second;
       if (!container->machine || container->machine->uuid != member.machineUUID ||
           container->shardGroup != member.shardGroup || container->state != ContainerState::healthy ||
-          !container->runtimeReady || !relocationMachineServes(container->machine) ||
+          !container->runtimeReady || !prodigyMachineServesOn(container->machine) ||
           !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container) ||
           container->machine->memoryMB_available < 0 || !container->machine->storageReservationsFit() ||
           !relocationResourcesObserved(*deployment, move, *container)) return false;
@@ -17801,8 +17796,9 @@ public:
     auto replacement = containers.find(move.replacementContainerUUID);
     if (replacement != containers.end() && replacement->second != nullptr &&
         replacement->second->state != ContainerState::destroyed) return false;
-    // A machine that began to leave meanwhile takes no replacement any more.
-    return admitted || relocationMemberGone(move) || destination->leavingUntilMs != 0;
+    // A machine that is emptied meanwhile takes no replacement any more, and
+    // other members of this deployment on it wait for the end of this move.
+    return admitted || relocationMemberGone(move) || destination->leavingUntilMs != 0 || destination->state == MachineState::updatingOS;
   }
 
   bool abortMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
@@ -17856,7 +17852,7 @@ public:
     return container->machine && container->machine->uuid == member.machineUUID &&
         container->shardGroup == member.shardGroup && container->state == ContainerState::healthy &&
         container->runtimeReady &&
-        relocationMachineServes(container->machine) &&
+        prodigyMachineServesOn(container->machine) &&
         statefulServingResourceObservationSupported(container->machine) && !statefulReseedRequired(container) &&
         (member.isSource || relocationResourcesObserved(deployment, move, *container));
   }
@@ -21175,8 +21171,12 @@ public:
   }
 
   // Why the master does not delete this copy by itself. Empty if it may.
-  String statefulCopyHold(uint128_t machineUUID, const ProdigyStatefulCopyName& copy) const
+  // `lasts`: nothing but the operator ends that.
+  String statefulCopyHold(uint128_t machineUUID, const ProdigyStatefulCopyName& copy, bool *lasts = nullptr) const
   {
+    bool ignored = false;
+    if (lasts == nullptr) lasts = &ignored;
+    *lasts = false;
     if (containers.contains(copy.containerUUID)) return "a container uses it"_ctv;
     if (memberSuperseded(copy.containerUUID))
     {
@@ -21185,6 +21185,7 @@ public:
         return "its container may still run: the stop waits until Prodigy is updated on that machine, because the older version would delete the data"_ctv;
       return "its machine has not confirmed that its container stopped"_ctv;
     }
+    *lasts = true;
     const ProdigyStatefulCopyRecord *record = statefulCopyRecord(copy.containerUUID);
     if (record == nullptr) return "no Brain has a record of how its container ended"_ctv;
     if (record->machineUUID != machineUUID || record->deploymentID != copy.deploymentID || record->shardGroup != copy.shardGroup)
@@ -21198,6 +21199,7 @@ public:
     const auto serving = deployments.find(record->servingDeploymentID);
     if (serving == deployments.end() || serving->second == nullptr || !serving->second->plan.isStateful)
       return "no rollout to the version that runs now took its data over"_ctv;
+    *lasts = false;
     if (!isActiveMaster() || recoveringPersistedNeuronInventory || deploymentLifecycleRecoveryPending())
       return "the master is still recovering"_ctv;
     if (head->second != serving->second) return "a version change of the application is open"_ctv;
@@ -50600,8 +50602,11 @@ public:
                     }
 
                     // A retired donor's machine is destroyed, so a Brain, this
-                    // one included, never donates.
-                    if (machine->lifetime == MachineLifetime::ondemand && machine->isBrain == false && machine->isThisMachine == false)
+                    // one included, never donates. Nor does one with data that
+                    // a former member left there, or one that is emptied for
+                    // another reason: it goes when that is done.
+                    if (machine->lifetime == MachineLifetime::ondemand && machine->isBrain == false && machine->isThisMachine == false &&
+                        machine->leavingUntilMs == 0 && machine->statefulCopyStorageMB.empty())
                     {
                       donorMachines.push_back(machine);
                     }

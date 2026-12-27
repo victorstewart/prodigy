@@ -249,6 +249,15 @@ static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
   return prodigyMachineServes(machine) && machine->leavingUntilMs == 0;
 }
 
+// So does what runs on a machine that is emptied, for its removal, its
+// replacement or an OS update, until the update restarts it.
+static inline bool prodigyMachineServesOn(const Machine *machine)
+{
+  return prodigyMachineServes(machine) ||
+      (machine != nullptr && machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued &&
+       machine->runtimeReady && BrainBase::neuronControlStreamActive(machine));
+}
+
 class MachineResourcesDelta {
 public:
 
@@ -8342,7 +8351,7 @@ public:
       });
       if (live == containers.end() || (*live)->machine == nullptr ||
           (*live)->machine->uuid != desired.machineUUID || (*live)->state != ContainerState::healthy ||
-          !(*live)->runtimeReady || !prodigyMachineServes((*live)->machine) ||
+          !(*live)->runtimeReady || !prodigyMachineServesOn((*live)->machine) ||
           !thisBrain->statefulServingResourceObservationSupported((*live)->machine)) continue;
       ContainerView *container = *live;
       const uint16_t cores = uint16_t(applicationSharedCPUCoreHint(desired.plan.config));

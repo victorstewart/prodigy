@@ -123,6 +123,26 @@ struct BrainMachineLeave {
     return refusal;
   }
 
+  // The store that cannot leave this machine, or empty. Its plan stops no
+  // member before the next one serves, and with a serving record that works
+  // only for a store that all members write, without GPUs.
+  String storeThatStays(const Machine *machine) const
+  {
+    String reason = {};
+    for (const auto& [uuid, member] : brain.containers)
+    {
+      (void)uuid;
+      if (member == nullptr || member->machine != machine || !ApplicationDeployment::statefulMemberLive(member)) continue;
+      const auto owner = brain.deployments.find(member->deploymentID);
+      if (owner == brain.deployments.end() || owner->second == nullptr || owner->second->statefulRefusalMovesMember() ||
+          !owner->second->plan.isStateful || !brain.statefulMembersLeaveByRelocation(owner->second->plan)) continue;
+      reason.snprintf<"{} has moveConstructively, but a store with a single writer or with GPUs cannot move that way. Deploy it with moveConstructively set to false"_ctv>(
+          brain.operatorApplicationName(owner->second->plan.config.applicationID));
+      break;
+    }
+    return reason;
+  }
+
 private:
 
   static bool keep(Machine& machine)
@@ -172,25 +192,6 @@ private:
       if (owner != brain.deployments.end() && owner->second != nullptr && owner->second->plan.config.type == ApplicationType::task) return true;
     }
     return false;
-  }
-
-  // Its plan stops no member before the next one serves, and this store cannot
-  // start one beside the three of a group that has a serving record.
-  String storeThatStays(const Machine *machine) const
-  {
-    String reason = {};
-    for (const auto& [uuid, member] : brain.containers)
-    {
-      (void)uuid;
-      if (member == nullptr || member->machine != machine || !ApplicationDeployment::statefulMemberLive(member)) continue;
-      const auto owner = brain.deployments.find(member->deploymentID);
-      if (owner == brain.deployments.end() || owner->second == nullptr || owner->second->statefulRefusalMovesMember() ||
-          !owner->second->plan.isStateful || !brain.statefulMembersLeaveByRelocation(owner->second->plan)) continue;
-      reason.snprintf<"{} moves a member only while it serves, which it cannot do with a single writer or with GPUs"_ctv>(
-          brain.operatorApplicationName(owner->second->plan.config.applicationID));
-      break;
-    }
-    return reason;
   }
 
   // Several machines can leave at once, but a shard group gives up one member
