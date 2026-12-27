@@ -16948,7 +16948,21 @@ static void testConnectedPeopleOnALeavingCopy(TestSuite& suite)
   suite.expect(h.ready && h.target() == 3 && h.draining() == nullptr && h.deployment.containers.size() == 4,
                "no_copy_leaves_beside_one_that_drains");
 
-  const int64_t now = 1'000'000 + testPeopleStepMs;
+  // At the growth threshold even one extra phone would launch a copy.
+  // The next pair of reports replaces the old counts as phones reconnect.
+  int64_t now = 1'000'000 + testPeopleStepMs;
+  constexpr uint32_t half = testUsersPerCopy / 2;
+  for (ContainerView *copy : copies) h.reportPeople(copy, half, now);
+  h.lookAtPeople(now);
+  now += 10'000;
+  h.reportPeople(copies[0], half + 1000, now);
+  h.reportPeople(copies[3], half - 1000, now);
+  h.lookAtPeople(now);
+  suite.expect(h.deployment.connectedPeople(now).count == 2 * testUsersPerCopy &&
+                   h.target() == 3 && h.queuedTopic(NeuronTopic::spinContainer) == 0,
+               "transferred_people_count_once_after_both_reports");
+
+  now += testPeopleStepMs;
   for (ContainerView *copy : copies) h.reportPeople(copy, 0.6 * testUsersPerCopy, now);
   const auto people = h.deployment.connectedPeople(now);
   suite.expect(people.serving == 3 && people.leaving && people.fresh && std::fabs(people.count - 2.4 * testUsersPerCopy) < 1,
