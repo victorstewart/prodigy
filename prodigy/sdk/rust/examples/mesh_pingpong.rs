@@ -290,10 +290,21 @@ fn private6_addr(parameters: &ContainerParameters) -> io::Result<Ipv6Addr>
    Ok(address)
 }
 
+// Serves every subscriber for as long as the process runs: a rolling update
+// brings new ones, and one that breaks off does not end the advertiser.
 async fn run_advertiser(listener: TcpListener) -> io::Result<()>
 {
-   let (stream, _) = listener.accept().await?;
-   serve_pingpong(stream).await
+   loop
+   {
+      let (stream, _) = listener.accept().await?;
+      tokio::spawn(async move
+      {
+         if let Err(error) = serve_pingpong(stream).await
+         {
+            eprintln!("mesh subscriber failed: {error}");
+         }
+      });
+   }
 }
 
 async fn run_subscriber(source: Ipv6Addr, pairing: SubscriptionPairing) -> io::Result<()>

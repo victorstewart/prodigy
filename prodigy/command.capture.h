@@ -82,14 +82,17 @@ private:
 
       void terminate(void)
       {
-         if (terminating || pid <= 0)
+         if (terminating)
          {
             return;
          }
          terminating = true;
          output.clear();
-         (void)prodigySignalProcessGroup(pid, SIGKILL);
-         (void)prodigySignalProcess(pid, SIGKILL);
+         if (pid > 0)
+         {
+            (void)prodigySignalProcessGroup(pid, SIGKILL);
+            (void)prodigySignalProcess(pid, SIGKILL);
+         }
       }
 
       void fail(StringType auto&& reason)
@@ -101,18 +104,17 @@ private:
          terminate();
       }
 
+      // True once this channel is done with. A failed command's output is
+      // discarded, so nothing more is read: a writer that left the process
+      // group survives the kill and could keep this loop busy.
       bool drain(uint32_t channel)
       {
          uint8_t buffer[4096];
-         for (;;)
+         while (!terminating)
          {
             const ssize_t bytes = ::read(descriptors[channel], buffer, sizeof(buffer));
             if (bytes > 0)
             {
-               if (terminating)
-               {
-                  continue;
-               }
                if (output.size() + stderrBytes + uint64_t(bytes) > maximumOutputBytes)
                {
                   fail("credential command output exceeds 1 MiB"_ctv);
@@ -142,8 +144,8 @@ private:
                return false;
             }
             fail("credential command output read failed"_ctv);
-            return true;
          }
+         return true;
       }
 
       bool arm(uint32_t channel)
@@ -403,8 +405,10 @@ private:
             return;
          }
          polls[channel] = Ring::invalidRawPollTicket;
-         const bool eof = result < 0 || drain(channel);
-         if (eof || terminating)
+         // Read first: the poll that waitidHandler cancelled can still leave
+         // output behind.
+         const bool eof = drain(channel);
+         if (eof || result < 0 || terminating || !waitPending)
          {
             closeDescriptor(channel);
          }
@@ -424,6 +428,12 @@ private:
          waitPending = false;
          (void)prodigySignalProcessGroup(pid, SIGKILL);
          pid = -1;
+         // The command has ended, so all it wrote is in the pipes. A
+         // descendant that left the process group can hold them open for as
+         // long as it lives, so do not wait for their end: each poll's own
+         // completion reads what is there and closes the descriptor.
+         cancelPoll(0);
+         cancelPoll(1);
          finishIfReady();
       }
 

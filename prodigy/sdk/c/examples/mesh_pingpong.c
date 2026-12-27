@@ -516,6 +516,24 @@ static void mesh_pingpong_credentials_refresh(
   mesh_pingpong_note_callback_result(state, mesh_pingpong_note_credentials_refresh(state));
 }
 
+/* The advertiser serves one subscriber at a time, for as long as the process
+ * runs: a rolling update brings new ones, which wait in the backlog. */
+static prodigy_result mesh_pingpong_accept_next(mesh_pingpong_state *state)
+{
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  mesh_pingpong_close_fd(&state->stream_fd);
+  result = prodigy_io_uring_reactor_once_readable(
+      state->reactor,
+      state->listener_fd,
+      MESH_PINGPONG_EVENT_ACCEPT);
+  if (result == PRODIGY_RESULT_OK)
+  {
+    state->listener_armed = 1u;
+  }
+  return result;
+}
+
 static prodigy_result mesh_pingpong_handle_accept(mesh_pingpong_state *state)
 {
   int accepted = -1;
@@ -529,18 +547,14 @@ static prodigy_result mesh_pingpong_handle_accept(mesh_pingpong_state *state)
   accepted = accept4(state->listener_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
   if (accepted < 0)
   {
-    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED)
     {
-      return prodigy_io_uring_reactor_once_readable(
-          state->reactor,
-          state->listener_fd,
-          MESH_PINGPONG_EVENT_ACCEPT);
+      return mesh_pingpong_accept_next(state);
     }
 
     return PRODIGY_RESULT_IO;
   }
 
-  mesh_pingpong_close_fd(&state->stream_fd);
   state->stream_fd = accepted;
   return mesh_pingpong_arm_stream(state);
 }
@@ -608,7 +622,8 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
 
     if (round >= mesh_pingpong_rounds)
     {
-      return mesh_pingpong_signal_ready(state);
+      prodigy_result result = mesh_pingpong_signal_ready(state);
+      return (result == PRODIGY_RESULT_OK) ? mesh_pingpong_accept_next(state) : result;
     }
 
     return mesh_pingpong_arm_stream(state);
@@ -794,6 +809,11 @@ static int run(int argc, char **argv)
         case MESH_PINGPONG_EVENT_STREAM_READABLE:
           {
             result = mesh_pingpong_handle_stream(&state);
+            if (state.role == MESH_PINGPONG_ROLE_ADVERTISER && (result == PRODIGY_RESULT_EOF || result == PRODIGY_RESULT_IO || result == PRODIGY_RESULT_PROTOCOL))
+            {
+              /* One broken subscriber does not end the advertiser. */
+              result = mesh_pingpong_accept_next(&state);
+            }
             break;
           }
         default:

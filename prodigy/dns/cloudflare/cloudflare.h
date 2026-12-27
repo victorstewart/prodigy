@@ -18,16 +18,17 @@ public:
   {
     String id = {};
     ProdigyDNSRecordPresence presence = {};
-    if (co_await findRecord(coro, record, credential, presence, id, failure) == false)
+    uint32_t liveTTL = 0;
+    if (co_await findRecord(coro, record, credential, presence, id, failure, false, &liveTTL) == false)
     {
       co_return false;
     }
-    if (presence == ProdigyDNSRecordPresence::exact)
+    if (presence == ProdigyDNSRecordPresence::exact && liveTTL == record.ttl)
     {
       failure.clear();
       co_return true;
     }
-    co_return co_await create(coro, record, credential, failure);
+    co_return co_await write(coro, record, credential, id, failure);
   }
 
   ProdigyHostTask<bool> remove(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
@@ -101,14 +102,16 @@ private:
       failure.clear();
       co_return true;
     }
-    co_return co_await create(coro, record, credential, failure);
+    co_return co_await write(coro, record, credential, {}, failure);
   }
 
-  ProdigyHostTask<bool> create(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)
+  // Creates the record, or updates the one with this id in place. PATCH leaves
+  // the fields Prodigy does not set, such as the comment, as they are.
+  ProdigyHostTask<bool> write(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& id, String& failure)
   {
     ProdigyDNSHTTPRequest request = {};
-    request.method = MultiCurlClient::Method::post;
-    if (cloudflareURL(record, {}, request.url, failure) == false)
+    request.method = id.empty() ? MultiCurlClient::Method::post : MultiCurlClient::Method::patch;
+    if (cloudflareURL(record, id, request.url, failure) == false)
     {
       co_return false;
     }
@@ -144,7 +147,7 @@ private:
     co_return acceptCloudflareResponse(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "cloudflare dns delete failed");
   }
 
-  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false)
+  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false, uint32_t *liveTTL = nullptr)
   {
     ProdigyDNSHTTPRequest request = {};
     request.method = MultiCurlClient::Method::get;
@@ -170,7 +173,7 @@ private:
     {
       co_return false;
     }
-    co_return prodigyDNSFindJSONRecord(response, "result", record, normalizedName, "content", exactOnly, presence, id, failure);
+    co_return prodigyDNSFindJSONRecord(response, "result", record, normalizedName, "content", exactOnly, presence, id, failure, liveTTL);
   }
 
   static String cloudflareRecordName(const String& name)

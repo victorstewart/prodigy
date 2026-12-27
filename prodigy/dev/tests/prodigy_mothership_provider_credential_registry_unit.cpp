@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 class TestSuite {
 public:
@@ -57,6 +58,30 @@ static bool listContainsCredential(const Vector<MothershipProviderCredential>& c
 
   return false;
 }
+
+// Stands in for the daemon and keeps how the store of a write was declared.
+class DeclarationBackend : public MothershipStoreBackend {
+public:
+
+  std::vector<uint8_t> writes;
+
+  bool attach(const MothershipStoreIdentity&, String *) override { return true; }
+  bool repair(const MothershipStoreIdentity&, bool, MothershipInlineTidesDBReport&, String *) override { return true; }
+  bool read(const MothershipStoreIdentity&, const String&, const String&, String&, String *failure) override
+  {
+    if (failure) failure->assign("record not found"_ctv);
+    return false;
+  }
+  bool write(const MothershipStoreIdentity& store, const String&, const String&, const String&, String *) override
+  {
+    writes.push_back(store.durability);
+    return true;
+  }
+  bool remove(const MothershipStoreIdentity&, const String&, const String&, String *) override { return true; }
+  bool listValues(const MothershipStoreIdentity&, const String&, Vector<String>&, String *) override { return true; }
+  bool beginSection(String *) override { return true; }
+  void endSection(void) override {}
+};
 
 static bool writeExecutableScript(const std::filesystem::path& path, const char *text)
 {
@@ -920,6 +945,23 @@ int main(void)
     suite.expect(restored == false && storedMaterial("rotated-cred", material) && material.equals("rotated-secret"_ctv),
                  "credential_restore_never_undoes_a_later_rotation");
 
+    // A request that does not mention allowPropagateToProdigy keeps the stored
+    // value; one that says false clears it.
+    MothershipProviderCredential silent = inlineCredential("rotated-cred", "rotated-secret");
+    silent.allowPropagateToProdigy = true;
+    const bool allowed = registry.upsertCredential(silent, nullptr, &failure);
+    silent.allowPropagateToProdigy = false;
+    silent.allowPropagateOmitted = true;
+    MothershipProviderCredential silentStored, silentPrevious, silentWritten;
+    bool silentExisted = false;
+    suite.expect(allowed && registry.previewCredentialUpsert(silent, silentStored, silentExisted, silentPrevious, &failure) &&
+                     registry.commitCredentialUpsert(silentStored, silentExisted, silentPrevious, silentWritten, &failure) &&
+                     silentWritten.allowPropagateToProdigy,
+                 "credential_upsert_keeps_propagation_the_request_does_not_mention");
+    silent.allowPropagateOmitted = false;
+    suite.expect(registry.upsertCredential(silent, &silentStored, &failure) && silentStored.allowPropagateToProdigy == false,
+                 "credential_upsert_clears_propagation_on_request");
+
     // With nothing changed since, the restore puts the previous record back,
     // or removes a record the command created.
     const MothershipProviderCredential replacement = inlineCredential("rotated-cred", "replacement-secret");
@@ -938,6 +980,26 @@ int main(void)
                      registry.restoreCredential(fresh.name, freshExisted, freshPrevious, freshWritten, &failure) &&
                      storedMaterial("fresh-cred", material) == false,
                  "credential_restore_removes_a_record_the_command_created");
+  }
+
+  // An answered credential or account is on disk: cluster records name them.
+  {
+    DeclarationBackend backend;
+    MothershipInlineTidesDBStore::backend() = &backend;
+    MothershipProviderCredential credential = {};
+    credential.name = "durable-cred"_ctv;
+    credential.provider = MothershipClusterProvider::vultr;
+    credential.mode = MothershipProviderCredentialMode::staticMaterial;
+    credential.material = "durable-secret"_ctv;
+    MothershipACMEAccount account = {};
+    account.name = "durable-account"_ctv;
+    account.accountEmail = "ops@example.com"_ctv;
+    account.termsAgreed = true;
+    const bool stored = MothershipProviderCredentialRegistry(dbPath).createCredential(credential) &&
+                        MothershipACMEAccountRegistry(dbPath).createAccount(account);
+    MothershipInlineTidesDBStore::backend() = nullptr;
+    const uint8_t full = uint8_t(TidesDB::Durability::full);
+    suite.expect(stored && backend.writes == std::vector<uint8_t>({full, full}), "credentials_and_accounts_are_synced_before_the_answer");
   }
 
   std::error_code cleanupError;

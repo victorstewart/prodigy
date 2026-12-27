@@ -1599,6 +1599,9 @@ static DeploymentPlan makeDeploymentPlan(uint16_t applicationID, uint64_t versio
   plan.canaryCount = 1;
   plan.canariesMustLiveForMinutes = 5;
   plan.moveConstructively = true;
+  // It needs no credentials. A plan that does not say so starts no container.
+  plan.hasApiCredentialPolicy = true;
+  plan.apiCredentialPolicy.applicationID = applicationID;
   return plan;
 }
 
@@ -1916,6 +1919,455 @@ static void runPendingDesignatedMasterRecoveryFixtures(TestSuite& suite)
     cleanupFixturePeerSocket(designatedPeer, designatedPeerFD);
     delete commandPeer;
     delete designatedPeer;
+  }
+}
+
+// Three Brains in one process that exchange their real frames, so a fixture
+// only says which link opens, which one breaks and who notices.
+class ElectionMesh final {
+public:
+
+  static constexpr uint32_t size = 3;
+  TestNeuron neurons[size];
+  TestBrain brains[size];
+  BrainView views[size][size]; // [owner][peer]
+  uint32_t nextSlot = 4000;
+  NeuronBase *previousNeuron = thisNeuron;
+
+  // The Brains are ordered by UUID: the first is the one a failover elects.
+  ElectionMesh()
+  {
+    for (uint32_t self = 0; self < size; ++self)
+    {
+      neurons[self].uuid = uint128_t(0x7a01 + self);
+      neurons[self].private4 = IPAddress("10.0.0.21", false);
+      TestBrain& brain = brains[self];
+      brain.iaas = new NoopBrainIaaS();
+      brain.nBrains = size;
+      brain.boottimens = 100 + self;
+      brain.version = 1;
+      brain.brainConfig.clusterUUID = uint128_t(0x7a00);
+      brain.hasCompletedInitialMasterElection = true;
+      brain.noMasterYet = true;
+      for (uint32_t peer = 0; peer < size; ++peer)
+      {
+        if (peer == self) continue;
+        views[self][peer].private4 = 0x0a000015 + peer;
+        brain.brains.insert(&views[self][peer]);
+      }
+    }
+  }
+
+  ~ElectionMesh()
+  {
+    for (TestBrain& brain : brains) brain.brains.clear();
+    thisNeuron = previousNeuron;
+  }
+
+  TestBrain& act(uint32_t self)
+  {
+    thisNeuron = &neurons[self];
+    return brains[self];
+  }
+
+  // An established cluster that already follows this master.
+  void follow(uint32_t master)
+  {
+    for (uint32_t self = 0; self < size; ++self)
+    {
+      brains[self].noMasterYet = false;
+      brains[self].weAreMaster = self == master;
+      if (self != master) views[self][master].isMasterBrain = true;
+    }
+  }
+
+  void open(uint32_t a, uint32_t b)
+  {
+    for (const auto& [self, peer] : {std::pair {a, b}, std::pair {b, a}})
+    {
+      TestBrain& brain = act(self);
+      BrainView& view = views[self][peer];
+      if (view.quarantined) brain.testBrainFound(&view);
+      view.connected = true;
+      view.isFixedFile = true;
+      view.fslot = int(nextSlot++);
+      view.registrationFresh = false;
+      view.weConnectToIt = false;
+      view.sendRegistration(brain.boottimens, brain.version, brain.getExistingMasterUUID());
+    }
+  }
+
+  void close(uint32_t a, uint32_t b)
+  {
+    for (const auto& [self, peer] : {std::pair {a, b}, std::pair {b, a}})
+    {
+      BrainView& view = views[self][peer];
+      view.connected = false;
+      view.isFixedFile = false;
+      view.fslot = -1;
+      view.registrationFresh = false;
+      view.wBuffer.clear();
+    }
+  }
+
+  void miss(uint32_t self, uint32_t peer)
+  {
+    act(self).testBrainMissing(&views[self][peer]);
+  }
+
+  // Hands the election frames one Brain has queued for another to it.
+  bool deliver(uint32_t from, uint32_t to)
+  {
+    if (views[from][to].wBuffer.size() == 0) return false;
+    String frames = {};
+    frames.assign(views[from][to].wBuffer);
+    views[from][to].wBuffer.clear();
+    TestBrain& receiver = act(to);
+    forEachMessageInBuffer(frames, [&](Message *message) {
+      const BrainTopic topic = BrainTopic(message->topic);
+      if (topic == BrainTopic::registration || topic == BrainTopic::masterMissing) receiver.testBrainHandler(&views[to][from], message);
+    });
+    return true;
+  }
+
+  // Exchanges those frames until every Brain is quiet.
+  void settle()
+  {
+    bool moved = true;
+    for (uint32_t round = 0; moved && round < 64; ++round)
+    {
+      moved = false;
+      for (uint32_t from = 0; from < size; ++from)
+      {
+        for (uint32_t to = 0; to < size; ++to)
+        {
+          if (from != to && deliver(from, to)) moved = true;
+        }
+      }
+    }
+  }
+
+  void openAll()
+  {
+    for (uint32_t a = 0; a < size; ++a)
+    {
+      for (uint32_t b = a + 1; b < size; ++b) open(a, b);
+    }
+    settle();
+  }
+
+  // A new process: it has no master, no streams and no memory of its peers.
+  void restart(uint32_t self)
+  {
+    for (uint32_t peer = 0; peer < size; ++peer)
+    {
+      if (peer == self) continue;
+      close(self, peer);
+      views[self][peer].isMasterBrain = false;
+      views[self][peer].isMasterMissing = false;
+      views[self][peer].uuid = 0;
+      views[self][peer].boottimens = 0;
+      views[self][peer].existingMasterUUID = 0;
+    }
+    brains[self].weAreMaster = false;
+    brains[self].noMasterYet = true;
+    brains[self].isMasterMissing = false;
+    brains[self].boottimens += 1000;
+  }
+
+  void tick(uint32_t self)
+  {
+    act(self).runBrainPeerHeartbeatTick();
+  }
+
+  // As if this much time had passed since the peer last registered.
+  void age(uint32_t self, uint32_t peer, int64_t ms)
+  {
+    views[self][peer].masterClaimMs = Time::msSinceBoot() - ms;
+  }
+
+  bool follows(uint32_t self, uint32_t master)
+  {
+    return brains[self].weAreMaster == false && brains[self].noMasterYet == false && views[self][master].isMasterBrain;
+  }
+};
+
+static void runMasterMissingVoteFixtures(TestSuite& suite)
+{
+  const uint32_t low = 0, middle = 1, master = 2;
+
+  {
+    // One follower lost the master for a moment. Once it is back, the vote it
+    // cast then must not help another follower's own brief loss to elect a
+    // second master.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.close(middle, master);
+    mesh.miss(middle, master);
+    mesh.settle();
+    suite.expect(mesh.brains[middle].isMasterMissing && mesh.views[low][middle].isMasterMissing,
+                 "master_missing_vote_reaches_the_other_follower");
+    suite.expect(mesh.brains[low].weAreMaster == false && mesh.brains[middle].weAreMaster == false,
+                 "master_missing_single_vote_elects_nobody");
+    mesh.open(middle, master);
+    mesh.settle();
+    suite.expect(mesh.follows(middle, master) && mesh.brains[middle].isMasterMissing == false,
+                 "master_missing_vote_ends_when_the_master_registers_again");
+    suite.expect(mesh.views[low][middle].isMasterMissing == false,
+                 "master_missing_vote_is_taken_back_at_the_peer_that_heard_it");
+    mesh.close(low, master);
+    mesh.miss(low, master);
+    mesh.settle();
+    suite.expect(mesh.brains[low].weAreMaster == false && mesh.brains[low].isMasterMissing,
+                 "master_missing_past_vote_does_not_elect_beside_a_live_master");
+    suite.expect(mesh.follows(middle, master),
+                 "master_missing_past_vote_keeps_the_other_follower_on_its_master");
+    mesh.open(low, master);
+    mesh.settle();
+    suite.expect(mesh.follows(low, master) && mesh.views[middle][low].isMasterMissing == false,
+                 "master_missing_second_follower_takes_its_vote_back_too");
+
+    // The master really dies: the first round of votes elects, as before.
+    mesh.close(low, master);
+    mesh.close(middle, master);
+    mesh.miss(middle, master);
+    mesh.settle();
+    mesh.miss(low, master);
+    suite.expect(mesh.brains[low].weAreMaster, "master_missing_after_a_blip_a_real_loss_elects_on_the_second_vote");
+    mesh.settle();
+    suite.expect(mesh.follows(middle, low), "master_missing_after_a_blip_the_other_follower_adopts_the_new_master");
+    suite.expect(mesh.brains[middle].isMasterMissing == false && mesh.brains[low].isMasterMissing == false,
+                 "master_missing_election_leaves_no_vote_behind");
+    mesh.act(low).forfeitMasterStatus();
+  }
+
+  {
+    // The vote was taken back while the link between the followers was down.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.close(middle, master);
+    mesh.miss(middle, master);
+    mesh.settle();
+    mesh.close(low, middle);
+    mesh.open(middle, master);
+    mesh.settle();
+    suite.expect(mesh.views[low][middle].isMasterMissing, "master_missing_peer_keeps_the_vote_while_the_link_is_down");
+    mesh.open(low, middle);
+    mesh.views[middle][low].wBuffer.clear();
+    mesh.deliver(low, middle);
+    bool takenBack = false;
+    forEachMessageInBuffer(mesh.views[middle][low].wBuffer, [&](Message *message) {
+      takenBack |= BrainTopic(message->topic) == BrainTopic::masterMissing && message->isEcho() == false && message->args[0] == 0;
+    });
+    // A peer of an earlier version keeps a vote across streams, so it has to
+    // hear this. This version forgets the vote by itself.
+    suite.expect(takenBack, "master_missing_new_stream_tells_the_peer_the_vote_ended");
+    String registration = {};
+    mesh.act(low).testBrainHandler(&mesh.views[low][middle], buildBrainMessage(registration, BrainTopic::registration,
+        mesh.neurons[middle].uuid, mesh.brains[middle].boottimens, uint64_t(1), mesh.neurons[master].uuid));
+    suite.expect(mesh.views[low][middle].isMasterMissing == false, "master_missing_new_stream_forgets_the_peer_vote");
+  }
+
+  {
+    // A follower that is still without its master asks a returning peer again.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.close(low, middle);
+    mesh.close(middle, master);
+    mesh.miss(middle, master);
+    mesh.open(low, middle);
+    mesh.settle();
+    suite.expect(mesh.views[low][middle].isMasterMissing && mesh.brains[low].weAreMaster == false,
+                 "master_missing_new_stream_repeats_a_vote_that_still_stands");
+    mesh.close(low, master);
+    mesh.miss(low, master);
+    suite.expect(mesh.brains[low].weAreMaster, "master_missing_repeated_vote_counts");
+    mesh.act(low).forfeitMasterStatus();
+  }
+
+  {
+    // Another Brain owns the role by the time this one could have voted.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.close(middle, master);
+    mesh.miss(middle, master);
+    String registration = {};
+    TestBrain& follower = mesh.act(middle);
+    follower.testBrainHandler(&mesh.views[middle][low], buildBrainMessage(registration, BrainTopic::registration,
+        mesh.neurons[low].uuid, mesh.brains[low].boottimens, uint64_t(1), mesh.neurons[low].uuid));
+    suite.expect(mesh.follows(middle, low) && mesh.views[middle][master].isMasterBrain == false && follower.isMasterMissing == false,
+                 "master_missing_follower_adopts_the_live_replacement");
+  }
+
+  {
+    // The answer is about now, not about the last time this Brain asked.
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 3;
+    BrainView peer = {};
+    peer.uuid = uint128_t(0x7a10);
+    peer.boottimens = 5;
+    peer.connected = true;
+    peer.isFixedFile = true;
+    peer.fslot = 4100;
+    brain.brains.insert(&peer);
+    auto answer = [&] {
+      peer.wBuffer.clear();
+      String echo = {};
+      brain.testBrainHandler(&peer, buildBrainEcho(echo, BrainTopic::masterMissing));
+      int value = -1;
+      forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+        if (BrainTopic(message->topic) == BrainTopic::masterMissing) value = int(message->args[0]);
+      });
+      return value;
+    };
+    brain.noMasterYet = true;
+    suite.expect(answer() == 0, "master_missing_answer_is_no_before_a_first_master");
+    brain.hasCompletedInitialMasterElection = true;
+    suite.expect(answer() == 1, "master_missing_answer_is_yes_without_a_master");
+    brain.pendingDesignatedMasterPeerKey = uint128_t(0x7a11);
+    suite.expect(answer() == 0, "master_missing_answer_is_no_while_a_handoff_names_the_successor");
+    brain.pendingDesignatedMasterPeerKey = 0;
+    brain.noMasterYet = false;
+    suite.expect(answer() == 0, "master_missing_answer_is_no_with_a_master");
+
+    // The successor a handoff named was missing and registers again, while
+    // the writer cannot take its election yet.
+    brain.noMasterYet = true;
+    brain.isMasterMissing = true;
+    brain.pendingDesignatedMasterPeerKey = peer.uuid;
+    brain.rejectUpdateSelfPersistenceAdmission = true;
+    String registration = {};
+    brain.testBrainHandler(&peer, buildBrainMessage(registration, BrainTopic::registration, peer.uuid, peer.boottimens, uint64_t(1), uint128_t(0)));
+    suite.expect(brain.noMasterYet && brain.isMasterMissing == false, "master_missing_vote_ends_when_the_named_successor_registers");
+    brain.brains.clear();
+  }
+}
+
+static void runVouchedMasterElectionFixtures(TestSuite& suite)
+{
+  const uint32_t low = 0, middle = 1, master = 2;
+  const int64_t timeout = prodigyBrainPeerHeartbeatTimeoutMs;
+
+  {
+    // The link to the other follower opens before the one to the master.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.restart(low);
+    mesh.open(low, middle);
+    mesh.settle();
+    suite.expect(mesh.brains[low].weAreMaster == false && mesh.brains[low].noMasterYet,
+                 "vouched_master_restarted_brain_waits_for_a_master_it_cannot_see_yet");
+    suite.expect(mesh.follows(middle, master), "vouched_master_follower_keeps_its_master");
+
+    // The follower repeats its claim for as long as it holds, so the wait does.
+    mesh.age(low, middle, timeout - 200);
+    mesh.views[middle][low].lastMasterRegistrationAdvertiseMs = 0;
+    mesh.tick(low);
+    mesh.settle();
+    suite.expect(Time::msSinceBoot() - mesh.views[low][middle].masterClaimMs < 200, "vouched_master_claim_is_renewed_on_the_heartbeat");
+    mesh.tick(low);
+    mesh.settle();
+    suite.expect(mesh.brains[low].weAreMaster == false && mesh.views[low][master].isMasterBrain == false,
+                 "vouched_master_is_neither_replaced_nor_adopted_on_a_forwarded_claim");
+
+    mesh.open(low, master);
+    mesh.settle();
+    suite.expect(mesh.follows(low, master) && mesh.brains[low].isMasterMissing == false, "vouched_master_is_adopted_once_it_registers");
+    suite.expect(mesh.views[middle][low].isMasterMissing == false, "vouched_master_adoption_takes_the_vote_back");
+  }
+
+  {
+    // The follower still names the master when it dies. Its own loss ends the
+    // wait at once.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.restart(low);
+    mesh.close(middle, master);
+    mesh.open(low, middle);
+    mesh.settle();
+    suite.expect(mesh.brains[low].weAreMaster == false, "vouched_master_dead_master_is_awaited_until_its_follower_misses_it");
+    mesh.miss(middle, master);
+    mesh.settle();
+    suite.expect(mesh.brains[low].weAreMaster && mesh.follows(middle, low), "vouched_master_dead_master_is_replaced_once_its_follower_misses_it");
+    mesh.act(low).forfeitMasterStatus();
+  }
+
+  for (const uint32_t restarted : {low, middle})
+  {
+    // The master is dead and its last follower already misses it, whichever of
+    // the two survivors has the lower address.
+    const uint32_t follower = restarted == low ? middle : low;
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.restart(restarted);
+    mesh.close(follower, master);
+    mesh.miss(follower, master);
+    mesh.open(restarted, follower);
+    mesh.settle();
+    suite.expect(mesh.brains[low].weAreMaster && mesh.follows(middle, low),
+                 restarted == low ? "vouched_master_already_missed_elects_the_restarted_brain" : "vouched_master_already_missed_elects_beside_a_restarted_brain");
+    mesh.act(low).forfeitMasterStatus();
+  }
+
+  {
+    // An earlier version answers "not missing" after it lost its assignment,
+    // and stops naming the master. One timeout after the claim nothing backs it.
+    ElectionMesh mesh = {};
+    mesh.restart(low);
+    mesh.open(low, middle);
+    mesh.views[low][middle].wBuffer.clear();
+    TestBrain& brain = mesh.act(low);
+    String frame = {};
+    brain.testBrainHandler(&mesh.views[low][middle], buildBrainMessage(frame, BrainTopic::registration,
+        mesh.neurons[middle].uuid, mesh.brains[middle].boottimens, uint64_t(1), mesh.neurons[master].uuid));
+    brain.testBrainHandler(&mesh.views[low][middle], buildBrainMessage(frame, BrainTopic::masterMissing, false));
+    mesh.tick(low);
+    suite.expect(brain.weAreMaster == false, "vouched_master_unrenewed_claim_is_awaited_for_one_timeout");
+    mesh.age(low, middle, timeout);
+    mesh.tick(low);
+    suite.expect(brain.weAreMaster, "vouched_master_unrenewed_claim_does_not_hold_the_election_for_ever");
+    brain.forfeitMasterStatus();
+  }
+
+  {
+    // The peer that named the master goes away. Alone, this Brain has no majority.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.restart(low);
+    mesh.open(low, middle);
+    mesh.settle();
+    mesh.close(low, middle);
+    mesh.age(low, middle, timeout);
+    mesh.tick(low);
+    suite.expect(mesh.brains[low].weAreMaster == false, "vouched_master_wait_never_elects_an_isolated_brain");
+  }
+
+  {
+    // The follower lost its assignment without missing the master itself, so
+    // nothing tells the one that does until it asks again.
+    ElectionMesh mesh = {};
+    mesh.follow(master);
+    mesh.openAll();
+    mesh.close(low, master);
+    mesh.miss(low, master);
+    mesh.settle();
+    mesh.close(middle, master);
+    mesh.brains[middle].noMasterYet = true;
+    mesh.views[middle][master].isMasterBrain = false;
+    suite.expect(mesh.brains[low].weAreMaster == false, "vouched_master_open_vote_waits_for_the_other_follower");
+    mesh.tick(low);
+    mesh.settle();
+    suite.expect(mesh.brains[low].weAreMaster && mesh.follows(middle, low), "vouched_master_open_vote_is_asked_again_on_the_heartbeat");
+    mesh.act(low).forfeitMasterStatus();
   }
 }
 
@@ -3005,6 +3457,31 @@ static void runDirectMasterClaimReconciliationFixtures(TestSuite& suite)
   derivedFollower.brains.erase(derivedMaster);
   delete derivedMaster;
 
+  // A handoff can arrive after its new master already registered here, and a
+  // deferred adoption is retried by a heartbeat. No registration follows.
+  for (const bool claims : {true, false})
+  {
+    TestBrain lateFollower = {};
+    lateFollower.iaas = new NoopBrainIaaS();
+    lateFollower.nBrains = 2;
+    BrainView *lateMaster = makePeer(uint128_t(0x060), 21, IPAddress("10.0.0.18", false).v4);
+    lateMaster->connected = true;
+    lateMaster->isFixedFile = true;
+    lateMaster->fslot = 87;
+    lateMaster->registrationFresh = true;
+    lateMaster->existingMasterUUID = claims ? lateMaster->uuid : uint128_t(0);
+    lateFollower.brains.insert(lateMaster);
+    lateFollower.testElectBrainToMaster(lateMaster);
+    uint32_t lateReconcileRequests = 0;
+    forEachMessageInBuffer(lateMaster->wBuffer, [&](Message *message) {
+      lateReconcileRequests += BrainTopic(message->topic) == BrainTopic::reconcileState;
+    });
+    suite.expect(lateMaster->isMasterBrain && lateReconcileRequests == uint32_t(claims),
+                 "adoption_outside_a_registration_reconciles_with_a_master_that_already_claims");
+    lateFollower.brains.erase(lateMaster);
+    delete lateMaster;
+  }
+
   // A retained-deployment replay is only safe after the peer has acknowledged
   // the selected master. Repeated conflicting registrations must be bounded,
   // and a follower's later fresh claim must provide the second vote that lets
@@ -3114,6 +3591,60 @@ static void runDirectMasterClaimReconciliationFixtures(TestSuite& suite)
   conflictingMaster.brains.erase(followerPeer);
   delete claimedPeer;
   delete followerPeer;
+
+  // A former master that was cut off still claims the role when it returns,
+  // while this follower has selected its successor. The peer set has no order,
+  // so each of the two peers is the successor once.
+  for (const bool swapped : {false, true})
+  {
+    TestBrain follower = {};
+    follower.iaas = new NoopBrainIaaS();
+    follower.nBrains = 3;
+    follower.noMasterYet = false;
+    BrainView *peers[2] = {makePeer(uint128_t(0x501), 51, IPAddress("10.0.0.51", false).v4),
+                           makePeer(uint128_t(0x502), 52, IPAddress("10.0.0.52", false).v4)};
+    for (int index = 0; index < 2; ++index)
+    {
+      peers[index]->connected = true;
+      peers[index]->isFixedFile = true;
+      peers[index]->fslot = 85 + index;
+      peers[index]->existingMasterUUID = peers[index]->uuid;
+      follower.brains.insert(peers[index]);
+    }
+    BrainView *selected = peers[swapped ? 1 : 0], *former = peers[swapped ? 0 : 1];
+    selected->isMasterBrain = true;
+    suite.expect(follower.testGetExistingMasterUUID() == selected->uuid && follower.peerIsCurrentMasterAuthority(selected) &&
+                     !follower.peerIsCurrentMasterAuthority(former) && !follower.peerRepresentsCurrentMasterForLiveness(former),
+                 "returned_former_master_is_not_the_current_master");
+
+    DeploymentPlan plan = {};
+    plan.config.applicationID = 7;
+    plan.config.versionID = 1;
+    const uint64_t deploymentID = plan.config.deploymentID();
+    follower.deploymentPlans.insert_or_assign(deploymentID, plan);
+    String frame = {};
+    follower.testBrainHandler(former, buildBrainMessage(frame, BrainTopic::cullDeployment, deploymentID));
+    suite.expect(follower.deploymentPlans.contains(deploymentID), "returned_former_master_gives_no_orders");
+
+    // The successor was just elected here, and its own claim is still on the way.
+    selected->existingMasterUUID = 0;
+    follower.testBrainHandler(former, buildBrainMessage(frame, BrainTopic::registration, former->uuid, former->boottimens,
+                                                        uint64_t(18), selected->uuid));
+    suite.expect(!follower.noMasterYet && selected->isMasterBrain && follower.testGetExistingMasterUUID() == selected->uuid,
+                 "returned_former_master_that_steps_down_leaves_the_selected_master");
+
+    // A claim still stands in for a selection that was lost on a reconnect.
+    selected->isMasterBrain = false;
+    selected->existingMasterUUID = former->uuid;
+    former->existingMasterUUID = former->uuid;
+    suite.expect(follower.testGetExistingMasterUUID() == former->uuid && follower.peerRepresentsCurrentMasterForLiveness(former),
+                 "claimed_master_counts_while_no_peer_is_selected");
+    for (BrainView *peer : peers)
+    {
+      follower.brains.erase(peer);
+      delete peer;
+    }
+  }
 }
 
 struct CompactionDonorFixture {
@@ -3152,6 +3683,8 @@ struct CompactionDonorFixture {
     brain.iaas = new NoopBrainIaaS();
     brain.weAreMaster = true;
     brain.ignited = true;
+    // A machine whose update was withdrawn does not drain any further.
+    brain.brainConfig.osUpdatesEnabled = true;
     savedBrain = thisBrain;
     thisBrain = &brain;
 
@@ -3353,6 +3886,89 @@ static void runCompactionDonorFixtures(TestSuite& suite)
     suite.expect(fx.donorRetirementJournaled(), "compaction_donor_retirement_is_journaled");
   }
 
+  // A refused launch leaves a planned view without work. A compaction has
+  // nothing to move and keeps it; a drain releases it, so the machine empties.
+  {
+    CompactionDonorFixture fx(62'016);
+    fx.addDonorMember(0x6201601, ContainerState::planned);
+    fx.deployment->plan.stateless.nBase = fx.deployment->nTargetBase = 1; // nothing is missing, so nothing else is placed
+    fx.deployment->nDeployedBase = 1;
+    fx.deployment->countPerMachine[&fx.donor] = 1;
+    fx.deployment->countPerRack[&fx.donorRack] = 1;
+    prodigyDebitMachineScalarResources(&fx.donor, fx.deployment->plan.config, 1);
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+    suite.expect(fx.indexedOn(fx.donor) == 1 && fx.indexedOn(fx.target) == 0 && fx.donor.state == MachineState::healthy,
+                 "compaction_keeps_a_planned_member_without_work");
+
+    fx.donor.state = MachineState::updatingOS;
+    fx.brain.testIsMachineDrained(&fx.donor);
+    suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 0 && fx.brain.containers.empty() &&
+                     fx.donor.nLogicalCores_available == 8 && fx.donor.memoryMB_available == 8192 && fx.donor.storageMB_available == 4096,
+                 "drain_releases_a_planned_member_without_work");
+  }
+
+  // A moved member takes its GPU on the target. A planned one returns the
+  // donor's; a serving one keeps it until it is destroyed.
+  for (bool serving : {false, true})
+  {
+    CompactionDonorFixture fx(62'015);
+    ApplicationConfig& config = fx.deployment->plan.config;
+    config.minGPUs = 1;
+    config.gpuMemoryGB = 8;
+    for (Machine *machine : {&fx.target, &fx.donor})
+    {
+      for (const char *busAddress : {"0000:17:00.0", "0000:65:00.0"})
+      {
+        MachineGpuHardwareProfile gpu = {};
+        gpu.vendor = "nvidia"_ctv;
+        gpu.model = "A10"_ctv;
+        gpu.busAddress.assign(busAddress);
+        gpu.memoryMB = 16 * 1024u;
+        machine->hardware.gpus.push_back(gpu);
+      }
+      machine->resetAvailableGPUMemoryMBsFromHardware();
+    }
+    const uint32_t members = serving ? 1 : 2;
+    fx.deployment->plan.stateless.nBase = fx.deployment->nTargetBase = members;
+    for (uint32_t index = 0; index < members; ++index)
+    {
+      Vector<uint32_t> memoryMBs = {};
+      Vector<AssignedGPUDevice> devices = {};
+      suite.expect(prodigyReserveMachineGPUsForInstance(&fx.donor, config, memoryMBs, &devices), "compaction_gpu_fixture_reserves");
+      prodigyDebitMachineScalarResources(&fx.donor, config, 1);
+      fx.deployment->nDeployedBase += 1;
+      fx.deployment->countPerMachine[&fx.donor] += 1;
+      fx.deployment->countPerRack[&fx.donorRack] += 1;
+      if (serving)
+      {
+        fx.deployment->nHealthyBase += 1;
+        ContainerView *member = fx.addDonorMember(0x6201501 + index, ContainerState::healthy);
+        member->assignedGPUMemoryMBs = memoryMBs;
+        member->assignedGPUDevices = devices;
+      }
+      else
+      {
+        fx.deployment->toSchedule.push_back(
+            fx.deployment->planStatelessConstruction(&fx.donor, ApplicationLifetime::base, std::move(memoryMBs), std::move(devices)));
+      }
+    }
+
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+
+    Vector<ContainerView *> moved;
+    for (ContainerView *container : fx.deployment->containers)
+      if (container->machine == &fx.target) moved.push_back(container);
+    bool ownDevices = moved.size() == members;
+    for (ContainerView *container : moved)
+      ownDevices &= container->assignedGPUMemoryMBs.size() == 1 && container->assignedGPUDevices.size() == 1;
+    if (ownDevices && members == 2)
+      ownDevices = !moved[0]->assignedGPUDevices[0].busAddress.equals(moved[1]->assignedGPUDevices[0].busAddress);
+    suite.expect(ownDevices && fx.target.availableGPUCount() == 2 - members,
+                 serving ? "compaction_serving_move_takes_a_target_gpu" : "compaction_planned_moves_take_target_gpus");
+    suite.expect(fx.donor.availableGPUCount() == (serving ? 1u : 2u),
+                 serving ? "compaction_serving_member_keeps_its_donor_gpu" : "compaction_planned_moves_return_donor_gpus");
+  }
+
   // A donor is destroyed once it drains, so a Brain never donates, whether
   // it is a peer or this one.
   for (bool self : {false, true})
@@ -3488,14 +4104,14 @@ static void runCompactionDonorFixtures(TestSuite& suite)
   // while another member of its group is not whole.
   for (bool whole : {false, true})
   {
+    Machine others[2] = {};
+    Rack otherRacks[2] = {};
     CompactionDonorFixture fx(62'013);
     ApplicationDeployment& deployment = *fx.deployment;
     deployment.plan.isStateful = true;
     deployment.plan.moveConstructively = false;
     deployment.nShardGroups = 1;
     deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = 3;
-    Machine others[2] = {};
-    Rack otherRacks[2] = {};
     ContainerView *members[3] = {};
     for (uint32_t index = 0; index < 3; ++index)
     {
@@ -3821,6 +4437,7 @@ int main(void)
         "machine-decommission-evacuation-receipt",
         "machine-decommission-suspended-drain",
         "management-endpoint",
+        "master-missing-vote",
         "neuron-reconnect-inventory",
         "pending-designated-master-recovery",
         "promoted-canonical-connector-recovery",
@@ -3830,7 +4447,8 @@ int main(void)
         "restored-inventory-replay-progress",
         "should-we-connect-family-fallback",
         "stranded-follower-reconnect",
-        "tls-fragmented-artifact-heartbeat-ring"}) == false) return 2;
+        "tls-fragmented-artifact-heartbeat-ring",
+        "vouched-master-election"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
 
@@ -5570,6 +6188,16 @@ int main(void)
       runPendingDesignatedMasterRecoveryFixtures(suite);
       return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
+    if (std::strcmp(testOnly, "master-missing-vote") == 0)
+    {
+      withUniqueMothershipSocket("master_missing_vote_socket_dir_created", [&] { runMasterMissingVoteFixtures(suite); });
+      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (std::strcmp(testOnly, "vouched-master-election") == 0)
+    {
+      withUniqueMothershipSocket("vouched_master_election_socket_dir_created", [&] { runVouchedMasterElectionFixtures(suite); });
+      return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     if (std::strcmp(testOnly, "management-endpoint") == 0)
     {
       runManagementEndpointLifecycleFixtures(suite);
@@ -5615,6 +6243,8 @@ int main(void)
   withUniqueMothershipSocket("direct_master_claim_reconciliation_socket_dir_created", [&] {
     runDirectMasterClaimReconciliationFixtures(suite);
   });
+  withUniqueMothershipSocket("master_missing_vote_socket_dir_created", [&] { runMasterMissingVoteFixtures(suite); });
+  withUniqueMothershipSocket("vouched_master_election_socket_dir_created", [&] { runVouchedMasterElectionFixtures(suite); });
 
   suite.expect(prodigyBrainPeerHeartbeatTimeoutMs <= 5000u, "timing_knobs_bound_production_master_stale_detection");
   suite.expect(prodigyBrainDevPeerHeartbeatTimeoutMs <= 5000u, "timing_knobs_bound_dev_master_stale_detection");
@@ -6546,7 +7176,7 @@ int main(void)
     TrackingBrainIaaS restoredProvider = {};
     TestBrain restored = {};
     restored.iaas = &restoredProvider;
-    restored.enableMachineRetirementAuthority();
+    // A Brain restores its package before it can be elected.
     suite.expect(restored.applyPersistentMasterAuthorityPackage(package),
                  "machine_retirement_crash_before_evacuation_restores_journal");
     suite.expect(restored.retiredMachineIdentities.size() == 1 &&
@@ -6556,6 +7186,27 @@ int main(void)
     suite.expect(restoredProvider.destroyCalls == 0 &&
                      TestBrain::machineRetirementJournalPresent(restored.masterAuthorityRuntimeState),
                  "machine_retirement_crash_before_evacuation_blocks_provider_destroy_and_clear");
+
+    // Once it is the master, an object made from the record stands in for the
+    // machine. Its close has to come back before anything is destroyed.
+    ScopedRing scopedRing = {};
+    restored.enableMachineRetirementAuthority();
+    restored.testReapRetiringMachines();
+    suite.expect(restored.retiringMachinesByNeuron.size() == 1 &&
+                     Ring::socketIsClosing(restored.retiringMachinesByNeuron.begin()->first) &&
+                     restored.machines.empty() && restoredProvider.destroyCalls == 0 &&
+                     TestBrain::machineRetirementJournalPresent(restored.masterAuthorityRuntimeState),
+                 "machine_retirement_crash_before_evacuation_master_closes_a_stand_in_first");
+    if (restored.retiringMachinesByNeuron.size() == 1)
+    {
+      NeuronView *neuron = restored.retiringMachinesByNeuron.begin()->first;
+      Machine *standIn = restored.retiringMachinesByNeuron.begin()->second.machine;
+      Ring::shutdownForExec();
+      scopedRing.created = false;
+      restored.retiringMachinesByNeuron.clear();
+      RingDispatcher::eraseMultiplexee(neuron);
+      delete standIn;
+    }
   }
 
   {
@@ -11713,6 +12364,26 @@ int main(void)
                      reconstructed[0].externalAddress.equals(wormhole.externalAddress),
                  "self_elect_restart_reconstruction_rebuilds_registered_prefix_wormhole");
 
+    // A replica was lost with its machine, and its Neuron returns still
+    // running it. The first inventory gives its slot back; a repeated one
+    // adds nothing.
+    if (deployment != nullptr && restored != nullptr)
+    {
+      brain.ignited = false; // no recovery rebuilds the counts here
+      restored->processLost = true;
+      deployment->nDeployedBase = deployment->nHealthyBase = 0;
+      deployment->countPerMachine[&machine] = 0;
+      deployment->countPerRack[&rack] = 0;
+      for (uint32_t upload = 0; upload < 2; ++upload)
+      {
+        iaas.uploadPlan(replacementPlan);
+        suite.expect(brain.containers.contains(replacementSeed.uuid) && restored->processLost == false &&
+                         deployment->nDeployedBase == 1 && deployment->nHealthyBase == 1 &&
+                         deployment->countPerMachine[&machine] == 1 && deployment->countPerRack[&rack] == 1,
+                     upload == 0 ? "state_upload_counts_a_returned_replica" : "repeated_state_upload_counts_a_returned_replica_once");
+      }
+    }
+
     if (restored != nullptr)
     {
       machine.removeContainerIndexEntry(restored->deploymentID, restored);
@@ -11777,6 +12448,7 @@ int main(void)
     successorPlan.config.type = ApplicationType::stateful;
     successorPlan.isStateful = true;
     successorPlan.canaryCount = 0;
+    oldPlan.hasApiCredentialPolicy = successorPlan.hasApiCredentialPolicy = false;
     // Every launch requires an API credential declaration; this application
     // explicitly declares that it needs no credentials.
     suite.expect(brain.deploymentApiCredentialsAvailableForLaunch(successorPlan) == false,
@@ -11881,6 +12553,7 @@ int main(void)
     successorPlan.config.type = ApplicationType::stateful;
     successorPlan.isStateful = true;
     successorPlan.canaryCount = 0;
+    oldPlan.hasApiCredentialPolicy = successorPlan.hasApiCredentialPolicy = false;
     ApplicationDeployment *old = new ApplicationDeployment();
     old->plan = oldPlan;
     old->state = DeploymentState::none;
@@ -11930,6 +12603,197 @@ int main(void)
     rack.machines.erase(&machine);
     delete successor;
     delete old;
+    thisBrain = savedBrain;
+  });
+
+  // A first rollout restored with planned members only. A former master may
+  // have sent their launches, so each slot is given back once, and only behind
+  // the inventory of its machine or the loss of that machine.
+  withUniqueMothershipSocket("recover_deployments_releases_never_launched_members_socket_dir_created", [&] {
+    ScopedRing scopedRing = {};
+    NoopBrainIaaS provider = {};
+    TestBrain brain = {};
+    brain.iaas = &provider;
+    brain.weAreMaster = true;
+    brain.ignited = true;
+    Mesh mesh = {};
+    brain.mesh = &mesh;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    DeploymentPlan plan = makeDeploymentPlan(62'017, 1);
+    plan.config.type = ApplicationType::stateful;
+    plan.isStateful = true;
+    plan.canaryCount = 0;
+    const uint64_t deploymentID = plan.config.deploymentID();
+    ApplicationDeployment *deployment = new ApplicationDeployment();
+    deployment->plan = plan;
+    deployment->state = DeploymentState::none;
+    deployment->nShardGroups = 1;
+    deployment->nDeployedBase = 3;
+
+    Rack racks[3] = {};
+    Machine machines[3] = {};
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Rack& rack = racks[index];
+      Machine& machine = machines[index];
+      rack.uuid = 62'170 + index;
+      CompactionDonorFixture::seedMachine(machine, rack, uint128_t(0x6201700 + index), IPAddress("10.0.0.130", false).v4 + index,
+                                          MachineState::healthy, MachineLifetime::owned);
+      machine.neuron.machine = &machine;
+      machine.neuron.isFixedFile = true;
+      machine.neuron.fslot = 40 + int(index);
+      machine.neuron.connected = true;
+      brain.racks.insert_or_assign(rack.uuid, &rack);
+      brain.machines.insert(&machine);
+
+      ContainerView *member = new ContainerView();
+      member->uuid = uint128_t(0x6201710 + index);
+      member->applicationID = plan.config.applicationID;
+      member->deploymentID = deploymentID;
+      member->machine = &machine;
+      member->lifetime = ApplicationLifetime::base;
+      member->isStateful = true;
+      member->shardGroup = 0;
+      member->state = ContainerState::planned;
+      deployment->containers.insert(member);
+      deployment->containersByShardGroup.insert(0, member);
+      deployment->racksByShardGroup[0].insert(&rack);
+      deployment->countPerMachine[&machine] = 1;
+      deployment->countPerRack[&rack] = 1;
+      machine.upsertContainerIndexEntry(deploymentID, member);
+      prodigyDebitMachineScalarResources(&machine, plan.config, 1);
+      brain.containers.insert_or_assign(member->uuid, member);
+    }
+    brain.deployments.insert_or_assign(deploymentID, deployment);
+    brain.deploymentsByApp.insert_or_assign(plan.config.applicationID, deployment);
+
+    auto holds = [&](uint32_t index) {
+      return brain.containers.contains(uint128_t(0x6201710 + index)) && deployment->countPerMachine[&machines[index]] == 1 &&
+             machines[index].containersByDeploymentID.contains(deploymentID) && machines[index].nLogicalCores_available == 7;
+    };
+    auto returned = [&](uint32_t index) {
+      return !brain.containers.contains(uint128_t(0x6201710 + index)) && deployment->countPerMachine[&machines[index]] == 0 &&
+             !machines[index].containersByDeploymentID.contains(deploymentID) && machines[index].nLogicalCores_available == 8 &&
+             machines[index].memoryMB_available == 8192 && machines[index].storageMB_available == 4096;
+    };
+
+    // What settles that no Neuron launched the first member, nor still can.
+    {
+      Machine& machine = machines[0];
+      const ContainerView *member = brain.containers.find(uint128_t(0x6201710))->second;
+      String reason = {};
+      auto refusedFor = [&](const String& expected) {
+        reason.assign("stale"_ctv);
+        return brain.plannedMemberNeverLaunched(member, reason) == false && reason.equals(expected);
+      };
+      const String unreported = "its machine has not reported to this master what it runs"_ctv;
+      suite.expect(refusedFor(unreported), "never_launched_needs_an_inventory");
+
+      auto& inventory = brain.containerRetirementInventoryByMachine[machine.uuid];
+      inventory.authorityEpoch = brain.masterAuthorityEpoch;
+      inventory.ioGeneration = machine.neuron.ioGeneration + 1;
+      suite.expect(refusedFor(unreported), "never_launched_ignores_an_inventory_of_another_stream");
+      inventory.ioGeneration = machine.neuron.ioGeneration;
+      inventory.authorityEpoch = brain.masterAuthorityEpoch + 1;
+      suite.expect(refusedFor(unreported), "never_launched_ignores_an_inventory_of_another_master");
+      inventory.authorityEpoch = brain.masterAuthorityEpoch;
+      inventory.present.insert(member->uuid);
+      suite.expect(refusedFor("its machine reports that it runs there"_ctv), "never_launched_refuses_a_reported_member");
+      inventory.present.clear();
+      suite.expect(brain.plannedMemberNeverLaunched(member, reason) && reason.empty(),
+                   "never_launched_follows_from_the_current_inventory");
+
+      machine.neuron.connected = false;
+      suite.expect(refusedFor(unreported), "never_launched_needs_the_stream_of_the_inventory");
+      machine.state = MachineState::missing;
+      suite.expect(refusedFor(unreported), "never_launched_waits_for_a_missing_machine");
+      machine.state = MachineState::hardwareFailure;
+      suite.expect(brain.plannedMemberNeverLaunched(member, reason) && reason.empty(), "never_launched_follows_from_a_machine_declared_gone");
+      machine.state = MachineState::healthy;
+      machine.neuron.connected = true;
+
+      // Recovery, another master and a serving decision each decide first.
+      const String nothing = {};
+      brain.recoveringPersistedNeuronInventory = true;
+      suite.expect(refusedFor(nothing), "never_launched_waits_for_recovery");
+      brain.recoveringPersistedNeuronInventory = false;
+      brain.weAreMaster = false;
+      suite.expect(refusedFor(nothing), "never_launched_is_for_the_master");
+      brain.weAreMaster = true;
+      ProdigyStatefulServingAuthority authority = {};
+      authority.deploymentID = deploymentID;
+      authority.replacementContainerUUID = member->uuid;
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
+      suite.expect(refusedFor(nothing), "never_launched_leaves_a_repair_to_its_serving_decision");
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
+      authority.replacementContainerUUID = 0;
+      ProdigyStatefulServingAuthorityMember named = {};
+      named.containerUUID = member->uuid;
+      authority.members.push_back(named);
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
+      suite.expect(refusedFor(nothing), "never_launched_leaves_a_member_to_its_serving_decision");
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
+      brain.containerRetirementInventoryByMachine.clear();
+    }
+
+    // The rollout itself waits for DNS, so that nothing is placed here.
+    RoutableResourceLease dns = {};
+    dns.kind = RoutableResourceLeaseKind::dnsRecord;
+    dns.owner.deploymentID = deploymentID;
+    dns.dnsDeletePending = true;
+    brain.routableResourceLeaseRuntimeState.push_back(dns);
+    brain.provideAuthoritativeSingleBrainTopology();
+    brain.markMasterAuthorityRuntimeStateDurable();
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(holds(0) && holds(1) && holds(2) && deployment->nDeployedBase == 3,
+                 "recover_deployments_keeps_planned_members_without_proof");
+
+    // The first machine reports without its member, the second one runs its
+    // member, and the third is lost for good.
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      auto& inventory = brain.containerRetirementInventoryByMachine[machines[index].uuid];
+      inventory.authorityEpoch = brain.masterAuthorityEpoch;
+      inventory.ioGeneration = machines[index].neuron.ioGeneration;
+      if (index == 1) inventory.present.insert(uint128_t(0x6201711));
+    }
+    machines[2].neuron.connected = false;
+    machines[2].state = MachineState::hardwareFailure;
+    const uint32_t persistCallsBefore = brain.persistCalls;
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(returned(0) && holds(1) && returned(2) && deployment->containers.size() == 1 && deployment->nDeployedBase == 1 &&
+                     brain.persistCalls > persistCallsBefore,
+                 "recover_deployments_releases_never_launched_members");
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(returned(0) && holds(1) && returned(2) && deployment->containers.size() == 1 && deployment->nDeployedBase == 1,
+                 "recover_deployments_releases_never_launched_members_once");
+
+    Vector<ContainerView *> left = {};
+    for (ContainerView *member : deployment->containers) left.push_back(member);
+    deployment->containers.clear();
+    deployment->containersByShardGroup.clear();
+    for (ContainerView *member : left)
+    {
+      member->machine->removeContainerIndexEntry(member->deploymentID, member);
+      delete member;
+    }
+    brain.containers.clear();
+    brain.containerRetirementInventoryByMachine.clear();
+    brain.routableResourceLeaseRuntimeState.clear();
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      machines[index].neuron.connected = false;
+      machines[index].neuron.isFixedFile = false;
+      machines[index].neuron.fslot = -1;
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+      racks[index].machines.erase(&machines[index]);
+    }
+    delete deployment;
     thisBrain = savedBrain;
   });
 

@@ -145,6 +145,9 @@ def neuron_sent_topics():
     """Every ContainerTopic the Neuron writes to a container's stream."""
     sent = set()
     for path in sorted((ROOT / "prodigy/neuron").glob("*.h")):
+        # It rebuilds frames that containers sent, for the next Neuron to read.
+        if path.name == "container.control.handover.h":
+            continue
         for line in path.read_text().splitlines():
             code = line.split("//")[0]
             if "case ContainerTopic::" in code:
@@ -179,7 +182,11 @@ def sdk_topic_tables():
     ts_text = (sdk / "typescript/neuron_hub.ts").read_text()
     ts_body = ts_text[ts_text.index("export const ContainerTopic"):]
     ts_body = ts_body[:ts_body.index("} as const")]
+    # A Rattle enum has no numbers: they are in its decoder.
+    rattle_text = (sdk / "rattle/wire/src/frame.rt").read_text()
+    rattle_decoder = rattle_text[rattle_text.index("pub fn from_code"):]
     return {
+        "rattle": {int(v): n for v, n in re.findall(r'(\d+) => Ok\(ContainerTopic::([A-Za-z0-9]+)\)', rattle_decoder)},
         "c": {int(v): n for n, v in re.findall(r'PRODIGY_CONTAINER_TOPIC_([A-Z0-9_]+)\s*=\s*(\d+)', c_text)},
         "cpp": entries(enum_body((sdk / "cpp/neuron_hub.h").read_text(), "enum class ContainerTopic")),
         "rust": entries(enum_body((sdk / "rust/neuron_hub.rs").read_text(), "pub enum ContainerTopic")),
@@ -203,7 +210,7 @@ class SdkTopicsMatchProdigy(unittest.TestCase):
 
     def test_tables_parsed(self):
         self.assertEqual(self.prodigy[0], "none")
-        self.assertEqual(self.prodigy[41], "conditionalHandoff")
+        self.assertEqual(self.prodigy[41], "reserved41")
         self.assertIn("statefulShardGroups", self.sent)
         for language, table in self.sdks.items():
             with self.subTest(language=language):

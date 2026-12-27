@@ -821,6 +821,81 @@ static void testApplicationMetrics(TestSuite& suite)
   suite.expect(frames.size() == 1 && equalBytes(frames[0], ping) && drained().size() == 1, "application metrics are offered to a new neuron again");
 }
 
+// The declaration is sent once per connection, only after the Neuron's pong
+// named the capability; a confirmation needs the declaration.
+static void testPairingHandover(TestSuite& suite)
+{
+  using namespace ProdigySDK;
+  struct Subscriber : Dispatch {
+    std::vector<PairingHandover> notices;
+    void pairingHandover(NeuronHub&, U128 retiring, U128 replacement, std::uint32_t deadlineMs) override
+    {
+      notices.push_back({retiring, replacement, deadlineMs});
+    }
+  } subscriber;
+  const U128 retiring = u128Sequence(0x01);
+  const PairingHandover expected {retiring, u128Sequence(0x11), 30'000};
+  const MessageFrame notice = parseFixtureFrame("frame.pairing_handover.notice.bin");
+  const MessageFrame older = parseFixtureFrame("frame.pong.capabilities.bin");
+  const MessageFrame capable = parseFixtureFrame("frame.pong.capabilities_handover.bin");
+  const Bytes declaration = readFixture("frame.pairing_handover.declare.bin");
+  PairingHandover decoded;
+  Bytes payload;
+  suite.expect(notice.topic == ContainerTopic::pairingHandover &&
+                   decodePairingHandoverNotice(readFixture("payload.pairing_handover.notice.bin"), decoded) == Result::ok && decoded == expected,
+               "pairing handover notice matches fixture");
+  suite.expect(buildPairingHandoverConfirmPayload(payload, retiring) == Result::ok &&
+                   equalBytes(payload, readFixture("payload.pairing_handover.confirm.bin")),
+               "pairing handover confirmation matches fixture");
+
+  NeuronHub hub(&subscriber, ContainerParameters {});
+  std::vector<MessageFrame> automatic;
+  auto drained = [&] {
+    std::vector<Bytes> frames;
+    (void)hub.drainQueuedResponseBytes(frames);
+    return frames;
+  };
+  Bytes ping;
+  (void)buildMessageFrame(ping, ContainerTopic::ping, nullptr, 0);
+  (void)hub.handleFrame(capable, automatic);
+  suite.expect(drained().empty(), "an undeclared pairing handover is not sent");
+  hub.queueReplayForNewConnection();
+  hub.declarePairingHandover();
+  hub.declarePairingHandover();
+  suite.expect(hub.confirmPairingHandover(retiring) == Result::ok, "a confirmation before the declaration is no error");
+  std::vector<Bytes> frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping), "pairing handover asks the neuron first");
+  (void)hub.handleFrame(older, automatic);
+  suite.expect(drained().empty(), "pairing handover is never declared to an older neuron");
+  (void)hub.handleFrame(capable, automatic);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], declaration), "pairing handover declaration follows the capability");
+  (void)hub.handleFrame(capable, automatic);
+  hub.declarePairingHandover();
+  suite.expect(drained().empty(), "pairing handover is declared once");
+
+  suite.expect(hub.handleFrame(notice, automatic) == Result::ok && hub.handleFrame(notice, automatic) == Result::ok && automatic.empty() &&
+                   subscriber.notices == std::vector<PairingHandover> {expected, expected},
+               "pairing handover notice reaches the application");
+  suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::pairingHandover, {}}, automatic) == Result::protocol && subscriber.notices.size() == 2,
+               "an empty pairing handover notice is refused");
+  suite.expect(hub.confirmPairingHandover(retiring) == Result::ok, "pairing handover confirmed");
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], readFixture("frame.pairing_handover.confirm.bin")), "pairing handover confirmation frame matches fixture");
+  suite.expect(hub.confirmPairingHandover(U128 {}) == Result::argument && drained().empty(), "a zero secret is never confirmed");
+
+  (void)hub.reportCredentialFailing(CredentialKind::api, "telnyx_bearer", 7, "HTTP 401");
+  (void)hub.confirmPairingHandover(retiring);
+  hub.queueReplayForNewConnection();
+  (void)hub.confirmPairingHandover(retiring);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping), "a new neuron is asked once and hears no old confirmation");
+  (void)hub.handleFrame(capable, automatic);
+  frames = drained();
+  suite.expect(frames.size() == 2 && equalBytes(frames[0], readFixture("frame.credential_failing.api.bin")) && equalBytes(frames[1], declaration),
+               "pairing handover is declared to a new neuron again");
+}
+
 // The canonical fixture pairing: activate, role clients, serviceShardGroup 2,
 // port 3210, secret starting at 0x00 and address starting at 0x20.
 static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint32_t peerShardGroup, const char *peerName)
@@ -972,6 +1047,7 @@ int main(void)
   testStatefulMemberRetired(suite);
   testCredentialFailing(suite);
   testApplicationMetrics(suite);
+  testPairingHandover(suite);
   testCollectionLimits(suite);
   testFrameSizeLimit(suite);
 
@@ -1092,6 +1168,28 @@ int main(void)
       subscriberStream.pairingHash() != 0 &&
           subscriberTfoData.size() == sizeof(std::uint64_t),
       "opinionated aegis stream builds from startup subscription");
+
+  // Reads that always end inside a frame never empty the inbound buffer, so
+  // the bytes of the frames already taken out must not pile up in it.
+  ProdigySDK::Bytes streamed;
+  const ProdigySDK::Bytes message(1000, 0x5a);
+  suite.expect(
+      subscriberStream.session.encryptInto(message, streamed) == ProdigySDK::Result::ok,
+      "opinionated aegis stream frame encrypts");
+  const std::span<const std::uint8_t> frameBytes(streamed);
+  subscriberStream.appendInbound(frameBytes.first(40));
+  std::size_t received = 0;
+  for (std::size_t index = 0; index < 2000; index += 1)
+  {
+    subscriberStream.appendInbound(frameBytes.subspan(40));
+    subscriberStream.appendInbound(frameBytes.first(40));
+    const std::optional<ProdigySDK::Bytes> plaintext = subscriberStream.dequeueInboundPlaintext();
+    received += plaintext.has_value() && *plaintext == message;
+  }
+  suite.expect(received == 2000, "opinionated aegis stream reads frames split across appends");
+  suite.expect(
+      subscriberStream.rBuffer.outstandingBytes() == 40 && subscriberStream.rBuffer.tentativeCapacity() < 16 * streamed.size(),
+      "opinionated aegis stream reuses the room of consumed frames");
 
   ProdigySDK::MessageFrame adoptedFrame;
   ProdigySDK::Bytes adoptedBytes = readFixture("frame.resource_delta.adopted.bin");
@@ -1407,6 +1505,36 @@ int main(void)
   }) == ProdigySDK::Result::ok &&
           equalBytes(outboundStatisticsFrame, readFixture("frame.statistics.demo.bin")),
       "hub statistics frame builder");
+
+  // The Neuron closes the stream on a frame of more than 1024 pairs.
+  std::vector<ProdigySDK::MetricPair> manyMetrics;
+  for (std::uint64_t index = 0; index < 2u * 1024u + 1u; ++index)
+  {
+    manyMetrics.push_back(ProdigySDK::MetricPair {index, index * 3u});
+  }
+  ProdigySDK::Bytes splitStatistics;
+  for (const auto& [first, last] : {std::pair {0, 1024}, std::pair {1024, 2048}, std::pair {2048, 2049}})
+  {
+    ProdigySDK::Bytes frame;
+    suite.expect(
+        ProdigySDK::buildStatisticsFrame(frame, std::vector<ProdigySDK::MetricPair>(manyMetrics.begin() + first, manyMetrics.begin() + last)) == ProdigySDK::Result::ok,
+        "hub statistics part");
+    splitStatistics.insert(splitStatistics.end(), frame.begin(), frame.end());
+  }
+  suite.expect(
+      hub.publishStatistics(outboundStatisticsFrame, manyMetrics) == ProdigySDK::Result::ok &&
+          equalBytes(outboundStatisticsFrame, splitStatistics),
+      "hub statistics split into frames");
+  ProdigySDK::NeuronHub statisticsHub(nullptr, parameters);
+  statisticsHub.queueStatistics(manyMetrics);
+  std::vector<ProdigySDK::Bytes> queuedStatistics;
+  suite.expect(statisticsHub.drainQueuedResponseBytes(queuedStatistics) == ProdigySDK::Result::ok && queuedStatistics.size() == 3, "hub queued statistics split");
+  ProdigySDK::Bytes joinedStatistics;
+  for (const ProdigySDK::Bytes& frame : queuedStatistics)
+  {
+    joinedStatistics.insert(joinedStatistics.end(), frame.begin(), frame.end());
+  }
+  suite.expect(equalBytes(joinedStatistics, splitStatistics), "hub queued statistics keep their order");
 
   RecordingDispatch resizeDispatch;
   ProdigySDK::NeuronHub resizeHub(&resizeDispatch, parameters);

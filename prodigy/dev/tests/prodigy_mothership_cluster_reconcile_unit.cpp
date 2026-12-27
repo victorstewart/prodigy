@@ -3,6 +3,7 @@
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 class TestSuite {
@@ -389,12 +390,14 @@ int main(void)
         &failure,
         &localMachine,
         false);
-    suite.expect(built, "reconcile_local_add_builds");
-    suite.expect(failure.size() == 0, "reconcile_local_add_no_failure");
-    suite.expect(changed, "reconcile_local_add_changed");
-    suite.expect(request.readyMachines.size() == 1, "reconcile_local_add_marks_ready_machine");
-    suite.expect(request.readyMachines[0].sameIdentityAs(localMachine), "reconcile_local_add_matches_local_machine");
-    suite.expect(request.removedMachines.size() == 0, "reconcile_local_add_no_removed_machine");
+    // Only the Brain can issue the credentials that a new member needs.
+    suite.expect(built == false && changed == false, "reconcile_local_add_to_existing_cluster_refused");
+    suite.expect(request.readyMachines.empty() && request.adoptedMachines.empty(), "reconcile_local_add_requests_nothing");
+    suite.expect(std::strstr(failure.c_str(), "list it in machines") != nullptr, "reconcile_local_add_names_the_way_to_add_it");
+
+    built = mothershipBuildDesiredClusterReconcileRequest(
+        localControlCluster, localDesiredCluster, remoteOnlyTopology, request, changed, &failure, &localMachine, true);
+    suite.expect(built && changed == false && failure.empty(), "reconcile_local_member_needs_no_change");
   }
 
   {
@@ -426,6 +429,38 @@ int main(void)
     suite.expect(request.removedMachines.size() == 1, "reconcile_remove_adopted_marks_machine");
     suite.expect(request.removedMachines[0].sameIdentityAs(existingBrain), "reconcile_remove_adopted_matches_machine");
     suite.expect(request.adoptedMachines.size() == 0, "reconcile_remove_adopted_no_missing_adds");
+  }
+
+  {
+    // Beside a running Prodigy the probe has addresses, but no UUID.
+    ClusterTopology topology = {};
+    for (const char *address : {"10.0.0.5", "10.0.0.6"})
+    {
+      ClusterMachine& member = topology.machines.emplace_back();
+      member.uuid = 0x51 + topology.machines.size();
+      prodigyAppendUniqueClusterMachineAddress(member.addresses.privateAddresses, String(address));
+    }
+    ClusterMachine probe = {}, found = {};
+    prodigyAppendUniqueClusterMachineAddress(probe.addresses.privateAddresses, "10.0.0.6"_ctv);
+    failure.assign("stale"_ctv);
+    suite.expect(mothershipFindLocalMachineInTopology(topology, probe, true, found, &failure) && found.uuid == topology.machines[1].uuid && failure.empty(),
+                 "find_local_machine_by_address_beside_a_running_prodigy");
+
+    ClusterMachine stranger = {};
+    prodigyAppendUniqueClusterMachineAddress(stranger.addresses.privateAddresses, "10.0.0.7"_ctv);
+    suite.expect(mothershipFindLocalMachineInTopology(topology, stranger, true, found, &failure) == false && failure.size() > 0,
+                 "find_local_machine_running_prodigy_without_a_match_is_unknown");
+    suite.expect(mothershipFindLocalMachineInTopology(topology, stranger, false, found, &failure) == false && failure.empty(),
+                 "find_local_machine_without_prodigy_is_no_member");
+    stranger = probe;
+    stranger.uuid = 0x99;
+    suite.expect(mothershipFindLocalMachineInTopology(topology, stranger, false, found, &failure) == false && failure.empty() && found.uuid == 0x99,
+                 "find_local_machine_goes_by_its_uuid_if_known");
+
+    topology.machines.push_back(topology.machines[1]);
+    topology.machines[2].uuid = 0x77;
+    suite.expect(mothershipFindLocalMachineInTopology(topology, probe, true, found, &failure) == false && failure.size() > 0,
+                 "find_local_machine_refuses_an_ambiguous_address");
   }
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

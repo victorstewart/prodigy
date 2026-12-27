@@ -949,7 +949,7 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
 enum class RetirementReceiptTicket : uint8_t { none, drainsAfterFinalReceipt, drainsBeforeFinalReceipt, drainsAfterEpochLoss };
 
 static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suite, bool frontierElection = false,
-    RetirementReceiptTicket ticket = RetirementReceiptTicket::none)
+    RetirementReceiptTicket ticket = RetirementReceiptTicket::none, bool oneBrainGone = false)
 {
   ScopedFreshRing ring = {};
   StreamingTestBrain brain = {};
@@ -1116,6 +1116,53 @@ static void testRecoveryResumesOnFinalRetirementAuthorityReceipt(TestSuite& suit
                          !brain.recoveryAwaitingRetirementAuthorityAck,
                      "recovery_resumes_when_superseded_authority_ticket_drains");
     }
+  }
+  else if (oneBrainGone)
+  {
+    // One of three Brains is gone. The pass needs the others' receipts only.
+    BrainView& gone = peers[1];
+    auto connect = [&](bool connected) { gone.connected = gone.isFixedFile = gone.registrationFresh = connected; };
+    connect(false);
+    uint32_t acknowledged = 0, required = 0;
+    suite.expect(!brain.containerRetirementAuthorityAcknowledged(&acknowledged, &required) && required == 1,
+                 "absent_brain_leaves_the_gate_to_a_majority");
+    acknowledge(peers[0]);
+    suite.expect(brain.containerRetirementAuthorityAcknowledged(&acknowledged, &required) && acknowledged == 1 && required == 1 &&
+                     brain.deploymentsWaitingForDNS.contains(deploymentID) && !brain.deploymentRecoveryOwed,
+                 "recovery_pass_completes_without_an_absent_brain");
+
+    // A record of a kind that not every Brain is known to decode still waits.
+    for (BrainView& peer : peers) peer.statefulServingAuthorityCapabilityAcknowledged = true;
+    suite.expect(!brain.statefulTopologyRetirementPeersCapable() && !brain.statefulTopologyRetirementActivationEnabled(),
+                 "absent_brain_without_a_proof_holds_a_new_record_kind");
+    connect(true);
+    gone.containerRetirementCapabilityAcknowledged = false;
+    brain.noteProvenBrainCapabilities(&gone);
+    suite.expect(!brain.containerRetirementAuthorityAcknowledged(), "connected_brain_without_the_capability_blocks");
+    gone.containerRetirementCapabilityAcknowledged = true;
+    brain.noteProvenBrainCapabilities(&gone);
+    suite.expect(brain.containerRetirementAuthorityAcknowledged(&acknowledged, &required) && acknowledged == 1 && required == 2,
+                 "returned_brain_counts_again");
+    connect(false);
+    suite.expect(brain.statefulTopologyRetirementPeersCapable() && brain.statefulTopologyRetirementActivationEnabled() &&
+                     !brain.statefulServingPeersCapable(false, true),
+                 "absent_brain_counts_for_what_it_proved_on_its_last_connection");
+    // The record of served versions decides elections and recovery, so the
+    // loss of a Brain may not take it out of the replicated state.
+    for (BrainView& peer : peers) peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+    connect(true);
+    brain.noteProvenBrainCapabilities(&gone);
+    connect(false);
+    gone.lateLaunchHealthGraceCapabilityAcknowledged = false;
+    brain.adoptServedDeploymentRecord(Vector<uint64_t>{deploymentID}, true);
+    brain.refreshMasterAuthorityRuntimeStateFromLiveFields();
+    suite.expect(brain.masterAuthorityRuntimeState.servedDeployments == Vector<uint64_t>{deploymentID} &&
+                     brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown,
+                 "absent_brain_does_not_end_the_replicated_served_record");
+    brain.transportCredentialBootstrapRequired = false;
+    brain.hasCompletedInitialMasterElection = false;
+    suite.expect(!brain.containerRetirementAuthorityAcknowledged() && !brain.statefulTopologyRetirementPeersCapable(),
+                 "without_the_frontier_election_every_brain_is_needed");
   }
   else
   {

@@ -972,6 +972,23 @@ int main()
     assert(failure=="private local Brain owner differs from recovery member"_ctv);
     auto wrongTopology=topology; wrongTopology.machines[0].uuid=member+1;
     assert(!mothershipRuntimeRecoverySnapshotValid(local,snapshot,cluster,member,wrongTopology,&failure));
+    // The source keeps measuring its Internet link until it is frozen.
+    auto measured=snapshot; ++measured.topology.version;
+    measured.topology.machines[0].hardware.network.internet.attempted=true;
+    assert(mothershipRuntimeRecoverySnapshotValid(local,measured,cluster,member,topology,&failure));
+    assert(!mothershipRuntimeRecoverySnapshotValid(local,snapshot,cluster,member,measured.topology,&failure));
+    assert(failure=="private Brain snapshot topology differs from recovery cohort"_ctv);
+    // Its first complete inventory may also arrive after the admission.
+    auto inventoried=measured; auto& inventory=inventoried.topology.machines[0].hardware;
+    inventory.collectedAtMs=topology.machines[0].hardware.collectedAtMs+1; inventory.inventoryComplete=true;
+    inventory.cpu.logicalCores=4; inventory.memory.totalMB=8192;
+    assert(mothershipRuntimeRecoverySnapshotValid(local,inventoried,cluster,member,topology,&failure));
+    auto resized=inventoried; ++resized.topology.machines[0].totalMemoryMB;
+    assert(!mothershipRuntimeRecoverySnapshotValid(local,resized,cluster,member,topology,&failure));
+    auto measuredSameVersion=measured; measuredSameVersion.topology.version=topology.version;
+    assert(!mothershipRuntimeRecoverySnapshotValid(local,measuredSameVersion,cluster,member,topology,&failure));
+    auto measuredAndMoved=measured; measuredAndMoved.topology.machines[0].rackUUID+=1;
+    assert(!mothershipRuntimeRecoverySnapshotValid(local,measuredAndMoved,cluster,member,topology,&failure));
     snapshot.masterAuthority.runtimeState.updateSelf.state=
         uint8_t(ProdigyPersistentUpdateSelfState::Phase::waitingForBundleEchos);
     assert(!mothershipRuntimeRecoverySnapshotValid(local,snapshot,cluster,member,topology,&failure));

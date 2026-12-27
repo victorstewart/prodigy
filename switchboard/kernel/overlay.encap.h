@@ -1,6 +1,7 @@
 #pragma once
 
 #include <switchboard/kernel/csum.h>
+#include <switchboard/kernel/overlay.egress.device.h>
 #include <switchboard/kernel/overlay.routing.h>
 #include <switchboard/kernel/packet.too.big.h>
 #include <switchboard/kernel/services.h>
@@ -385,12 +386,12 @@ struct {
 } sb_dev_mtu SEC(".maps");
 
 // Hosted ingress wraps the whole packet in one more IPv6 (40) or IPv4 (20)
-// header toward the prefix owner, out of the device this program is attached
-// to. A packet, or any segment of a GSO packet, that the envelope would push
-// past that device's MTU is refused with Packet Too Big (or Fragmentation
-// Needed) carrying the MTU that leaves room. Otherwise a single packet fails
-// encapsulation and a GSO segment is lost on the wire, both uncounted and
-// unanswered.
+// header toward the prefix owner, out of the device its route leaves on: this
+// program's own, or the one that holds the route's source address. A packet, or
+// any segment of a GSO packet, that the envelope would push past that device's
+// MTU is refused with Packet Too Big (or Fragmentation Needed) carrying the MTU
+// that leaves room. Otherwise a single packet fails encapsulation and a GSO
+// segment is lost on the wire, both uncounted and unanswered.
 __attribute__((__always_inline__)) static inline bool switchboardHostedIngressFits(struct __sk_buff *skb,
                                                                                     const struct switchboard_overlay_machine_route *route,
                                                                                     int tooBigDelivery,
@@ -401,9 +402,13 @@ __attribute__((__always_inline__)) static inline bool switchboardHostedIngressFi
   {
     return true;
   }
-  __u32 zero = 0;
-  const __u32 *configuredMTU = bpf_map_lookup_elem(&sb_dev_mtu, &zero);
-  const __u32 deviceMTU = configuredMTU != NULL ? *configuredMTU : 0;
+  __u32 deviceMTU = overlayOtherEgressMTU(route, skb->ifindex);
+  if (deviceMTU == 0)
+  {
+    __u32 zero = 0;
+    const __u32 *configuredMTU = bpf_map_lookup_elem(&sb_dev_mtu, &zero);
+    if (configuredMTU != NULL) deviceMTU = *configuredMTU;
+  }
   if (deviceMTU == 0)
   {
     return true;

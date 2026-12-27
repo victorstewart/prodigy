@@ -58,6 +58,12 @@ public:
   // group's `clients`).  Prodigy pairs subscribers of other applications only
   // with the holder; the generation grows on every holder change.
   virtual void singleHolder(uint8_t role, uint32_t shardGroup, uint64_t generation, bool isHolder) {}
+  // Sent only after declarePairingHandover(). Use the replacement pairing for
+  // new work, finish what is in flight on the retiring one, close it and call
+  // confirmPairingHandover(retiring). Prodigy revokes the retiring pairing
+  // then, or once deadlineMs has passed. If the replacement is revoked first,
+  // the retiring pairing is in ordinary use again.
+  virtual void pairingHandover(uint128_t retiring, uint128_t replacement, uint32_t deadlineMs) {}
 };
 
 class NeuronHubSingleHolderState {
@@ -168,9 +174,14 @@ private:
   bool neuronAcceptsApplicationMetrics = false;
   bool applicationMetricsOffered = false;
   bool applicationMetricsOfferSent = false;
+  bool neuronAcceptsPairingHandover = false;
+  bool pairingHandoverDeclared = false;
+  bool pairingHandoverDeclarationSent = false;
 
   void forgetNeuronCapabilities(void)
   {
+    neuronAcceptsPairingHandover = false;
+    pairingHandoverDeclarationSent = false;
     neuronAcceptsApplicationMetrics = false;
     applicationMetricsOfferSent = false;
     nCredentialFailuresSent = 0;
@@ -205,6 +216,14 @@ private:
     if (applicationMetricsOffered == false || applicationMetricsOfferSent ||
         prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot) == false) return;
     if (neuronAcceptsApplicationMetrics) applicationMetricsOfferSent = queueEmptyFrame(ContainerTopic::applicationMetrics);
+    else if (neuronCapabilitiesAsked == false) neuronCapabilitiesAsked = queueEmptyFrame(ContainerTopic::ping);
+  }
+
+  void sendPairingHandoverDeclaration(void)
+  {
+    if (pairingHandoverDeclared == false || pairingHandoverDeclarationSent ||
+        prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot) == false) return;
+    if (neuronAcceptsPairingHandover) pairingHandoverDeclarationSent = queueEmptyFrame(ContainerTopic::pairingHandover);
     else if (neuronCapabilitiesAsked == false) neuronCapabilitiesAsked = queueEmptyFrame(ContainerTopic::ping);
   }
 
@@ -382,6 +401,7 @@ private:
 
     sendCredentialFailures();
     sendApplicationMetricsOffer();
+    sendPairingHandoverDeclaration();
 
     if (prodigyNeuronHubShouldFlushBufferedNeuronFrames(
             prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot),
@@ -593,6 +613,28 @@ public:
   {
     applicationMetricsOffered = true;
     sendApplicationMetricsOffer();
+  }
+
+  // Tell Prodigy that this container takes part in pairing handovers
+  // (NeuronHubDispatch::pairingHandover). Call it once; every new Neuron
+  // connection hears it again. Without it a replaced pairing overlaps its
+  // successor for a few seconds and is then revoked.
+  void declarePairingHandover(void)
+  {
+    pairingHandoverDeclared = true;
+    sendPairingHandoverDeclaration();
+  }
+
+  // This container no longer uses the retiring pairing. Keep its entry until
+  // the revoke arrives. Returns false for a zero secret.
+  bool confirmPairingHandover(uint128_t retiring)
+  {
+    if (retiring == 0) return false;
+    // Lost with the connection it was asked on; the deadline covers it.
+    if (pairingHandoverDeclarationSent == false) return true;
+    String payload = {};
+    ProdigyWire::Writer(payload).u128(retiring);
+    return queuePackedFrame(ContainerTopic::pairingHandover, payload);
   }
 
   // Answers applicationMetricsRequested. Returns false if a metric is
@@ -928,6 +970,18 @@ public:
             neuronAcceptsApplicationMetrics = true;
             sendApplicationMetricsOffer();
           }
+          if ((capabilities & ProdigyNeuronCapabilityPairingHandover) != 0)
+          {
+            neuronAcceptsPairingHandover = true;
+            sendPairingHandoverDeclaration();
+          }
+          break;
+        }
+      case ContainerTopic::pairingHandover:
+        {
+          ProdigyPairingHandover notice = {};
+          if (prodigyDecodePairingHandover(args, uint64_t(terminal - args), notice))
+            target->pairingHandover(notice.retiring, notice.replacement, notice.deadlineMs);
           break;
         }
       case ContainerTopic::applicationMetrics:

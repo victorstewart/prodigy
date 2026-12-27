@@ -78,10 +78,6 @@ public:
     return false;
   }
 
-  // A subscription can restrict a single service without excluding other
-  // edges to the same advertiser.
-  virtual bool permitsSubscriptionPairing(const MeshNode *, uint64_t) const { return true; }
-
   // True while this node declares `service` but may not advertise it at all
   // (a single-holder member demoted for a lost control stream).
   virtual bool advertisementGated(uint64_t service) const
@@ -89,6 +85,10 @@ public:
     (void)service;
     return false;
   }
+
+  // True while this advertiser is about to stop or its retirement is planned:
+  // a client that can be paired with another one is.
+  virtual bool leavingService(void) const { return false; }
 
   // True when this advertiser may not be paired with `subscriber`: a member
   // of a single-holder deployment that is not its shard group's durable

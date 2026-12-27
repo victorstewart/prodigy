@@ -39,9 +39,120 @@ static void activationBindingDigestCoversParentAndChild()
   std::printf("PASS: activation_binding_digest_covers_parent_and_child\n");
 }
 
+// A Neuron repeats its Internet benchmark by itself, sends a new inventory when
+// it starts, and the Brain advances the topology version for each result. A
+// recorded recovery must survive that, and nothing else.
+static void laterObservationsKeepRecoveryTopology()
+{
+  ClusterTopology recorded = {};
+  recorded.version = 7;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ClusterMachine machine = {};
+    machine.uuid = uint128_t(0xE10 + index);
+    machine.rackUUID = index + 1;
+    machine.isBrain = true;
+    machine.ssh.address.snprintf<"198.51.100.{itoa}"_ctv>(index + 1);
+    machine.hardware.inventoryComplete = true;
+    machine.hardware.collectedAtMs = 10;
+    machine.hardware.cpu.logicalCores = 4;
+    machine.hardware.memory.totalMB = 8192;
+    machine.totalMemoryMB = 8192;
+    recorded.machines.push_back(machine);
+  }
+  const auto tolerated = [&](const ClusterTopology& current) {
+    const bool live = prodigyClusterTopologyDiffersAtMostInObservations(recorded, current);
+    assert(live == MothershipClusterRegistry::remoteRuntimeRecoveryParentToDeclaredTopologyValid(recorded, current));
+    assert(live == MothershipClusterRegistry::remoteRuntimeRecoveryRackOnlyTopologyDriftValid(recorded, current));
+    return live;
+  };
+  assert(tolerated(recorded));
+  auto measured = recorded;
+  ++measured.version;
+  measured.machines[1].hardware.network.internet.attempted = true;
+  measured.machines[1].hardware.network.internet.latencyMs = 12;
+  measured.machines[1].hardware.network.internet.downloadMbps = 940;
+  measured.machines[1].hardware.network.internet.uploadMbps = 880;
+  measured.machines[1].hasInternetAccess = prodigyMachineHardwareHasInternetAccess(measured.machines[1].hardware);
+  assert(measured.machines[1].hasInternetAccess != recorded.machines[1].hasInternetAccess);
+  assert(tolerated(measured));
+  auto measuredTwice = measured;
+  ++measuredTwice.version;
+  measuredTwice.machines[2].hardware.network.internet.attempted = true;
+  assert(tolerated(measuredTwice));
+
+  // The same result without a newer version is not a later observation.
+  auto sameVersion = measured;
+  sameVersion.version = recorded.version;
+  assert(!tolerated(sameVersion));
+  auto stale = measured;
+  stale.version = recorded.version - 1;
+  assert(!tolerated(stale));
+  auto staleOnly = recorded;
+  --staleOnly.version;
+  assert(!tolerated(staleOnly));
+
+  const auto refused = [&](auto&& change) {
+    auto changed = measured;
+    change(changed.machines[1]);
+    assert(!tolerated(changed));
+  };
+  refused([](ClusterMachine& machine) { ++machine.uuid; });
+  refused([](ClusterMachine& machine) { machine.ssh.address = "198.51.100.99"_ctv; });
+  refused([](ClusterMachine& machine) { machine.ssh.user = "other"_ctv; });
+  refused([](ClusterMachine& machine) { ++machine.totalMemoryMB; });
+  refused([](ClusterMachine& machine) { ++machine.ownedMemoryMB; });
+  refused([](ClusterMachine& machine) { ++machine.hardware.memory.totalMB; });
+  refused([](ClusterMachine& machine) { machine.isBrain = false; });
+  // Internet access that the measurement does not support is a change by itself.
+  refused([](ClusterMachine& machine) { machine.hardware.network.internet.downloadMbps = 0; machine.hardware.network.internet.uploadMbps = 0; machine.hardware.network.internet.latencyMs = 0; });
+  auto reordered = measured;
+  std::swap(reordered.machines[0], reordered.machines[1]);
+  assert(!tolerated(reordered));
+  auto removed = measured;
+  removed.machines.pop_back();
+  assert(!tolerated(removed));
+
+  // Only the handoff check accepts a rack change; a live comparison does not.
+  auto rack = measured;
+  rack.machines[1].rackUUID = 17;
+  assert(!prodigyClusterTopologyDiffersAtMostInObservations(recorded, rack));
+  assert(!MothershipClusterRegistry::remoteRuntimeRecoveryParentToDeclaredTopologyValid(recorded, rack));
+  assert(MothershipClusterRegistry::remoteRuntimeRecoveryRackOnlyTopologyDriftValid(recorded, rack));
+
+  // The first complete inventory of a member may arrive after the admission,
+  // and a restarted one sends another.
+  auto pending = recorded;
+  pending.machines[1].hardware = {};
+  std::swap(recorded, pending);
+  auto inventory = recorded;
+  ++inventory.version;
+  inventory.machines[1].hardware = pending.machines[1].hardware;
+  assert(tolerated(inventory));
+  inventory.version = recorded.version;
+  assert(!tolerated(inventory));
+  std::swap(recorded, pending);
+  inventory = measured;
+  inventory.machines[1].hardware.collectedAtMs = 11;
+  inventory.machines[1].hardware.memory.totalMB = 8191;
+  assert(tolerated(inventory));
+  const auto refusedInventory = [&](auto&& change) {
+    auto changed = inventory;
+    change(changed.machines[1]);
+    assert(!tolerated(changed));
+  };
+  // Changed capacity shows in the totals; an older or incomplete one is no inventory.
+  refusedInventory([](ClusterMachine& machine) { machine.totalMemoryMB = 4096; });
+  refusedInventory([](ClusterMachine& machine) { machine.hardware.collectedAtMs = 9; });
+  refusedInventory([](ClusterMachine& machine) { machine.hardware.inventoryComplete = false; });
+  refusedInventory([](ClusterMachine& machine) { machine.ssh.address = "198.51.100.99"_ctv; });
+  std::printf("PASS: later_observations_keep_recovery_topology\n");
+}
+
 int main(void)
 {
   activationBindingDigestCoversParentAndChild();
+  laterObservationsKeepRecoveryTopology();
   std::string directoryTemplatePath = prodigyTestScratchTemplate("prodigy-upgrade-admission-registry-XXXXXX"); char *directoryTemplate = directoryTemplatePath.data();
   char *directory = ::mkdtemp(directoryTemplate);
   assert(directory != nullptr);
@@ -322,6 +433,31 @@ int main(void)
   assert(registry.withdrawRemoteRuntimeRecoveryCohort(remote.clusterUUID, withdrawnAtStage.operationID, recoveryStored, &failure));
   assert(registry.remoteRuntimeRecoveryPending(remote.clusterUUID, recoveryPending, &failure));
   assert(!recoveryPending);
+  {
+    // A restart of the source, or of its whole machine, keeps the exit open.
+    const auto& saved = recovery.members[0];
+    bool restarted = true;
+    assert(MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved, saved, restarted) && !restarted);
+    auto process = saved;
+    ++process.sourceProcessPID; ++process.sourceProcessStartTicks;
+    assert(MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved, process, restarted) && restarted);
+    auto reusedPID = saved;
+    ++reusedPID.sourceProcessStartTicks;
+    assert(MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved, reusedPID, restarted) && restarted);
+    auto rebooted = process;
+    rebooted.bootID = "00000000-0000-4000-8000-0000000000aa"_ctv;
+    assert(MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved, rebooted, restarted) && restarted);
+    auto otherMachine = saved;
+    otherMachine.linuxMachineID = "ffffffffffffffffffffffffffffffff"_ctv;
+    assert(!MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved, otherMachine, restarted));
+    auto otherMember = saved;
+    ++otherMember.machineUUID;
+    assert(!MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved, otherMember, restarted));
+    auto stopped = saved;
+    stopped.sourceProcessPID = 0;
+    assert(!MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved, stopped, restarted));
+    std::printf("PASS: withdrawal_survives_a_source_restart\n");
+  }
   auto wrongBoot = recovery;
   wrongBoot.members[0].bootID.assign("not-a-kernel-boot-id"_ctv);
   assert(!registry.admitRemoteRuntimeRecoveryCohort(wrongBoot, remote, recoveryStored, resumed, &failure));
@@ -589,6 +725,24 @@ int main(void)
   assert(registry.loadRemoteRuntimeRecoveryCohort(remote.clusterUUID,activeParent.operationID,loadedParent,&failure));
   String loadedParentBytes={}; assert(BitseryEngine::serialize(loadedParentBytes,loadedParent)); assert(loadedParentBytes==activeParentBytes);
   assert(registry.admitRemoteRuntimeRecoveryHandoff(activeHandoff, remote, activeChild, activeStored, recoveryStored, resumed, &failure) && resumed);
+  // Nothing recorded an upgrade admission for the successor. Withdraw and
+  // abort verify it against the parent it was bound to.
+  MothershipClusterRegistry::RemoteRuntimeRecoveryAuthority authority={};
+  MothershipUpgradeAdmissionRecord noAdmission={};
+  assert(!registry.loadUpgradeAdmission(remote.clusterUUID,activeChild.operationID,noAdmission,&failure));
+  assert(registry.loadRemoteRuntimeRecoveryAuthority(recoveryStored,authority,&failure));
+  assert(authority.handedOff && authority.activationSuccessor && authority.handoff.parentOperationID==activeParent.operationID);
+  auto otherAuthority=recoveryStored; otherAuthority.admissionRecordSHA256=digest('9');
+  assert(!registry.loadRemoteRuntimeRecoveryAuthority(otherAuthority,authority,&failure));
+  assert(failure=="remote runtime recovery child differs from its recorded handoff"_ctv);
+  assert(registry.loadRemoteRuntimeRecoveryAuthority(activeParent,authority,&failure));
+  assert(!authority.handedOff && !authority.activationSuccessor && authority.admission.operationID==activeParent.operationID);
+  otherAuthority=activeParent; otherAuthority.admissionRecordSHA256=digest('9');
+  assert(!registry.loadRemoteRuntimeRecoveryAuthority(otherAuthority,authority,&failure));
+  assert(failure=="remote runtime recovery differs from its recorded upgrade admission"_ctv);
+  otherAuthority=activeParent; otherAuthority.operationID=uint128_t(0xd2ff);
+  assert(!registry.loadRemoteRuntimeRecoveryAuthority(otherAuthority,authority,&failure));
+  std::printf("PASS: recovery_authority_follows_the_recorded_binding\n");
   auto forgedActiveBinding=activeChild; forgedActiveBinding.admissionRecordSHA256=digest('9');
   auto forgedActiveHandoff=activeHandoff; forgedActiveHandoff.childAdmissionSHA256=forgedActiveBinding.admissionRecordSHA256;
   assert(MothershipClusterRegistry::remoteRuntimeRecoveryInitialCohortDigest(forgedActiveBinding,forgedActiveHandoff.childCohortSHA256));
@@ -724,6 +878,7 @@ int main(void)
   assert(!MothershipClusterRegistry::remoteRuntimeRecoveryHandoffValid(decreasedDeclaredTopology));
   auto staleHardware = handoff.declaredTopology;
   staleHardware.machines[0].hardware.collectedAtMs = parentTopology.machines[0].hardware.collectedAtMs;
+  ++staleHardware.machines[0].hardware.cpu.logicalCores;
   assert(!MothershipClusterRegistry::remoteRuntimeRecoveryParentToDeclaredTopologyValid(parentTopology, staleHardware));
   auto versionOnlyAdvance = parentTopology;
   ++versionOnlyAdvance.version;
@@ -765,6 +920,101 @@ int main(void)
   assert(handoffLoaded.parentCohortSHA256 == parentSHA256 && handoffLoaded.observedTopology == observedTopology);
   bool parentSuperseded = false;
   assert(registry.remoteRuntimeRecoveryParentSuperseded(handoffParent, parentSuperseded, &failure) && parentSuperseded);
+  assert(registry.loadRemoteRuntimeRecoveryAuthority(recoveryStored, authority, &failure));
+  assert(authority.handedOff && !authority.activationSuccessor && authority.admission.operationID == handoffChild.operationID);
+  assert(authority.handoff.observedTopology == observedTopology);
+  // The next cluster report moves the registry to the racks the handoff
+  // observed. Both of its topologies identify the child, nothing else does.
+  assert(MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(handoffLoaded, remote.topology));
+  assert(MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(handoffLoaded, observedTopology));
+  auto laterReport = observedTopology;
+  ++laterReport.version;
+  laterReport.machines[1].hardware.network.internet.attempted = true;
+  assert(MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(handoffLoaded, laterReport));
+  laterReport.machines[1].rackUUID = 18;
+  assert(!MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(handoffLoaded, laterReport));
+  assert(!MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(handoffLoaded, addressDriftTopology));
+  std::printf("PASS: handoff_child_registration_follows_the_observed_racks\n");
+  // The child sealed its admission's digest, so a fresh plan of the same
+  // operation may not replace that record.
+  auto replannedChild = handoffAdmission;
+  replannedChild.observationReportSHA256 = digest('8');
+  assert(!registry.recordUpgradeAdmission(replannedChild, recorded, resumed, &failure));
+  assert(failure == "a runtime recovery operation sealed this upgrade admission; resume that operation or plan with a new operation ID"_ctv);
+  assert(registry.recordUpgradeAdmission(handoffAdmission, recorded, resumed, &failure) && resumed);
+  // A withdrawn or aborted child left its source running, so the handed-off
+  // parent stays superseded: nothing is pending and a corrected release may
+  // be admitted.
+  for (const bool aborted : {false, true})
+  {
+    std::string terminalTemplate = prodigyTestScratchTemplate("prodigy-upgrade-admission-terminal-child-XXXXXX");
+    assert(::mkdtemp(terminalTemplate.data()) != nullptr);
+    ScopedTestDirectory terminalDirectory {terminalTemplate};
+    MothershipClusterRegistry terminal(String(terminalTemplate.c_str()));
+    const auto recordAdmission = [&](uint128_t operationID, String& sha256) {
+      auto admission = expectedEligibleAdmission;
+      admission.operationID = operationID;
+      assert(terminal.recordUpgradeAdmission(admission, recorded, resumed, &failure));
+      String bytes = {};
+      assert(BitseryEngine::serialize(bytes, admission) && prodigyComputeSHA256Hex(bytes, sha256));
+    };
+    const auto advanceToFrozen = [&]() {
+      for (const auto nextPhase : {MothershipRemoteRuntimeRecoveryPhase::staged, MothershipRemoteRuntimeRecoveryPhase::fenced,
+                                   MothershipRemoteRuntimeRecoveryPhase::frozen})
+      {
+        auto next = recoveryStored;
+        next.phase = nextPhase;
+        addPhaseReceipts(next);
+        if (nextPhase == MothershipRemoteRuntimeRecoveryPhase::frozen)
+          for (uint32_t index = 0; index < next.members.size(); ++index)
+          {
+            next.members[index].stateSHA256 = handoffParent.members[index].stateSHA256;
+            next.members[index].secretsSHA256 = handoffParent.members[index].secretsSHA256;
+            next.members[index].containerInventorySHA256 = handoffParent.members[index].containerInventorySHA256;
+            next.members[index].privateLoaderSHA256 = handoffParent.members[index].privateLoaderSHA256;
+            next.members[index].retainedNetworkSHA256 = handoffParent.members[index].retainedNetworkSHA256;
+          }
+        assert(terminal.advanceRemoteRuntimeRecoveryCohort(next, nextPhase, recoveryStored, resumed, &failure));
+      }
+    };
+    String admissionDigest = {};
+    recordAdmission(handoffParent.operationID, admissionDigest);
+    recordAdmission(handoffChild.operationID, admissionDigest);
+    auto parentCluster = remote;
+    parentCluster.topology = parentTopology;
+    auto parentAdmitted = handoffParent;
+    parentAdmitted.phase = MothershipRemoteRuntimeRecoveryPhase::admitted;
+    for (auto& member : parentAdmitted.members)
+    {
+      member.stateSHA256.clear(); member.secretsSHA256.clear(); member.containerInventorySHA256.clear();
+      member.privateLoaderSHA256.clear(); member.retainedNetworkSHA256.clear(); member.phaseReceipts.clear();
+    }
+    assert(terminal.admitRemoteRuntimeRecoveryCohort(parentAdmitted, parentCluster, recoveryStored, resumed, &failure));
+    advanceToFrozen();
+    assert(terminal.admitRemoteRuntimeRecoveryHandoff(handoff, remote, handoffChild, handoffStored, recoveryStored, resumed, &failure));
+    if (aborted)
+    {
+      advanceToFrozen();
+      auto abortedChild = recoveryStored;
+      abortedChild.phase = MothershipRemoteRuntimeRecoveryPhase::abortedBeforeInstallation;
+      addAbortReceipts(abortedChild);
+      assert(terminal.abortRemoteRuntimeRecoveryCohort(abortedChild, recoveryStored, &failure));
+    }
+    else assert(terminal.withdrawRemoteRuntimeRecoveryCohort(remote.clusterUUID, handoffChild.operationID, recoveryStored, &failure));
+    parentSuperseded = false;
+    recoveryPending = true;
+    assert(terminal.remoteRuntimeRecoveryParentSuperseded(handoffParent, parentSuperseded, &failure) && parentSuperseded);
+    assert(terminal.remoteRuntimeRecoveryPending(remote.clusterUUID, recoveryPending, &failure) && !recoveryPending);
+    auto correctedRelease = parentAdmitted;
+    correctedRelease.operationID = uint128_t(0xD35);
+    recordAdmission(correctedRelease.operationID, correctedRelease.admissionRecordSHA256);
+    String declaredBytes = {};
+    auto declaredCopy = remote.topology;
+    assert(BitseryEngine::serialize(declaredBytes, declaredCopy));
+    assert(prodigyComputeSHA256Hex(declaredBytes, correctedRelease.topologySHA256));
+    assert(terminal.admitRemoteRuntimeRecoveryCohort(correctedRelease, remote, recoveryStored, resumed, &failure) && !resumed);
+    std::printf("PASS: %s_handoff_child_leaves_nothing_pending\n", aborted ? "aborted" : "withdrawn");
+  }
   auto supersededAbort = handoffParent;
   supersededAbort.phase = MothershipRemoteRuntimeRecoveryPhase::abortedBeforeInstallation;
   addAbortReceipts(supersededAbort);

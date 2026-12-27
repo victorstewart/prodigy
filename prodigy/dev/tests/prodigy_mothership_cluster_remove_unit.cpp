@@ -159,6 +159,41 @@ public:
     return true;
   }
 
+  Vector<DistributableExternalSubnet> subnets = {};
+  uint32_t subnetReads = 0;
+  bool failSubnetRead = false, failRelease = false;
+  bool readSubnetsBeforeAnyTeardown = false;
+  Vector<String> releasedAllocations = {};
+
+  bool readRoutableSubnets(const MothershipProdigyCluster& cluster, Vector<DistributableExternalSubnet>& result, String *failure = nullptr) override
+  {
+    (void)cluster;
+    subnetReads += 1;
+    readSubnetsBeforeAnyTeardown = callOrder.empty() && fullOrder.empty();
+    if (failSubnetRead)
+    {
+      if (failure) failure->assign("subnets unreadable"_ctv);
+      return false;
+    }
+    result = subnets;
+    return true;
+  }
+
+  bool releaseElasticPrefix(const MothershipProdigyCluster& cluster, const DistributableExternalSubnet& prefix, String *failure = nullptr) override
+  {
+    (void)cluster;
+    fullOrder.push_back("release"_ctv);
+    if (failRelease)
+    {
+      if (failure) failure->assign("address in use"_ctv);
+      return false;
+    }
+    releasedAllocations.push_back(prefix.providerAllocationID);
+    return true;
+  }
+
+  String unreachableAddress = {};
+
   // Machines each destroy call's cluster tag sweep finds beyond the named
   // ones, by call; past the end, 0, or sweepAlwaysFinds when set.
   Vector<uint32_t> sweepFindsByCall = {};
@@ -218,7 +253,7 @@ public:
     stoppedAdoptedSSHAddresses.push_back(machine.ssh.address);
     callOrder.push_back("adopted"_ctv);
     fullOrder.push_back("wipe"_ctv);
-    if (failAdoptedWipe)
+    if (failAdoptedWipe || (unreachableAddress.size() > 0 && machine.ssh.address.equals(unreachableAddress)))
     {
       if (failure)
       {
@@ -579,7 +614,29 @@ esac
   return okay;
 }
 
-static bool runMigrationResetCleanupFixture(const char *scenario)
+// The whole removal is one shell script, and after the storage cleanup it finds
+// retained backups and drop-ins by pattern. Runs the rendered loop detach, with
+// its host commands replaced, and then expands a pattern in the same shell.
+static bool loopDetachKeepsPatternExpansion(const String& rendered)
+{
+  String renderedCopy = rendered;
+  const std::string command(renderedCopy.c_str());
+  const size_t begin = command.find("if [ -n \"$loop\" ]; then\n  sources=");
+  const size_t end = begin == std::string::npos ? begin : command.find("\nfi;\n", begin);
+  std::string root = prodigyTestScratchTemplate("prodigy-remove-glob-XXXXXX");
+  if (end == std::string::npos || ::mkdtemp(root.data()) == nullptr) return false;
+  std::ofstream(root + "/kept").put('x');
+  const std::string script = "loop=/dev/loop7; findmnt() { echo /dev/sda; }; losetup() { :; }; query_owned_loop() { loop=; }; cd " + shellQuote(root) + ";\n" +
+                             command.substr(begin, end - begin + 5) + "for entry in k*; do echo \"$entry\"; done";
+  FILE *pipe = ::popen(("/bin/sh -c " + shellQuote(script)).c_str(), "r");
+  char output[64] = {};
+  const bool okay = pipe != nullptr && std::fgets(output, sizeof(output), pipe) != nullptr && std::string(output) == "kept\n";
+  if (pipe != nullptr) (void)::pclose(pipe);
+  std::filesystem::remove_all(root);
+  return okay;
+}
+
+static bool runMigrationResetCleanupFixture(const char *scenario, const std::string& operation = "0x0123456789abcdef0123456789abcdef")
 {
   std::string templatePathPath = prodigyTestScratchTemplate("prodigy-migration-reset-unit-XXXXXX"); char *templatePath = templatePathPath.data();
   char *rootPath = ::mkdtemp(templatePath);
@@ -595,10 +652,11 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   std::ofstream systemctl(fake + "/systemctl"); systemctl << "#!/bin/sh\necho \"$*\" >>\"$MIGRATION_TEST_ROOT/systemctl.log\"\n"; systemctl.close();
   ::chmod((fake + "/systemctl").c_str(), 0700);
   std::ofstream crashEvidence(dropins + "/20-crash-evidence.conf"); crashEvidence << "[Service]\nEnvironment=keep=1\n"; crashEvidence.close();
+  const bool invalidOperation = std::string(scenario) == "local-authority-invalid-operation";
   const bool localAuthorityFence = std::string(scenario) == "local-authority";
   std::ofstream migrationFence(dropins + "/99-tidesdb-migration-0123456789abcdef.conf");
   migrationFence << "[Unit]\nConditionPathExists=!" <<
-    (localAuthorityFence ? state + "/mothership-local-authority-runtime/0x0123456789abcdef0123456789abcdef/writers-fenced" : root + "/migration/guest/writers-fenced") << "\n";
+    (localAuthorityFence || invalidOperation ? state + "/mothership-local-authority-runtime/" + operation + "/writers-fenced" : root + "/migration/guest/writers-fenced") << "\n";
   migrationFence.close();
 
   if (std::string(scenario) == "symlink")
@@ -644,6 +702,10 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   {
     okay = first == false && ::access(source.c_str(), F_OK) == 0 && ::access(destination.c_str(), F_OK) != 0;
   }
+  else if (invalidOperation)
+  {
+    okay = first == false && ::access((dropins + "/99-tidesdb-migration-0123456789abcdef.conf").c_str(), F_OK) == 0;
+  }
   else
   {
     okay = first == false && ::access(source.c_str(), F_OK) == 0 && ::access(destination.c_str(), F_OK) == 0;
@@ -653,13 +715,13 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   return okay;
 }
 
-static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOnly = false, bool partialDropinArchive = false, const char *rejection = "")
+static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOnly = false, bool partialDropinArchive = false, const char *rejection = "",
+                                            const std::string& operation = "0x0123456789abcdef0123456789abcdef")
 {
   std::string templatePathPath = prodigyTestScratchTemplate("prodigy-runtime-recovery-remove-XXXXXX"); char *templatePath = templatePathPath.data();
   char *rootPath = ::mkdtemp(templatePath);
   if (rootPath == nullptr) return false;
   std::string root(rootPath), state = root + "/varlib", retained = root + "/retained", dropins = root + "/dropins", fake = root + "/fake";
-  const std::string operation = "0x0123456789abcdef0123456789abcdef";
   const std::string operationRoot = state + "/runtime-recovery/" + operation;
   ::mkdir(state.c_str(), 0700); ::mkdir((state + "/runtime-recovery").c_str(), 0700); ::mkdir(operationRoot.c_str(), 0700);
   ::mkdir(dropins.c_str(), 0700); ::mkdir(fake.c_str(), 0700);
@@ -697,7 +759,8 @@ static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOn
     std::filesystem::create_directory_symlink(operationRoot + ".original", operationRoot);
   }
   const bool first = invoke();
-  const bool okay = malformedDropin || collision || symlink
+  const bool invalidOperation = std::string(rejection) == "operation";
+  const bool okay = malformedDropin || collision || symlink || invalidOperation
       ? !first && ::access(operationRoot.c_str(), F_OK) == 0 && ::access(dropin.c_str(), F_OK) == 0
       : first && ::access(operationRoot.c_str(), F_OK) != 0 && ::access(archivedDropin.c_str(), F_OK) == 0 &&
           ::access(dropin.c_str(), F_OK) != 0 && invoke();
@@ -705,9 +768,69 @@ static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOn
   return okay;
 }
 
+// An update that never reached its exec leaves a whole copy of the runtime
+// beside the install root, and the removal takes it along.
+static void testInstallStagesAreRemoved(TestSuite& suite)
+{
+  std::string base = prodigyTestScratchTemplate("prodigy-remove-stages-XXXXXX");
+  if (::mkdtemp(base.data()) == nullptr) return suite.expect(false, "remove_stages_scratch");
+  // The name of the install root is no pattern.
+  const std::string root = base + "/prodigy[1]", other = base + "/prodigy1";
+  const std::vector<std::string> stages = {root + ".incoming.aB3dE6", root + ".incoming.000000"};
+  const std::vector<std::string> foreign = {root + ".incoming.short", root + ".incoming.toolong", root + ".incoming.ab_def",
+                                            other + ".incoming.aB3dE6", base + "/elsewhere"};
+  for (const auto *paths : {&stages, &foreign})
+    for (const std::string& path : *paths)
+    {
+      std::filesystem::create_directories(path + "/lib");
+      std::ofstream(path + "/lib/content") << "x";
+    }
+  const std::string link = root + ".incoming.LINK01", file = root + ".incoming.FILE01";
+  std::filesystem::create_directory_symlink(base + "/elsewhere", link);
+  std::ofstream(file) << "x";
+
+  String installRoot = {}, search = {};
+  installRoot.assign(root.c_str());
+  mothershipAppendInstallStageSearch(installRoot, search);
+  const std::string find(search.c_str());
+  auto run = [](const std::string& command) { return ::system(("/bin/sh -c " + shellQuote("set -eu; " + command)).c_str()) == 0; };
+  auto left = [&] { return !run("test -z \"$(" + find + " -print)\""); };
+  auto keptAll = [&] {
+    bool kept = std::filesystem::is_symlink(link) && std::filesystem::exists(file);
+    for (const std::string& path : foreign) kept = kept && std::filesystem::exists(path + "/lib/content");
+    return kept;
+  };
+  std::string otherOwner = find;
+  replaceAll(otherOwner, "$(id -u)", std::to_string(::geteuid() + 1));
+  suite.expect(left() && run(otherOwner + " -exec rm -rf -- {} +") && std::filesystem::exists(stages[0]) && std::filesystem::exists(stages[1]),
+               "remove_stages_of_another_owner_stay");
+  suite.expect(run(find + " -exec rm -rf -- {} +") && !std::filesystem::exists(stages[0]) && !std::filesystem::exists(stages[1]) && !left(),
+               "remove_stages_removed");
+  suite.expect(keptAll(), "remove_stages_leaves_everything_else");
+  suite.expect(run(find + " -exec rm -rf -- {} +"), "remove_stages_repeats");
+  std::filesystem::remove_all(base);
+
+  MothershipProdigyCluster cluster = {};
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  cluster.clusterUUID = 0x1234;
+  cluster.remoteProdigyPath = "/srv/prodigy/current"_ctv;
+  search.clear();
+  mothershipAppendInstallStageSearch(cluster.remoteProdigyPath, search);
+  String uninstall = {}, postcondition = {}, failure = {};
+  suite.expect(mothershipBuildRemoteProdigyUninstallCommand(cluster, uninstall, &failure) &&
+                   std::string(uninstall.c_str()).find(std::string(search.c_str()) + " -exec rm -rf -- {} +") != std::string::npos &&
+                   stringContains(uninstall, "'/srv/prodigy/current.install.lock'"),
+               "remove_remote_uninstall_removes_stages_and_lock");
+  mothershipBuildProdigyRemovalPostconditionCommand(cluster, postcondition);
+  suite.expect(std::string(postcondition.c_str()).find("$(" + std::string(search.c_str()) + " -print)") != std::string::npos && stringContains(postcondition, "'/srv/prodigy/current.install.lock'") &&
+                   ::system(("/bin/sh -n -c " + shellQuote(std::string(postcondition.c_str()))).c_str()) == 0,
+               "remove_remote_postcondition_checks_stages_and_lock");
+}
+
 int main(void)
 {
   TestSuite suite;
+  testInstallStagesAreRemoved(suite);
 
   {
     // The removal sandbox keeps everything outside the fixture root intact
@@ -959,6 +1082,7 @@ int main(void)
     mothershipBuildProdigyStateWipeCommand("/var/lib/prodigy/state"_ctv, command);
     suite.expect(runStorageCleanupScript(command, "autoclear", true, true, true), "remove_owned_loop_autoclear_before_wipe");
     suite.expect(runStorageCleanupScript(command, "detach", true, true, true), "remove_owned_loop_explicit_detach_before_wipe");
+    suite.expect(loopDetachKeepsPatternExpansion(command), "remove_owned_loop_detach_keeps_pattern_expansion");
     suite.expect(runStorageCleanupScript(command, "external", false, false, false), "remove_external_containers_refuse_wipe");
     suite.expect(runStorageCleanupScript(command, "native", true, false, true, false, true), "remove_native_btrfs_children_and_owned_storage_after_drain");
     suite.expect(runStorageCleanupScript(command, "nativeabsentruntime", true, false, true, false, true), "remove_native_btrfs_initializes_missing_runtime_root");
@@ -985,9 +1109,20 @@ int main(void)
   {
     suite.expect(runMigrationResetCleanupFixture("normal"), "remove_reset_preserves_backup_bytes_and_inode_removes_only_fence_and_is_idempotent");
     suite.expect(runMigrationResetCleanupFixture("local-authority"), "remove_reset_accepts_exact_local_authority_migration_fence");
+    // Operation IDs are written without leading zeros.
+    suite.expect(runMigrationResetCleanupFixture("local-authority", "0x2026122501"), "remove_reset_accepts_short_operation_local_authority_migration_fence");
+    bool invalidFencesKept = true;
+    for (const char *operation : {"0x", "2026122501", "0x2026122G01", "0xABCDEF", "0x12/../34", "0x100000000000000000000000000000000"})
+      invalidFencesKept = runMigrationResetCleanupFixture("local-authority-invalid-operation", operation) && invalidFencesKept;
+    suite.expect(invalidFencesKept, "remove_reset_rejects_invalid_operation_local_authority_fence");
     suite.expect(runMigrationResetCleanupFixture("symlink"), "remove_reset_rejects_retained_backup_symlink");
     suite.expect(runMigrationResetCleanupFixture("collision"), "remove_reset_rejects_retained_backup_collision");
     suite.expect(runRemoteRecoveryCleanupFixture(false), "remove_remote_runtime_recovery_archives_authenticated_fence_and_evidence_idempotently");
+    suite.expect(runRemoteRecoveryCleanupFixture(false, false, false, "", "0x2026122501"), "remove_remote_runtime_recovery_archives_short_operation_evidence");
+    bool invalidOperationsKept = true;
+    for (const char *operation : {"0x", "2026122501", "0x2026122G01", "0xABCDEF", "0x100000000000000000000000000000000"})
+      invalidOperationsKept = runRemoteRecoveryCleanupFixture(false, false, false, "operation", operation) && invalidOperationsKept;
+    suite.expect(invalidOperationsKept, "remove_remote_runtime_recovery_rejects_invalid_operation_names");
     suite.expect(runRemoteRecoveryCleanupFixture(true), "remove_remote_runtime_recovery_rejects_unowned_fence_before_wipe");
     suite.expect(runRemoteRecoveryCleanupFixture(false, true), "remove_remote_runtime_recovery_preserves_staging_only_evidence");
     suite.expect(runRemoteRecoveryCleanupFixture(false, false, true), "remove_remote_runtime_recovery_resumes_after_own_dropin_archive");
@@ -1245,6 +1380,20 @@ int main(void)
     suite.expect(hooks.stopAdoptedCalls == 1, "remove_local_cluster_adopted_called_once");
     suite.expect(hooks.destroyCreatedCalls == 0, "remove_local_cluster_destroy_not_called");
     suite.expect(equalStrings(hooks.callOrder, {"dns", "local", "adopted"}), "remove_local_cluster_call_order");
+
+    // One dead machine does not keep the others from being wiped, and the
+    // removal then fails with its name and the way to settle it.
+    cluster.name = "site"_ctv;
+    cluster.machines[0].uuid = 0x2a;
+    cluster.machines.push_back(makeAdoptedMachine("10.0.0.21"_ctv, true));
+    hooks = {};
+    hooks.unreachableAddress = "10.0.0.20"_ctv;
+    ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
+    suite.expect(!ok && hooks.stopAdoptedCalls == 2 && summary.wipedAdoptedMachines == 1, "remove_local_cluster_goes_on_past_an_unreachable_machine");
+    suite.expect(summary.unwipedAdoptedMachines.size() == 1 && summary.unwipedAdoptedMachines[0].machine.uuid == 0x2a &&
+                     stringContains(failure, "10.0.0.20 machineUUID=") && stringContains(failure, "adopted wipe failed") &&
+                     stringContains(failure, "confirmMachineGone site [machineUUID]") && !stringContains(failure, "10.0.0.21"),
+                 "remove_local_cluster_names_what_was_not_wiped");
   }
 
   {
@@ -1655,6 +1804,57 @@ int main(void)
                  "remove_sweep_stops_no_brain_before_its_checkpoint");
   }
 
+  // Addresses the cluster registered outlive its machines. Those it allocated
+  // are released last; the others are named. A retry still knows them after
+  // the Brains are gone.
+  for (bool swept : {true, false})
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::gcp;
+    cluster.clusterUUID = 0x4328;
+    ClusterMachine created = makeTopologyMachine("i-created"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    cluster.topology.machines.push_back(created);
+    if (!swept) cluster.machines.push_back(makeAdoptedMachine("10.0.2.10"_ctv, true));
+    auto subnet = [](const String& name, RoutablePrefixKind kind, bool allocated) {
+      DistributableExternalSubnet value = {};
+      value.name = name;
+      value.kind = kind;
+      value.releaseOnRemove = allocated;
+      if (kind == RoutablePrefixKind::elastic) value.providerAllocationID = name;
+      return value;
+    };
+    FakeRemoveHooks first = {};
+    first.subnets.push_back(subnet("bgp"_ctv, RoutablePrefixKind::BGP, false));
+    first.subnets.push_back(subnet("allocated"_ctv, RoutablePrefixKind::elastic, true));
+    first.subnets.push_back(subnet("reserved"_ctv, RoutablePrefixKind::elastic, false));
+    first.failRelease = true;
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, first, summary, &failure) && first.readSubnetsBeforeAnyTeardown &&
+                     first.checkpoint.removalElasticPrefixes.size() == 2 && first.fullOrder.back() == "release"_ctv &&
+                     summary.keptElasticPrefixes.size() == 1 && summary.keptElasticPrefixes[0].name == "reserved"_ctv &&
+                     stringContains(failure, "allocated") && stringContains(failure, "address in use") && stringContains(failure, "retry removeCluster"),
+                 "remove_fails_while_an_allocated_elastic_address_remains");
+    FakeRemoveHooks retry = {};
+    retry.failLiveTopologyRead = retry.failFreeze = retry.failSubnetRead = true;
+    suite.expect(mothershipRemoveClusterRuntime(first.checkpoint, retry, summary, &failure) && retry.subnetReads == 0 &&
+                     equalStrings(retry.releasedAllocations, {"allocated"}) && retry.fullOrder.back() == "release"_ctv &&
+                     summary.releasedElasticPrefixes == 1 && summary.keptElasticPrefixes.size() == 1,
+                 "remove_retry_releases_only_allocated_elastic_addresses_without_a_brain");
+
+    FakeRemoveHooks unread = {};
+    unread.failSubnetRead = true;
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, unread, summary, &failure) && unread.callOrder.empty() && unread.fullOrder.empty() &&
+                     unread.thaws == unread.freezes && stringContains(failure, "subnets unreadable"),
+                 "remove_changes_nothing_while_the_elastic_addresses_are_unknown");
+    FakeRemoveHooks forced = {};
+    forced.failSubnetRead = true;
+    suite.expect(mothershipRemoveClusterRuntime(cluster, forced, summary, &failure, nullptr, true) && forced.releasedAllocations.empty() &&
+                     summary.elasticPrefixFailure == "subnets unreadable"_ctv,
+                 "remove_brains_unreachable_reports_unknown_elastic_addresses");
+  }
+
   // The Brain's budgets replace a stale registry copy.
   {
     Vector<MothershipProdigyClusterMachineSchema> schemas = {};
@@ -1970,6 +2170,12 @@ int main(void)
                  "machine_resize_builds_pinned_resize_command");
     suite.expect(mothershipBuildMachineResizeGuestShutdownCommand(plan, command, &failure) && stringContains(command, "systemd-detect-virt") && stringContains(command, "prodigy-mothership-resize-abcd0000-0000-4000-8000-000000000001") && stringContains(command, "systemctl poweroff"),
                  "machine_resize_builds_guarded_guest_shutdown_command");
+    String unfinished = {}, resized = {};
+    mothershipMachineResizeUnfinishedGuidance(plan, false, unfinished); mothershipMachineResizeUnfinishedGuidance(plan, true, resized);
+    suite.expect(stringContains(unfinished, "may be off") && stringContains(unfinished, plan.operationID.c_str()) && stringContains(unfinished, plan.unit.c_str()) &&
+                     stringContains(unfinished, plan.hypervisorAddress.c_str()) && stringContains(unfinished, "new plan") &&
+                     !stringContains(resized, "may be off") && stringContains(resized, "do not rerun") && stringContains(resized, "clusterReport 0x1"),
+                 "machine_resize_failure_after_shutdown_names_the_state_and_the_way_out");
     // The plan's fields are literal views, which an in-place assign would
     // empty. Replace them, and check each rejected value really is in place.
     plan.supervisorSHA256 = "not-a-digest"_ctv;

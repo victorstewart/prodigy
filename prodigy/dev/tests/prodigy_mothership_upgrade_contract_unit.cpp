@@ -305,6 +305,18 @@ int main(void)
                      (!accepted || reader.containerRetirementJournalVersion == uint32_t(sample.expected)),
                  "retirement_reader_capability_accepts_future_versions_within_wire_range");
   }
+  suite.expect(contract.masterAuthorityStateVersion == 0, "missing_authority_state_reader_is_an_older_release");
+  for (const ReaderCase& sample : {ReaderCase {"51", 51}, ReaderCase {"65535", 65535}, ReaderCase {"65536", -1}, ReaderCase {"-1", -1},
+                                   ReaderCase {"\"51\"", -1}, ReaderCase {"null", -1}})
+  {
+    std::string modified(reinterpret_cast<const char *>(json.data()), json.size());
+    modified.insert(modified.rfind('}'), std::string(",\"masterAuthorityStateVersion\":") + sample.jsonValue);
+    String declared = {}; declared.assign(modified.data(), modified.size());
+    MothershipUpgradeContract reader = {};
+    const bool accepted = mothershipParseUpgradeContract(declared, validEnvelope(declared), reader, &failure);
+    suite.expect(accepted == (sample.expected >= 0) && (!accepted || reader.masterAuthorityStateVersion == uint32_t(sample.expected)),
+                 "authority_state_reader_accepts_future_versions_within_wire_range");
+  }
   suite.expect(!contract.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::runtimeObjects),
                "missing_runtime_bpf_capability_is_unsupported");
   for (const auto& sample : readerCases)
@@ -319,6 +331,23 @@ int main(void)
                                     (sample.expected == 1) &&
                                     !reader.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::primaryBalancer))),
                  "runtime_bpf_capability_is_explicit_versioned_and_independent");
+  }
+  const String executable = contract.prodigySHA256;
+  suite.expect(prodigyContractContainerControlHandoffVersion(json, executable) == 0,
+               "missing_container_control_handoff_is_an_older_release");
+  for (const ReaderCase& sample : {ReaderCase {"0", 0}, ReaderCase {"1", 1}, ReaderCase {"7", 7}, ReaderCase {"-1", 0},
+                                   ReaderCase {"\"1\"", 0}, ReaderCase {"null", 0}})
+  {
+    std::string modified(reinterpret_cast<const char *>(json.data()), json.size());
+    modified.insert(modified.rfind('}'), std::string(",\"containerControlHandoffVersion\":") + sample.jsonValue);
+    String declared = {}; declared.assign(modified.data(), modified.size());
+    MothershipUpgradeContract reader = {};
+    suite.expect(prodigyContractContainerControlHandoffVersion(declared, executable) == uint32_t(sample.expected),
+                 "container_control_handoff_reads_future_versions_and_refuses_malformed_ones");
+    suite.expect(prodigyContractContainerControlHandoffVersion(declared, contract.mothershipSHA256) == 0,
+                 "container_control_handoff_is_bound_to_the_contract_executable");
+    suite.expect(mothershipParseUpgradeContract(declared, validEnvelope(declared), reader, &failure),
+                 "container_control_handoff_never_refuses_a_bundle");
   }
   MothershipUpgradeEnvelope wrong = envelope; wrong.contractSHA256 = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
   suite.expect(!mothershipParseUpgradeContract(json, wrong, contract, &failure), "reject_envelope_contract_digest_mismatch");

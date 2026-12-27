@@ -921,8 +921,15 @@ static inline bool mothershipLocalRecoveryWorkloadsMaterialized(
 
 static inline bool mothershipLocalRecoveryWorkloadCanRecoverTo(
     const MothershipLocalRecoveryWorkloadIdentity& observed,
-    const MothershipLocalRecoveryWorkloadIdentity& expected)
+    const MothershipLocalRecoveryWorkloadIdentity& expected,
+    bool planBound = false)
 {
+  // A plan-bound predecessor may have been admitted before its counts were
+  // known. Its exact plan binding, not the counts, then bounds the workload.
+  if (planBound && mothershipLocalRecoveryWorkloadIdentityUnknown(expected))
+    return observed.applicationID == expected.applicationID &&
+        observed.deploymentID == expected.deploymentID &&
+        observed.stateful == expected.stateful;
   const bool unmaterializedStateful = observed.stateful && expected.shardGroups != 0 &&
       observed.shardGroups == 0 && observed.target == 0 &&
       observed.targetBase == 0 && observed.targetSurge == 0;
@@ -967,7 +974,8 @@ static inline bool mothershipLocalRecoveryWorkloadsCanRecoverTo(
   if (observed.size() != request.admittedRuntime.workloads.size()) return false;
   for (uint32_t index = 0; index < observed.size(); ++index)
     if (!mothershipLocalRecoveryWorkloadCanRecoverTo(
-            observed[index], request.admittedRuntime.workloads[index])) return false;
+            observed[index], request.admittedRuntime.workloads[index],
+            mothershipLocalRecoveryPlanBoundProtocolVersion(request.protocolVersion))) return false;
   return true;
 }
 

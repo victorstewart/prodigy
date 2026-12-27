@@ -595,10 +595,19 @@ run_scenario()
       fail "${phase}: cancelled active deployment remained in the live application chain"
    fi
 
-   application_report "${healthy_name}" "${scenario_dir}/unrelated-healthy.report.log" ||
-      fail "${phase}: unrelated application report failed"
-   deployment_field_equals "${scenario_dir}/unrelated-healthy.report.log" 1 nHealthy 1 ||
-      fail "${phase}: unrelated healthy application was not preserved"
+   if [[ "${phase}" == noRestart ]]
+   then
+      application_report "${healthy_name}" "${scenario_dir}/unrelated-healthy.report.log" ||
+         fail "${phase}: unrelated application report failed"
+      deployment_field_equals "${scenario_dir}/unrelated-healthy.report.log" 1 nHealthy 1 ||
+         fail "${phase}: unrelated healthy application was not preserved"
+   else
+      # The crashed machine may have run the unrelated member. It starts again
+      # when every Brain holds the image, which the successor does not wait for.
+      wait_successor_complete "${healthy_name}" 1 "${scenario_dir}/unrelated-healthy.report.log" ||
+         fail "${phase}: unrelated healthy application did not return after the crash"
+   fi
+   mark_phase unrelated-ready
 }
 
 case "${scenario}" in

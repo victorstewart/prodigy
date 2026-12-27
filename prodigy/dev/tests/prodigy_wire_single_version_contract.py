@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Nothing has shipped, so each wire and startup form has exactly one version:
-# WIRE_V3, protocol 6, fixture corpus 9, C ABI 12, startup PRDPAR04/PRDPBF04 and
+# WIRE_V3, protocol 8, fixture corpus 11, C ABI 13, startup PRDPAR04/PRDPBF04 and
 # one tag for every other PRD* payload. A reader that accepts a second tag, a
 # minimum or "supported" version range, or an ABI comparison other than exact
 # equality would bring back a transitional format.
@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT / "prodigy" / "sdk"
 
-CURRENT = {"series": "WIRE_V3", "protocol": 7, "corpus": 10, "manifest": 2, "abi": 12, "sdk": "2.0.0"}
+CURRENT = {"series": "WIRE_V3", "protocol": 8, "corpus": 11, "manifest": 2, "abi": 13, "sdk": "2.0.0"}
 
 # Every Prodigy source that writes or reads a PRD-tagged payload outside tests.
 PRODUCTION = [

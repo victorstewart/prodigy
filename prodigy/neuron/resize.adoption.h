@@ -355,4 +355,21 @@ public:
     currentObservationVersion = upNext.observationVersion;
     return true;
   }
+
+  // An in-place update replaced the deployment these resizes were for, and
+  // the member now runs under its successor's plan: neither the one in
+  // flight nor the one behind it may reach the new process. A repeat of the
+  // one in flight is answered and changes nothing.
+  void dropForUpdate(void)
+  {
+    if (!active) return;
+    hasNext = false;
+    next = {};
+    ProdigyResizeAdoption::Action reply = {};
+    reply.reply = reply.finished = true;
+    reply.outcome = ProdigyResizeOutcome::failed;
+    reply.reason.assign("an in-place update replaced the deployment"_ctv);
+    Queued none = {};
+    (void)finish(reply, none);
+  }
 };

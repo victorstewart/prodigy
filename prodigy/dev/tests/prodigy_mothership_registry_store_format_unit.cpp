@@ -243,6 +243,13 @@ void testProviderCredentialsStayBounded(TestSuite& suite, const std::string& roo
   suite.expect(ok && segments(path) <= 2, "provider credential store stays bounded across many opens");
 }
 
+uint32_t busyPasses = 0;
+
+bool storeBusyTwice(const std::string& family, uint64_t record)
+{
+  return family == "clusters_by_uuid" && record == 100 && busyPasses < 2 && ++busyPasses;
+}
+
 void testLegacyStoreRewrite(TestSuite& suite, const std::string& root)
 {
   const std::string path = root + "/legacy";
@@ -258,8 +265,11 @@ void testLegacyStoreRewrite(TestSuite& suite, const std::string& root)
   String failure;
   {
     MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, declared);
+    MothershipInlineTidesDBStore::copyContentionOverride = storeBusyTwice;
     const bool prepared = db.prepare(&failure, false, &report);
+    MothershipInlineTidesDBStore::copyContentionOverride = nullptr;
     if (!prepared) std::fprintf(stderr, "rewrite: %s\n", failure.c_str());
+    suite.expect(prepared && busyPasses == 2, "a store that is busy for a moment is still rewritten");
     String pinned;
     suite.expect(prepared && report.rewritten && !report.mergedAtCap, "legacy store with value-log history is rewritten");
     suite.expect(db.read("clusters"_ctv, "pinned"_ctv, pinned, &failure) &&
@@ -693,6 +703,25 @@ void testRetiredFamilyStoreOpens(TestSuite& suite, const std::string& root)
   suite.expect(intact, "retired families and their records are left intact");
 }
 
+void testReadPastContention(TestSuite& suite)
+{
+  int reads = 0;
+  String failure;
+  bool ok = MothershipInlineTidesDBStore::readPastContention([&](String *why) {
+    if (++reads == 3) return true;
+    why->assign("tidesdb read failed: locked (-12)"_ctv);
+    return false;
+  }, &failure);
+  suite.expect(ok && reads == 3 && failure.empty(), "a read that loses its source for a moment is asked again");
+  reads = 0;
+  ok = MothershipInlineTidesDBStore::readPastContention([&](String *why) {
+    ++reads;
+    why->assign("record not found"_ctv);
+    return false;
+  }, &failure);
+  suite.expect(!ok && reads == 1 && failure == "record not found"_ctv, "a missing record is not asked for again");
+}
+
 void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
 {
   String dbPath; dbPath.assign((root + "/undeclared").c_str());
@@ -815,6 +844,7 @@ int main(int argc, char **argv)
     testRegistryManyOpensStayBounded(suite, root, cycles);
     testProviderCredentialsStayBounded(suite, root);
     testACMEAccountStoreInline(suite, root);
+    testReadPastContention(suite);
     testUndeclaredFamilyRefused(suite, root);
     testRetiredFamilyStoreOpens(suite, root);
     testSmallLegacyStoreConvertedInPlace(suite, root);

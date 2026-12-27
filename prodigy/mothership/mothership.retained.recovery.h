@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 
+#include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/retained.container.recovery.h>
 
@@ -50,8 +51,10 @@ static inline bool mothershipRuntimeRecoverySnapshotStructureValid(
     return reject("private local Brain owner differs from recovery member");
   if (snapshot.brainConfig.clusterUUID != expectedClusterUUID)
     return reject("private Brain snapshot cluster differs from recovery cohort");
+  // The source kept running until it was frozen, so its store may hold later
+  // hardware observations than the topology this operation recorded.
   String observedBytes = {}, expectedBytes = {};
-  auto observedTopology=snapshot.topology, expectedTopologyCopy=expectedTopology;
+  auto observedTopology=prodigyClusterTopologyWithRecordedObservations(expectedTopology,snapshot.topology), expectedTopologyCopy=expectedTopology;
   if (!BitseryEngine::serialize(observedBytes,observedTopology) ||
       !BitseryEngine::serialize(expectedBytes,expectedTopologyCopy) || observedBytes != expectedBytes)
     return reject("private Brain snapshot topology differs from recovery cohort");
@@ -64,7 +67,8 @@ static inline bool mothershipRuntimeRecoverySnapshotStructureValid(
     return reject("private Brain snapshot lacks completed durable initial election");
   if (!authority.pendingAddMachinesOperations.empty() || !authority.pendingAddMachinesProvisioningIntents.empty() ||
       !authority.pendingAutonomousProvisioningOperations.empty() || !authority.pendingElasticAddressAssignments.empty() ||
-      !authority.pendingElasticAddressReleases.empty() || !authority.statefulWorkerTopologyUpgradeOperations.empty() ||
+      !authority.pendingElasticAddressReleases.empty() ||
+      !prodigyStatefulWorkerTopologyUpgradesSettled(authority.statefulWorkerTopologyUpgradeOperations) ||
       !authority.deferredStatefulScaleIntents.empty() || !authority.taskExecutions.empty())
     return reject("private Brain snapshot contains an unsupported in-flight authority operation");
   return true;

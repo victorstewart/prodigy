@@ -52,7 +52,9 @@ PRODIGY_MOTHERSHIP_TIDESDB_PATH=<registryRoot> <successor-mothership> migrateTid
 ```
 
 Rollback retains prepared v10 data and restores the old databases and runtimes
-before starting any old Brain. After activation may have admitted new writes,
+before starting any old Brain. It starts none until it has seen every original
+back in place. A machine that does not answer stops either direction with an
+error: restore its connection and rerun the same command. After activation may have admitted new writes,
 rollback is rejected: resume forward with the successor owner. Never select the
 old Mothership binary against the now-v10 live registry.
 

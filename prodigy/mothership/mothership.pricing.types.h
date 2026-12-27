@@ -122,6 +122,7 @@ public:
   uint64_t egressMicrousdPerGB = 0;
   Vector<MothershipStoragePricingTier> storageTiers;
   MothershipProviderOfferPriceCompleteness priceCompleteness = MothershipProviderOfferPriceCompleteness::computeOnly;
+  MachineCpuArchitecture architecture = MachineCpuArchitecture::unknown;
 };
 
 template <typename S>
@@ -150,6 +151,7 @@ static void serialize(S&& serializer, MothershipProviderMachineOffer& offer)
   serializer.value8b(offer.egressMicrousdPerGB);
   serializer.container(offer.storageTiers, UINT32_MAX);
   serializer.value1b(offer.priceCompleteness);
+  serializer.value1b(offer.architecture);
 }
 
 class MothershipProviderOfferSurveyRequest {

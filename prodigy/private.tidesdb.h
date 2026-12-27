@@ -319,7 +319,9 @@ public:
 
   bool read(const String& columnFamilyName, const String& key, String& value, String *failure = nullptr)
   {
-    return declared(columnFamilyName, failure) && preparePrivateDirectory(failure) && TidesDB::read(columnFamilyName, key, value, failure);
+    return declared(columnFamilyName, failure) && preparePrivateDirectory(failure) &&
+           ProdigyInlineTidesDBStore::readPastContention(
+               [&](String *why) { return TidesDB::read(columnFamilyName, key, value, why); }, failure);
   }
 
   bool remove(const String& columnFamilyName, const String& key, String *failure = nullptr)

@@ -21,7 +21,8 @@ foreach(REQUIRED IN ITEMS
    "whitehole_binding_lookup(portal.proto, true, portal.addr6, portal.port, &binding)"
    "inner_protocol != IPPROTO_IPIP && inner_protocol != IPPROTO_IPV6"
    "overlay_minimum_linear_bytes(skb, eth->h_proto, &minimum_linear_bytes)"
-   "bpf_skb_pull_data(skb, minimum_linear_bytes)")
+   "bpf_skb_pull_data(skb, minimum_linear_bytes)"
+   "if (routing_bytes > *minimum_bytes) *minimum_bytes = routing_bytes")
    string(FIND "${HOST_INGRESS}" "${REQUIRED}" OFFSET)
    if (OFFSET EQUAL -1)
       message(FATAL_ERROR "host-ingress overlay dispatch contract is missing: ${REQUIRED}")

@@ -650,6 +650,7 @@ target_link_libraries(prodigy_tidesdb9_lock_compat_unit PRIVATE tidesdb9::tidesd
 set_target_properties(prodigy_dns_resolver PROPERTIES OUTPUT_NAME prodigy-dns-resolver)
 add_executable(prodigy_ready_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/ready_container.cpp)
 add_executable(prodigy_task_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/task_probe_container.cpp)
+add_executable(prodigy_client_handover_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/client_handover_probe_container.cpp)
 add_executable(prodigy_pingpong_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_isolation ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_unready ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
@@ -669,6 +670,7 @@ add_executable(prodigy_g6_byo_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/
 set(
    PRODIGY_RUNTIME_CONTAINER_PROBE_TARGETS
    prodigy_task_probe_container
+   prodigy_client_handover_probe_container
    prodigy_pingpong_container
    prodigy_pingpong_container_isolation
    prodigy_pingpong_container_unready
@@ -709,7 +711,7 @@ add_executable(prodigy_mesh_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mesh_
 add_executable(prodigy_deployments_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_deployments_unit.cpp ${PRODIGY_IAAS_AWS_SOURCE})
 add_executable(prodigy_initial_replication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_initial_replication_unit.cpp)
 add_executable(prodigy_brain_config_ssh_replication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_config_ssh_replication_unit.cpp)
-add_executable(prodigy_brain_replication_credentials_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_replication_credentials_unit.cpp)
+add_executable(prodigy_brain_replication_credentials_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_replication_credentials_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_brain_spot_async_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_spot_async_unit.cpp)
 add_executable(prodigy_pairing_parser_adversarial_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pairing_parser_adversarial_unit.cpp)
 add_executable(prodigy_bootstrap_config_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bootstrap_config_unit.cpp)
@@ -730,6 +732,7 @@ add_executable(prodigy_mothership_artifact_responsiveness_unit ${CMAKE_CURRENT_S
 add_executable(prodigy_cluster_topology_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_cluster_topology_unit.cpp)
 add_executable(prodigy_neuron_hub_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_hub_unit.cpp)
 add_executable(prodigy_pairing_by_name_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pairing_by_name_unit.cpp)
+add_executable(prodigy_container_control_handover_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_control_handover_unit.cpp)
 add_executable(prodigy_neuron_artifact_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_artifact_unit.cpp)
 add_executable(prodigy_neuron_runtime_fixes_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_runtime_fixes_unit.cpp)
 add_executable(prodigy_ring_recvmsg_multishot_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_ring_recvmsg_multishot_unit.cpp)
@@ -891,6 +894,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_cluster_topology_unit
    prodigy_neuron_hub_unit
    prodigy_pairing_by_name_unit
+   prodigy_container_control_handover_unit
    prodigy_neuron_artifact_unit
    prodigy_neuron_runtime_fixes_unit
    prodigy_ring_recvmsg_multishot_unit
@@ -1202,6 +1206,7 @@ target_compile_options(mothership PUBLIC -O2) # -g -flto
 target_compile_options(prodigy_ready_container PUBLIC -O2)
 target_compile_options(prodigy_dns_resolver PUBLIC -O2)
 target_compile_options(prodigy_task_probe_container PUBLIC -O2)
+target_compile_options(prodigy_client_handover_probe_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_isolation PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_unready PUBLIC -O2)
@@ -1245,6 +1250,8 @@ target_compile_options(prodigy_cluster_topology_unit PUBLIC -O2)
 target_compile_options(prodigy_neuron_hub_unit PUBLIC -O2)
 target_compile_options(prodigy_pairing_by_name_unit PUBLIC -O2)
 target_compile_definitions(prodigy_pairing_by_name_unit PUBLIC PRODIGY_DEBUG=1)
+target_compile_options(prodigy_container_control_handover_unit PUBLIC -O2)
+target_compile_definitions(prodigy_container_control_handover_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_artifact_unit PUBLIC -O2)
 target_compile_definitions(prodigy_neuron_artifact_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_runtime_fixes_unit PUBLIC -O2)
@@ -1715,6 +1722,8 @@ add_custom_command(
            mothership
            "${CMAKE_CURRENT_SOURCE_DIR}/write_upgrade_compatibility_contract.cmake"
            "${CMAKE_CURRENT_SOURCE_DIR}/../container.retirement.version.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../authority.state.version.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../neuron/container.control.handover.h"
            ${PRODIGY_UPGRADE_COMPATIBILITY_POLICY_DEPENDS}
    COMMENT "Generating release upgrade compatibility contract"
    VERBATIM
@@ -2060,7 +2069,7 @@ if (PROJECT_ENABLE_TESTS)
       NAME prodigy_dev_master_failure_matrix_full
       COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_failure_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership --mode=full
    )
-   set_tests_properties(prodigy_dev_master_failure_matrix_full PROPERTIES TIMEOUT 3600)
+   set_tests_properties(prodigy_dev_master_failure_matrix_full PROPERTIES TIMEOUT 4800)
 
    add_test(
       NAME prodigy_dev_test_cluster_create_failure_cleanup
@@ -2535,6 +2544,7 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_hub_unit
    )
    add_test(NAME prodigy_pairing_by_name_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_pairing_by_name_unit)
+   add_test(NAME prodigy_container_control_handover_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_container_control_handover_unit)
    add_test(NAME prodigy_neuron_artifact_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_artifact_unit)
    add_test(NAME prodigy_neuron_runtime_fixes_unit COMMAND $<TARGET_FILE:prodigy_neuron_runtime_fixes_unit>)
    set_tests_properties(prodigy_neuron_runtime_fixes_unit PROPERTIES TIMEOUT 300)

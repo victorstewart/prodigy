@@ -133,6 +133,10 @@ private:
     return ok;
   }
 
+  // atomicWriteFile writes under this prefix and six mkstemp characters, beside
+  // the final file, until it renames.
+  static constexpr char writeTempPrefix[] = ".containerstore.tmp.";
+
   static bool atomicWriteFile(const String& finalPath, const String& payload, String *failureReport = nullptr)
   {
     String parentPath = {};
@@ -157,7 +161,8 @@ private:
     {
       tempPath.append('/');
     }
-    tempPath.append(".containerstore.tmp.XXXXXX"_ctv);
+    tempPath.append(writeTempPrefix, sizeof(writeTempPrefix) - 1);
+    tempPath.append("XXXXXX"_ctv);
     tempPath.addNullTerminator();
 
     int fd = ::mkstemp(reinterpret_cast<char *>(tempPath.data()));
@@ -473,6 +478,9 @@ public:
     bool prepared = false;
     bool published = false;
     bool reusedExisting = false;
+    // Set on the Ring before publication, and only when no deployment uses a
+    // different image that may be stored under the same deployment ID.
+    bool replacesStored = false;
     bool downloadBlocked = false;
     uint64_t retrySpace = 0;
 
@@ -562,8 +570,9 @@ public:
   }
 
   // Worker-thread only, after the Ring owner has granted publication. Never
-  // replaces an existing final path; this prevents a late job overwriting a
-  // replacement artifact. Parent fsync remains off the Ring.
+  // replaces an existing final path unless that owner allowed it; this
+  // prevents a late job overwriting a replacement artifact. Parent fsync
+  // remains off the Ring.
   static bool publishPreparedAppArtifact(PreparedAppArtifact& prepared, String *failureReport = nullptr)
   {
     if (prepared.prepared == false || prepared.published ||
@@ -579,6 +588,7 @@ public:
     }
     // link(2) is an atomic no-replace publish because stage and final share the
     // store directory. The unlink only removes our verified staging name.
+    bool renamed = false;
     if (::link(prepared.stagePath.c_str(), prepared.finalPath.c_str()) != 0)
     {
       const int linkError = errno;
@@ -603,12 +613,19 @@ public:
           }
         }
       }
-      if (failureReport && failureReport->size() == 0)
+      // The refused image stays readable until this one has its name.
+      if (linkError != EEXIST || prepared.published || prepared.replacesStored == false ||
+          ::rename(prepared.stagePath.c_str(), prepared.finalPath.c_str()) != 0)
       {
-        int err = errno;
-        failureReport->snprintf<"container artifact publish refused errno={itoa}({})"_ctv>(uint64_t(err), errnoString(err));
+        if (failureReport && failureReport->size() == 0)
+        {
+          int err = errno;
+          failureReport->snprintf<"container artifact publish refused errno={itoa}({})"_ctv>(uint64_t(err), errnoString(err));
+        }
+        return false;
       }
-      return false;
+      renamed = true;
+      if (failureReport) failureReport->clear();
     }
     // From this point finalPath is a store-owned immutable inode, even if
     // staging cleanup below reports an error. It is never rolled back by a
@@ -616,7 +633,8 @@ public:
     prepared.published = true;
     prepared.publishedDevice = prepared.device;
     prepared.publishedInode = prepared.inode;
-    if (::unlink(prepared.stagePath.c_str()) != 0 || fsyncParentDirectory(prepared.finalPath, failureReport) == false)
+    if ((renamed == false && ::unlink(prepared.stagePath.c_str()) != 0) ||
+        fsyncParentDirectory(prepared.finalPath, failureReport) == false)
     {
       return false;
     }
@@ -651,17 +669,22 @@ public:
     return true;
   }
 
-  // Worker-thread only. Before publication, removes only this operation's
-  // staging inode. A published immutable final path can be shared by another
-  // accepted request, so normal ContainerStore lifecycle owns its removal.
-  // Parent fsync stays off the Ring.
-  // Removes regular files named "<deploymentID>.zst<marker><6 mkstemp
-  // characters>" directly in the store directory, unless owned(deploymentID)
-  // says a live preparation may hold that deployment's stage.  Final
-  // artifacts and every other writer's temporaries never match the pattern.
-  // Returns the number of files removed.
-  template <typename Owned>
-  static uint32_t sweepOrphanedStageFiles(const char *marker, Owned&& owned)
+  static bool isMkstempSuffix(const char *text)
+  {
+    if (std::strlen(text) != 6) return false;
+    for (size_t index = 0; index < 6; ++index)
+    {
+      const char c = text[index];
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+    }
+    return true;
+  }
+
+  // Removes the regular files directly in the store directory whose name
+  // matches. Returns the number of files removed. Only the Ring leaves the
+  // removal unsynced: a file that comes back is removed again.
+  template <typename Matches>
+  static uint32_t removeStoreFiles(Matches&& matches, bool sync = true)
   {
     String root = {};
     root.assign(ContainerStoreRoot::app());
@@ -673,37 +696,86 @@ public:
       ::close(rootFD);
       return 0;
     }
-    const size_t markerLength = std::strlen(marker);
     uint32_t removed = 0;
     while (const struct dirent *entry = ::readdir(directory))
     {
       const char *name = entry->d_name;
-      size_t digits = 0;
-      while (name[digits] >= '0' && name[digits] <= '9') ++digits;
-      // The deployment ID is written by itoa: 1-20 digits, no leading zero.
-      if (digits == 0 || digits > 20 || (name[0] == '0' && digits > 1)) continue;
-      if (std::strncmp(name + digits, ".zst", 4) != 0) continue;
-      const char *suffix = name + digits + 4;
-      if (std::strncmp(suffix, marker, markerLength) != 0) continue;
-      const char *unique = suffix + markerLength;
-      if (std::strlen(unique) != 6) continue;
-      bool mkstempSuffix = true;
-      for (size_t index = 0; index < 6; ++index)
-      {
-        const char c = unique[index];
-        mkstempSuffix = mkstempSuffix && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
-      }
-      uint64_t deploymentID = 0;
-      if (mkstempSuffix == false || std::from_chars(name, name + digits, deploymentID).ec != std::errc{} || owned(deploymentID)) continue;
+      if (matches(name) == false) continue;
       struct stat metadata = {};
       if (::fstatat(rootFD, name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 || S_ISREG(metadata.st_mode) == false) continue;
       if (::unlinkat(rootFD, name, 0) == 0) removed += 1;
     }
-    if (removed > 0) (void)::fsync(rootFD);
+    if (removed > 0 && sync) (void)::fsync(rootFD);
     ::closedir(directory);
     return removed;
   }
 
+  // What follows "<deploymentID>.zst" in the name of an image or of its
+  // stage, or null for any other name.
+  static const char *imageNameSuffix(const char *name, uint64_t& deploymentID)
+  {
+    size_t digits = 0;
+    while (name[digits] >= '0' && name[digits] <= '9') ++digits;
+    // The deployment ID is written by itoa: 1-20 digits, no leading zero.
+    if (digits == 0 || digits > 20 || (name[0] == '0' && digits > 1)) return nullptr;
+    if (std::strncmp(name + digits, ".zst", 4) != 0) return nullptr;
+    if (std::from_chars(name, name + digits, deploymentID).ec != std::errc{}) return nullptr;
+    return name + digits + 4;
+  }
+
+  // Ring-thread only. Removes the stored image of every deployment that
+  // referenced(deploymentID) does not claim. Returns the number removed.
+  template <typename Referenced>
+  static uint32_t removeUnreferencedImages(Referenced&& referenced)
+  {
+    return removeStoreFiles([&](const char *name) -> bool {
+      uint64_t deploymentID = 0;
+      const char *suffix = imageNameSuffix(name, deploymentID);
+      if (suffix == nullptr || suffix[0] != '\0' || referenced(deploymentID)) return false;
+      contents.erase(deploymentID);
+      adoptedAppArtifactIdentities.erase(deploymentID);
+      return true;
+    }, false);
+  }
+
+  // Removes regular files named "<deploymentID>.zst<marker><6 mkstemp
+  // characters>" directly in the store directory, unless owned(deploymentID)
+  // says a live preparation may hold that deployment's stage.  Final
+  // artifacts and every other writer's temporaries never match the pattern.
+  // Returns the number of files removed.
+  template <typename Owned>
+  static uint32_t sweepOrphanedStageFiles(const char *marker, Owned&& owned)
+  {
+    const size_t markerLength = std::strlen(marker);
+    return removeStoreFiles([&](const char *name) -> bool {
+      uint64_t deploymentID = 0;
+      const char *suffix = imageNameSuffix(name, deploymentID);
+      return suffix != nullptr && std::strncmp(suffix, marker, markerLength) == 0 &&
+          isMkstempSuffix(suffix + markerLength) && !owned(deploymentID);
+    });
+  }
+
+  // Startup only, before this process has an artifact worker or a Brain. The
+  // state store's lock keeps a second Prodigy out, so every stage and every
+  // interrupted write belongs to a process that is gone. Each can be as large
+  // as an image. Returns the number of files removed.
+  static uint32_t removeUnfinishedFilesAtStartup(void)
+  {
+    uint32_t removed = removeStoreFiles([](const char *name) -> bool {
+      constexpr size_t prefixLength = sizeof(writeTempPrefix) - 1;
+      return std::strncmp(name, writeTempPrefix, prefixLength) == 0 && isMkstempSuffix(name + prefixLength);
+    });
+    for (const char *marker : {".neuron-incoming.", ".incoming.", ".mothership-spin.", ".hot-retained."})
+    {
+      removed += sweepOrphanedStageFiles(marker, [](uint64_t) -> bool { return false; });
+    }
+    return removed;
+  }
+
+  // Worker-thread only. Before publication, removes only this operation's
+  // staging inode. A published immutable final path can be shared by another
+  // accepted request, so normal ContainerStore lifecycle owns its removal.
+  // Parent fsync stays off the Ring.
   static void discardPreparedAppArtifact(PreparedAppArtifact& prepared)
   {
     String path = {};
@@ -752,6 +824,18 @@ public:
   static void get(uint64_t deploymentID, String& containerBlob)
   {
     Filesystem::openReadAtClose(-1, pathForContainerImage(deploymentID), containerBlob);
+  }
+
+  // Worker-thread only. Reads the image that a plan names, or fails if the
+  // stored file is another one, damaged or gone.
+  static bool readAppArtifact(uint64_t deploymentID, const String& expectedDigest, uint64_t expectedBytes, String& containerBlob)
+  {
+    get(deploymentID, containerBlob);
+    String digest = {};
+    if (expectedBytes > 0 && containerBlob.size() == expectedBytes &&
+        (expectedDigest.empty() || (prodigyComputeSHA256Hex(containerBlob, digest) && digest.equals(expectedDigest)))) return true;
+    containerBlob.reset();
+    return false;
   }
 
   static bool store(
@@ -854,6 +938,23 @@ public:
     return adopted != adoptedAppArtifactIdentities.end() && adopted->second.path == path &&
         adopted->second.sha256 == *expectedDigest && adopted->second.bytes == expectedBytes &&
         adopted->second.device == metadata.st_dev && adopted->second.inode == metadata.st_ino;
+  }
+
+  // Tells one stored file from the next one under the same name, also when the
+  // filesystem gives the new file the old inode number.
+  struct ImageIdentity {
+    dev_t device = 0;
+    ino_t inode = 0;
+    int64_t changedSeconds = 0;
+    int64_t changedNanoseconds = 0;
+    bool operator==(const ImageIdentity&) const = default;
+  };
+
+  static ImageIdentity imageIdentity(uint64_t deploymentID)
+  {
+    struct stat metadata = {};
+    if (::stat(pathForContainerImage(deploymentID).c_str(), &metadata) != 0) return {};
+    return {metadata.st_dev, metadata.st_ino, int64_t(metadata.st_ctim.tv_sec), int64_t(metadata.st_ctim.tv_nsec)};
   }
 
   static void destroy(uint64_t deploymentID)

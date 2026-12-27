@@ -20,6 +20,7 @@
 #include <prodigy/persistent.codec.h>
 #include <prodigy/operator.devices.h>
 #include <prodigy/operator.issues.h>
+#include <prodigy/authority.state.version.h>
 #include <prodigy/transport.credentials.h>
 #include <prodigy/biphasal.key.h>
 #include <prodigy/server.state.h>
@@ -717,6 +718,40 @@ static bool prodigySerializeRetiredSystemContainerPlan(S&& serializer)
         return false;
       }
   return true;
+}
+
+// An OS update whose command a master sent, or is about to send. The time is
+// what is left of it: no Brain can read another one's clock.
+struct BrainIssuedOSUpdate {
+  uint128_t machineUUID = 0;
+  String osID;
+  String fromVersionID;
+  uint32_t awayForMs = 0;
+  uint8_t unchangedReturns = 0;
+  bool windowRestarted = false;
+};
+
+template <typename S>
+static void serialize(S&& serializer, BrainIssuedOSUpdate& update)
+{
+  serializer.value16b(update.machineUUID);
+  serializer.text1b(update.osID, UINT32_MAX);
+  serializer.text1b(update.fromVersionID, UINT32_MAX);
+  serializer.value4b(update.awayForMs);
+  serializer.value1b(update.unchangedReturns);
+  serializer.value1b(update.windowRestarted);
+}
+
+class BrainIssuedOSUpdates {
+public:
+
+  Vector<BrainIssuedOSUpdate> updates;
+};
+
+template <typename S>
+static void serialize(S&& serializer, BrainIssuedOSUpdates& list)
+{
+  serializer.object(list.updates);
 }
 
 class BrainReconcileStateRequest {
@@ -3523,6 +3558,11 @@ static void serialize(S&& serializer, ProdigyACMEConfig& config)
   serializer.value1b(config.termsAgreed);
 }
 
+// The answer to a request that removes the master's own machine. Mothership
+// compares it, across versions, to repeat the request against the next master.
+static inline const String prodigyAddMachinesMasterHandoffFailure =
+    "the current master runs on a machine that this request removes and is handing its role to another Brain; nothing was changed, repeat the command in a minute"_ctv;
+
 class AddMachines {
 public:
 
@@ -3642,6 +3682,12 @@ public:
   String targetVersionID;
   String command;
   bool includeVMs = false;
+
+  bool operator==(const OperatingSystemUpdatePolicy& other) const
+  {
+    return osID.equals(other.osID) && targetVersionID.equals(other.targetVersionID) && command.equals(other.command) &&
+           includeVMs == other.includeVMs;
+  }
 };
 
 template <typename S>
@@ -3989,7 +4035,7 @@ static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases&
 }
 
 // One topic and one payload: Mothership sends the resolution and the Brain
-// returns the same payload with success or failure once every current Brain
+// returns the same payload with success or failure once any later master
 // holds the result.
 struct ResolveMachinePurchase {
   // abandon ends an addMachines operation whose purchases are settled. Its
@@ -4045,12 +4091,53 @@ static inline bool prodigyResolveMachinePurchaseResponseValid(const ResolveMachi
   return true;
 }
 
+// One topic and one payload: Mothership names a machine that left the cluster
+// and will never return, and the Brain returns the same payload with success
+// or failure once every current Brain holds the statement. The machine's
+// credentials then end, so a gone Brain loses its vote. remainingBrains is the
+// number of voting Brains that this leaves. Zero only asks for that number.
+struct ConfirmMachineGone {
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t failureLimit = 1024;
+  static constexpr uint32_t maximumRequestBytes = 64;
+  uint32_t version = currentVersion;
+  uint128_t clusterUUID = 0;
+  uint128_t machineUUID = 0;
+  uint32_t remainingBrains = 0;
+  bool success = false;
+  String failure;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ConfirmMachineGone& payload)
+{
+  serializer.value4b(payload.version);
+  serializer.value16b(payload.clusterUUID);
+  serializer.value16b(payload.machineUUID);
+  serializer.value4b(payload.remainingBrains);
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, ConfirmMachineGone::failureLimit);
+}
+
+static inline bool prodigyConfirmMachineGoneRequestValid(const ConfirmMachineGone& request)
+{
+  return request.version == ConfirmMachineGone::currentVersion && request.clusterUUID && request.machineUUID &&
+         !request.success && request.failure.empty();
+}
+
+static inline bool prodigyConfirmMachineGoneResponseValid(const ConfirmMachineGone& request, const ConfirmMachineGone& response)
+{
+  return response.version == request.version && response.clusterUUID == request.clusterUUID &&
+         response.machineUUID == request.machineUUID && response.remainingBrains == request.remainingBrains &&
+         response.success == response.failure.empty();
+}
+
 // One topic and one payload for a cluster removal's provisioning freeze.
 // Mothership sends freeze (or unfreeze) with its removal ID and the master
-// returns the same payload once every current Brain holds the result. The
-// freeze is durable master-authority state: it survives master changes and
-// restarts, and every purchase path refuses to reserve or dispatch while it
-// holds. A successful freeze reply also reports what the removal must still
+// returns the same payload once every current Brain holds the freeze, or any
+// later master the unfreeze. The freeze is durable master-authority state: it
+// survives master changes and restarts, and every purchase path refuses to
+// reserve or dispatch while it holds. A successful freeze reply also reports what the removal must still
 // account for. Inspect reads the same inventory without changing the freeze.
 // An unfreeze carries no report.
 struct FreezeProvisioning {
@@ -4163,6 +4250,28 @@ static inline bool prodigyFreezeProvisioningResponseValid(const FreezeProvisioni
   for (const auto& machine : response.pendingMachines)
     if (machine.cloudID.empty()) return false;
   return true;
+}
+
+// Restarts an OS-update rollout that a failed update stopped. One payload for
+// request and reply; the reply says what had stopped it, if known.
+struct ResumeOSUpdates {
+  static constexpr uint32_t textLimit = 512;
+
+  uint128_t clusterUUID = 0;
+  bool success = false;
+  String failure;
+  String stoppedFor;
+
+  bool requestValid(void) const { return clusterUUID != 0 && !success && failure.empty() && stoppedFor.empty(); }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ResumeOSUpdates& payload)
+{
+  serializer.value16b(payload.clusterUUID);
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, ResumeOSUpdates::textLimit);
+  serializer.text1b(payload.stoppedFor, ResumeOSUpdates::textLimit);
 }
 
 class DeltaMachineBudget {
@@ -4395,6 +4504,9 @@ public:
   bytell_hash_set<int> capabilities;
   bool rootFilesystemReadOnly = false;
   uint16_t runAsID = 0;
+  // Its processes may create Linux namespaces of their own, as a program that
+  // sandboxes itself does. Everything else a container is denied stays denied.
+  bool allowNestedNamespaces = false;
 
   static uint16_t extractApplicationID(uint64_t deploymentID)
   {
@@ -4570,12 +4682,38 @@ static inline bool prodigyStatefulCPUStepRequiresTopologyUpgrade(const Applicati
   return live.nLogicalCores != targetLogicalCores && !allowUpdateInPlace;
 }
 
+// allowNestedNamespaces travels as a capability number that Linux does not
+// have. A config without it keeps its established bytes. A reader that predates
+// it decodes the rest as always, and neither admits the plan nor starts the
+// container, because it approves only the capabilities it knows.
+constexpr static int prodigyNestedNamespacesCapability = 1 << 16;
+
+template <typename S>
+static void prodigySerializeApplicationCapabilities(S& serializer, ApplicationConfig& config)
+{
+  if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
+    if (config.allowNestedNamespaces)
+    {
+      // In last place, so that equal configs have equal bytes.
+      Vector<int> capabilities;
+      for (int capability : config.capabilities) capabilities.push_back(capability);
+      capabilities.push_back(prodigyNestedNamespacesCapability);
+      serializer.container4b(capabilities, UINT32_MAX);
+      return;
+    }
+  }
+  serializer.object(config.capabilities);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    config.allowNestedNamespaces = config.capabilities.erase(prodigyNestedNamespacesCapability) != 0;
+}
+
 template <typename S>
 static void serialize(S&& serializer, ApplicationConfig& config)
 {
   serializer.value8b(config.config_version);
   serializer.value8b(config.type);
-  serializer.object(config.capabilities);
+  prodigySerializeApplicationCapabilities(serializer, config);
   serializer.value1b(config.rootFilesystemReadOnly);
   serializer.value2b(config.runAsID);
   serializer.value2b(config.applicationID);
@@ -5443,11 +5581,8 @@ static constexpr uint64_t ProdigySequentialRelocationCapability = uint64_t(1) <<
 // The peer decodes the v38 authority slot, which carries the management
 // endpoint and late-launch holds together.
 static constexpr uint64_t ProdigyLateLaunchHealthGraceCapability = uint64_t(1) << 31;
-static constexpr uint64_t ProdigyConditionalSlotCapability = uint64_t(1) << 33;
 // The bounded reader accepts v46 machine budget receipts in the authority snapshot.
 static constexpr uint64_t ProdigyMachineBudgetReceiptCapability = uint64_t(1) << 34;
-// A slot-aware reader may predate conditional moves and their retained proof.
-static constexpr uint64_t ProdigyConditionalHandoffCapability = uint64_t(1) << 35;
 // The original durable election reader rejects response 2.
 static constexpr uint64_t ProdigyAuthorityElectionAbstentionCapability = uint64_t(1) << 37;
 // The peer decodes a v48 authority snapshot, which carries a provisioning freeze.
@@ -5461,10 +5596,36 @@ static constexpr uint64_t ProdigyGrowthMaximumCapability = uint64_t(1) << 41;
 static constexpr uint64_t ProdigyOperatorDevicesCapability = uint64_t(1) << 42;
 // The peer decodes a plan that carries panels.
 static constexpr uint64_t ProdigyPanelsCapability = uint64_t(1) << 43;
+// The peer decodes a v50 authority snapshot, which carries a stopped OS update.
+static constexpr uint64_t ProdigyOSUpdateStopCapability = uint64_t(1) << 44;
+// The peer decodes a v51 authority snapshot, whose transport credential ledger was compacted.
+static constexpr uint64_t ProdigyTransportCredentialCompactionCapability = uint64_t(1) << 45;
+// The peer takes a master's list of the containers that exist and forgets the others.
+static constexpr uint64_t ProdigyRetainedContainersCapability = uint64_t(1) << 46;
+// The peer reads election response 3: a frontier whose sender lacks the plan
+// or image of a version that its state names, and so yields a tie.
+static constexpr uint64_t ProdigyAuthorityElectionYieldCapability = uint64_t(1) << 47;
+// The peer takes a master's list of the machines that are out for an OS update.
+static constexpr uint64_t ProdigyIssuedOSUpdatesCapability = uint64_t(1) << 48;
+// The peer decodes a v52 authority snapshot, which names the shard groups that are being added.
+static constexpr uint64_t ProdigyShardGrowthCapability = uint64_t(1) << 49;
+// The peer decodes a v53 authority snapshot, which says how long minted client certificates need a vault's root.
+static constexpr uint64_t ProdigyClientTrustCapability = uint64_t(1) << 50;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
     ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability)) == 0);
+
+// Decode-time reason for an unsupported runtime-state record or retired
+// feature. The reader sets it before failing closed and the persistent loader
+// reports it to the operator.
+inline thread_local const char *prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+
+// No deployment ever enabled conditional slots, so no real state or frame
+// carries one. Each place that could is refused by name, never dropped.
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure =
+    "persistent brain runtime state carries conditional writer slots or a conditional handoff; "
+    "this Prodigy no longer supports them. Remove that deployment (or downgrade) before upgrading";
 
 class StatefulTopology {
 public:
@@ -5479,26 +5640,11 @@ public:
   StatefulTopologyBridgeMode bridgeMode = StatefulTopologyBridgeMode::none;
   ProdigyAllMastersSeedBootstrap allMastersSeedBootstrap;
 
-  // Revision zero is legacy. With a revision, zero is a standby and
-  // slots 1..3 identify conditional owners independently of worker count.
-  uint8_t conditionalSlot = 0;
-  uint64_t conditionalSlotRevision = 0;
-
   bool operator==(const StatefulTopology&) const = default;
-
-  bool hasConditionalSlotExtension() const
-  {
-    return conditionalSlot != 0 || conditionalSlotRevision != 0;
-  }
-
-  bool conditionalSlotValid() const
-  {
-    return conditionalSlot <= 3 && (conditionalSlot == 0 || conditionalSlotRevision != 0);
-  }
 
   bool configured(void) const
   {
-    return (hasConditionalSlotExtension() || operationID != 0 || topologyEpoch != 0 || workerCount != 0 || servingMode != StatefulTopologyServingMode::none || sourceEpoch != 0 || targetEpoch != 0 || bridgeMode != StatefulTopologyBridgeMode::none);
+    return (operationID != 0 || topologyEpoch != 0 || workerCount != 0 || servingMode != StatefulTopologyServingMode::none || sourceEpoch != 0 || targetEpoch != 0 || bridgeMode != StatefulTopologyBridgeMode::none);
   }
 };
 
@@ -5512,23 +5658,15 @@ static void serialize(S&& serializer, StatefulTopology& topology)
   serializer.value1b(topology.servingMode);
   serializer.value4b(topology.sourceEpoch);
   serializer.value4b(topology.targetEpoch);
-  // Legacy readers reject bridge values above bidirectional before
-  // consuming either tail. Only negotiated plans carry the high bit.
-  constexpr bool writing = ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value;
-  constexpr uint8_t slotTag = 0x80;
-  uint8_t bridge = 0;
-  if constexpr (writing)
+  // Keep this byte before the serving-mode-specific tail. Its high bit
+  // announced the retired conditional slot tail, which no cluster ever wrote;
+  // never reuse it.
+  constexpr uint8_t retiredSlotTag = 0x80;
+  serializer.value1b(topology.bridgeMode);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
   {
-    bridge = uint8_t(topology.bridgeMode);
-    if (bridge > uint8_t(StatefulTopologyBridgeMode::bidirectional)) bridge = 0x7f;
-    if (topology.hasConditionalSlotExtension()) bridge |= slotTag;
-  }
-  serializer.value1b(bridge);
-  if constexpr (!writing)
-  {
-    topology.bridgeMode = StatefulTopologyBridgeMode(bridge & ~slotTag);
-    topology.conditionalSlot = 0;
-    topology.conditionalSlotRevision = 0;
+    if (uint8_t(topology.bridgeMode) & retiredSlotTag)
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure;
     // The retired cross-cluster data-authority mode carried an incompatible tail.
     if (uint8_t(topology.bridgeMode) > uint8_t(StatefulTopologyBridgeMode::bidirectional) ||
         topology.servingMode == StatefulTopologyServingMode::reserved4)
@@ -5542,118 +5680,6 @@ static void serialize(S&& serializer, StatefulTopology& topology)
     if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
       if (topology.allMastersSeedBootstrap.sourceClusterUUID != topology.allMastersSeedBootstrap.targetClusterUUID)
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  if (bridge & slotTag)
-  {
-    uint8_t version = 1;
-    serializer.value1b(version);
-    serializer.value1b(topology.conditionalSlot);
-    serializer.value8b(topology.conditionalSlotRevision);
-    if constexpr (!writing)
-      if (version != 1 || !topology.conditionalSlotRevision || !topology.conditionalSlotValid())
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-}
-
-enum class ProdigyConditionalHandoffPhase : uint8_t {
-  none = 0,
-  prepareStandby = 1,
-  fenceOld = 2,
-  verifyReplacement = 3,
-  activateReplacement = 4,
-  // The Brain gave the move up before its cutover. The predecessor takes its
-  // slot back at the same revision, whether or not it had fenced.
-  reopenOld = 5
-};
-
-// A single request and its reply name the same two container incarnations.
-// The standby supplies the base proof at preparation. The predecessor adds
-// the terminal proof at fencing. Both are echoed unchanged thereafter.
-struct ProdigyConditionalHandoff {
-  uint8_t protocolVersion = 1;
-  ProdigyConditionalHandoffPhase phase = ProdigyConditionalHandoffPhase::none;
-  bool response = false, ready = false;
-  uint64_t operationID = 0, deploymentID = 0;
-  uint32_t shardGroup = 0, sourceEpoch = 0;
-  uint128_t predecessorUUID = 0, successorUUID = 0;
-  uint128_t predecessorMachineUUID = 0, successorMachineUUID = 0;
-  // Same IPv6 representation as the KV peer address.
-  uint128_t predecessorAddress = 0, successorAddress = 0;
-  uint8_t slot = 0;
-  uint64_t oldRevision = 0, standbyRevision = 0, newRevision = 0;
-  String baseProof, proof;
-
-  bool operator==(const ProdigyConditionalHandoff&) const = default;
-
-  bool addressesPredecessor() const
-  {
-    return phase == ProdigyConditionalHandoffPhase::fenceOld || phase == ProdigyConditionalHandoffPhase::reopenOld;
-  }
-
-  uint128_t recipientUUID() const { return addressesPredecessor() ? predecessorUUID : successorUUID; }
-  uint128_t recipientMachineUUID() const { return addressesPredecessor() ? predecessorMachineUUID : successorMachineUUID; }
-};
-
-static inline bool prodigyConditionalHandoffValid(const ProdigyConditionalHandoff& v)
-{
-  using Phase = ProdigyConditionalHandoffPhase;
-  if (v.protocolVersion != 1 || v.phase < Phase::prepareStandby || v.phase > Phase::reopenOld ||
-      (!v.response && v.ready) || !v.operationID || !v.deploymentID || v.shardGroup == UINT32_MAX || !v.sourceEpoch ||
-      !v.predecessorUUID || !v.successorUUID || v.predecessorUUID == v.successorUUID ||
-      !v.predecessorAddress || !v.successorAddress || v.predecessorAddress == v.successorAddress ||
-      !v.predecessorMachineUUID || !v.successorMachineUUID || !v.slot || v.slot > 3 ||
-      !v.oldRevision || !v.standbyRevision || v.newRevision <= v.oldRevision || v.newRevision <= v.standbyRevision)
-    return false;
-
-  const bool needsBase = v.phase != Phase::prepareStandby || v.ready;
-  const bool needsProof = (v.phase == Phase::fenceOld && v.ready) ||
-      v.phase == Phase::verifyReplacement || v.phase == Phase::activateReplacement;
-  return v.baseProof.size() == (needsBase ? 32u : 0u) && v.proof.size() == (needsProof ? 32u : 0u);
-}
-
-static inline bool prodigyConditionalHandoffMatches(const ProdigyConditionalHandoff& request,
-                                                   const ProdigyConditionalHandoff& response)
-{
-  if (request.response || !response.response || !prodigyConditionalHandoffValid(request) ||
-      !prodigyConditionalHandoffValid(response)) return false;
-
-  auto expected = request;
-  expected.response = true;
-  expected.ready = response.ready;
-  if (request.phase == ProdigyConditionalHandoffPhase::prepareStandby) expected.baseProof = response.baseProof;
-  if (request.phase == ProdigyConditionalHandoffPhase::fenceOld) expected.proof = response.proof;
-  return expected == response;
-}
-
-// What the serving authority may retain. The Brain commits an abort before it
-// tells the predecessor, so only that phase is stored without its answer.
-static inline bool prodigyConditionalHandoffRetained(const ProdigyConditionalHandoff& v)
-{
-  return prodigyConditionalHandoffValid(v) && v.response &&
-         (v.ready || v.phase == ProdigyConditionalHandoffPhase::reopenOld);
-}
-
-template <typename S>
-static void serialize(S&& s, ProdigyConditionalHandoff& v)
-{
-  uint8_t flags = uint8_t(v.response) | (uint8_t(v.ready) << 1);
-  s.value1b(v.protocolVersion); s.value1b(v.phase); s.value1b(flags);
-  s.value8b(v.operationID); s.value8b(v.deploymentID);
-  s.value4b(v.shardGroup); s.value4b(v.sourceEpoch);
-  s.value16b(v.predecessorUUID); s.value16b(v.successorUUID);
-  s.value16b(v.predecessorMachineUUID); s.value16b(v.successorMachineUUID);
-  s.value16b(v.predecessorAddress); s.value16b(v.successorAddress);
-  s.value1b(v.slot);
-  s.value8b(v.oldRevision); s.value8b(v.standbyRevision); s.value8b(v.newRevision);
-  s.text1b(v.baseProof, 32);
-  s.text1b(v.proof, 32);
-  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-  {
-    v.response = (flags & 1) != 0;
-    v.ready = (flags & 2) != 0;
-    // Only an exact default value may represent absence in an enclosing authority.
-    if (flags > 3 || (!prodigyConditionalHandoffValid(v) && v != ProdigyConditionalHandoff{}))
-      s.adapter().error(bitsery::ReaderError::InvalidData);
   }
 }
 
@@ -5757,6 +5783,10 @@ static inline bool prodigyStatefulTopologyShouldSubscribeBridge(const StatefulTo
   }
 }
 
+// An entry in phase none is no upgrade: it records one that was given up, so
+// that a new master keeps the pause before the next try. operationID names
+// that upgrade, targetLogicalCores the resize, sourceEpoch counts how often it
+// was given up, and updatedAtMs is when. An earlier version ignores it.
 class ProdigyStatefulWorkerTopologyUpgradeOperation {
 public:
 
@@ -5797,6 +5827,13 @@ public:
     return (*this == other) == false;
   }
 };
+
+static inline bool prodigyStatefulWorkerTopologyUpgradesSettled(const Vector<ProdigyStatefulWorkerTopologyUpgradeOperation>& operations)
+{
+  return std::all_of(operations.begin(), operations.end(), [](const auto& operation) {
+    return operation.phase == StatefulWorkerTopologyUpgradePhase::none;
+  });
+}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyStatefulWorkerTopologyUpgradeOperation& operation)
@@ -5884,8 +5921,6 @@ public:
   uint128_t relocationSourceUUID = 0;
   uint128_t relocationMachineUUID = 0;
   Vector<ProdigyMemberRelocationReservation> pendingRelocations;
-  // Last confirmed response, retained through retirement and activation.
-  ProdigyConditionalHandoff conditionalHandoff = {};
   // Temporary permission for a fresh triple. Bits follow the sealed, sorted
   // member order and may only advance for that exact operation.
   bool initialCohortV1 = false;
@@ -5903,7 +5938,6 @@ public:
         deploymentID != other.deploymentID || applicationID != other.applicationID || operationID != other.operationID ||
         revision != other.revision || phase != other.phase || sourceEpoch != other.sourceEpoch || targetEpoch != other.targetEpoch ||
         allMasters != other.allMasters || pendingRelocations != other.pendingRelocations ||
-        !(conditionalHandoff == other.conditionalHandoff) ||
         !prodigyStatefulServingApplicationConfigEqual(targetConfig, other.targetConfig) ||
         (prodigyMemberRelocationPhase(phase) &&
          (relocationSourceUUID != other.relocationSourceUUID || relocationMachineUUID != other.relocationMachineUUID ||
@@ -5952,27 +5986,26 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   // Older validators reject this phase byte. Emit only after every voter
   // negotiated the V1 purpose. Ordinary serving decisions keep their bytes.
   constexpr uint8_t initialV1 = 0x40;
-  // Preserve legacy bytes when there is no acknowledged handoff.
-  constexpr uint8_t handoff = 0x20;
+  // This bit announced the retired conditional handoff tail, which no cluster
+  // ever wrote; never reuse it.
+  constexpr uint8_t retiredHandoff = 0x20;
   uint8_t phase = uint8_t(authority.phase) | (authority.pendingRelocations.empty() ? 0 : queued) |
-                  (authority.initialCohortV1 ? initialV1 : 0) |
-                  (authority.conditionalHandoff == ProdigyConditionalHandoff{} ? 0 : handoff);
+                  (authority.initialCohortV1 ? initialV1 : 0);
   serializer.value1b(phase);
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
   {
     authority.pendingRelocations.clear();
     authority.initialCohortV1 = (phase & initialV1) != 0;
     authority.initialLaunchAcks = 0;
-    authority.conditionalHandoff = {};
-    authority.phase = StatefulWorkerTopologyUpgradePhase(phase & ~(queued | initialV1 | handoff));
+    authority.phase = StatefulWorkerTopologyUpgradePhase(phase & ~(queued | initialV1));
     if (authority.initialCohortV1 && phase != initialV1)
     {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
     }
-    if ((phase & handoff) && ((phase & queued) || (authority.phase != StatefulWorkerTopologyUpgradePhase::none &&
-        !prodigyMemberRelocationPhase(authority.phase))))
+    if (phase & retiredHandoff)
     {
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure;
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
     }
@@ -6021,13 +6054,6 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
         serializer.value16b(move.machineUUID);
       }
     }
-  }
-  if (phase & handoff)
-  {
-    serializer.object(authority.conditionalHandoff);
-    if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-      if (!prodigyConditionalHandoffRetained(authority.conditionalHandoff))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
     serializer.object(authority.allMastersSeedBootstrap);
@@ -9364,6 +9390,25 @@ static inline const IPAddress& wormholeSwitchboardAddress(const Wormhole& wormho
   return wormhole.deliveryAddress.isNull() ? wormhole.externalAddress : wormhole.deliveryAddress;
 }
 
+// Switchboard publishes one owner per IPv4 address, container port and
+// transport, and that owner names one external port. Two versions served at
+// the same time therefore cannot map that endpoint to different external
+// ports. IPv6 owners are per container and have no such limit.
+static inline const Wormhole *wormholeExternalPortConflict(const Vector<Wormhole>& live, const Wormhole& successor)
+{
+  const IPAddress& address = wormholeSwitchboardAddress(successor);
+  if (address.is6 || address.isNull()) return nullptr;
+  for (const Wormhole& wormhole : live)
+  {
+    if (wormhole.containerPort == successor.containerPort && wormhole.layer4 == successor.layer4 &&
+        wormhole.externalPort != successor.externalPort && wormholeSwitchboardAddress(wormhole).equals(address))
+    {
+      return &wormhole;
+    }
+  }
+  return nullptr;
+}
+
 static inline bool distributableExternalSubnetIsHostPrefix(const DistributableExternalSubnet& subnet)
 {
   return subnet.subnet.cidr == (subnet.subnet.network.is6 ? 128 : 32);
@@ -9430,6 +9475,14 @@ static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
   return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
       usage == ExternalSubnetUsage::interCluster;
+}
+
+// Any machine of the fleet can receive the replies to a whitehole on a fleet
+// prefix, and only the machine that hosts the container can deliver them. An
+// earlier version registered such prefixes: what is placed on them stays.
+static inline bool distributableExternalSubnetSplitsWhiteholeReplies(const DistributableExternalSubnet& subnet)
+{
+  return distributableExternalSubnetAllowsWhiteholes(subnet) && subnet.ingressScope == RoutableIngressScope::switchboardFleet;
 }
 
 static inline bool routableIngressScopeIsValid(RoutableIngressScope scope)
@@ -9637,6 +9690,7 @@ enum class ProdigyCredentialKind : uint8_t {
 // that predate them ignore a pong's payload.
 constexpr static uint64_t ProdigyNeuronCapabilityCredentialFailing = uint64_t(1) << 0;
 constexpr static uint64_t ProdigyNeuronCapabilityApplicationMetrics = uint64_t(1) << 1;
+constexpr static uint64_t ProdigyNeuronCapabilityPairingHandover = uint64_t(1) << 2;
 
 // One number an application reports about itself, such as today's new users
 // (ContainerTopic::applicationMetrics). Prodigy passes it on without reading
@@ -9962,7 +10016,7 @@ static void serialize(S&& serializer, ApplicationIDReserveResponse& response)
 
 // Mothership asks the master Brain for the version ID of one release: the
 // artifact it will submit and its plan, serialized with config.versionID zero.
-// The master answers only once the reservation is durable on every Brain.
+// The master answers only once any later master holds the reservation.
 class DeploymentVersionReserveRequest {
 public:
 
@@ -10622,11 +10676,21 @@ static void serialize(S&& serializer, ApplicationTlsVaultFactory& factory)
   serializer.value8b(factory.updatedAtMs);
 }
 
+// Generate keeps an authority that was generated before, and import without one
+// keeps an imported one. Rotate replaces either with a generated authority.
+// The last two are rotate and import without an overlap: nothing trusts the
+// authority before it any more. A Brain that does not know a mode refuses it.
+inline constexpr uint8_t prodigyTlsVaultGenerate = 0;
+inline constexpr uint8_t prodigyTlsVaultImport = 1;
+inline constexpr uint8_t prodigyTlsVaultRotate = 2;
+inline constexpr uint8_t prodigyTlsVaultRotateAtOnce = 3;
+inline constexpr uint8_t prodigyTlsVaultImportAtOnce = 4;
+
 class TlsVaultFactoryUpsertRequest {
 public:
 
   uint16_t applicationID = 0;
-  uint8_t mode = 0; // 0=generate, 1=import
+  uint8_t mode = prodigyTlsVaultGenerate;
   uint8_t scheme = 0; // CryptoScheme
   String importRootCertPem;
   String importRootKeyPem;
@@ -11157,6 +11221,27 @@ public:
   // Version-three master-authority records capture every commissioned machine under
   // one master-authority transaction. Payload bytes remain sidecar secrets.
   Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> machineRecoveryWitnesses;
+
+  bool workerCohortCompleted(void) const
+  {
+    return workerMachineUUIDs.empty() == false && workerStateUploadedMachineUUIDs.size() == workerMachineUUIDs.size();
+  }
+
+  // The binding names the cohort's target, so the two are only ever dropped
+  // together: a snapshot whose binding disagrees with the expected bundle
+  // does not load.
+  void clearWorkerCohort(void)
+  {
+    workerBundleTransition = {};
+    bootstrapCheckpointSHA256.clear();
+    workerRetirementAuthorizedMachineUUIDs.clear();
+    workerFailure.clear();
+    workerMachineUUIDs.clear();
+    workerStagedMachineUUIDs.clear();
+    workerTransitionIssuedMachineUUIDs.clear();
+    workerRebootedMachineUUIDs.clear();
+    workerStateUploadedMachineUUIDs.clear();
+  }
 
   bool active(void) const
   {
@@ -12270,7 +12355,9 @@ static void serialize(S&& serializer, ProdigyAuthorityEnrollment& enrollment)
 // One application's deployment version high-water mark. The master hands out
 // every version ID from it: a new release gets one above every version the
 // cluster knows, and the release that holds the mark is recorded so an exact
-// resubmission of the latest release gets its ID back. Any other release,
+// resubmission of the latest release gets its ID back. When that release's
+// in-place rollout halts, its record moves to the next ID, so a resubmission
+// is a new attempt. Any other release,
 // including an older one deployed again, gets a new, higher ID. Records are
 // never removed, so an ID is never handed out twice.
 constexpr static uint64_t prodigyDeploymentVersionMaximumID = (uint64_t(1) << 48) - 1;
@@ -12282,18 +12369,10 @@ public:
   uint64_t highWaterVersionID = 0;
   String artifactSHA256;
   String planSHA256;
-  // Unlike the high-water hashes, the first conditional assignment belongs
-  // to the application forever. Only a new reservation may opt in.
-  bool conditionalGenesisEligible = false;
-  uint64_t initialConditionalDeploymentID = 0;
-  uint64_t initialConditionalOperationID = 0;
 
   bool operator==(const ProdigyDeploymentVersionReservation& other) const
   {
     return applicationID == other.applicationID && highWaterVersionID == other.highWaterVersionID &&
-        conditionalGenesisEligible == other.conditionalGenesisEligible &&
-        initialConditionalDeploymentID == other.initialConditionalDeploymentID &&
-        initialConditionalOperationID == other.initialConditionalOperationID &&
         artifactSHA256.equals(other.artifactSHA256) && planSHA256.equals(other.planSHA256);
   }
   bool operator!=(const ProdigyDeploymentVersionReservation& other) const { return !(*this == other); }
@@ -12302,14 +12381,6 @@ public:
 template <typename S>
 static void serialize(S&& serializer, ProdigyDeploymentVersionReservation& reservation)
 {
-  // v36 stays positional. Clear any reused reader storage before reading
-  // the optional v47 tail in the enclosing authority record.
-  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-  {
-    reservation.conditionalGenesisEligible = false;
-    reservation.initialConditionalDeploymentID = 0;
-    reservation.initialConditionalOperationID = 0;
-  }
   serializer.value2b(reservation.applicationID);
   serializer.value8b(reservation.highWaterVersionID);
   serializer.text1b(reservation.artifactSHA256, 64);
@@ -12318,11 +12389,6 @@ static void serialize(S&& serializer, ProdigyDeploymentVersionReservation& reser
 
 static inline bool prodigyDeploymentVersionReservationValid(const ProdigyDeploymentVersionReservation& reservation)
 {
-  if (reservation.initialConditionalDeploymentID || reservation.initialConditionalOperationID)
-  {
-    if (!reservation.conditionalGenesisEligible || !reservation.initialConditionalOperationID ||
-        reservation.initialConditionalDeploymentID != ((uint64_t(reservation.applicationID) << 48) | 1)) return false;
-  }
   return reservation.applicationID != 0 && reservation.highWaterVersionID != 0 &&
       reservation.highWaterVersionID <= prodigyDeploymentVersionMaximumID &&
       prodigyIsSHA256HexDigest(reservation.artifactSHA256) && prodigyIsSHA256HexDigest(reservation.planSHA256);
@@ -12340,14 +12406,8 @@ static inline bool prodigyDeploymentVersionReservationsValid(const Vector<Prodig
   return true;
 }
 
-static inline bool prodigyHasConditionalGenesisReservations(const Vector<ProdigyDeploymentVersionReservation>& reservations)
-{
-  return std::any_of(reservations.begin(), reservations.end(),
-      [](const auto& reservation) { return reservation.conditionalGenesisEligible; });
-}
-
 // Both vectors are canonical by application ID. A later snapshot may skip
-// versions, but cannot retrofit legacy eligibility or reuse a bound slot.
+// versions, but cannot drop or lower a mark, or rename the release it holds.
 static inline bool prodigyDeploymentVersionReservationsPreserved(
     const Vector<ProdigyDeploymentVersionReservation>& previous,
     const Vector<ProdigyDeploymentVersionReservation>& incoming)
@@ -12359,42 +12419,12 @@ static inline bool prodigyDeploymentVersionReservationsPreserved(
   {
     while (next != incoming.end() && next->applicationID < prior.applicationID) ++next;
     if (next == incoming.end() || next->applicationID != prior.applicationID ||
-        next->highWaterVersionID < prior.highWaterVersionID ||
-        next->conditionalGenesisEligible != prior.conditionalGenesisEligible) return false;
+        next->highWaterVersionID < prior.highWaterVersionID) return false;
     if (next->highWaterVersionID == prior.highWaterVersionID &&
         (!next->artifactSHA256.equals(prior.artifactSHA256) || !next->planSHA256.equals(prior.planSHA256))) return false;
-    if ((prior.initialConditionalDeploymentID || prior.highWaterVersionID != 1) &&
-        (next->initialConditionalDeploymentID != prior.initialConditionalDeploymentID ||
-         next->initialConditionalOperationID != prior.initialConditionalOperationID)) return false;
     ++next;
   }
   return true;
-}
-
-// v47 has exactly one tag per v36 row. Only a bound assignment carries
-// the extra IDs. No second application index or separately ordered list.
-// v47 alone exists to carry an eligible reservation, so it must carry one.
-// A later cumulative version may carry the tail with none (all tags zero).
-template <typename S, typename Reservations>
-static inline bool prodigyConditionalGenesisTail(S& serializer, Reservations& reservations, bool requirePresent = true)
-{
-  bool present = false;
-  for (auto& reservation : reservations)
-  {
-    uint8_t tag = !reservation.conditionalGenesisEligible ? 0 : reservation.initialConditionalDeploymentID ? 2 : 1;
-    serializer.value1b(tag);
-    if (tag > 2) return false;
-    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-      reservation.conditionalGenesisEligible = tag != 0;
-    if (tag == 2)
-    {
-      serializer.value8b(reservation.initialConditionalDeploymentID);
-      serializer.value8b(reservation.initialConditionalOperationID);
-      if (!reservation.initialConditionalDeploymentID || !prodigyDeploymentVersionReservationValid(reservation)) return false;
-    }
-    present |= tag != 0;
-  }
-  return present || !requirePresent;
 }
 
 // Records are canonical by strictly increasing sequence, every sequence was
@@ -12699,6 +12729,127 @@ struct ProdigyProvisioningFreeze {
   bool operator!=(const ProdigyProvisioningFreeze& other) const { return !(*this == other); }
 };
 
+// Version-50 tail: the machine whose failed OS update ended the rollout, and
+// why. BrainConfig::osUpdatesEnabled is what stops the rollout, on every
+// version; this only lets a later master tell the operator.
+struct ProdigyOSUpdateStop {
+  static constexpr uint32_t reasonLimit = 384;
+
+  uint128_t machineUUID = 0;
+  int64_t stoppedAtMs = 0;
+  String reason;
+
+  bool active(void) const { return machineUUID != 0; }
+  bool valid(void) const
+  {
+    return active() ? stoppedAtMs > 0 && reason.size() > 0 && reason.size() <= reasonLimit
+                    : stoppedAtMs == 0 && reason.size() == 0;
+  }
+  bool operator==(const ProdigyOSUpdateStop& other) const
+  {
+    return machineUUID == other.machineUUID && stoppedAtMs == other.stoppedAtMs && reason.equals(other.reason);
+  }
+  bool operator!=(const ProdigyOSUpdateStop& other) const { return !(*this == other); }
+};
+
+// The newest shard group of a deployment, while the earlier groups still have
+// their copy of its data. The master removes the record durably before it lets
+// them delete that copy, so without a record nobody may rely on it.
+struct ProdigyShardGrowth {
+  uint64_t deploymentID = 0;
+  uint32_t shardGroup = 0;
+  // The group was started again without the writes that it alone had taken.
+  bool writesLost = false;
+
+  bool operator==(const ProdigyShardGrowth&) const = default;
+};
+
+// A lost member whose place was taken while its machine might still run it.
+// The machine is told to stop it, and it never joins its deployment again.
+struct ProdigySupersededMember {
+  uint128_t containerUUID = 0;
+  uint128_t machineUUID = 0;
+
+  bool operator==(const ProdigySupersededMember&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyShardGrowth& growth)
+{
+  serializer.value8b(growth.deploymentID);
+  serializer.value4b(growth.shardGroup);
+  serializer.value1b(growth.writesLost);
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigySupersededMember& member)
+{
+  serializer.value16b(member.containerUUID);
+  serializer.value16b(member.machineUUID);
+}
+
+constexpr inline uint32_t prodigyShardGrowthMaximumRecords = 65536;
+
+// One per deployment, in the order of their IDs. Group 0 is never added.
+static inline bool prodigyShardGrowthsValid(const Vector<ProdigyShardGrowth>& growths)
+{
+  uint64_t last = 0;
+  for (const ProdigyShardGrowth& growth : growths)
+  {
+    if (growth.deploymentID <= last || growth.shardGroup == 0 || growth.shardGroup == UINT32_MAX) return false;
+    last = growth.deploymentID;
+  }
+  return growths.size() <= prodigyShardGrowthMaximumRecords;
+}
+
+// In the order of their UUIDs.
+static inline bool prodigySupersededMembersValid(const Vector<ProdigySupersededMember>& members)
+{
+  uint128_t last = 0;
+  for (const ProdigySupersededMember& member : members)
+  {
+    if (member.containerUUID <= last || member.machineUUID == 0) return false;
+    last = member.containerUUID;
+  }
+  return members.size() <= prodigyShardGrowthMaximumRecords;
+}
+
+// How long client certificates that were minted for longer than their vault's
+// default need the root that they were minted under.
+struct ProdigyClientTrust {
+  uint16_t applicationID = 0;
+  // The first half of the SHA-256 digest of the root's public key.
+  uint128_t rootKeyDigest = 0;
+  int64_t untilMs = 0;
+
+  bool operator==(const ProdigyClientTrust&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyClientTrust& trust)
+{
+  serializer.value2b(trust.applicationID);
+  serializer.value16b(trust.rootKeyDigest);
+  serializer.value8b(trust.untilMs);
+}
+
+// A vault trusts two roots at most, and there are 65535 application IDs.
+constexpr inline uint32_t prodigyClientTrustMaximumRecords = 2 * 65536;
+
+// One per root, in the order of the applications and digests.
+static inline bool prodigyClientTrustsValid(const Vector<ProdigyClientTrust>& trusts)
+{
+  const ProdigyClientTrust *last = nullptr;
+  for (const ProdigyClientTrust& trust : trusts)
+  {
+    if (trust.applicationID == 0 || trust.rootKeyDigest == 0 || trust.untilMs <= 0 ||
+        (last && (trust.applicationID < last->applicationID ||
+                  (trust.applicationID == last->applicationID && trust.rootKeyDigest <= last->rootKeyDigest)))) return false;
+    last = &trust;
+  }
+  return trusts.size() <= prodigyClientTrustMaximumRecords;
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -12763,6 +12914,9 @@ public:
   // Public enrollment ledger; its one authority root is in the snapshot sidecar.
   Vector<ProdigyTransportCredentialEnrollment> transportCredentialEnrollments;
   Vector<ProdigyTransportCredentialEnrollmentOperation> transportCredentialEnrollmentOperations;
+  // Version-51 tail: the authority generation of the last ledger compaction,
+  // or zero. A credential enrolled up to here that the ledger lacks is revoked.
+  uint64_t transportCredentialsCompactedThrough = 0;
   // Version-33 tail: durable permanent-retirement notices for stateful
   // members and the next cluster-wide notice sequence.
   uint64_t nextStatefulMemberRetirementSequence = 1;
@@ -12778,6 +12932,12 @@ public:
   Vector<OperatorDevice> operatorDevices;
   // Also v49: issues shown to those devices, kept only while any is enrolled.
   Vector<OperatorIssue> operatorIssues;
+  ProdigyOSUpdateStop osUpdateStop;
+  // Version-52 tail.
+  Vector<ProdigyShardGrowth> shardGrowths;
+  Vector<ProdigySupersededMember> supersededMembers;
+  // Version-53 tail.
+  Vector<ProdigyClientTrust> clientTrusts;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -12797,11 +12957,16 @@ public:
         provisioningFreeze != other.provisioningFreeze ||
         operatorDevices != other.operatorDevices ||
         operatorIssues != other.operatorIssues ||
+        osUpdateStop != other.osUpdateStop ||
+        shardGrowths != other.shardGrowths ||
+        supersededMembers != other.supersededMembers ||
+        clientTrusts != other.clientTrusts ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
         servedDeploymentHistoryKnown != other.servedDeploymentHistoryKnown ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
+        transportCredentialsCompactedThrough != other.transportCredentialsCompactedThrough ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
         transportCredentialAuthorityRoot.keyEpoch != other.transportCredentialAuthorityRoot.keyEpoch ||
@@ -14045,30 +14210,16 @@ static void serialize(S&& serializer, BrainReplicatedContainerRuntimeState& stat
   serializer.value1b(state.wormholeRuntimeFailureSuppressedReady);
 }
 
-// Validate the paired assignment while its temporary serving proof exists.
-// A retired cohort leaves the binding on the reservation indefinitely.
-static inline bool prodigyInitialConditionalCohortsValid(
+// An unfinished initial cohort always has its three sealed plans beside it.
+static inline bool prodigyInitialServingCohortsValid(
     const ProdigyMasterAuthorityRuntimeState& state, const Vector<BrainReplicatedContainerRuntimeState>& payload)
 {
-  const auto& reservations = state.deploymentVersionReservations;
   for (const auto& cohort : state.statefulServingAuthorities)
   {
     if (!cohort.initialCohortV1) continue;
-    auto found = std::lower_bound(reservations.begin(), reservations.end(), cohort.applicationID,
-        [](const auto& row, uint16_t id) { return row.applicationID < id; });
-    const bool conditional = found != reservations.end() && found->applicationID == cohort.applicationID &&
-                             found->conditionalGenesisEligible;
-    if (conditional && (!found->initialConditionalOperationID ||
-        found->initialConditionalOperationID != cohort.operationID ||
-        found->initialConditionalDeploymentID != cohort.deploymentID)) return false;
-    unsigned count = 0;
-    for (const auto& member : payload)
-    {
-      if (member.plan.config.deploymentID() != cohort.deploymentID) continue;
-      if (member.plan.statefulTopology.hasConditionalSlotExtension() != conditional) return false;
-      ++count;
-    }
-    if (count != 3) return false;
+    if (std::count_if(payload.begin(), payload.end(), [&](const auto& member) {
+          return member.plan.config.deploymentID() == cohort.deploymentID;
+        }) != 3) return false;
   }
   return true;
 }
@@ -14112,11 +14263,6 @@ public:
 private:
   std::shared_ptr<const States> sealed;
 };
-
-// Decode-time reason for an unsupported runtime-state record or retired
-// feature. The reader sets it before failing closed and the persistent loader
-// reports it to the operator.
-inline thread_local const char *prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
 
 // Compatibility-test hook only. When non-zero (8-29, never 6), a writer emits
 // that exact pre-v30 cumulative layout, with every retired multi-cluster slot
@@ -14273,12 +14419,28 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t resizeAdoptionVersion = 45;
   // Version 46 appends the ID-sorted receipts to the cumulative v45 layout.
   constexpr uint64_t machineBudgetReceiptVersion = 46;
-  constexpr uint64_t conditionalGenesisVersion = 47;
+  // 47 carried the retired conditional slot assignments. No Brain ever wrote
+  // it and it is rejected on read. Every later version keeps its tail: one
+  // zero byte per deployment version reservation.
+  constexpr uint64_t retiredConditionalGenesisVersion = 47;
   // Version 48 appends a removal's provisioning freeze, written only while set.
   constexpr uint64_t provisioningFreezeVersion = 48;
   // Version 49 appends the operator devices, written only while any is enrolled.
   constexpr uint64_t operatorDevicesVersion = 49;
-  constexpr uint64_t explicitVersion = operatorDevicesVersion;
+  // Version 50 appends a stopped OS update, written only until it is resumed.
+  constexpr uint64_t osUpdateStopVersion = 50;
+  // Version 51 appends the last compaction of the transport credential ledger,
+  // written only after one. It also carries the stopped OS update, if any.
+  constexpr uint64_t credentialCompactionVersion = 51;
+  // Version 52 appends the shard groups that are being added and the members
+  // they superseded, written only while there are any. It also carries the
+  // stopped OS update and the compaction, if any.
+  constexpr uint64_t shardGrowthVersion = 52;
+  // Version 53 appends how long minted client certificates need the root of
+  // their vault, written only while any does. It also carries all of the above.
+  constexpr uint64_t clientTrustVersion = 53;
+  constexpr uint64_t explicitVersion = clientTrustVersion;
+  static_assert(explicitVersion == prodigyMasterAuthorityStateReaderVersion, "the upgrade contract must declare the newest layout");
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -14389,18 +14551,27 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
-    const bool conditionalGenesis = prodigyHasConditionalGenesisReservations(state.deploymentVersionReservations);
     if (!prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations)) return;
     const bool frozen = state.provisioningFreeze.active();
     if (!operatorDevicesValid(state.operatorDevices) || !operatorIssuesValid(state.operatorIssues) ||
-        (state.operatorDevices.empty() && !state.operatorIssues.empty())) return;
+        (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid() ||
+        !prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers) ||
+        !prodigyClientTrustsValid(state.clientTrusts)) return;
+    const bool clientsTrusted = !state.clientTrusts.empty();
+    const bool growing = !state.shardGrowths.empty() || !state.supersededMembers.empty();
     const bool hasDevices = !state.operatorDevices.empty();
-    if (hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
+    const bool osUpdateStopped = state.osUpdateStop.active();
+    const bool compacted = state.transportCredentialsCompactedThrough != 0;
+    if (clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = hasDevices ? operatorDevicesVersion
+      version = clientsTrusted ? clientTrustVersion
+                : growing ? shardGrowthVersion
+                : compacted ? credentialCompactionVersion
+                : osUpdateStopped ? osUpdateStopVersion
+                : hasDevices ? operatorDevicesVersion
                 : frozen ? provisioningFreezeVersion
-                       : conditionalGenesis ? conditionalGenesisVersion : machineBudgetReceiptVersion;
+                       : machineBudgetReceiptVersion;
       applyVersionLayout(version);
     }
     else if (!state.resizeAdoptions.empty() || state.nextResizeDeltaID != 1)
@@ -14514,6 +14685,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       }
       if (version == retiredShardHandoffVersion || version == retiredShardSuccessorVersion)
       {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+      if (version == retiredConditionalGenesisVersion)
+      {
+        prodigyMasterAuthorityRuntimeStateRetiredStateFailure = prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure;
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
       }
@@ -15070,13 +15247,20 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.machineBudgetReceipts.clear();
-  if (version >= conditionalGenesisVersion &&
-      !prodigyConditionalGenesisTail(serializer, state.deploymentVersionReservations,
-                                     version == conditionalGenesisVersion))
+  if (version > retiredConditionalGenesisVersion)
   {
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      serializer.adapter().error(bitsery::ReaderError::InvalidData);
-    return;
+    for (size_t index = 0; index < state.deploymentVersionReservations.size(); ++index)
+    {
+      uint8_t retiredTag = 0;
+      serializer.value1b(retiredTag);
+      if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+        if (retiredTag != 0)
+        {
+          prodigyMasterAuthorityRuntimeStateRetiredStateFailure = prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure;
+          serializer.adapter().error(bitsery::ReaderError::InvalidData);
+          return;
+        }
+    }
   }
   if (version >= provisioningFreezeVersion)
   {
@@ -15110,6 +15294,70 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.operatorDevices.clear();
     state.operatorIssues.clear();
   }
+  if (version >= osUpdateStopVersion)
+  {
+    serializer.value16b(state.osUpdateStop.machineUUID);
+    serializer.value8b(state.osUpdateStop.stoppedAtMs);
+    serializer.text1b(state.osUpdateStop.reason, ProdigyOSUpdateStop::reasonLimit);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v50 record exists only to carry a stop.
+      if (!state.osUpdateStop.valid() || (version == osUpdateStopVersion && !state.osUpdateStop.active()))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.osUpdateStop = {};
+  if (version >= credentialCompactionVersion)
+  {
+    serializer.value8b(state.transportCredentialsCompactedThrough);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v51 record exists only to carry a compaction.
+      if (state.transportCredentialsCompactedThrough == 0
+              ? version == credentialCompactionVersion
+              : state.transportCredentialsCompactedThrough > state.generation || state.transportCredentialEnrollments.empty())
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.transportCredentialsCompactedThrough = 0;
+  if (version >= shardGrowthVersion)
+  {
+    serializer.container(state.shardGrowths, prodigyShardGrowthMaximumRecords,
+        [](auto& nested, ProdigyShardGrowth& growth) { nested.object(growth); });
+    serializer.container(state.supersededMembers, prodigyShardGrowthMaximumRecords,
+        [](auto& nested, ProdigySupersededMember& member) { nested.object(member); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v52 record exists only to carry one of the two.
+      if (!prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers) ||
+          (version == shardGrowthVersion && state.shardGrowths.empty() && state.supersededMembers.empty()))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.shardGrowths.clear();
+    state.supersededMembers.clear();
+  }
+  if (version >= clientTrustVersion)
+  {
+    serializer.container(state.clientTrusts, prodigyClientTrustMaximumRecords,
+        [](auto& nested, ProdigyClientTrust& trust) { nested.object(trust); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v53 record exists only to carry one.
+      if (!prodigyClientTrustsValid(state.clientTrusts) || (version == clientTrustVersion && state.clientTrusts.empty()))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.clientTrusts.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.
@@ -16044,6 +16292,30 @@ static inline void prodigyStatefulSeedingSubscribesFromScheduled(bytell_hash_map
   if (auto it = subscriptions.find(seeding); seeding != 0 && it != subscriptions.end() &&
       it->second.startAt == ContainerState::healthy)
     it->second.startAt = ContainerState::scheduled;
+}
+
+// A member repair builds its replacement in seed-bootstrap mode, which only the
+// repair's record admits. Once the replacement has served and the record is
+// gone, it is a member like any other: its siblings and feeders are there from
+// scheduled, and a launch follows the ordinary path.
+static inline bool prodigyStatefulSeededMemberBecomesOrdinary(StatefulTopology& topology,
+                                                              bytell_hash_map<uint64_t, Subscription>& subscriptions,
+                                                              bytell_hash_map<uint64_t, Advertisement>& advertisements,
+                                                              const StatefulMeshRoles& roles)
+{
+  if (topology.servingMode != StatefulTopologyServingMode::allMastersSeedBootstrap) return false;
+  topology.servingMode = StatefulTopologyServingMode::serve;
+  topology.allMastersSeedBootstrap = {};
+  if (auto it = subscriptions.find(roles.sibling); roles.sibling != 0 && it != subscriptions.end())
+    it->second.startAt = ContainerState::scheduled;
+  if (auto it = advertisements.find(roles.sibling); roles.sibling != 0 && it != advertisements.end())
+    it->second.startAt = ContainerState::scheduled;
+  if (auto it = subscriptions.find(roles.seeding); roles.seeding != 0 && it != subscriptions.end())
+  {
+    it->second.startAt = ContainerState::scheduled;
+    it->second.nature = SubscriptionNature::all;
+  }
+  return true;
 }
 
 static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDispositionForPlan(

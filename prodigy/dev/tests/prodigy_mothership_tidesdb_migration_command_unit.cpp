@@ -29,6 +29,62 @@ int main(int argc, char **argv)
     assert(fs::is_directory(str(db.livePath)) && fs::is_directory(str(db.retainedV9Path)) && !fs::exists(str(db.preparedV10Path)));
     assert(execution.validate(db,db.livePath,&failure));
   }
+  // A machine that does not answer says nothing about its paths.
+  const auto unanswered=[&](auto&& action) { try { action(); } catch(const std::exception&) { return true; } return false; };
+  auto unreachable=execution.receipt.databases[3]; unreachable.machineUUID=77;
+  assert(execution.exists(execution.receipt.databases[3],unreachable.retainedV9Path));
+  assert(!execution.exists(execution.receipt.databases[3],unreachable.preparedV10Path));
+  assert(unanswered([&] { execution.exists(unreachable,unreachable.retainedV9Path); }));
+  assert(unanswered([&] { execution.exists(execution.receipt.databases[3],text((root/"no-such-mount/state").string())); }));
+  auto interrupted=execution.receipt; interrupted.databases[3].machineUUID=77;
+  std::swap(execution.receipt,interrupted);
+  assert(unanswered([&] { mothershipMigrateTidesDB9To10Offline(execution.receipt,"export"_ctv,"import"_ctv,execution,&failure); }));
+  // Rollback stops at that database instead of leaving its original aside,
+  // and completes when it is repeated.
+  assert(unanswered([&] { execution.restoreDatabases(); }));
+  assert(!execution.receipt.databases[2].swapped && execution.receipt.databases[3].swapped && execution.receipt.databases[4].swapped);
+  assert(fs::exists(str(unreachable.retainedV9Path)));
+  execution.receipt.databases[3].machineUUID=0;
+  for(unsigned repeat=0;repeat<2;++repeat) {
+    execution.restoreDatabases();
+    for(const auto& db:execution.receipt.databases)
+      assert(!db.swapped && fs::is_directory(str(db.livePath)) && !fs::exists(str(db.retainedV9Path)) && fs::is_directory(str(db.preparedV10Path)));
+  }
+  // Neither copy in place is never a restored database.
+  const auto missing=str(execution.receipt.databases[5].livePath);
+  fs::rename(missing,missing+".aside");
+  assert(unanswered([&] { execution.restoreDatabases(); }));
+  fs::rename(missing+".aside",missing);
+  execution.restoreDatabases();
+  std::printf("PASS: rollback_starts_only_from_proven_originals\n");
+  // A recovery may be withdrawn only where nothing of a fence exists, not
+  // even an interrupted one, and no recovery command is still running.
+  {
+    const auto recovery=(root/"withdrawn").string(),cgroup=(root/"cgroup").string(),dropins=(root/"dropins").string();
+    fs::create_directories(recovery); fs::create_directories(cgroup); fs::create_directories(dropins);
+    const auto writeFile=[](const std::string& path,const char *bytes) { std::ofstream(path) << bytes; };
+    const auto unfenced=[&] { return execution.command(0,remoteRecoveryStrictShell(remoteRecoveryUnfencedSourceGuard(recovery,cgroup,dropins)),&failure); };
+    assert(!unfenced()); // No cgroup, no answer.
+    writeFile(cgroup+"/cgroup.events","populated 1\nfrozen 0\n");
+    writeFile(recovery+"/remote-recovery-staged","staged"); writeFile(recovery+"/remote-recovery-effect.lock","");
+    writeFile(dropins+"/50-other.conf","[Service]\nRestart=always\n");
+    assert(unfenced());
+    for(const auto name:{"writers-fenced","remote-recovery-fenced","remote-recovery-frozen","remote-recovery-quiesced","remote-recovery-installed",
+                          "remote-recovery-activation-ready","remote-recovery-started","stopped-proof.bin"})
+      for(const auto suffix:{"",".new"}) {
+        const auto path=recovery+"/"+name+suffix;
+        writeFile(path,""); assert(!unfenced()); fs::remove(path);
+        fs::create_symlink(recovery+"/missing",path); assert(!unfenced()); fs::remove(path);
+      }
+    writeFile(dropins+"/99-own.conf",("ConditionPathExists=!"+recovery+"/writers-fenced\n").c_str());
+    assert(!unfenced()); fs::remove(dropins+"/99-own.conf");
+    writeFile(cgroup+"/cgroup.events","populated 1\nfrozen 1\n"); assert(!unfenced());
+    writeFile(cgroup+"/cgroup.events","populated 1\nfrozen 0\n");
+    const int running=::open((recovery+"/remote-recovery-effect.lock").c_str(),O_RDWR|O_CLOEXEC);
+    assert(running>=0 && ::flock(running,LOCK_EX|LOCK_NB)==0 && !unfenced());
+    ::close(running); assert(unfenced());
+    std::printf("PASS: withdrawal_guard_refuses_every_fence_and_later_effect\n");
+  }
   // A resumed operation must retain each remote database's host authority.
   for(size_t i=0;i<persisted.databases.size();++i) persisted.databases[i].machineUUID=i+100;
   BitseryEngine::serialize(bytes,persisted);

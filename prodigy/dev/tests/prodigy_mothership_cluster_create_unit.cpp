@@ -484,6 +484,19 @@ public:
     return true;
   }
 
+  Vector<MothershipProdigyCluster> recordedCreations = {};
+  bool recordedBeforeBootstrap = false;
+  bool failRecordCreatedSeed = false;
+
+  bool recordCreatedSeed(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
+  {
+    recordedCreations.push_back(mothershipUnfinishedCreationRecord(cluster));
+    recordedBeforeBootstrap = remoteBootstrapCalls == 0;
+    if (failure) failure->clear();
+    if (failRecordCreatedSeed && failure) failure->assign("registry unavailable"_ctv);
+    return failRecordCreatedSeed == false;
+  }
+
   // Machines each cleanup call's tag sweep finds, by call; none past the end.
   Vector<uint32_t> sweptClusterMachinesByCall = {};
 
@@ -918,6 +931,29 @@ static void testNewCloudBrainSchema(TestSuite& suite)
   cluster.machineSchemas[0] = workers;
   cluster.nBrains = 0;
   suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure), "cloud_brain_explicit_zero_rejected");
+  // On a provider that sells the seed only, one Brain with a total budget of
+  // one is the whole cluster. Any other shape is refused with that advice.
+  for (auto provider : {MothershipClusterProvider::gcp, MothershipClusterProvider::azure})
+  {
+    struct Shape { bool hasCount; uint32_t brains, budget, workerBudget; bool accepted; };
+    for (const Shape& shape : {Shape {true, 1, 1, 0, true}, Shape {false, 1, 1, 0, false}, Shape {true, 3, 1, 0, false},
+                               Shape {true, 3, 3, 0, false}, Shape {true, 1, 2, 0, false}, Shape {true, 1, 1, 1, false}})
+    {
+      MothershipProdigyCluster single = {};
+      single.deploymentMode = MothershipClusterDeploymentMode::remote;
+      single.provider = provider;
+      single.nBrains = shape.brains;
+      single.machineSchemas.push_back(workers);
+      single.machineSchemas[0].budget = shape.workerBudget;
+      single.machineSchemas.push_back(brains);
+      single.machineSchemas[1].budget = shape.budget;
+      const bool accepted = mothershipPrepareNewCloudBrainSchema(single, shape.hasCount, {}, failure);
+      suite.expect(accepted == shape.accepted &&
+                       (accepted ? single.nBrains == 1 && single.machineSchemas[0].schema.equals(brains.schema) && failure.empty() :
+                                   std::strstr(failure.c_str(), "use nBrains 1 and a total machine schema budget of 1") != nullptr),
+                   "cloud_brain_seed_only_provider_takes_one_brain");
+    }
+  }
   cluster.nBrains = 5;
   MothershipProdigyClusterMachine adopted = {};
   adopted.isBrain = true;
@@ -2923,6 +2959,123 @@ int main(void)
                  "create_remote_managed_bootstrap_failure_call_sequence");
   }
 
+  // A resume of a created Vultr seed that failed in bootstrap leaves the seed
+  // recorded.  The same seed may be resumed again, and only it.
+  {
+    MothershipProviderCredential credential = {};
+    credential.provider = MothershipClusterProvider::vultr;
+    credential.material = "vultr-secret"_ctv;
+
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "remote-vultr-created-resume"_ctv;
+    cluster.clusterUUID = 0x1104;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.providerScope = "ewr"_ctv;
+    cluster.providerCredentialName = "vultr-prod"_ctv;
+    cluster.controls.push_back(makeUnixControl("/run/prodigy/control.sock"_ctv));
+    appendClusterMachineConfig(cluster, makeMachineConfig("vultr-brain-vm"_ctv, MachineConfig::MachineKind::vm, 4, 16'384, 131'072));
+    cluster.nBrains = 3;
+    cluster.bootstrapSshUser = "root"_ctv;
+    cluster.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+    cluster.remoteProdigyPath = "/root/prodigy"_ctv;
+    appendMachineSchema(cluster, MothershipProdigyClusterMachineSchema {
+                                     .schema = "vultr-brain-vm"_ctv,
+                                     .kind = MachineConfig::MachineKind::vm,
+                                     .lifetime = MachineLifetime::ondemand,
+                                     .providerMachineType = "vhp-8c-16gb-amd"_ctv,
+                                     .budget = 3});
+
+    const String seedID = "11111111-2222-4333-8444-555555555555"_ctv;
+    const String otherID = "99999999-2222-4333-8444-555555555555"_ctv;
+    auto resumable = [&](const MothershipProdigyCluster& record) {
+      return mothershipCanResumeVultrSeedCreation(record, 0x1104, seedID);
+    };
+    ClusterMachine seed = makeTopologyMachine("vultr-brain-vm"_ctv, "10.5.0.31"_ctv, true, ClusterMachineSource::created,
+                                              ClusterMachineBacking::cloud, "vhp-8c-16gb-amd"_ctv);
+    seed.cloud.cloudID = seedID;
+    suite.expect(resumable(cluster) && mothershipVultrSeedResumeIsProviderRecovery(cluster), "resume_vultr_created_seed_first_time_is_admitted");
+
+    String failure = {};
+    // A creation killed while it bootstraps its seed leaves only what it
+    // recorded before.
+    {
+      MothershipProdigyCluster killed = cluster;
+      FakeClusterCreateHooks hooks;
+      hooks.createdSeedMachine = seed;
+      hooks.failBootstrapRemoteSeed = true;
+      (void)mothershipStandUpCluster(killed, &credential, hooks, nullptr, &failure);
+      const bool recorded = hooks.recordedCreations.size() == 1 && hooks.recordedBeforeBootstrap;
+      suite.expect(recorded, "create_records_the_created_seed_before_its_bootstrap");
+      if (recorded)
+      {
+        const MothershipProdigyCluster& record = hooks.recordedCreations[0];
+        suite.expect(record.clusterUUID == cluster.clusterUUID && record.topology.machines.size() == 1 &&
+                         record.topology.machines[0].cloud.cloudID == seedID && !record.environmentConfigured,
+                     "create_record_names_the_created_seed");
+        suite.expect(resumable(record), "create_record_admits_a_resume_of_the_seed");
+      }
+
+      MothershipProdigyCluster unrecorded = cluster;
+      FakeClusterCreateHooks refusing;
+      refusing.createdSeedMachine = seed;
+      refusing.failRecordCreatedSeed = true;
+      const bool ok = mothershipStandUpCluster(unrecorded, &credential, refusing, nullptr, &failure);
+      suite.expect(!ok && failure.equals("registry unavailable"_ctv) && refusing.remoteBootstrapCalls == 0 &&
+                       refusing.destroyCreatedSeedCalls == 1,
+                   "create_destroys_a_seed_it_cannot_record");
+    }
+    for (const char *attempt : {"first", "second"})
+    {
+      FakeClusterCreateHooks hooks;
+      hooks.createdSeedMachine = seed;
+      hooks.failBootstrapRemoteSeed = true;
+      const bool ok = mothershipStandUpCluster(cluster, &credential, hooks, nullptr, &failure, nullptr, true);
+      suite.expect(!ok && hooks.createSeedCalls == 1 && hooks.remoteBootstrapCalls == 1 && hooks.destroyCreatedSeedCalls == 0 &&
+                       hooks.destroyCreatedClusterMachinesCalls == 0 && cluster.topology.machines.size() == 1 &&
+                       cluster.topology.machines[0].cloud.cloudID == seedID,
+                   "resume_vultr_created_seed_bootstrap_failure_keeps_the_recorded_seed");
+      cluster.lastRefreshFailure = failure;
+      const bool again = resumable(cluster) && mothershipVultrSeedResumeIsProviderRecovery(cluster);
+      if (!again) basics_log("detail resume after the %s failure refused\n", attempt);
+      suite.expect(again, "resume_vultr_created_seed_is_admitted_again_after_a_bootstrap_failure");
+    }
+    suite.expect(!mothershipCanResumeVultrSeedCreation(cluster, 0x1104, otherID) &&
+                     !mothershipCanResumeVultrSeedCreation(cluster, 0x1104) &&
+                     !mothershipCanResumeVultrSeedCreation(cluster, 0x1105, seedID),
+                 "resume_vultr_created_seed_refuses_any_other_server_or_cluster");
+
+    auto refused = [&](auto&& change) {
+      MothershipProdigyCluster changed = cluster;
+      change(changed);
+      return !resumable(changed);
+    };
+    suite.expect(refused([](auto& c) { c.lastRefreshFailure.clear(); }) &&
+                     refused([](auto& c) { c.environmentConfigured = true; }) &&
+                     refused([](auto& c) { c.provider = MothershipClusterProvider::aws; }) &&
+                     refused([](auto& c) { c.topology.machines.push_back(c.topology.machines[0]); }) &&
+                     refused([](auto& c) { c.topology.machines[0].source = ClusterMachineSource::adopted; }) &&
+                     refused([](auto& c) { c.topology.machines[0].backing = ClusterMachineBacking::owned; }) &&
+                     refused([](auto& c) { c.topology.machines[0].isBrain = false; }) &&
+                     refused([](auto& c) { c.topology.machines[0].cloud.schema = "other-vm"_ctv; }) &&
+                     refused([](auto& c) { c.machineSchemas.clear(); }) &&
+                     refused([](auto& c) { c.machines.push_back(makeAdoptedMachine("vultr-brain-vm"_ctv, "10.5.0.32"_ctv, false, ClusterMachineBacking::cloud)); }),
+                 "resume_vultr_created_seed_refuses_every_other_shape");
+
+    // Reading a seed whose Brain answers does not make the creation complete.
+    const ClusterTopology observed = cluster.topology;
+    mothershipApplyObservedClusterTopology(cluster, &observed);
+    suite.expect(!cluster.lastRefreshFailure.empty() && resumable(cluster), "resume_vultr_created_seed_survives_a_refresh");
+
+    FakeClusterCreateHooks hooks;
+    hooks.createdSeedMachine = seed;
+    hooks.finalTopology.machines.push_back(seed);
+    const bool ok = mothershipStandUpCluster(cluster, &credential, hooks, nullptr, &failure, nullptr, true);
+    suite.expect(ok && hooks.createSeedCalls == 1 && hooks.destroyCreatedSeedCalls == 0 && cluster.environmentConfigured,
+                 "resume_vultr_created_seed_completes_on_a_later_attempt");
+    suite.expect(!resumable(cluster), "resume_vultr_created_seed_is_refused_once_creation_completed");
+  }
+
   {
     MothershipProviderCredential credential = {};
     credential.provider = MothershipClusterProvider::aws;
@@ -3261,7 +3414,7 @@ int main(void)
         "c7i.large"_ctv);
     hooks.fetchedTopology.machines.push_back(hooks.createdSeedMachine);
     hooks.finalTopology.machines.push_back(hooks.createdSeedMachine);
-    hooks.finalTopology.machines.push_back(makeAdoptedMachine("aws-worker-vm"_ctv, "10.5.0.30"_ctv, false, ClusterMachineBacking::cloud));
+    hooks.finalTopology.machines.push_back(makeTopologyMachine("aws-worker-vm"_ctv, "10.5.0.30"_ctv, false, ClusterMachineSource::adopted, ClusterMachineBacking::cloud));
     hooks.createSeedTiming.providerWaitNs = 11;
     hooks.createSeedTiming.runtimeOwnedNs = 7;
     hooks.remoteBootstrapTiming.providerWaitNs = 5;

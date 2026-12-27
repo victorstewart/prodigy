@@ -110,7 +110,7 @@ int main(void)
                    localRecoveryIntent.find("--supersede-released-runtime=") != std::string::npos &&
                    localRecoveryIntent.find("admittedRuntimeSupersedingUpgradeVersion") != std::string::npos &&
                    localRecoveryIntent.find("mothershipLocalRecoveryWorkloadCanRecoverTo") != std::string::npos &&
-                   localRecoveryIntent.find("prior.request.admittedRuntime.workloads") != std::string::npos,
+                   localRecoveryIntent.find("prior.request.admittedRuntime.workloads[index],planBoundRuntime)") != std::string::npos,
                "local_runtime_recovery_cli_binds_released_predecessor_and_frozen_workloads");
   // Main is single-cluster: local authority recovery owns no cross-cluster
   // gateway authority, secret redelivery or gateway runtime restoration.
@@ -357,6 +357,74 @@ int main(void)
       MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion;
   suite.expect(!mothershipLocalRecoveryWorkloadsCanRecoverTo(terminalCohort, terminalReport),
                "authority_recovery_v3_source_rejects_cold_zero_shard_derivation");
+
+  // The predecessor was admitted before any counts were known; they are known now.
+  auto unknownWorkload = expectedWorkload;
+  unknownWorkload.shardGroups = unknownWorkload.target = unknownWorkload.targetBase = 0;
+  auto unknownCohort = terminalCohort;
+  unknownCohort.protocolVersion =
+      MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundSupersedingUpgradeVersion;
+  unknownCohort.admittedRuntime.workloads[0] = unknownWorkload;
+  auto countedReport = terminalReport;
+  auto& countedDeployment = countedReport.applicationReports[0].deploymentReports[0];
+  countedDeployment.nShardGroups = expectedWorkload.shardGroups;
+  countedDeployment.nTarget = expectedWorkload.target;
+  countedDeployment.nTargetBase = expectedWorkload.targetBase;
+  suite.expect(mothershipLocalRecoveryWorkloadCanRecoverTo(expectedWorkload, unknownWorkload, true) &&
+                   mothershipLocalRecoveryWorkloadsCanRecoverTo(unknownCohort, terminalReport) &&
+                   mothershipLocalRecoveryWorkloadsCanRecoverTo(unknownCohort, countedReport),
+               "authority_recovery_plan_bound_unknown_counts_can_be_superseded_once_known");
+  unknownCohort.protocolVersion =
+      MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeSupersedingUpgradeVersion;
+  suite.expect(!mothershipLocalRecoveryWorkloadsCanRecoverTo(unknownCohort, countedReport) &&
+                   !mothershipLocalRecoveryWorkloadCanRecoverTo(expandedWorkload, expectedWorkload, true) &&
+                   !mothershipLocalRecoveryWorkloadCanRecoverTo(substitutedWorkload, unknownWorkload, true),
+               "authority_recovery_known_or_unbound_counts_still_reject_expansion");
+
+  // The admitted set is compared deployment by deployment: another set with
+  // the same number of workloads, or the same totals, is refused.
+  auto admittedWorkloads = terminalCohort;
+  auto siblingWorkload = expectedWorkload;
+  siblingWorkload.applicationID += 1;
+  siblingWorkload.deploymentID += uint64_t(1) << 48;
+  siblingWorkload.target += 1;
+  siblingWorkload.targetBase += 1;
+  admittedWorkloads.admittedRuntime.workloads.push_back(siblingWorkload);
+  auto reportOf = [&](const Vector<MothershipLocalRecoveryWorkloadIdentity>& workloads) {
+    ClusterStatusReport report = {};
+    report.nApplications = uint32_t(workloads.size());
+    for (const auto& workload : workloads)
+    {
+      ApplicationStatusReport application = {};
+      application.applicationID = workload.applicationID;
+      DeploymentStatusReport deployment = terminalDeployment;
+      deployment.versionID = workload.deploymentID & ((uint64_t(1) << 48) - 1);
+      deployment.isStateful = workload.stateful;
+      deployment.nShardGroups = workload.shardGroups;
+      deployment.nTarget = workload.target;
+      deployment.nTargetBase = workload.targetBase;
+      deployment.nTargetSurge = workload.targetSurge;
+      application.deploymentReports.push_back(deployment);
+      report.applicationReports.push_back(application);
+    }
+    return report;
+  };
+  const auto& admitted = admittedWorkloads.admittedRuntime.workloads;
+  suite.expect(mothershipLocalRecoveryWorkloadsMatch(admittedWorkloads, reportOf(admitted)) &&
+                   mothershipLocalRecoveryWorkloadsMatch(admittedWorkloads, reportOf({admitted[1], admitted[0]})),
+               "authority_recovery_accepts_the_admitted_workload_set_in_any_order");
+  auto otherRelease = siblingWorkload, otherApplication = siblingWorkload;
+  ++otherRelease.deploymentID;
+  otherApplication.applicationID += 1;
+  otherApplication.deploymentID += uint64_t(1) << 48;
+  auto swappedFirst = expectedWorkload, swappedSecond = siblingWorkload;
+  std::swap(swappedFirst.target, swappedSecond.target);
+  std::swap(swappedFirst.targetBase, swappedSecond.targetBase);
+  suite.expect(!mothershipLocalRecoveryWorkloadsMatch(admittedWorkloads, reportOf({expectedWorkload, otherRelease})) &&
+                   !mothershipLocalRecoveryWorkloadsMatch(admittedWorkloads, reportOf({expectedWorkload, otherApplication})) &&
+                   !mothershipLocalRecoveryWorkloadsMatch(admittedWorkloads, reportOf({expectedWorkload, expectedWorkload})) &&
+                   !mothershipLocalRecoveryWorkloadsMatch(admittedWorkloads, reportOf({swappedFirst, swappedSecond})),
+               "authority_recovery_rejects_another_workload_set_with_the_same_count");
 
   ClusterTopology recoveryTopology = {};
   recoveryTopology.version = cohort.topologyVersion;

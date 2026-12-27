@@ -209,6 +209,7 @@ template <typename S> static void serialize(S&& s, MothershipStatefulReseedDonor
 struct MothershipStatefulReseedRecord {
   static constexpr uint32_t donorManifestVersion = 1;
   static constexpr uint32_t donorEvidenceVersion = 2;
+  static constexpr uint32_t donorDispatchVersion = 3;
   MothershipStatefulReseedIntent intent;
   ProdigyStatefulStoreSourceCut cut = {.protocolVersion = 0};
   bool authorityDispatched = false;
@@ -217,6 +218,13 @@ struct MothershipStatefulReseedRecord {
   uint32_t manifestVersion = 0;
   Vector<MothershipStatefulReseedDonor> donors;
   Vector<MothershipStatefulReseedDonorEvidence> donorEvidence;
+  // Set before the first donor request leaves. Records older than
+  // donorDispatchVersion do not say, so they count as dispatched.
+  bool donorsDispatched = true;
+
+  bool carriesDonorEvidence() const {
+    return manifestVersion == donorEvidenceVersion || manifestVersion == donorDispatchVersion;
+  }
 };
 
 template <typename S> static void serialize(S&& s, MothershipStatefulReseedRecord& value) {
@@ -224,8 +232,9 @@ template <typename S> static void serialize(S&& s, MothershipStatefulReseedRecor
   s.object(value.receipt); s.value1b(value.retirementConfirmed);
   s.value4b(value.manifestVersion);
   if (value.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion ||
-      value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) s.container(value.donors, 64);
-  if (value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) s.container(value.donorEvidence, 64);
+      value.carriesDonorEvidence()) s.container(value.donors, 64);
+  if (value.carriesDonorEvidence()) s.container(value.donorEvidence, 64);
+  if (value.manifestVersion == MothershipStatefulReseedRecord::donorDispatchVersion) s.value1b(value.donorsDispatched);
 }
 
 struct MothershipStatefulReseedRecordLegacy {
@@ -241,7 +250,7 @@ static inline bool mothershipStatefulReseedSelectAuthorizedDonor(
     const MothershipStatefulReseedRecord& record, Qualifies&& qualifies, MothershipStatefulReseedDonor& selected)
 {
   Vector<MothershipStatefulReseedDonor> candidates;
-  if (record.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion || record.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) candidates = record.donors;
+  if (record.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion || record.carriesDonorEvidence()) candidates = record.donors;
   else candidates.push_back({record.intent.source, record.intent.seedRouteUUID,
                              record.intent.targetGatewayMachineUUID, record.intent.sourceGatewayMachineUUID});
   for (const auto& candidate : candidates)
@@ -254,7 +263,7 @@ static inline bool mothershipStatefulReseedSelectAuthorizedDonor(
 static inline bool mothershipStatefulReseedAuthority(const MothershipStatefulReseedRecord& record,
                                                      ProdigyStatefulStoreSeedAuthority& authority) {
   const auto& intent = record.intent;
-  if (record.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
+  if (record.carriesDonorEvidence()) {
     if (record.donors.empty() || record.donors.size() != record.donorEvidence.size()) return false;
     const auto& first = record.donors[0]; const auto& firstEvidence = record.donorEvidence[0];
     auto firstRequest = first.source; firstRequest.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion; firstRequest.memberRequestUUID = firstEvidence.cut.memberRequestUUID;
@@ -304,19 +313,46 @@ static inline bool mothershipStatefulReseedAuthority(const MothershipStatefulRes
   return prodigyStatefulStoreSeedAuthorityValid(authority);
 }
 
+// The record itself proves that no donor and no target was ever asked to act
+// on this reseed. Only then may its deadline still move.
+static inline bool mothershipStatefulReseedUntouched(const MothershipStatefulReseedRecord& record) {
+  return record.manifestVersion == MothershipStatefulReseedRecord::donorDispatchVersion && !record.donorsDispatched &&
+      !record.authorityDispatched && !record.cut.protocolVersion && !record.receipt.protocolVersion &&
+      !record.retirementConfirmed &&
+      std::none_of(record.donorEvidence.begin(), record.donorEvidence.end(),
+                   [](const auto& evidence) { return evidence.cut.protocolVersion != 0; });
+}
+
+// Whether a repeated preflight proved exactly the admitted donors and sessions.
+static inline bool mothershipStatefulReseedSameSessions(const MothershipStatefulReseedRecord& admitted,
+    const Vector<MothershipStatefulReseedDonor>& donors, const Vector<MothershipStatefulReseedDonorEvidence>& sessions) {
+  if (admitted.donors != donors || admitted.donorEvidence.size() != sessions.size()) return false;
+  for (size_t index = 0; index < sessions.size(); ++index)
+    if (admitted.donorEvidence[index].pairingID != sessions[index].pairingID ||
+        admitted.donorEvidence[index].leaseGeneration != sessions[index].leaseGeneration) return false;
+  return true;
+}
+
+static inline bool mothershipStatefulReseedSameOperation(MothershipStatefulReseedIntent current,
+                                                         const MothershipStatefulReseedIntent& proposed) {
+  current.source.retainUntilMilliseconds = proposed.source.retainUntilMilliseconds;
+  return current == proposed;
+}
+
 static inline bool mothershipStatefulReseedRecordValid(const MothershipStatefulReseedRecord& value) {
   if (!mothershipStatefulReseedIntentValid(value.intent) ||
       (value.manifestVersion != 0 && value.manifestVersion != MothershipStatefulReseedRecord::donorManifestVersion &&
-       value.manifestVersion != MothershipStatefulReseedRecord::donorEvidenceVersion)) return false;
+       !value.carriesDonorEvidence())) return false;
   if (value.manifestVersion == MothershipStatefulReseedRecord::donorManifestVersion ||
-      value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
+      value.carriesDonorEvidence()) {
     if (value.donors.empty() || value.donors.size() > 64) return false;
     bytell_hash_set<uint128_t> identities;
     for (const auto& donor : value.donors)
       if (!mothershipStatefulReseedDonorValid(donor, value.intent) || !identities.insert(donor.source.sourceContainerUUID).second) return false;
   } else if (!value.donors.empty() || !value.donorEvidence.empty()) return false;
-  if (value.manifestVersion != MothershipStatefulReseedRecord::donorEvidenceVersion && !value.donorEvidence.empty()) return false;
-  if (value.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion) {
+  if (!value.carriesDonorEvidence() && !value.donorEvidence.empty()) return false;
+  if (!value.donorsDispatched && !mothershipStatefulReseedUntouched(value)) return false;
+  if (value.carriesDonorEvidence()) {
     if (value.donorEvidence.size() != value.donors.size()) return false;
     String manifest;
     for (uint32_t index = 0; index < value.donors.size(); ++index) {

@@ -41,6 +41,8 @@ pub struct PairingBook
 {
    advertisements: HashMap<PairingKey, AdvertisementPairing>,
    subscriptions: HashMap<PairingKey, SubscriptionPairing>,
+   // Retiring subscription -> its replacement, while the book holds both.
+   handovers: HashMap<PairingKey, PairingKey>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -164,7 +166,31 @@ impl PairingBook
          return None;
       }
       self.subscriptions.remove(&key);
+      self.handovers.retain(|retiring, replacement| *retiring != key && *replacement != key);
       Some(ActivationAction::DeactivateSubscriber(key))
+   }
+
+   /// Records a `Dispatch::pairing_handover` notice. Returns false, and records
+   /// nothing, if the book does not hold both subscriptions.
+   pub fn apply_pairing_handover(&mut self, retiring: U128, replacement: U128) -> bool
+   {
+      let retiring = PairingKey { secret: retiring };
+      let replacement = PairingKey {
+         secret: replacement,
+      };
+      if !self.subscriptions.contains_key(&retiring) || !self.subscriptions.contains_key(&replacement)
+      {
+         return false;
+      }
+      self.handovers.insert(retiring, replacement);
+      true
+   }
+
+   /// Whether new work belongs on another pairing: true from the handover
+   /// notice until either side is revoked.
+   pub fn is_retiring(&self, key: &PairingKey) -> bool
+   {
+      self.handovers.contains_key(key)
    }
 }
 
@@ -525,6 +551,51 @@ mod tests
          Some(ActivationAction::DeactivateSubscriber(PairingKey::from_subscription(&moved))),
       );
       assert!(book.subscriptions().is_empty());
+   }
+
+   #[test]
+   fn pairing_book_records_a_handover_until_either_side_is_revoked()
+   {
+      let retiring = subscription_pairing();
+      let mut replacement = subscription_pairing();
+      replacement.secret = U128 { bytes: [0x52; 16] };
+      replacement.address = U128 { bytes: [0x63; 16] };
+      let revoke = |pairing: &SubscriptionPairing| SubscriptionPairing {
+         activate: false,
+         ..pairing.clone()
+      };
+      let retiring_key = PairingKey::from_subscription(&retiring);
+      let replacement_key = PairingKey::from_subscription(&replacement);
+
+      let mut book = PairingBook::default();
+      assert!(!book.apply_pairing_handover(retiring.secret, replacement.secret));
+      book.apply_subscription_pairing(retiring.clone());
+      assert!(!book.apply_pairing_handover(retiring.secret, replacement.secret));
+      assert!(!book.is_retiring(&retiring_key));
+      book.apply_subscription_pairing(replacement.clone());
+      assert!(book.apply_pairing_handover(retiring.secret, replacement.secret));
+      assert!(book.apply_pairing_handover(retiring.secret, replacement.secret));
+      assert!(book.is_retiring(&retiring_key));
+      assert!(!book.is_retiring(&replacement_key));
+
+      // Neither a replayed activate nor a revoke for an old address ends it.
+      assert_eq!(book.apply_subscription_pairing(retiring.clone()), None);
+      let mut stale = revoke(&replacement);
+      stale.address = U128 { bytes: [0x64; 16] };
+      assert_eq!(book.apply_subscription_pairing(stale), None);
+      assert!(book.is_retiring(&retiring_key));
+
+      // Without the replacement the retiring pairing is in normal use again,
+      // also after the replacement returns.
+      book.apply_subscription_pairing(revoke(&replacement));
+      assert!(!book.is_retiring(&retiring_key));
+      book.apply_subscription_pairing(replacement.clone());
+      assert!(!book.is_retiring(&retiring_key));
+
+      assert!(book.apply_pairing_handover(retiring.secret, replacement.secret));
+      book.apply_subscription_pairing(revoke(&retiring));
+      book.apply_subscription_pairing(retiring);
+      assert!(!book.is_retiring(&retiring_key));
    }
 
    #[test]

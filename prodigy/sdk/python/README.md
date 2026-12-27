@@ -4,13 +4,15 @@ Transport-neutral Python SDK for the Prodigy neuron/container control protocol.
 
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `7`
+- Wire protocol version: `8`
 
 The package is intentionally runtime-neutral. Applications keep ownership of the socket and feed bytes into the decoder from their own `asyncio`, selector, thread, or process model.
 
 Both pairing callbacks carry one `Pairing` record: `activate`, `role` (`ServiceRole.CLIENTS`, `SIBLINGS`, `COUSINS`, `SEEDING` or `SHARDING`), `service_shard_group`, `peer_shard_group` (`NO_SHARD_GROUP` when stateless), `port`, `secret`, `address` and `peer_application_name`. On a subscription, `peer_application_name`, `role` and `service_shard_group` identify the advertised service. On an advertisement, the name identifies the subscriber and the role and service group describe the local service. `peer_shard_group` always describes the peer. The `secret` identifies one pairing.
 
 The eight-byte Aegis pairing hash uses only the 16 secret bytes. Live pairings use version 2 and reject version 1. Startup parameters (`PRDPAR04`) expose the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`. `single_holder_state(role, shard_group)` reads the latest single-holder notice.
+
+An application can take part in [pairing handovers](../INTERFACES.md#pairing-handover), which let Prodigy move it to another advertiser without cutting off requests in flight. Call `declare_pairing_handover()` once on the hub or on the `AsyncioNeuronHandle`. When `pairing_handover(hub, retiring, replacement, deadline_ms)` arrives, send new work on the replacement, finish what is in flight on the retiring pairing, close that connection, then call `confirm_pairing_handover(retiring)`. This is optional.
 
 For ergonomic `asyncio` integration, the package now also includes:
 

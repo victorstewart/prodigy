@@ -5,7 +5,7 @@ Transport-neutral Go module for the Prodigy neuron/container control protocol.
 - Module path: `github.com/victorstewart/prodigy/prodigy/sdk/go/v2`
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `7`
+- Wire protocol version: `8`
 
 The module keeps socket ownership external by default so applications can integrate the decoder and frame builders into their own netpoll or goroutine model.
 
@@ -18,11 +18,12 @@ Pairings and identity:
 - `ContainerParameters` (startup magic `PRDPAR04`) carries this member's own `ApplicationName`, `OwnRoles` bitmask (`HoldsRole(...)`), `ShardGroup`, `ShardGroups` and `OwnServices`, plus `IsolatedChildCgroups`, `TaskAttemptNumber` and the startup pairing arrays. The wire's `deployment_id` is read and discarded.
 - The optional `SingleHolderDispatch.SingleHolder(hub, role, shardGroup, generation, isHolder)` reports single-holder status; `NeuronHub.SingleHolderState(role, shardGroup)` returns the latest.
 - Decoders reject malformed or truncated pairing, single-holder and retirement frames with an error.
+- An application can take part in [pairing handovers](../INTERFACES.md#pairing-handover), which let Prodigy move it to another advertiser without cutting off requests in flight. Call `DeclarePairingHandover()` once on the hub or on the reactor's handle. When the optional `PairingHandoverDispatch.PairingHandover(hub, retiring, replacement, deadlineMs)` is called, send new work on the replacement, finish what is in flight on the retiring pairing, close that connection, then call `ConfirmPairingHandover(retiring)`. This is optional.
 
 Neuron restarts:
 
 - `NewNeuronHub` reads `PRODIGY_NEURON_LISTENER_FD`, the listening unix socket a restarted Neuron connects to. Unset or empty means no re-attach; a set value that is not a listening `AF_UNIX` stream socket fails hub creation. `NeuronListenerFDFromEnvironment()` exposes the same check for borrowed transports.
-- `SignalReady` and `SignalRuntimeReady` latch. When the stream ends (EOF, reset or broken pipe) before a `stop` frame, `Run` and the `Reactor` reader call `Reattach()`: it accepts the next connection on the listener, drops any partially read frame, writes the ready frames (with the latest pending resize answer) if ready was signalled, then `runtimeReady` if it was signalled, and reading continues. Callers driving `RunOnce` themselves call `Reattach()` when it returns an end-of-stream error. While the Neuron is gone, sends are dropped rather than failed.
+- `SignalReady` and `SignalRuntimeReady` latch. When the stream ends (EOF, reset or broken pipe) before a `stop` frame, `Run` and the `Reactor` reader call `Reattach()`: it accepts the next connection on the listener, drops any partially read frame, writes the ready frames (with the latest pending resize answer) if ready was signalled, then `runtimeReady` if it was signalled, then one ping if a credential was reported failing or pairing handover was declared (both follow its pong), and reading continues. Callers driving `RunOnce` themselves call `Reattach()` when it returns an end-of-stream error. While the Neuron is gone, sends are dropped rather than failed.
 - `stop` ends both loops and is never re-attached: `Run` returns nil once it has handled `stop`, and the reactor reports `NeuronEventShutdown` as its last Neuron event and stops reading. This changes `Run`: earlier releases kept reading after `stop`, still answered pings, and returned `io.EOF` only when the Neuron closed the stream. Code that waited for that `io.EOF` (or treated a nil return as impossible) must now treat nil as the end of a stopped container. Without a listener, a clean end of stream before `stop` is `io.EOF` from `Run` and `NeuronEventClosed` from the reactor; any other read error (a truncated frame, a reset) is returned as an error.
 - `Close` ends a `Reattach` waiting on the listener with `os.ErrClosed`; a closed hub never adopts a new connection.
 

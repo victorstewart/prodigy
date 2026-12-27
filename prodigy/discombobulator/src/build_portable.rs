@@ -2,7 +2,7 @@ use crate::cli::{
     parse_key_value, BuildCommand, BundleFlatCommand, InternalRunCommand, OutputKindArg,
 };
 use crate::plan::Architecture;
-use crate::registry::{Registry, StorageRoot};
+use crate::registry::{Registry, RemoteRecord, StorageRoot};
 use anyhow::{bail, Context, Result};
 use metalor::runtime::linux_provider::{
     LocalLinuxProviderKind, ProviderRuntimeLayout, ProviderSession,
@@ -73,6 +73,7 @@ struct RemoteTooling {
 pub fn run(command: BuildCommand) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let provider = PortableProvider::resolve()?;
+    let remotes = host_remotes(&cwd)?;
     let layout = ProviderRuntimeLayout::new(resolve_provider_runtime_root()?)?;
     let mut log = String::new();
 
@@ -87,7 +88,7 @@ pub fn run(command: BuildCommand) -> Result<()> {
     let tooling = ensure_remote_tooling(&session, &layout, &mut log)?;
     let plan = prepare_build_plan(&session, &layout, &cwd, &command, &mut log)?;
 
-    let build_result = run_remote_build(&session, &tooling, &plan, &command, &mut log)
+    let build_result = run_remote_build(&session, &tooling, &plan, &command, &remotes, &mut log)
         .and_then(|_| collect_remote_output(&session, &plan, &mut log));
 
     if build_result.is_err() {
@@ -395,6 +396,7 @@ fn run_remote_build<S>(
     tooling: &RemoteTooling,
     plan: &PortableBuildPlan,
     command: &BuildCommand,
+    remotes: &[RemoteRecord],
     log: &mut String,
 ) -> Result<()>
 where
@@ -407,7 +409,7 @@ where
         "--manifest-path".to_string(),
         tooling.manifest_path.clone(),
     ]);
-    let build_command = shell_join(&build_command_argv(tooling, command, plan));
+    let project_commands = project_commands(tooling, command, plan, remotes);
     let script = format!(
         "set -euo pipefail\n\
 mkdir -p {project_root} {output_dir}\n\
@@ -417,7 +419,7 @@ export CARGO_TARGET_DIR={target_dir}\n\
 export PATH={cargo_bin_dir}:\"$PATH\"\n\
 {cargo_build}\n\
 cd {project_root}\n\
-{build_command}\n",
+{project_commands}\n",
         project_root = shell_quote(&plan.project_root),
         output_dir = shell_quote(
             Path::new(&plan.remote_output)
@@ -431,7 +433,7 @@ cd {project_root}\n\
         target_dir = shell_quote(&tooling.target_dir),
         cargo_bin_dir = shell_quote(&provider_join(&tooling.cargo_home, "bin")),
         cargo_build = cargo_build,
-        build_command = build_command,
+        project_commands = project_commands,
     );
     session.run(&script, log)
 }
@@ -450,6 +452,45 @@ where
         .map(Path::to_path_buf)
         .unwrap_or(std::env::current_dir()?);
     session.collect_path(&plan.remote_output, &output_parent, log)
+}
+
+// `remote add` registers a remote on the host, but the provider builds against
+// its own project state.
+fn host_remotes(cwd: &Path) -> Result<Vec<RemoteRecord>> {
+    let storage = StorageRoot::discover(cwd.to_path_buf());
+    if storage.registry_db_path().exists() == false {
+        return Ok(Vec::new());
+    }
+    Registry::open(&storage)?.list_remotes()
+}
+
+fn project_commands(
+    tooling: &RemoteTooling,
+    command: &BuildCommand,
+    plan: &PortableBuildPlan,
+    remotes: &[RemoteRecord],
+) -> String {
+    let mut commands: Vec<String> = remotes
+        .iter()
+        .map(|remote| shell_join(&remote_add_argv(tooling, remote)))
+        .collect();
+    commands.push(shell_join(&build_command_argv(tooling, command, plan)));
+    commands.join("\n")
+}
+
+fn remote_add_argv(tooling: &RemoteTooling, remote: &RemoteRecord) -> Vec<String> {
+    let mut argv = vec![
+        tooling.release_binary.clone(),
+        "remote".to_string(),
+        "add".to_string(),
+        remote.name.clone(),
+        remote.registry_host.clone(),
+    ];
+    if let Some(prefix) = &remote.repository_prefix {
+        argv.push("--prefix".to_string());
+        argv.push(prefix.clone());
+    }
+    argv
 }
 
 fn build_command_argv(
@@ -728,6 +769,61 @@ mod tests {
         assert!(argv.contains(&"--build-arg".to_string()));
         assert!(argv.contains(&"MODE=dev".to_string()));
         assert!(argv.contains(&"/provider/jobs/example/output/bundle.blob.zst".to_string()));
+    }
+
+    #[test]
+    fn host_remotes_are_registered_in_the_provider_before_the_build() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(host_remotes(temp.path()).unwrap(), []);
+        assert!(!temp.path().join(".discombobulator").exists());
+
+        let storage = StorageRoot::discover(temp.path().to_path_buf());
+        storage.ensure_layout().unwrap();
+        let registry = Registry::open(&storage).unwrap();
+        registry
+            .upsert_remote("dockerhub", "docker.io", Some("library"))
+            .unwrap();
+        registry
+            .upsert_remote("local", "https://registry.example.test", None)
+            .unwrap();
+        let remotes = host_remotes(temp.path()).unwrap();
+
+        let command = BuildCommand {
+            file: PathBuf::from("DiscombobuFile"),
+            context: Vec::new(),
+            build_arg: Vec::new(),
+            output: PathBuf::from("bundle.blob.zst"),
+            kind: OutputKindArg::App,
+            publish_base: None,
+        };
+        let tooling = RemoteTooling {
+            manifest_path: String::new(),
+            cargo_home: String::new(),
+            rustup_home: String::new(),
+            target_dir: String::new(),
+            release_binary: "/bin/discombobulator".to_string(),
+        };
+        let plan = PortableBuildPlan {
+            project_root: String::new(),
+            job_root: String::new(),
+            remote_file: String::new(),
+            remote_output: String::new(),
+            local_output: PathBuf::new(),
+            remote_contexts: Vec::new(),
+            staged_roots: Vec::new(),
+        };
+        let commands = project_commands(&tooling, &command, &plan, &remotes);
+        let lines: Vec<&str> = commands.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "'/bin/discombobulator' 'remote' 'add' 'dockerhub' 'docker.io' '--prefix' 'library'"
+        );
+        assert_eq!(
+            lines[1],
+            "'/bin/discombobulator' 'remote' 'add' 'local' 'https://registry.example.test'"
+        );
+        assert!(lines[2].starts_with("'/bin/discombobulator' 'build' "));
     }
 
     #[cfg(target_os = "macos")]

@@ -1020,3 +1020,207 @@ static void testWhiteholePrefixMoveWaitsForItsContainers(TestSuite& suite)
   brain.activeMotherships.erase(&mothership);
   thisBrain = previousBrain;
 }
+
+// Three Brains, of which this master and one follower are reachable. `held` is
+// what the follower acknowledged last, and so what a successor starts from.
+struct ElasticOutcomeFixture {
+  TestSuite& suite;
+  TestNeuron self;
+  NeuronBase *previousNeuron = thisNeuron;
+  StreamingTestBrain brain;
+  Mothership mothership;
+  ElasticPrefixBrainIaaS iaas;
+  Machine machine;
+  BrainView peer;
+  String request;
+  ProdigyMasterAuthorityRuntimeState held;
+
+  ElasticOutcomeFixture(TestSuite& tests, int32_t peerSlot, const String& name, bool assignmentIsValid) : suite(tests)
+  {
+    self.uuid = 0x9a01;
+    thisNeuron = &self;
+    iaas.useRequestedDeliveryPrefix = assignmentIsValid;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 53, 0x9a11, "cloud-elastic-outcome"_ctv);
+    brain.nBrains = 3;
+    brain.hasAuthoritativeTopology = true;
+    for (uint128_t uuid : {uint128_t(0x9a01), uint128_t(0x9a02), uint128_t(0x9a03)})
+    {
+      ClusterMachine member = {};
+      member.uuid = uuid;
+      member.isBrain = true;
+      brain.authoritativeTopology.machines.push_back(member);
+    }
+    peer.uuid = 0x9a02;
+    peer.boottimens = 0x9a02;
+    peer.connected = peer.registrationFresh = peer.isFixedFile = true;
+    peer.fslot = peerSlot;
+    peer.existingMasterUUID = self.uuid;
+    peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+    brain.brains.insert(&peer);
+    (void)sendElasticPrefixRegistration(brain, mothership, request, name);
+  }
+
+  ~ElasticOutcomeFixture()
+  {
+    brain.brains.erase(&peer);
+    brain.activeMotherships.erase(&mothership);
+    thisNeuron = previousNeuron;
+  }
+
+  void acknowledge()
+  {
+    held = brain.masterAuthorityRuntimeState;
+    String serialized;
+    ProdigyMasterAuthorityStateTransitionAck receipt = {};
+    serializeMasterAuthorityTransition(serialized, held, brain.brainConfig);
+    suite.require(prodigyComputeSHA256Hex(serialized, receipt.transitionDigest), "elastic_outcome_receipt_digest");
+    receipt.generation = held.generation;
+    receipt.peerUUID = peer.uuid;
+    receipt.peerBootNs = peer.boottimens;
+    brain.acknowledgeMasterAuthorityTransition(&peer, receipt);
+  }
+
+  bool replied(RoutableSubnetRegistration& response)
+  {
+    const bool found = extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response);
+    mothership.wBuffer.clear();
+    return found;
+  }
+
+  bool successorRegistersThePrefix()
+  {
+    TestBrain successor;
+    ElasticPrefixBrainIaaS provider;
+    Machine target;
+    Mothership other;
+    configureElasticPrefixTarget(successor, other, provider, target, 57, machine.uuid, machine.cloudID);
+    provider.requestedDeliveryPrefix = IPPrefix("10.0.0.88", false, 32);
+    successor.nBrains = 1;
+    suite.require(successor.applyReplicatedMasterAuthorityRuntimeState(held, true), "elastic_outcome_successor_restores_the_held_state");
+    for (auto& assignment : successor.masterAuthorityRuntimeState.pendingElasticAddressAssignments) assignment.nextAttemptMs = 0;
+    successor.reconcilePendingElasticAddressAssignments();
+    successor.activeMotherships.erase(&other);
+    return !successor.brainConfig.distributableExternalSubnets.empty();
+  }
+};
+
+// An assignment ends registered or rolled back. The operator hears which one
+// only when no successor can end it the other way.
+static void testElasticOutcomeHoldsAfterMasterLoss(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  ScopedSocketPair sockets;
+  if (!sockets.create(suite, "elastic_outcome_socket")) return;
+  const int32_t peerSlot = sockets.adoptLeftIntoFixedFileSlot();
+  RoutableSubnetRegistration response;
+
+  {
+    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-rollback"_ctv, false);
+    suite.expect(app.iaas.assignCalls == 0, "elastic_outcome_assignment_waits_for_a_majority");
+    app.acknowledge();
+    suite.expect(app.iaas.assignCalls == 1 && app.iaas.releaseCalls == 0 && !app.replied(response) && app.successorRegistersThePrefix(),
+                 "elastic_rollback_waits_while_a_successor_would_still_assign");
+    app.acknowledge();
+    suite.expect(app.iaas.assignCalls == 1 && app.iaas.releaseCalls == 1 && app.replied(response) && !response.success &&
+                     !response.failure.empty() && app.brain.brainConfig.distributableExternalSubnets.empty() &&
+                     !app.successorRegistersThePrefix(),
+                 "elastic_reported_rollback_holds_on_a_successor");
+  }
+
+  // The target changes while no provider call is running.
+  {
+    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-target"_ctv, true);
+    app.machine.cloudID.assign("cloud-elastic-replaced"_ctv);
+    app.acknowledge();
+    suite.expect(app.iaas.assignCalls == 0 && app.iaas.releaseCalls == 0 && !app.replied(response),
+                 "elastic_target_change_rollback_waits_for_a_majority");
+    app.acknowledge();
+    suite.expect(app.iaas.assignCalls == 0 && app.iaas.releaseCalls == 1 && app.replied(response) && !response.success,
+                 "elastic_target_change_rollback_is_reported_once_a_majority_holds_it");
+  }
+
+  {
+    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-registered"_ctv, true);
+    app.acknowledge();
+    suite.expect(app.iaas.assignCalls == 1 && app.brain.brainConfig.distributableExternalSubnets.size() == 1 && !app.replied(response),
+                 "elastic_registration_is_not_reported_while_a_successor_could_roll_it_back");
+    app.acknowledge();
+    suite.expect(app.replied(response) && response.success && response.created && app.held.pendingElasticAddressAssignments.empty(),
+                 "elastic_registration_is_reported_once_a_majority_holds_it");
+  }
+
+  {
+    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-unknown"_ctv, true);
+    app.acknowledge();
+    app.brain.observeAuthorityCommits(Time::msSinceBoot() + TestBrain::apiCredentialCommitTimeoutMs + 1);
+    suite.expect(app.replied(response) && !response.success && !response.created && textContains(response.failure, "not known yet") &&
+                     textContains(response.failure, "1 of 3 Brains") && app.brain.brainConfig.distributableExternalSubnets.size() == 1,
+                 "elastic_registration_without_a_majority_says_the_outcome_is_not_known");
+  }
+}
+
+// The same for a prefix that needs no provider: a successor without the change
+// has the old registry.
+static void testPlainRoutablePrefixReplyHoldsAfterMasterLoss(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  ScopedSocketPair sockets;
+  if (!sockets.create(suite, "plain_prefix_outcome_socket")) return;
+  const int32_t peerSlot = sockets.adoptLeftIntoFixedFileSlot();
+  // The fixture's own elastic request fails in the provider and is over first.
+  ElasticOutcomeFixture app(suite, peerSlot, "plain-outcome-setup"_ctv, false);
+  app.acknowledge();
+  app.acknowledge();
+  RoutableSubnetRegistration registered;
+  RoutableSubnetUnregistration removed;
+  (void)app.replied(registered);
+  suite.require(app.brain.brainConfig.distributableExternalSubnets.empty(), "plain_prefix_outcome_starts_empty");
+
+  auto registerPrefix = [&]() {
+    RoutableSubnetRegistration request;
+    request.subnet.name.assign("plain-outcome"_ctv);
+    request.subnet.subnet = IPPrefix("198.18.0.2", false, 32);
+    request.subnet.usage = ExternalSubnetUsage::wormholes;
+    request.subnet.ingressScope = RoutableIngressScope::singleMachine;
+    request.subnet.machineUUID = app.machine.uuid;
+    String serialized, buffer;
+    BitseryEngine::serialize(serialized, request);
+    app.brain.mothershipHandler(&app.mothership, buildMothershipMessage(buffer, MothershipTopic::registerRoutableSubnet, serialized));
+  };
+  auto unregisterPrefix = [&]() {
+    RoutableSubnetUnregistration request;
+    request.name.assign("plain-outcome"_ctv);
+    String serialized, buffer;
+    BitseryEngine::serialize(serialized, request);
+    app.brain.mothershipHandler(&app.mothership, buildMothershipMessage(buffer, MothershipTopic::unregisterRoutableSubnet, serialized));
+  };
+  auto unregisterReplied = [&]() {
+    const bool found = extractRoutableSubnetUnregistrationResponse(app.mothership.wBuffer, removed);
+    app.mothership.wBuffer.clear();
+    return found;
+  };
+  auto expire = [&]() { app.brain.observeAuthorityCommits(Time::msSinceBoot() + TestBrain::apiCredentialCommitTimeoutMs + 1); };
+  auto registeredCount = [&]() { return app.brain.brainConfig.distributableExternalSubnets.size(); };
+
+  registerPrefix();
+  suite.expect(registeredCount() == 1 && !app.replied(registered), "plain_registration_waits_for_a_majority");
+  app.acknowledge();
+  suite.expect(app.replied(registered) && registered.success && registered.created, "plain_registration_is_reported_once_a_majority_holds_it");
+
+  unregisterPrefix();
+  suite.expect(registeredCount() == 0 && !unregisterReplied(), "plain_unregistration_waits_for_a_majority");
+  expire();
+  suite.expect(unregisterReplied() && !removed.success && !removed.removed && textContains(removed.failure, "not known yet") &&
+                   textContains(removed.failure, "1 of 3 Brains"),
+               "plain_unregistration_without_a_majority_says_the_outcome_is_not_known");
+  unregisterPrefix();
+  suite.expect(!unregisterReplied(), "repeated_unregistration_waits_for_the_first_one");
+  app.acknowledge();
+  suite.expect(unregisterReplied() && removed.success && !removed.removed, "repeated_unregistration_is_reported_once_a_majority_holds_it");
+
+  registerPrefix();
+  expire();
+  suite.expect(app.replied(registered) && !registered.success && !registered.created && textContains(registered.failure, "not known yet") &&
+                   registeredCount() == 1,
+               "plain_registration_without_a_majority_says_the_outcome_is_not_known");
+}

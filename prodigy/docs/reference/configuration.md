@@ -10,7 +10,7 @@ Mothership derives every numeric identity in a plan:
 
 - A plan names its own application with a top-level `"name": "<UniqueName>"`: a string of 1-96 characters of `[A-Za-z0-9_.-]` that does not start with a digit, so a deployment selector never reads it as a deployment ID. Mothership rejects a plan without it or with any other value. At deploy it resolves the name and reserves it if needed. A name reserved earlier with `reserveApplicationID` keeps its ID, including one set by `requestedApplicationID`.
 - `config.applicationID` is removed in every form, symbolic or numeric; Mothership rejects it. Subscriptions and advertisements name a service as `${service:<App>/<role>}` or `${service:<App>/<role>.groupN}`, where the role is `clients`, `siblings`, `cousins`, `seeding` or `sharding`. Mothership resolves a role for any reserved application, stateful or stateless, and rejects any other service name with its reason. A referenced name that is not reserved yet is reserved at deploy, so deploy order does not matter; deploy prints `warning: application <App> referenced by <plan> has no deployment` for each referenced application without one, and `applicationReport` lists subscriptions whose application has no deployment.
-- `config.versionID` must not appear in a plan. At deploy, the master Brain assigns it: version 1 for an application's first release, then a version above every version the cluster has assigned or holds for every later release, task plans included. A release is its artifact plus its plan. Resubmitting exactly the latest release (same artifact SHA-256 and same plan) keeps its version, so a repeated submit is idempotent. Any other release, including an older one deployed again as a rollback, gets a new, higher version. The master answers only once the assignment is durable on every Brain, so a version is never given to a second release, even across a master failover.
+- `config.versionID` must not appear in a plan. At deploy, the master Brain assigns it: version 1 for an application's first release, then a version above every version the cluster has assigned or holds for every later release, task plans included. A release is its artifact plus its plan. Resubmitting exactly the latest release (same artifact SHA-256 and same plan) keeps its version, so a repeated submit is idempotent. Any other release, including an older one deployed again as a rollback, gets a new, higher version. The master answers only once the assignment is durable on a majority of the Brains, itself included, so a version is never given to a second release, even across a master failover.
 - `tls` issues for the plan's own application, named by its top-level `name`. `tls.applicationID` is removed, and Mothership rejects it.
 - `apiCredentials` declares `requiredCredentialNames` and optionally `refreshPushEnabled`. Its `applicationID` comes from the plan's `name`, and Mothership rejects a plan that sets it. `previousGenerationCredentialNames` (optional, a subset of the required names) asks Brain to keep a rotated credential's previous generation as `<name>@previous`, stamped with `metadata["prodigy.retiredAtMs"]`, and deliver it with the current one to every container, including ones launched after the rotation, until that generation's own sunset or expiry, or until the next rotation replaces it. Only one previous generation is kept: rotating again while it is still live discards it early (Brain logs an error), so what it signed stops verifying. Removing `<name>@previous` ends it early. The opt-in is stored as a `<name>@previous` entry in `requiredCredentialNames`, so the plan's serialized layout is unchanged; such an entry never blocks a launch. A deploy is refused at submission, naming the credential, when a required one is not registered or not usable.
 - `mothership upsertApiCredentialSet` registers the material. Each entry of `upsertCredentials` takes `name`, `provider`, `material` and optionally `generation`, `expiresAtMs`, `activeFromMs`, `sunsetAtMs`, `metadata`, `refreshBeforeExpiryMs` (60000 to 31536000000; needs `expiresAtMs` or `sunsetAtMs`; default 5 days) and `pushNow` (deliver at once and withdraw every older generation). An explicit `generation` must be above the registered one and every one a container holds, at most 999999999999999999. It succeeds once a majority of Brains holds the change durably; `outcome unknown` means that was not confirmed, so submit it again. Metadata keys beginning `prodigy.` are reserved. [Security](../security.md#replacing-a-credential) says when running containers receive a replacement.
@@ -19,7 +19,7 @@ Mothership derives every numeric identity in a plan:
 
 A stateless plan may populate only one scaler array. Its replica floor is `stateless.nBase`. Each resource's floor is its configured base.
 
-A stateful plan scales through vertical CPU, memory and storage upscale rules. A fired rule grows its resource in place when every member's machine has room, otherwise by moving members to machines where the larger shape fits, otherwise by requesting a larger authorized machine and waiting. A shard group is added only when a rule fires on a resource that already fills the largest authorized machine shape (off-cloud and in test clusters, the largest machine the fleet offers). A budget that blocks a larger authorized shape is a request, never a reason to add a group. A `neverShard` store never adds a group. On shared CPUs a CPU rule raises each member's shared grant (its `cpu.max` ceiling and `cpu.weight` floor, see [runtime](../runtime.md)) in place by `increment` cores' worth of millicores, bounded by the machine's cores and the shared pool, while the worker count it implies holds; a step that changes the worker count builds a new cohort, as a dedicated-CPU step does. Mothership refuses stateful horizontal rules; Prodigy disables and reports any rule without an evaluation interval. A CPU `increment` may not exceed 65,535 logical cores.
+A stateful plan scales through vertical CPU, memory and storage upscale rules. A fired rule grows its resource in place when every member's machine has room, otherwise by moving members to machines where the larger shape fits, otherwise by requesting a larger authorized machine and waiting. A shard group is added only when a rule fires on a resource that already fills the largest authorized machine shape (off-cloud and in test clusters, the largest machine the fleet offers). A budget that blocks a larger authorized shape is a request, never a reason to add a group. A `neverShard` store never adds a group. On shared CPUs a CPU rule raises each member's shared grant (its `cpu.max` ceiling and `cpu.weight` floor, see [runtime](../runtime.md)) in place by `increment` cores' worth of millicores, bounded by the machine's cores and the shared pool, while the worker count it implies holds; a step that changes the worker count builds a new cohort, as a dedicated-CPU step does. If a new cohort stalls before it takes over, Prodigy stops it and the old members serve on. It does so after ten recovery stall windows without any progress, at least 30 minutes, or after 24 hours if a member of the cohort reports no recovery progress. A majority of the old members of every shard group must hold the data. The deployment report says when the same number of cores is tried again: after an hour, then after pauses that double up to 24 hours. Another number of cores or a new version does not wait, and memory and storage keep growing. Mothership refuses stateful horizontal rules; Prodigy disables and reports any rule without an evaluation interval. A CPU `increment` may not exceed 65,535 logical cores.
 
 ### Growth maximums
 
@@ -50,14 +50,30 @@ Prodigy raises a growth alert when an application:
 
 An alert never changes scaling. Each one is written once to the Brain log and the deployment's Mothership progress when it starts, and stays in the deployment report's `rolloutHold` as `growth alert: ...` while it lasts. Prodigy sends no push notification or email for it. The one-hour and three-step histories belong to the master Brain and start again after a failover.
 
+### A new shard group that loses every member
+
+A new shard group copies its share of the data from the earlier groups, which keep their copy until every new member is healthy and the group takes over. If all its members are lost before that, Prodigy starts the group again from the earlier groups. No command is needed.
+
+- If no member was ever healthy, no client had used the group. It starts again at once.
+- If a member was healthy, it may have accepted writes that no other group has. Prodigy waits until no lost member can return: each one's machine is back and no longer runs it, or is retired. Then it starts the group again. **Writes that only the lost members had accepted are gone**, and the deployment's progress and report say so.
+- A replacement that was still being filled from the lost members can't finish without them, so it counts as lost too. Prodigy stops it before it starts the group again.
+- A member that returns while Prodigy waits is kept, and the others are replaced from it. One that returns after its place was taken is stopped and never joins the group.
+- Once the earlier groups may have deleted their copy, the group is never started again this way. It is held like any other group that lost every member.
+
+The deployment report's `rolloutHold` says what the group waits for. The next version waits until the new members are healthy, and autoscaling until the group has taken over. After a change of master the new one follows the same rules. If it cannot tell whether a member had been healthy, it assumes so.
+
+All connected Brains must run a Prodigy version that supports this. Until they do, the group stays held after a change of master. The earlier groups delete their copy only after the end of the growth is recorded: by a majority of Brains where the cluster elects its master by authority state, and by every Brain elsewhere, so there a Brain that is down delays it.
+
 ## Panels
 
 An application can add pages to the Prodigy apps. Each one appears while the application is deployed and goes when it is destroyed.
 
 ```json
-"panels": [
-  { "title": "Globe", "path": "/globe/" }
-]
+{
+  "panels": [
+    { "title": "Globe", "path": "/globe/" }
+  ]
+}
 ```
 
 | Setting | Meaning |
@@ -97,6 +113,34 @@ For a single forked child that works in the background, such as writing a copy o
 - **Metrics:** the child's working set and the container's peak usage while the child runs are separate metrics. Memory samples taken while the child is running stay out of memory scaling, unless it has run for longer than one 300-second scaler window.
 - **Crash-backoff handoff:** before storage passes to a successor, Neuron kills whatever remains anywhere in the predecessor's slice (the background child or isolated children) and waits for the slice to empty.
 
+## Nested Linux namespaces
+
+A container's processes cannot create Linux namespaces of their own. Inside a new user namespace a process holds every capability, which exposes kernel interfaces that the container otherwise keeps from it. Earlier versions refused `unshare` and `setns` but not `clone`.
+
+An application that sandboxes itself with namespaces, as Chromium does, needs `"allowNestedNamespaces": true` in its plan's `config`. The default is `false`.
+
+| Call that asks for a new namespace | By default | With `allowNestedNamespaces` |
+| --- | --- | --- |
+| `clone` | `EPERM` | Allowed |
+| `unshare` (any use of it) | `EPERM` | Allowed |
+| `clone3` with `CLONE_NEWUSER` | `ENOSPC` | Allowed |
+| `clone3` with other namespace flags only | `EPERM` | `EPERM` outside a user namespace of its own |
+| `setns`, `mount` and the other denied calls | `EPERM` | `EPERM` |
+
+- **What still works by default:** ordinary child processes, threads, and a background child started with `CLONE_INTO_CGROUP`.
+- **What an affected application reports:** Chromium exits with "No usable sandbox!". Set `allowNestedNamespaces` rather than passing `--no-sandbox`. Set `config.runAsID` as well: Chromium refuses to run its sandbox as root, and Linux does not let a container's root map itself into a user namespace of its own. A sandbox that needs `mount`, such as Bubblewrap, does not work in a container either way.
+- **Changing it:** the setting applies when a container's process starts. A new version may change it through an ordinary or an in-place update.
+- **Updating Prodigy:** a container that keeps running while its Neuron is updated keeps the restrictions it started with. The new default reaches it at its next start, including a restart after a crash. The setting is accepted only once the whole cluster is updated, so redeploy an application that needs it right after the update. A container of it that starts on an updated machine before then cannot create its sandbox.
+- **Versions:** a plan with the setting is refused until every connected Brain and Neuron runs a Prodigy version that reads it. An older master Brain refuses it as a capability that is not approved. Redeploy the application without the setting before downgrading Prodigy, because an older Neuron refuses to start its containers.
+
+If the Neuron cannot apply the default to a container, the container does not start and its failure report names `max_user_namespaces`.
+
+## Network access
+
+`networkAccess` is `unrestricted` (the default) or `declaredOnly`. A `declaredOnly` container reaches only its declared pairings and whiteholes.
+
+Prodigy forgets a `declaredOnly` container's TCP connection after 5 minutes without traffic. The side that opened the connection can resume it by sending; data the other side sends first is dropped. If a connection can stay quiet for that long, have the client send a TCP or application keepalive more often than every 5 minutes.
+
 ## Single holder per shard group
 
 `stateful.writerMode` decides who other applications are paired with. There is no other plan key for it.
@@ -109,6 +153,8 @@ For a single forked child that works in the background, such as writing a copy o
   1. It revokes every pairing between the old holder and other applications.
   2. It bumps the group's generation and persists it with the master authority.
   3. It pairs the new holder.
+
+  After a vertical resize has changed the group's worker count, a durable record names the one member that has the role, and the role moves in the same way. Prodigy first persists that the old member has lost it, then persists the record with a healthy, runtime-ready member that is known to hold the data, and pairs that member last. The old member stays in the group; if it has to be replaced, its replacement starts only once nothing can still run it. While no other member can take the role, the group serves no clients, and the deployment report says why.
 - **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)). A new member of a group that already has a generation receives it with its launch, before it reports readiness or health, so it can use the notice to repair its store.
 - **Versions.** A successor must keep `allMasters` (or not) like every live version of its application.
 

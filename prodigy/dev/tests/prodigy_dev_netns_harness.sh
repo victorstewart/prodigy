@@ -147,6 +147,15 @@ deploy_ping_after_fault=0
 # application after the fault to carry a nonzero target: a failover must never
 # report an empty deployment.
 deploy_report_after_permanent_fault=0
+# After a permanent fault (--fault-duration=0) that the cluster survives:
+# deploy a task, a stateful application and its next version through the new
+# master, and require all three to complete while the faulted machine stays down.
+after_fault_task_plan_json=
+after_fault_task_container_zstd=
+after_fault_stateful_plan_json=
+after_fault_stateful_container_zstd=
+after_fault_stateful_update_plan_json=
+after_fault_stateful_update_container_zstd=
 deploy_skip_probe=0
 # Serve the primary deployment on a Mothership-registered wormhole address and
 # probe only that address. Container network namespaces are not reachable at
@@ -250,7 +259,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-second-wrong-port=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*|--deploy-single-holder=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-second-wrong-port=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*|--deploy-single-holder=*|--after-fault-task-plan-json=*|--after-fault-task-container-zstd=*|--after-fault-stateful-plan-json=*|--after-fault-stateful-container-zstd=*|--after-fault-stateful-update-plan-json=*|--after-fault-stateful-update-container-zstd=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -375,6 +384,15 @@ boolean()
    fail "--deploy-task-report-state must name a terminal TaskExecutionState"
 [[ -z "${deploy_task_report_state}" || -n "${deploy_plan_json}" ]] || fail "--deploy-task-report-state requires a primary deployment"
 [[ "${deploy_task_report_attempts}" =~ ^[1-9][0-9]*$ ]] || fail "--deploy-task-report-attempts must be positive"
+if [[ -n "${after_fault_task_plan_json}${after_fault_task_container_zstd}${after_fault_stateful_plan_json}${after_fault_stateful_container_zstd}${after_fault_stateful_update_plan_json}${after_fault_stateful_update_container_zstd}" ]]
+then
+   [[ -n "${after_fault_task_plan_json}" && -n "${after_fault_task_container_zstd}" &&
+      -n "${after_fault_stateful_plan_json}" && -n "${after_fault_stateful_container_zstd}" &&
+      -n "${after_fault_stateful_update_plan_json}" && -n "${after_fault_stateful_update_container_zstd}" ]] ||
+      fail "workloads after a fault require plan and container of the task, the stateful application and its update"
+   [[ -n "${fault_targets}" && "${fault_duration}" == 0 && "${expect_master_available}" == 1 ]] ||
+      fail "workloads after a fault require a permanent fault that leaves a master"
+fi
 [[ "${expect_os_update_reboots}" =~ ^(-1|0|[1-9][0-9]*)$ ]] || fail "--expect-os-update-reboots must be -1, 0, or a machine count"
 [[ -z "${deploy_report_state}" || "${deploy_report_state}" =~ ^DeploymentState::(waitingToDeploy|canaries|deploying|running|decommissioning)$ ]] ||
    fail "--deploy-report-state must name a live DeploymentState"
@@ -460,7 +478,8 @@ then
 fi
 harness_public_prefix_placeholder=__HARNESS_PUBLIC_ROUTABLE_PREFIX_UUID__
 deploy_plan_files=()
-for plan in "${deploy_plan_json}" "${deploy_relay_plan_json}" "${deploy_second_plan_json}" "${deploy_third_plan_json}" "${deploy_fourth_plan_json}"
+for plan in "${deploy_plan_json}" "${deploy_relay_plan_json}" "${deploy_second_plan_json}" "${deploy_third_plan_json}" "${deploy_fourth_plan_json}" \
+   "${after_fault_task_plan_json}" "${after_fault_stateful_plan_json}" "${after_fault_stateful_update_plan_json}"
 do
    [[ -z "${plan}" ]] || deploy_plan_files+=("${plan}")
 done
@@ -1158,6 +1177,41 @@ deploy_one()
    echo "MOTHERSHIP_DEPLOY label=${label} accepted=${expect_accept} application=${resolved_application} version=${assigned_version}"
 }
 
+# Read-only through Mothership: a task must reach the named terminal state on
+# its own; the report line carries the deciding attempt's reason.
+wait_task_report()
+{
+   local label="$1"
+   local application="$2"
+   local version="$3"
+   local state="$4"
+   local expect="$5"
+   local log="${tmpdir}/task-report-${label}.log"
+   local reached=0
+   for _ in $(seq 1 "${deploy_task_report_attempts}")
+   do
+      timeout 8s "${mothership_bin}" taskReport "${cluster_name}" "${application}" "${version}" \
+         >"${log}" 2>&1 || true
+      if rg -q "taskReport found=1 .* state=${state} " "${log}" &&
+         { [[ -z "${expect}" ]] || rg -q -- "${expect}" "${log}"; }
+      then
+         reached=1
+         break
+      fi
+      if rg -q "taskReport found=1 .* state=(succeeded|failed|lost|cancelled|expired) " "${log}"
+      then
+         break
+      fi
+      sleep 0.5
+   done
+   rg '^taskReport ' "${log}" | sed 's/^/TASK_REPORT /' || true
+   if [[ "${reached}" -ne 1 ]]
+   then
+      sed -n '1,80p' "${log}" >&2
+      fail "task ${application} version ${version} did not reach ${state}"
+   fi
+}
+
 container_log_receipt_until()
 {
    local label="$1"
@@ -1346,34 +1400,10 @@ then
       sed -n 's/^[[:space:]]*\(capacity active .*\)/CLUSTER_CAPACITY \1/p' "${tmpdir}/primary-receipt-report.log"
    fi
 fi
-# Read-only through Mothership: the primary task must reach its terminal
-# state on its own; the report line carries the deciding attempt's reason.
 if [[ -n "${deploy_task_report_state}" ]]
 then
-   task_report_log="${tmpdir}/task-report-primary.log"
-   task_report_reached=0
-   for _ in $(seq 1 "${deploy_task_report_attempts}")
-   do
-      timeout 8s "${mothership_bin}" taskReport "${cluster_name}" "${resolved_application}" "${deploy_assigned_version_primary}" \
-         >"${task_report_log}" 2>&1 || true
-      if rg -q "taskReport found=1 .* state=${deploy_task_report_state} " "${task_report_log}" &&
-         { [[ -z "${deploy_task_report_expect}" ]] || rg -q -- "${deploy_task_report_expect}" "${task_report_log}"; }
-      then
-         task_report_reached=1
-         break
-      fi
-      if rg -q "taskReport found=1 .* state=(succeeded|failed|lost|cancelled|expired) " "${task_report_log}"
-      then
-         break
-      fi
-      sleep 0.5
-   done
-   rg '^taskReport ' "${task_report_log}" | sed 's/^/TASK_REPORT /' || true
-   if [[ "${task_report_reached}" -ne 1 ]]
-   then
-      sed -n '1,80p' "${task_report_log}" >&2
-      fail "task ${resolved_application} version ${deploy_assigned_version_primary} did not reach ${deploy_task_report_state}"
-   fi
+   wait_task_report primary "${resolved_application}" "${deploy_assigned_version_primary}" \
+      "${deploy_task_report_state}" "${deploy_task_report_expect}"
    # Read-only: the task-attempt journal Prodigy created on the fake machine
    # it ran on (each fake machine's /var/lib is machines/<n>/var/lib).
    task_journal_dirs="$(find "${workspace_root}/machines" -mindepth 5 -maxdepth 5 -type d -path '*/var/lib/prodigy/task-attempts' 2>/dev/null | sort | tr '\n' ' ')"
@@ -2571,6 +2601,43 @@ resolve_fault_targets()
    esac
 }
 
+# Work for the new master while the faulted machine stays down. Mothership is
+# asked to deploy, and everything else is read from its reports.
+run_after_fault_workloads()
+{
+   deploy_one after_fault_task "${after_fault_task_plan_json}" "${after_fault_task_container_zstd}" 1 ""
+   wait_task_report after-fault "${resolved_application}" "${deploy_assigned_version}" succeeded ""
+
+   local label plan blob
+   for label in after_fault_stateful after_fault_stateful_update
+   do
+      plan="${label}_plan_json"
+      blob="${label}_container_zstd"
+      deploy_one "${label}" "${!plan}" "${!blob}" 1 ""
+      local deploy_report_application="${resolved_application}"
+      local deploy_report_version_id="${deploy_assigned_version}"
+      local deploy_report_version_min=0
+      local deploy_report_deployment=
+      local deploy_report_state=DeploymentState::running
+      local deploy_report_min_healthy=3 deploy_report_final_healthy_min=3 deploy_report_min_target=3
+      if ! wait_application_report "${label}"
+      then
+         # Read-only evidence of what the new master waits for.
+         cluster_report "${tmpdir}/${label}-cluster.log" || true
+         fail "${label} did not run while the faulted machine was down"
+      fi
+   done
+
+   local report="${tmpdir}/after-fault-workloads-cluster.log" master healthy_brains
+   cluster_report "${report}" || fail "could not report the cluster after the workloads"
+   master="$(master_index_from_report "${report}")"
+   [[ -n "${master}" ]] || fail "no master after the workloads"
+   [[ "${expect_master_change}" != 1 || "${master}" != "${fault_baseline_master}" ]] || fail "the faulted master leads again after the workloads"
+   healthy_brains="$(rg -c '^[[:space:]]*Machine: state=healthy role=brain ' "${report}" || true)"
+   [[ "${healthy_brains:-0}" -lt "${brains}" ]] || fail "the faulted Brain returned, so the workloads did not run without it"
+   echo "AFTER_FAULT_WORKLOADS_ASSERT success master=${master} healthyBrains=${healthy_brains:-0}/${brains}"
+}
+
 if [[ -n "${fault_targets}" ]]
 then
    if [[ -n "${fault_wait_file}" ]]
@@ -2688,6 +2755,10 @@ then
          fail "application did not satisfy its report constraints after a permanent fault"
       fi
       application_report_forbid_empty=0
+   fi
+   if [[ -n "${after_fault_task_plan_json}" ]]
+   then
+      run_after_fault_workloads
    fi
    if [[ "${deploy_ping_after_fault}" == 1 && "${deploy_skip_probe}" == 0 && "${deploy_ping_port}" -gt 0 ]]
    then

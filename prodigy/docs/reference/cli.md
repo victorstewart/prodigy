@@ -8,11 +8,13 @@ clusterReport [target]
 compareDeploymentPlan [target] [json|-|@path] [accepted Bitsery plan path]
 deploy [target] [json|-|@path] [container blob] [--submit-only|--wait[=seconds]]
 applicationReport [target] [application]
-containerLogs [target] [application] [maximum bytes]
+containerLogs [target] [application] [optional maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
 listMachinePurchases [name|clusterUUID] [--provisioning]
+confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]
 unfreezeProvisioning [name|clusterUUID]
+resumeOSUpdates [name|clusterUUID]
 addManagementEndpoint [name|clusterUUID] [json]
 addDevice [name|clusterUUID] viewer|operator|admin [optional forwarders: address:port,...]
 approveDevice [name|clusterUUID] [device] [code]
@@ -31,7 +33,7 @@ Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arg
 
 ## Plan comparison and placement
 
-`compareDeploymentPlan` compares a JSON plan with an accepted Bitsery plan and exits nonzero on a mismatch. It resolves application names and can reserve application IDs. It skips version reservation and does not check placement or compare container blobs.
+`compareDeploymentPlan` compares a JSON plan with an accepted Bitsery plan and exits nonzero on a mismatch. It only looks up the application names in the plan and reserves nothing: a name that the cluster has not reserved yet is reported and the comparison fails. It does not check placement or compare container blobs.
 
 Before sending the blob, `deploy` asks Brain to estimate capacity. If fewer than the requested base and surge instances fit in total, the command fails. The estimate uses an inflated base target, so machine and rack limits can still prevent placement at the requested size. This check runs after version assignment. There is no standalone placement preview.
 
@@ -44,6 +46,24 @@ A compressed container blob may be at most 256 MiB. It travels to the cluster in
 - `--wait` waits for an outcome for up to 1,800 seconds after acceptance. Use `--wait=<seconds>` for a limit of 1 to 86,400 seconds. A rejected deployment fails the command with Brain’s reason. A timeout reports the deployment ID and last progress. A timeout or an early stream closure fails the command without cancelling the deployment.
 
 An already accepted duplicate can return `duplicate=1 ready=unverified` even with `--wait`. Check `applicationReport` for the current state.
+
+## Machines that left without a record
+
+A retired machine loses its internal credentials, and a retired Brain its vote on credential changes. The cluster does this by itself as long as the retirement is on record. A cluster that ran an older version can have lost that record. The Brain log then names the machine and asks for `confirmMachineGone`.
+
+Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command never deletes a machine at the provider.
+
+### Machines removed from a local cluster
+
+`setLocalClusterMembership` and `removeCluster` wipe each machine that leaves a local cluster over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
+
+If the current master runs on a machine that leaves, it first hands its role to a Brain that stays, and Mothership repeats the request there for up to a minute. The command fails and changes nothing if no Brain would stay, or if fewer than a majority of the ones that stay are healthy. Add a Brain with a separate command first, or wait until they are healthy, then repeat the command.
+
+If the machine will never return, run `confirmMachineGone <cluster> <machineUUID>` and repeat the command. This is your statement that the machine is gone; a failed connection never counts as one. Nothing was wiped on that machine, so it must not be started or adopted again before you wipe it. A cluster record is removed only when each of its machines was wiped or confirmed gone.
+
+If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.
+
+`includeLocalMachine` cannot add the machine that runs Mothership to an existing cluster. List that machine in `machines`, with an SSH address that the cluster's Brains can reach.
 
 ## Other commands
 

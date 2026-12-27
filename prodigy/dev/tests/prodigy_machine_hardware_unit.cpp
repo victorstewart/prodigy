@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <string>
 #include <sys/resource.h>
@@ -183,7 +184,7 @@ static void testInternetBenchmarkSchedule(TestSuite& suite)
   // Refresh happens.
   nowMs = schedule.nextDueMs;
   suite.expect(schedule.poll(nowMs, false) == ProdigyInternetBenchmarkDecision::start, "internet_benchmark_schedule_refresh_starts_when_due");
-  schedule.noteFinished(nowMs + 1'000, ProdigyInternetBenchmarkOutcome::measured);
+  schedule.noteFinished(nowMs + 1'000, ProdigyInternetBenchmarkOutcome::minimum);
   suite.expect(schedule.runs == 2, "internet_benchmark_schedule_refresh_counts_run");
 
   // Jitter differs between cycles and machines.
@@ -321,6 +322,68 @@ static void testInternetBenchmarkMeasurement(TestSuite& suite)
   suite.expect(prodigyRunInternetBenchmarkWorker(idleBenchmark, busyPolicy, idleLink, [](uint32_t ms) { ::usleep(ms * 1000); }) == ProdigyInternetBenchmarkOutcome::measured &&
                    idleBenchmark.downloadMbps == 498,
                "internet_benchmark_worker_measures_idle_link");
+  removeFakeSpeedtest(directory, toolPath);
+
+  // The byte cap stops the run mid-test. What it had proven is published as a
+  // minimum: 3 GB in 2 s is 12 Gbps, although the tool already estimates more.
+  const char *const start =
+      "echo '{\"type\":\"testStart\",\"interface\":{\"internalIp\":\"192.0.2.10\",\"name\":\"eth0\"},\"server\":{\"id\":1,\"name\":\"Frontier\",\"location\":\"Secaucus, NJ\"}}'\n"
+      "echo '{\"type\":\"ping\",\"ping\":{\"jitter\":0.1,\"latency\":4.788,\"progress\":1}}'\n";
+  const char *const download =
+      "echo '{\"type\":\"download\",\"download\":{\"bandwidth\":1000000000,\"bytes\":100000000,\"elapsed\":100,\"progress\":0.01}}'\n"
+      "echo '{\"type\":\"download\",\"download\":{\"bandwidth\":1900000000,\"bytes\":3000000000,\"elapsed\":2000,\"progress\":0.2}}'\n";
+  auto measureCapped = [&](const std::string& events, bool& minimum, ProdigyInternetBenchmarkOutcome& outcome) {
+    MachineInternetBenchmarkProfile capped = {};
+    const std::string script = events + "sleep 5";
+    suite.expect(writeFakeSpeedtest(directory, toolPath, script.c_str()), "internet_benchmark_capped_speedtest_written");
+    ProdigyInternetBenchmarkPolicy cappedPolicy = policy;
+    cappedPolicy.toolPathOverride = toolPath;
+    cappedPolicy.maxBytes = 1'000;
+    // The counters pass the cap once the tool has had time to print.
+    const int64_t startNs = prodigyMonotonicNs();
+    ProdigyNetworkByteSampler sampler = [startNs](uint64_t& value) -> bool {
+      value = prodigyMonotonicNs() - startNs > 1'500'000'000LL ? 1'000'000 : 0;
+      return true;
+    };
+    outcome = prodigyRunInternetBenchmarkWorker(capped, cappedPolicy, sampler, [](uint32_t) {});
+    minimum = outcome == ProdigyInternetBenchmarkOutcome::minimum;
+    removeFakeSpeedtest(directory, toolPath);
+    return capped;
+  };
+  bool minimum = false;
+  ProdigyInternetBenchmarkOutcome outcome = ProdigyInternetBenchmarkOutcome::failed;
+  MachineInternetBenchmarkProfile capped = measureCapped(std::string(start) + download + "printf '{\"type\":\"download\",\"downl'\n", minimum, outcome);
+  suite.expect(minimum && capped.failure.size() == 0 && capped.latencyMs == 5 && capped.downloadMbps == 12'000,
+               "internet_benchmark_byte_cap_publishes_proven_download");
+  suite.expect(capped.uploadMbps == 0 && prodigyMachineInternetBenchmarkMeasured(capped), "internet_benchmark_byte_cap_leaves_upload_unmeasured");
+  suite.expect(capped.serverName == "Frontier / Secaucus, NJ"_ctv && capped.interfaceName == "eth0"_ctv && capped.captures.size() == 1 &&
+                   stringContains(capped.captures[0].output, "3000000000") && stringContains(capped.captures[0].output, "testStart") == false,
+               "internet_benchmark_byte_cap_keeps_endpoint_and_last_event");
+
+  capped = measureCapped(std::string(start) + download +
+                             "echo '{\"type\":\"upload\",\"upload\":{\"bandwidth\":125000000,\"bytes\":300000000,\"elapsed\":1500,\"progress\":0.1}}'\n",
+                         minimum, outcome);
+  suite.expect(minimum && capped.downloadMbps == 12'000 && capped.uploadMbps == 1'000, "internet_benchmark_byte_cap_never_exceeds_the_tools_own_figure");
+
+  // The first instants of an upload can count bytes that never left.
+  capped = measureCapped(std::string(start) + download +
+                             "echo '{\"type\":\"upload\",\"upload\":{\"bandwidth\":9000000000,\"bytes\":300000000,\"elapsed\":50,\"progress\":0.01}}'\n",
+                         minimum, outcome);
+  suite.expect(minimum && capped.uploadMbps == 0, "internet_benchmark_byte_cap_ignores_a_barely_started_upload");
+
+  capped = measureCapped(start, minimum, outcome);
+  suite.expect(minimum == false && outcome == ProdigyInternetBenchmarkOutcome::failed && stringContains(capped.failure, "byte cap") &&
+                   capped.latencyMs == 0 && prodigyMachineInternetBenchmarkMeasured(capped) == false,
+               "internet_benchmark_byte_cap_before_any_download_is_unknown");
+
+  // A run that completes takes its figures from the result, not from progress.
+  suite.expect(writeFakeSpeedtest(directory, toolPath, (std::string(start) + download + body.c_str()).c_str()), "internet_benchmark_progress_speedtest_written");
+  policy.toolPathOverride = toolPath;
+  MachineInternetBenchmarkProfile complete = {};
+  suite.expect(prodigyRunInternetBenchmarkWorker(complete, policy, idleLink, [](uint32_t) {}) == ProdigyInternetBenchmarkOutcome::measured &&
+                   complete.downloadMbps == 498 && complete.uploadMbps == 512 && complete.captures.size() == 1 &&
+                   stringContains(complete.captures[0].output, "\"result\""),
+               "internet_benchmark_progress_run_uses_the_result");
   removeFakeSpeedtest(directory, toolPath);
 
   // Failure is unknown, not zero.
@@ -579,6 +642,65 @@ static void testInternetBenchmarkMachineRecord(TestSuite& suite)
                "internet_benchmark_failover_keeps_measurement_until_neuron_remeasures");
 }
 
+static void testLspciGpuInventory(TestSuite& suite)
+{
+  // A server's management chip, two graphics cards and a network controller,
+  // as "lspci -D -mm" prints them.
+  const String output =
+      "0000:02:00.0 \"VGA compatible controller\" \"ASPEED Technology, Inc.\" \"ASPEED Graphics Family\" -r41 \"Super Micro Computer Inc\" \"Device 1b0a\"\n"
+      "0000:03:00.0 \"VGA compatible controller\" \"Advanced Micro Devices, Inc. [AMD/ATI]\" \"Navi 21 [Radeon RX 6800]\" -rc3 \"\" \"\"\n"
+      "0000:41:00.0 \"3D controller\" \"NVIDIA Corporation\" \"GA102GL [A10]\" -ra1 \"NVIDIA Corporation\" \"Device 1482\"\n"
+      "0000:c1:00.0 \"Ethernet controller\" \"Broadcom Inc.\" \"BCM57414\" -r01 \"\" \"\"\n"_ctv;
+
+  Vector<MachineGpuHardwareProfile> gpus = {};
+  prodigyParseLspciGpuInventory(output, [](const String& busAddress) -> bool { return busAddress != "0000:02:00.0"_ctv; }, gpus);
+  suite.expect(gpus.size() == 1 && gpus[0].busAddress == "0000:03:00.0"_ctv &&
+                   gpus[0].vendor == "Advanced Micro Devices, Inc. [AMD/ATI]"_ctv &&
+                   gpus[0].model == "Navi 21 [Radeon RX 6800]"_ctv,
+               "gpu_inventory_lspci_keeps_only_adapters_a_container_can_be_given");
+
+  gpus.clear();
+  prodigyParseLspciGpuInventory(output, [](const String&) -> bool { return false; }, gpus);
+  suite.expect(gpus.empty(), "gpu_inventory_lspci_ignores_adapters_without_a_render_node");
+}
+
+static void testNvidiaInventoryCreatesUnifiedMemoryDevice(TestSuite& suite)
+{
+  if (::access("/dev/nvidia-uvm", F_OK) == 0) return;
+
+  // Stand-ins for the driver's two tools, found through the login profile.
+  namespace fs = std::filesystem;
+  std::string directory = prodigyTestScratchTemplate("prodigy-nvidia-inventory-XXXXXX");
+  const bool created = ::mkdtemp(directory.data()) != nullptr;
+  suite.expect(created, "gpu_inventory_nvidia_fixture_created");
+  if (created == false) return;
+  const auto write = [&](const char *name, const std::string& text) {
+    const std::string path = directory + "/" + name;
+    std::ofstream(path) << text;
+    fs::permissions(path, fs::perms::owner_all);
+  };
+  write(".profile", "PATH=" + directory + ":$PATH\nexport PATH\n");
+  write("nvidia-smi", "#!/bin/sh\necho '00000000:41:00.0, NVIDIA A10, 23028'\n");
+  write("nvidia-modprobe", "#!/bin/sh\necho \"$@\" > " + directory + "/asked\n");
+
+  const char *savedHome = std::getenv("HOME");
+  const std::string home = savedHome ? savedHome : "";
+  ::setenv("HOME", directory.c_str(), 1);
+  ProdigyMachineHardwareCollectorOptions options = {};
+  options.allowLocalCommands = true;
+  Vector<MachineGpuHardwareProfile> gpus = {};
+  prodigyCollectGpuInventory(gpus, options);
+  if (savedHome) ::setenv("HOME", home.c_str(), 1);
+  else ::unsetenv("HOME");
+
+  std::string asked;
+  std::getline(std::ifstream(directory + "/asked"), asked);
+  suite.expect(gpus.size() == 1 && gpus[0].memoryMB == 23028, "gpu_inventory_nvidia_smi_reports_the_card");
+  suite.expect(asked == "--unified-memory --create-nvidia-device-file=0", "gpu_inventory_creates_the_device_cuda_needs");
+  std::error_code ignored;
+  fs::remove_all(directory, ignored);
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -588,6 +710,8 @@ int main(void)
   testInternetBenchmarkMeasurement(suite);
   testInternetBenchmarkMachineRecord(suite);
   testTransparentHugepagePolicy(suite);
+  testLspciGpuInventory(suite);
+  testNvidiaInventoryCreatesUnifiedMemoryDevice(suite);
 
   {
     String output = {};

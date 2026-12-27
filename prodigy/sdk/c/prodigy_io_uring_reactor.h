@@ -31,7 +31,10 @@ typedef struct prodigy_io_uring_reactor_event {
 } prodigy_io_uring_reactor_event;
 
 /* The reactor owns the Neuron stream of each attached hub. Frames go out
- * whole and in order, one send in flight per stream. When the stream ends
+ * whole and in order, one send in flight per stream. The hub's own calls
+ * (prodigy_neuron_hub_publish_statistic, _adopt_resource_delta, ...) stay
+ * usable on the reactor's thread: they write at once when nothing is queued,
+ * and otherwise wait behind the queued frames. When the stream ends
  * before `stop` and the hub has a listener (PRODIGY_NEURON_LISTENER_FD), the
  * reactor accepts the restarted Neuron's connection, replays the latched
  * ready and runtimeReady frames on it and keeps going without an event;
@@ -104,6 +107,16 @@ prodigy_result prodigy_io_uring_neuron_report_credential_failing(
     uint64_t generation,
     const uint8_t *reason,
     size_t reason_length);
+
+/* prodigy_neuron_hub_declare_pairing_handover and
+ * prodigy_neuron_hub_confirm_pairing_handover, queued on this reactor. While it
+ * waits for a restarted Neuron, a declaration goes out with the replay and a
+ * confirmation is not sent: it was for the connection that is gone. */
+prodigy_result prodigy_io_uring_neuron_declare_pairing_handover(
+    prodigy_io_uring_neuron_handle *handle);
+prodigy_result prodigy_io_uring_neuron_confirm_pairing_handover(
+    prodigy_io_uring_neuron_handle *handle,
+    const prodigy_u128 *retiring);
 
 prodigy_result prodigy_io_uring_parse_ipv6_socket_address(
     const char *address_text,

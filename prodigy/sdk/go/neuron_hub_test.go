@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -421,6 +424,8 @@ func TestMalformedFixturesAreRejected(t *testing.T) {
 			_, err = DecodeSingleHolderNotice(data)
 		case "statefulMemberRetiredNotice":
 			_, err = DecodeStatefulMemberRetirementPayload(data)
+		case "pairingHandoverNotice":
+			_, err = DecodePairingHandoverNotice(data)
 		default:
 			t.Fatalf("unknown malformed decoder %s", entry.Decoder)
 		}
@@ -497,7 +502,7 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 }
 
 func TestCompactStartupMagic(t *testing.T) {
-	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 7 {
+	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 8 {
 		t.Fatal("unexpected startup version")
 	}
 	spec := specContainerParameters(nil)
@@ -843,6 +848,132 @@ func TestCredentialFailing(t *testing.T) {
 	}
 }
 
+type pairingHandoverRecorder struct {
+	DispatchBase
+	handovers []PairingHandover
+}
+
+func (recorder *pairingHandoverRecorder) PairingHandover(hub *NeuronHub, retiring U128, replacement U128, deadlineMs uint32) {
+	recorder.handovers = append(recorder.handovers, PairingHandover{Retiring: retiring, Replacement: replacement, DeadlineMs: deadlineMs})
+	_ = hub.ConfirmPairingHandover(retiring)
+}
+
+// The declaration follows the pong that names the capability, once per
+// connection and after one ping shared with the credential reports. A
+// confirmation is sent only where the declaration was.
+func TestPairingHandover(t *testing.T) {
+	declare := fixtureBytes(t, "frame.pairing_handover.declare.bin")
+	confirm := fixtureBytes(t, "frame.pairing_handover.confirm.bin")
+	payload := fixtureBytes(t, "payload.pairing_handover.notice.bin")
+	handover, err := DecodePairingHandoverNotice(payload)
+	if err != nil {
+		t.Fatalf("DecodePairingHandoverNotice: %v", err)
+	}
+	spec := append(append(append([]byte(nil), handover.Retiring[:]...), handover.Replacement[:]...), 0, 0, 0, 0)
+	binary.LittleEndian.PutUint32(spec[32:], handover.DeadlineMs)
+	if !bytes.Equal(spec, payload) || uint16(ContainerTopicPairingHandover) != 45 {
+		t.Fatalf("notice fixture %x differs from the spec %x", payload, spec)
+	}
+	if !bytes.Equal(BuildMessageFrame(ContainerTopicPairingHandover, nil), declare) {
+		t.Fatal("declaration frame fixture mismatch")
+	}
+	if got, err := BuildPairingHandoverConfirmPayload(handover.Retiring); err != nil || !bytes.Equal(got, fixtureBytes(t, "payload.pairing_handover.confirm.bin")) {
+		t.Fatalf("BuildPairingHandoverConfirmPayload = %x, %v", got, err)
+	}
+	if got, err := BuildPairingHandoverConfirmFrame(handover.Retiring); err != nil || !bytes.Equal(got, confirm) {
+		t.Fatalf("BuildPairingHandoverConfirmFrame = %x, %v", got, err)
+	}
+
+	parse := func(name string) MessageFrame {
+		t.Helper()
+		frame, err := ParseMessageFrame(fixtureBytes(t, name))
+		if err != nil {
+			t.Fatalf("ParseMessageFrame(%s): %v", name, err)
+		}
+		return frame
+	}
+	notice := parse("frame.pairing_handover.notice.bin")
+	capable := parse("frame.pong.capabilities_handover.bin")
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	defer syscall.Close(peer)
+	recorder := &pairingHandoverRecorder{}
+	hub, err := NewNeuronHubFromParameters(recorder, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("NewNeuronHubFromParameters: %v", err)
+	}
+	defer hub.Close()
+	expectSent := func(label string, err error, expected []byte) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		received := make([]byte, 1024)
+		n, _, err := syscall.Recvfrom(peer, received, syscall.MSG_DONTWAIT)
+		if err != nil && err != syscall.EAGAIN {
+			t.Fatalf("recv: %v", err)
+		}
+		if !bytes.Equal(received[:max(n, 0)], expected) {
+			t.Fatalf("%s sent %x, want %x", label, received[:max(n, 0)], expected)
+		}
+	}
+	handle := func(frame MessageFrame) []byte {
+		t.Helper()
+		outbound, err := hub.HandleFrame(frame)
+		if err != nil {
+			t.Fatalf("HandleFrame: %v", err)
+		}
+		var encoded []byte
+		for _, response := range outbound {
+			encoded = append(encoded, BuildMessageFrame(response.Topic, response.Payload)...)
+		}
+		return encoded
+	}
+
+	expectSent("undeclared confirmation", hub.ConfirmPairingHandover(handover.Retiring), nil)
+	expectSent("declaration", hub.DeclarePairingHandover(), BuildMessageFrame(ContainerTopicPing, nil))
+	expectSent("second declaration", hub.DeclarePairingHandover(), nil)
+	expectSent("credential report", hub.ReportCredentialFailing(CredentialKindAPI, "telnyx_bearer", 7, "HTTP 401"), nil)
+	if got := handle(MessageFrame{Topic: ContainerTopicPong}); len(got) != 0 {
+		t.Fatalf("an older Neuron's pong sent %x", got)
+	}
+	expectSent("confirmation to an older Neuron", hub.ConfirmPairingHandover(handover.Retiring), nil)
+	if got := handle(capable); !bytes.Equal(got, append(fixtureBytes(t, "frame.credential_failing.api.bin"), declare...)) {
+		t.Fatalf("capable pong sent %x", got)
+	}
+	if got := handle(capable); len(got) != 0 {
+		t.Fatalf("second pong sent %x", got)
+	}
+	expectSent("declared again", hub.DeclarePairingHandover(), nil)
+
+	if got := handle(notice); len(got) != 0 {
+		t.Fatalf("notice returned %x", got)
+	}
+	if len(recorder.handovers) != 1 || recorder.handovers[0] != handover {
+		t.Fatalf("handovers = %#v, want %#v", recorder.handovers, handover)
+	}
+	expectSent("confirmation from the callback", nil, confirm)
+	if err := hub.ConfirmPairingHandover(U128{}); err == nil {
+		t.Fatal("a zero secret was confirmed")
+	}
+	if _, err := hub.HandleFrame(MessageFrame{Topic: ContainerTopicPairingHandover, Payload: payload[:35]}); err == nil || len(recorder.handovers) != 1 {
+		t.Fatalf("malformed notice: err=%v handovers=%d", err, len(recorder.handovers))
+	}
+
+	// A Dispatch without the extension still accepts the notice.
+	plain, err := NewBorrowedNeuronHubFromParameters(plainDispatch{}, ContainerParameters{})
+	if err != nil {
+		t.Fatalf("NewBorrowedNeuronHubFromParameters: %v", err)
+	}
+	if outbound, err := plain.HandleFrame(notice); err != nil || len(outbound) != 0 {
+		t.Fatalf("plain HandleFrame = %#v, %v", outbound, err)
+	}
+}
+
 func TestStatefulMemberRetired(t *testing.T) {
 	payload := fixtureBytes(t, "payload.stateful_member_retired.notice.bin")
 	noticeFrame := fixtureBytes(t, "frame.stateful_member_retired.notice.bin")
@@ -1164,6 +1295,89 @@ func TestFixtureSingleHolder(t *testing.T) {
 	}
 	if state := plain.SingleHolderState(ServiceRoleClients, 2); state != held {
 		t.Fatalf("plain state = %#v", state)
+	}
+}
+
+// An application asks for the status and for the pending resize on its own
+// goroutines while the reader handles new notices.
+// The Neuron closes the stream on a frame of more than 1024 pairs.
+func TestPublishStatisticsSplitsIntoFrames(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe: %v", err)
+	}
+	defer reader.Close()
+	hub := &NeuronHub{file: writer}
+	metrics := make([]MetricPair, 2*MaxMetricPairsPerFrame+1)
+	for index := range metrics {
+		metrics[index] = MetricPair{Key: uint64(index), Value: uint64(index) * 3}
+	}
+	published := make(chan error, 1)
+	go func() {
+		err := errors.Join(hub.PublishStatistics(metrics), hub.PublishStatistics(nil))
+		published <- errors.Join(err, writer.Close())
+	}()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := <-published; err != nil {
+		t.Fatalf("PublishStatistics: %v", err)
+	}
+	want := bytes.Join([][]byte{
+		BuildStatisticsFrame(metrics[:MaxMetricPairsPerFrame]),
+		BuildStatisticsFrame(metrics[MaxMetricPairsPerFrame : 2*MaxMetricPairsPerFrame]),
+		BuildStatisticsFrame(metrics[2*MaxMetricPairsPerFrame:]),
+		BuildStatisticsFrame(nil),
+	}, nil)
+	if !bytes.Equal(data, want) {
+		t.Fatalf("published %d bytes, want %d in four frames", len(data), len(want))
+	}
+}
+
+func TestHubStateIsReadWhileFramesAreHandled(t *testing.T) {
+	hub, err := NewBorrowedNeuronHubFromParameters(plainDispatch{}, ContainerParameters{})
+	if err != nil {
+		t.Fatalf("NewBorrowedNeuronHubFromParameters: %v", err)
+	}
+	holder, err := ParseMessageFrame(fixtureBytes(t, "frame.single_holder.holder.bin"))
+	if err != nil {
+		t.Fatalf("ParseMessageFrame: %v", err)
+	}
+	resize, err := ParseMessageFrame(fixtureBytes(t, "frame.resource_delta.request_dedicated.bin"))
+	if err != nil {
+		t.Fatalf("ParseMessageFrame: %v", err)
+	}
+
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 2 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					hub.SingleHolderState(ServiceRoleClients, 2)
+					hub.PendingResourceDelta()
+				}
+			}
+		}()
+	}
+	for range 100000 {
+		if _, err = hub.HandleFrame(holder); err != nil {
+			break
+		}
+		if _, err = hub.HandleFrame(resize); err != nil {
+			break
+		}
+	}
+	close(done)
+	readers.Wait()
+	if err != nil {
+		t.Fatalf("HandleFrame: %v", err)
 	}
 }
 

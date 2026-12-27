@@ -343,14 +343,22 @@ static inline bool awsExtractXMLValue(const String& text, const char *tag, Strin
   return true;
 }
 
-// Only a 4xx with a well-formed EC2 error code is a definitive rejection.
-// IdempotentParameterMismatch means an earlier request already owns this
-// ClientToken, and anything else (no reply, 5xx, throttling or an unparsable
-// body) leaves the outcome unknown.
+// EC2 reports missing capacity as a server error, but its documentation
+// defines these codes as a request it could not fulfil, not as an unknown one.
+static inline bool awsLacksCapacity(const String& code)
+{
+  return code == "InsufficientInstanceCapacity"_ctv || code == "InsufficientHostCapacity"_ctv ||
+         code == "InsufficientReservedInstanceCapacity"_ctv;
+}
+
+// A definitive rejection is a 4xx with a well-formed EC2 error code, or a 5xx
+// that names missing capacity. IdempotentParameterMismatch means an earlier
+// request already owns this ClientToken, and anything else (no reply, another
+// 5xx, throttling or an unparsable body) leaves the outcome unknown.
 static inline bool awsRunInstancesRejected(long httpCode, const String& response, String& code)
 {
   code.clear();
-  if (httpCode < 400 || httpCode >= 500 || httpCode == 429 || !awsExtractXMLValue(response, "Code", code) ||
+  if (httpCode < 400 || httpCode >= 600 || httpCode == 429 || !awsExtractXMLValue(response, "Code", code) ||
       code.empty() || code.size() > 64)
   {
     code.clear();
@@ -365,8 +373,8 @@ static inline bool awsRunInstancesRejected(long httpCode, const String& response
       return false;
     }
   }
-  if (code == "IdempotentParameterMismatch"_ctv || code == "RequestLimitExceeded"_ctv ||
-      code == "Throttling"_ctv || code == "RequestExpired"_ctv)
+  if ((httpCode >= 500 && !awsLacksCapacity(code)) || code == "IdempotentParameterMismatch"_ctv ||
+      code == "RequestLimitExceeded"_ctv || code == "Throttling"_ctv || code == "RequestExpired"_ctv)
   {
     code.clear();
     return false;
@@ -1590,6 +1598,33 @@ private:
     co_return true;
   }
 
+  ProdigyHostTask<bool> describeImageRootDeviceName(CoroutineStack *coro, const String& imageID, String& rootDeviceName, String& failure)
+  {
+    rootDeviceName.clear();
+    bool first = true;
+    String body = {};
+    awsAppendQueryParam(body, "Action"_ctv, "DescribeImages"_ctv, first);
+    awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
+    awsAppendQueryParam(body, "ImageId.1"_ctv, imageID, first);
+
+    String response = {};
+    if (co_await request(coro, body, response, failure) == false)
+    {
+      co_return false;
+    }
+
+    Vector<String> imageBlocks;
+    awsCollectSetItemBlocks(response, "imagesSet", imageBlocks);
+    if (imageBlocks.size() != 1 || awsExtractXMLValue(imageBlocks[0], "rootDeviceName", rootDeviceName) == false ||
+        rootDeviceName.empty())
+    {
+      failure.assign("aws image root device name missing"_ctv);
+      co_return false;
+    }
+
+    co_return true;
+  }
+
   Machine *buildMachineFromInstanceBlock(const String& block, const AwsInventoryIdentity *inventory = nullptr)
   {
     Machine *machine = new Machine();
@@ -2687,7 +2722,7 @@ private:
     co_return true;
   }
 
-  ProdigyHostTask<bool> terminateInstances(CoroutineStack *coro, const Vector<String>& instanceIDs, String& failure)
+  ProdigyHostTask<bool> terminateInstances(CoroutineStack *coro, const Vector<String>& instanceIDs, String& failure, String *code = nullptr)
   {
     if (instanceIDs.size() == 0)
     {
@@ -2706,7 +2741,9 @@ private:
     }
 
     String response;
-    co_return co_await request(coro, body, response, failure);
+    const bool accepted = co_await request(coro, body, response, failure);
+    if (!accepted && code && !awsExtractXMLValue(response, "Code", *code)) code->clear();
+    co_return accepted;
   }
 
   ProdigyHostTask<bool> compensateRunInstances(CoroutineStack *coro,
@@ -2999,13 +3036,21 @@ public:
     {
       appendPreflightFailure(failures, stepFailure);
     }
+    // A policy may allow termination only for instances that Prodigy tagged,
+    // so the answer for any other instance says nothing.
     String existingInstanceID = {};
     for (const String& block : instances)
     {
-      if (awsExtractXMLValue(block, "instanceId", existingInstanceID))
+      String app = {};
+      if (awsExtractTagValue(block, "app"_ctv, app) && app == "prodigy"_ctv &&
+          awsExtractXMLValue(block, "instanceId", existingInstanceID))
       {
         break;
       }
+    }
+    if (existingInstanceID.size() == 0 && preflight.notChecked != nullptr)
+    {
+      preflight.notChecked->assign("aws permission for TerminateInstances was not checked: the region has no instance with the tag app=prodigy to try it on"_ctv);
     }
     if (existingInstanceID.size() > 0 && co_await dryRunTerminateInstances(coro, existingInstanceID, stepFailure) == false)
     {
@@ -3244,6 +3289,15 @@ public:
       co_return;
     }
 
+    // Only a mapping under the image's own root device name (/dev/xvda,
+    // /dev/sda1, ...) resizes the root volume. EC2 attaches any other name as
+    // an extra empty volume.
+    String rootDeviceName = {};
+    if (config.nStorageMB > 0 && co_await describeImageRootDeviceName(coro, imageID, rootDeviceName, error) == false)
+    {
+      co_return;
+    }
+
     String launchTemplateName = {};
     String launchTemplateVersion = {};
     String launchTemplateID;
@@ -3345,7 +3399,7 @@ public:
         }
         String diskSize = {};
         diskSize.assignItoa(diskGB);
-        awsAppendQueryParam(body, "BlockDeviceMapping.1.DeviceName"_ctv, "/dev/xvda"_ctv, first);
+        awsAppendQueryParam(body, "BlockDeviceMapping.1.DeviceName"_ctv, rootDeviceName, first);
         awsAppendQueryParam(body, "BlockDeviceMapping.1.Ebs.VolumeSize"_ctv, diskSize, first);
         awsAppendQueryParam(body, "BlockDeviceMapping.1.Ebs.DeleteOnTermination"_ctv, "true"_ctv, first);
       }
@@ -3403,8 +3457,8 @@ public:
           String code;
           if (awsRunInstancesRejected(httpCode, response, code))
           {
-            // EC2 applies RunInstances atomically. A complete client error
-            // for this ClientToken means no instance was launched under it.
+            // EC2 applies RunInstances atomically. A complete rejection of
+            // this ClientToken means no instance was launched under it.
             error.snprintf<"aws RunInstances rejected code={}"_ctv>(code);
             call.settle();
           }
@@ -3916,16 +3970,17 @@ public:
   {
     (void)coro;
 
+    // EC2 detaches the tags of a terminated instance while it still lists the
+    // instance, so a filter on them can miss a reclaimed one. The Brain
+    // matches these IDs against its own machines; only an instance that still
+    // names another cluster is left out here.
     bool first = true;
     String filters = {};
-    awsAppendQueryParam(filters, "Filter.1.Name"_ctv, "tag:app"_ctv, first);
-    awsAppendQueryParam(filters, "Filter.1.Value.1"_ctv, "prodigy"_ctv, first);
-    awsAppendQueryParam(filters, "Filter.2.Name"_ctv, "instance-lifecycle"_ctv, first);
-    awsAppendQueryParam(filters, "Filter.2.Value.1"_ctv, "spot"_ctv, first);
-    awsAppendQueryParam(filters, "Filter.3.Name"_ctv, "instance-state-name"_ctv, first);
-    awsAppendQueryParam(filters, "Filter.3.Value.1"_ctv, "shutting-down"_ctv, first);
-    awsAppendQueryParam(filters, "Filter.3.Value.2"_ctv, "terminated"_ctv, first);
-    appendClusterMembershipFilter(filters, 4, first);
+    awsAppendQueryParam(filters, "Filter.1.Name"_ctv, "instance-lifecycle"_ctv, first);
+    awsAppendQueryParam(filters, "Filter.1.Value.1"_ctv, "spot"_ctv, first);
+    awsAppendQueryParam(filters, "Filter.2.Name"_ctv, "instance-state-name"_ctv, first);
+    awsAppendQueryParam(filters, "Filter.2.Value.1"_ctv, "shutting-down"_ctv, first);
+    awsAppendQueryParam(filters, "Filter.2.Value.2"_ctv, "terminated"_ctv, first);
 
     Vector<String> instanceBlocks;
     String failure;
@@ -3937,7 +3992,9 @@ public:
 
     for (const String& block : instanceBlocks)
     {
-      if (!carriesClusterMembership(block)) continue;
+      String cluster;
+      if (!clusterMembershipValue.empty() && awsExtractTagValue(block, "prodigy_cluster_uuid"_ctv, cluster) &&
+          cluster != clusterMembershipValue) continue;
       String instanceID;
       if (awsExtractXMLValue(block, "instanceId", instanceID))
       {
@@ -4145,6 +4202,8 @@ private:
     // Verification uses the same filters and waits for all non-excluded
     // instances, including ones already shutting down before discovery.
     auto deadline = providerServices.operationDeadline;
+    bytell_hash_set<String> refused;
+    String refusals = {};
     for (uint32_t poll = 0; MultiCurlClient::Clock::now() < deadline; ++poll)
     {
       AwsInstanceInventory inventory;
@@ -4163,18 +4222,40 @@ private:
       {
         const String& id = instance.instanceID;
         if (instance.termination == AwsInventoryIdentity::Termination::terminated ||
-            prodigyCloudIDSkipped(skipCloudIDs, std::string_view(reinterpret_cast<const char *>(id.data()), id.size())))
+            prodigyCloudIDSkipped(skipCloudIDs, std::string_view(reinterpret_cast<const char *>(id.data()), id.size())) ||
+            refused.contains(id))
           continue;
         pending = true;
         if (poll == 0 && instance.termination == AwsInventoryIdentity::Termination::none)
           cloudIDs.push_back(id);
       }
-      if (!pending) co_return true;
+      if (!pending)
+      {
+        error.assign(refusals);
+        co_return refusals.empty();
+      }
 
       if (poll == 0)
       {
-        if (!co_await terminateInstances(coro, cloudIDs, error)) co_return false;
         destroyed = uint32_t(cloudIDs.size());
+        if (!co_await terminateInstances(coro, cloudIDs, error))
+        {
+          // One instance that EC2 will not terminate, or no longer knows,
+          // keeps others named with it running. Ask for each by itself; a
+          // second termination of one that is already ending is harmless.
+          for (const String& id : cloudIDs)
+          {
+            String machineFailure = {};
+            Vector<String> alone;
+            alone.push_back(id);
+            if (co_await terminateInstances(coro, alone, machineFailure, &code) || awsIsInstanceNotFoundCode(code)) continue;
+            if (machineFailure.empty()) machineFailure.assign("aws machine termination request failed"_ctv);
+            noteMachineDestroyFailure(refusals, id, machineFailure, true);
+            refused.insert(id);
+            --destroyed;
+          }
+          error.reset();
+        }
         deadline = terminationDeadline();
         continue;
       }
@@ -4190,6 +4271,11 @@ private:
     }
 
     error.assign("timed out waiting for aws cluster machines to terminate"_ctv);
+    if (!refusals.empty())
+    {
+      error.append("; "_ctv);
+      error.append(refusals);
+    }
     co_return false;
   }
 

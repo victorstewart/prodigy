@@ -60,6 +60,14 @@ peer's installed source digest, target bytes, and the extracted embedded target
 contract before publication. It repeats the authority/source check after
 asynchronous artifact proof. Legacy `updateProdigy` is rejected as an admission
 bypass; admitted success and failure replies use `updateProdigyAdmitted`.
+
+The generated contract also declares the newest cluster state layout that the
+release reads (`masterAuthorityStateVersion`). A cluster refuses a target that
+declares less than its state needs, before it publishes the bundle. Two things
+need layout 50 or newer: an OS update that a failure stopped, until
+`resumeOSUpdates`, and a transport credential ledger that was compacted. The
+second is permanent, so after a compaction the cluster cannot go back to a
+release that does not read it.
 Registration of an older peer also cannot trigger an automatic bundle push or
 restart. That previous version-based path bypassed both admission and serial
 follower coordination and has been removed.
@@ -132,6 +140,40 @@ Unchanged maps retain their kernel identities. New private maps start empty.
 Compatible changes to private maps that programs can only read are copied
 again after a staged userspace writer exits. Changes to shared layouts,
 program-writable map layouts and provider-owned objects are refused.
+
+## Container control connections
+
+Containers keep running while their Neuron updates itself. A Neuron passes its
+open control connections to the next image when that bundle advertises
+`containerControlHandoffVersion` 1. The connections stay open, and partly
+received or sent messages continue where they stopped. If the exec of the new
+image fails, the old one starts again and continues them the same way.
+
+A bundle without that version connects to every container again. Until each one
+answers, the machine does not report its containers, so a Neuron that cannot
+reach them stops the rollout. A container whose own process refuses or ends the
+connection does not hold the machine back. Neither does one that had no
+connection before the update.
+
+Before such an update the old Neuron writes to each open connection what its
+socket still takes. Afterwards the Brain sends the holder status, the shard
+groups, an unfinished resize and an unfinished stop again. A container that was
+not reading, or had no connection, can still miss its latest pairings,
+credentials or wormholes. The old Neuron's log then names it: `did not take its
+latest pairings, credentials or wormholes before the update`. Restart that
+member; its new process starts with the current state.
+
+When a connection breaks at any other time, the Neuron keeps the messages it
+had not sent, at most 16 MiB for each container, and delivers them when the
+container is connected again. The container may receive a message a second time,
+which changes nothing.
+
+A container that stays without a control connection for five seconds keeps
+running and serving, but new credentials, pairings and stop requests cannot
+reach it. The deployment report's `rolloutHold` then names it with the reason:
+`member <uuid> has no control connection: ...`. A common cause is an application
+that closes unknown descriptors at start, and with them the Neuron socket it
+inherited. Correct the application and restart the member.
 
 ## Serial-upgrade release gate
 

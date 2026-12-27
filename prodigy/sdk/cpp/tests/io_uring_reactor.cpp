@@ -8,12 +8,14 @@
 
 #include "../io_uring_reactor.h"
 
+#include <algorithm>
 #include <atomic>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <pthread.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -308,6 +310,98 @@ void framesWhileDisconnectedFollowReplay(void)
   (void)::close(listener.fd);
 }
 
+// The pairing handover declaration goes out after each Neuron's pong. A
+// confirmation while no Neuron stream is open is not sent.
+void pairingHandoverFollowsTheConnection(void)
+{
+  struct Subscriber : Dispatch {
+    int notices = 0;
+    void pairingHandover(NeuronHub&, U128, U128, std::uint32_t) override
+    {
+      notices += 1;
+    }
+  } subscriber;
+  U128 retiring {};
+  retiring.fill(1);
+  Bytes notice(36, 1);
+  std::fill(notice.begin() + 16, notice.begin() + 32, std::uint8_t(2)); // the replacement
+  std::fill(notice.begin() + 34, notice.end(), std::uint8_t(0));        // 257 ms
+  const auto writeFrame = [](int fd, ContainerTopic topic, const Bytes& payload) {
+    Bytes frame;
+    (void)buildMessageFrame(frame, topic, payload);
+    expect(::write(fd, frame.data(), frame.size()) == static_cast<ssize_t>(frame.size()), "write a frame to the hub");
+  };
+  const auto nextFrame = [](int fd) {
+    pollfd waitFor {fd, POLLIN, 0};
+    MessageFrame frame;
+    return ::poll(&waitFor, 1, 2000) == 1 && readFrame(fd, frame) ? frame : MessageFrame {ContainerTopic::none, {}};
+  };
+
+  Listener listener = makeListener("prodigy-sdk-handover");
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  AttachedNeuron neuron(NeuronHub(&subscriber, ContainerParameters {}), pair[0], listener.fd);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  std::vector<NeuronEvent> seen;
+  expect(handle.declarePairingHandover() == Result::argument && handle.confirmPairingHandover(retiring) == Result::argument,
+         "a detached handle refuses handover calls");
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach for the handover");
+  expect(handle.declarePairingHandover() == Result::ok && handle.confirmPairingHandover(U128 {}) == Result::argument,
+         "declare, and never confirm a zero secret");
+  pump(reactor, seen);
+  expect(nextFrame(pair[1]).topic == ContainerTopic::ping, "the Neuron is asked first");
+  writeFrame(pair[1], ContainerTopic::pong, {7, 0, 0, 0, 0, 0, 0, 0});
+  writeFrame(pair[1], ContainerTopic::pairingHandover, notice);
+  for (int round = 0; round < 10 && subscriber.notices == 0; ++round)
+  {
+    pump(reactor, seen);
+  }
+  expect(subscriber.notices == 1, "the notice reaches the application");
+  expect(handle.confirmPairingHandover(retiring) == Result::ok, "confirm the handover");
+  for (int round = 0; round < 3; ++round)
+  {
+    pump(reactor, seen);
+  }
+  MessageFrame frame = nextFrame(pair[1]);
+  expect(frame.topic == ContainerTopic::pairingHandover && frame.payload.empty(), "then the declaration");
+  frame = nextFrame(pair[1]);
+  expect(frame.topic == ContainerTopic::pairingHandover && frame.payload == Bytes(16, 1), "then the confirmation");
+
+  (void)::close(pair[1]);
+  for (int round = 0; round < 10 && neuron.fd >= 0; ++round)
+  {
+    pump(reactor, seen);
+  }
+  expect(neuron.fd < 0, "the lost stream is closed while waiting for the Neuron");
+  expect(handle.confirmPairingHandover(retiring) == Result::ok, "a confirmation without a stream is no error");
+
+  const int restarted = connectTo(listener);
+  expect(nextNeuronEvent(reactor) == NeuronEvent::reattached, "re-attach after the handover");
+  pump(reactor, seen);
+  expect(nextFrame(restarted).topic == ContainerTopic::ping, "the next Neuron is asked again");
+  writeFrame(restarted, ContainerTopic::pong, {7, 0, 0, 0, 0, 0, 0, 0});
+  writeFrame(restarted, ContainerTopic::stop, {});
+  // The read that was waiting can end with the pong alone.
+  NeuronEvent event = nextNeuronEvent(reactor);
+  if (event == NeuronEvent::activity)
+  {
+    event = nextNeuronEvent(reactor);
+  }
+  expect(event == NeuronEvent::shutdown, "stop after the handover");
+  for (int round = 0; round < 3; ++round)
+  {
+    pump(reactor, seen);
+  }
+  frame = nextFrame(restarted);
+  expect(frame.topic == ContainerTopic::pairingHandover && frame.payload.empty(), "the next Neuron hears the declaration");
+  pollfd waitFor {restarted, POLLIN, 0};
+  expect(::poll(&waitFor, 1, 100) == 0, "the next Neuron hears no old confirmation");
+  (void)::close(restarted);
+  (void)::close(neuron.fd);
+  (void)::close(listener.fd);
+}
+
 void closeWithoutListener(void)
 {
   int pair[2] {};
@@ -348,6 +442,30 @@ void sendAfterStopOnLostStreamFails(void)
   (void)::close(listener.fd);
 }
 
+// Reads the frames of one publish: 1024 pairs each, in order.
+bool readStatistics(int fd, const std::vector<MetricPair>& metrics)
+{
+  for (std::size_t offset = 0; offset < metrics.size(); offset += MaxMetricPairsPerFrame)
+  {
+    const std::size_t count = std::min(metrics.size() - offset, MaxMetricPairsPerFrame);
+    MessageFrame statistics;
+    std::vector<MetricPair> decoded;
+    if (readFrame(fd, statistics) == false || statistics.topic != ContainerTopic::statistics ||
+        decodeMetricPairs(statistics.payload, decoded) != Result::ok || decoded.size() != count)
+    {
+      return false;
+    }
+    for (std::size_t index = 0; index < count; ++index)
+    {
+      if (decoded[index].key != metrics[offset + index].key || decoded[index].value != metrics[offset + index].value)
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Frames held while disconnected are bounded: a send that would pass
 // maxHeldFrameBytes fails and holds nothing; what was held still follows the
 // replay.
@@ -368,16 +486,16 @@ void heldFramesAreBounded(void)
   }
   expect(neuron.fd < 0, "waiting for the Neuron before the bound");
 
-  // 600000 pairs is a 9.6 MB frame: one fits under 16 MiB, two do not.
+  // 600000 pairs are 9.6 MB of frames: they fit under 16 MiB once, not twice.
   std::vector<MetricPair> metrics;
   for (std::uint64_t index = 0; index < 600000; ++index)
   {
     metrics.push_back(MetricPair {index, index});
   }
   neuron.hub.queueStatistics(metrics);
-  expect(handle.ready() == Result::ok, "a frame under the bound is held");
+  expect(handle.ready() == Result::ok, "frames under the bound are held");
   neuron.hub.queueStatistics(metrics);
-  expect(handle.runtimeReady() == Result::io, "a frame past the bound fails");
+  expect(handle.runtimeReady() == Result::io, "frames past the bound fail");
 
   const int restarted = connectTo(listener);
   expect(nextNeuronEvent(reactor) == NeuronEvent::reattached, "re-attach after the bound");
@@ -388,11 +506,9 @@ void heldFramesAreBounded(void)
   bool oneStatistics = false;
   bool nothingElse = false;
   std::thread reader([&] {
-    MessageFrame statistics;
     healthyFirst = expectTopic(restarted, ContainerTopic::healthy);
     runtimeReadySecond = expectTopic(restarted, ContainerTopic::runtimeReady);
-    oneStatistics = readFrame(restarted, statistics) && statistics.topic == ContainerTopic::statistics &&
-                    statistics.payload.size() == 600000u * 16u;
+    oneStatistics = readStatistics(restarted, metrics);
     pollfd waitFor {restarted, POLLIN, 0};
     nothingElse = ::poll(&waitFor, 1, 200) == 0;
     (void)::write(done[1], "x", 1);
@@ -413,8 +529,8 @@ void heldFramesAreBounded(void)
   }
   reader.join();
   expect(healthyFirst && runtimeReadySecond, "the replay comes first after the bound");
-  expect(oneStatistics, "the held frame under the bound follows the replay");
-  expect(nothingElse, "the frame past the bound was not held");
+  expect(oneStatistics, "the held frames under the bound follow the replay");
+  expect(nothingElse, "no frame past the bound was held");
   (void)::close(done[0]);
   (void)::close(done[1]);
   (void)::close(restarted);
@@ -445,11 +561,7 @@ void largeSendsAreWholeAndOrdered(void)
   (void)::pipe(done);
   std::atomic<bool> intact {false};
   std::thread reader([&] {
-    MessageFrame statistics;
-    std::vector<MetricPair> decoded;
-    const bool first = readFrame(pair[1], statistics) && statistics.topic == ContainerTopic::statistics &&
-                       decodeMetricPairs(statistics.payload, decoded) == Result::ok && decoded.size() == 20000 &&
-                       decoded.back().key == 19999 && decoded.back().value == 19999 * 3;
+    const bool first = readStatistics(pair[1], metrics);
     intact = first && expectTopic(pair[1], ContainerTopic::healthy);
     (void)::write(done[1], "x", 1);
   });
@@ -468,7 +580,7 @@ void largeSendsAreWholeAndOrdered(void)
     }
   }
   reader.join();
-  expect(intact, "a 320 KB frame and the frame after it arrive whole and in order");
+  expect(intact, "320 KB of frames and the frame after them arrive whole and in order");
   (void)::close(pair[0]);
   (void)::close(pair[1]);
   (void)::close(done[0]);
@@ -503,6 +615,36 @@ void fullSubmissionQueue(void)
     expect(fired == 100, "every watch fires");
   }
   expect(reactor.watchTableSize() == 100, "completed watch slots are reused");
+  (void)::close(pipeFDs[0]);
+  (void)::close(pipeFDs[1]);
+}
+
+// A signal the application handles interrupts the wait inside next(), and so
+// does the freeze of a container whose cores the Neuron moves: neither ends
+// the reactor.
+void interruptedWaitGoesOn(void)
+{
+  struct sigaction action {};
+  action.sa_handler = [](int) {};
+  (void)::sigaction(SIGUSR1, &action, nullptr);
+  int pipeFDs[2] {};
+  (void)::pipe(pipeFDs);
+  TestReactor reactor;
+  expect(reactor.onceReadable(pipeFDs[0], 5) == Result::ok, "watch a silent pipe");
+  const pthread_t waiting = ::pthread_self();
+  std::thread interrupter([&] {
+    for (int round = 0; round < 5; ++round)
+    {
+      (void)::usleep(20000);
+      (void)::pthread_kill(waiting, SIGUSR1);
+    }
+    (void)::write(pipeFDs[1], "x", 1);
+  });
+  IOUring::ReactorEvent<int> event;
+  const Result result = reactor.next(event);
+  interrupter.join();
+  const int *app = std::get_if<int>(&event);
+  expect(result == Result::ok && app != nullptr && *app == 5, "a signal does not end the wait");
   (void)::close(pipeFDs[0]);
   (void)::close(pipeFDs[1]);
 }
@@ -573,9 +715,11 @@ int main(void)
   listenerFromEnvironment();
   closeWithoutListener();
   fullSubmissionQueue();
+  interruptedWaitGoesOn();
   largeSendsAreWholeAndOrdered();
   reattachAfterNeuronRestart();
   framesWhileDisconnectedFollowReplay();
+  pairingHandoverFollowsTheConnection();
   sendAfterStopOnLostStreamFails();
   heldFramesAreBounded();
 

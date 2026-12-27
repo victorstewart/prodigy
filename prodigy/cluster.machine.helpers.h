@@ -1333,6 +1333,53 @@ static inline bool prodigyMachineHardwareDiffersOnlyInInternetBenchmark(const Ma
   return comparable == current;
 }
 
+// A Neuron sends a fresh inventory when it starts and repeats its Internet
+// benchmark on its own schedule; each result advances the topology version.
+// Returns `current` with the observations `recorded` holds in place of later
+// ones, so a caller comparing the two sees every other difference. A machine's
+// capacity totals are not observations: an inventory that changed them still
+// shows. A topology that is not newer is returned as it is.
+static inline ClusterTopology prodigyClusterTopologyWithRecordedObservations(const ClusterTopology& recorded, const ClusterTopology& current)
+{
+  ClusterTopology comparable = current;
+  if (current.version <= recorded.version || current.machines.size() != recorded.machines.size())
+  {
+    return comparable;
+  }
+
+  comparable.version = recorded.version;
+  for (uint32_t index = 0; index < comparable.machines.size(); ++index)
+  {
+    const ClusterMachine& before = recorded.machines[index];
+    ClusterMachine& machine = comparable.machines[index];
+    if (machine.uuid != before.uuid || machine.hardware == before.hardware)
+    {
+      continue;
+    }
+
+    // Internet access is derived from the measurement, so it may follow it.
+    if (machine.hardware.network.internet != before.hardware.network.internet &&
+        machine.hasInternetAccess == prodigyMachineHardwareHasInternetAccess(machine.hardware))
+    {
+      machine.hasInternetAccess = before.hasInternetAccess;
+    }
+    if (machine.hardware.collectedAtMs > before.hardware.collectedAtMs && prodigyMachineHardwareInventoryReady(machine.hardware))
+    {
+      machine.hardware = before.hardware;
+    }
+    else
+    {
+      machine.hardware.network.internet = before.hardware.network.internet;
+    }
+  }
+  return comparable;
+}
+
+static inline bool prodigyClusterTopologyDiffersAtMostInObservations(const ClusterTopology& recorded, const ClusterTopology& current)
+{
+  return prodigyClusterTopologyWithRecordedObservations(recorded, current) == recorded;
+}
+
 static inline void prodigyApplyHardwareProfileToMachine(
     Machine& machine,
     const MachineHardwareProfile& hardware,

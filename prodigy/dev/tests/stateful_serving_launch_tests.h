@@ -118,6 +118,81 @@ static void testGreenClientListenerCutover(TestSuite& suite)
   thisBrain->mesh = savedMesh;
 }
 
+// Green members of a single writer start before the cutover names the one that
+// serves clients.
+static void testSingleWriterCutoverListener(TestSuite& suite)
+{
+  using Phase = StatefulWorkerTopologyUpgradePhase;
+  ApplicationDeployment deployment = {};
+  auto& plan = deployment.plan;
+  plan = makeDeploymentPlan(TestMesh::ShardedB::applicationID, 9);
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
+  deployment.nShardGroups = 1;
+  deployment.statefulWorkerTopologyUpgradePending = true;
+  deployment.statefulWorkerTopologyUpgradePhase = Phase::greenBootstrap;
+  deployment.statefulWorkerTopologyUpgradeOperationID = 77;
+  deployment.statefulWorkerTopologyUpgradeSourceEpoch = 11;
+  deployment.statefulWorkerTopologyUpgradeTargetEpoch = 22;
+  deployment.statefulWorkerTopologyUpgradeTargetWorkerCount = 4;
+  deployment.statefulWorkerTopologyLockedShardGroups.insert(0);
+  const uint64_t client = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).client;
+
+  ContainerView greens[3];
+  Vector<BrainReplicatedContainerRuntimeState> states;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView& green = greens[index];
+    green.uuid = 0x77114000 + index;
+    green.isStateful = true;
+    green.state = ContainerState::healthy;
+    green.applicationID = plan.config.applicationID;
+    green.deploymentID = plan.config.deploymentID();
+    auto& topology = green.explicitStatefulTopology;
+    topology.operationID = 77;
+    topology.sourceEpoch = 11;
+    topology.topologyEpoch = topology.targetEpoch = 22;
+    topology.workerCount = 4;
+    topology.servingMode = StatefulTopologyServingMode::catchupOnly;
+    topology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
+    deployment.declareContainerServices(&green, true, DataStrategy::none, false, {});
+    states.emplace_back().plan = green.generatePlan(plan, 1);
+    ContainerPlan launch = states.back().plan;
+    green.clientListenerPort = prodigyBindClientListener(plan, launch, uint16_t(5000 + index));
+    suite.expect(!states.back().plan.advertisements.contains(client) && launch.advertisements.contains(client) &&
+                     launch.statefulMeshRoles.client == client && launch.advertisements.at(client).port == 5000 + index &&
+                     green.clientListenerPort == 5000 + index, "single_writer_green_starts_with_an_undeclared_listener");
+    deployment.containers.insert(&green);
+  }
+  auto serving = [&](Vector<BrainReplicatedContainerRuntimeState> decided) -> const ContainerView * {
+    if (!deployment.projectStatefulServingPlans(Phase::blueDraining, decided)) return nullptr;
+    const ContainerView *only = nullptr;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      const auto declared = decided[index].plan.advertisements.find(client);
+      if (declared == decided[index].plan.advertisements.end()) continue;
+      if (only != nullptr || declared->second.port != greens[index].clientListenerPort) return nullptr;
+      only = &greens[index];
+    }
+    return only;
+  };
+  suite.expect(serving(states) == &greens[0], "single_writer_cutover_offers_the_port_that_the_process_bound");
+  greens[0].clientListenerPort = greens[1].clientListenerPort = 0;
+  suite.expect(serving(states) == &greens[2], "single_writer_cutover_names_a_member_that_listens");
+  greens[2].clientListenerPort = 0;
+  auto deaf = states;
+  suite.expect(!deployment.projectStatefulServingPlans(Phase::blueDraining, deaf), "single_writer_cutover_waits_for_a_member_that_listens");
+  for (ContainerView& green : greens) deployment.containers.erase(&green);
+
+  // A replica that no cutover promotes never serves clients.
+  ContainerPlan replica = states.front().plan;
+  replica.statefulTopology.operationID = 0;
+  suite.expect(prodigyBindClientListener(plan, replica, 5000) == 0 && !replica.advertisements.contains(client),
+               "standing_replica_starts_without_a_client_listener");
+}
+
 static void testStatefulServingLaunchAdmission(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
@@ -130,6 +205,7 @@ static void testStatefulServingLaunchAdmission(TestSuite& suite)
   thisBrain = &brain;
   brain.weAreMaster = true;
   testGreenClientListenerCutover(suite);
+  testSingleWriterCutoverListener(suite);
   brain.nBrains = 1;
   brain.hasAuthoritativeTopology = true;
   ClusterMachine self = {}; self.uuid = local.uuid; self.isBrain = true;
@@ -233,10 +309,38 @@ static void testStatefulServingLaunchAdmission(TestSuite& suite)
   brain.durableMasterAuthorityRuntimeStateGeneration = steady.runtimeState.generation;
   plans[3].statefulTopology = steady.servingRuntimeStates[0].plan.statefulTopology;
   plans[3].config = steady.servingRuntimeStates[0].plan.config;
-  suite.expect(brain.prepareStatefulServingLaunch(&deployment, &target[3], plans[3], machine.uuid) == Admission::rejected &&
-                   brain.masterAuthorityRuntimeState.generation == steady.runtimeState.generation &&
-                   machine.neuron.wBuffer.empty(),
+  auto unchanged = [&] {
+    return brain.masterAuthorityRuntimeState.generation == steady.runtimeState.generation && machine.neuron.wBuffer.empty();
+  };
+  const auto& members = steady.runtimeState.statefulServingAuthorities.front().members;
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    target[i].uuid = members[i].containerUUID;
+    target[i].state = ContainerState::healthy;
+    brain.containers.insert_or_assign(target[i].uuid, &target[i]);
+  }
+  suite.expect(brain.prepareStatefulServingLaunch(&deployment, &target[3], plans[3], machine.uuid) == Admission::rejected && unchanged(),
+               "serving_launch_no_fourth_member_beside_a_settled_record");
+  target[2].state = ContainerState::destroying;
+  suite.expect(brain.prepareStatefulServingLaunch(&deployment, &target[3], plans[3], machine.uuid) == Admission::pending && unchanged(),
+               "serving_launch_replacement_waits_for_the_receipt_of_the_member_it_replaces");
+  brain.containers.erase(target[2].uuid);
+  ClusterMachine unreachable = {}; unreachable.uuid = members[2].machineUUID;
+  brain.authoritativeTopology.machines.push_back(unreachable);
+  suite.expect(brain.prepareStatefulServingLaunch(&deployment, &target[3], plans[3], machine.uuid) == Admission::pending && unchanged(),
                "serving_launch_ordinary_replacement_needs_terminal_proof");
+  brain.authoritativeTopology.machines.pop_back();
+  auto names = [&](uint128_t uuid) {
+    const auto& named = brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().members;
+    return std::any_of(named.begin(), named.end(), [&](const auto& member) { return member.containerUUID == uuid; });
+  };
+  suite.expect(members[0].advertiseClient && !members[2].advertiseClient &&
+                   brain.prepareStatefulServingLaunch(&deployment, &target[3], plans[3], machine.uuid) == Admission::pending &&
+                   names(plans[3].uuid) && !names(members[2].containerUUID) && machine.neuron.wBuffer.empty(),
+               "serving_launch_replacement_takes_the_place_of_a_lost_member");
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  suite.expect(brain.prepareStatefulServingLaunch(&deployment, &target[3], plans[3], machine.uuid) == Admission::ready,
+               "serving_launch_replacement_is_ready_once_the_record_names_it");
   for (const auto& container : target) brain.containers.erase(container.uuid);
   brain.deployments.erase(authority.deploymentID);
   brain.machines.erase(&machine);
@@ -256,13 +360,16 @@ static void testStatefulClientChangeFollowsTheSingleHolder(TestSuite& suite)
   constexpr uint128_t failedUUID = 0x77114001;
   constexpr uint128_t lowUUID = 0x77114002;
   constexpr uint128_t highUUID = 0x77114003;
+  constexpr uint128_t selfUUID = 0x77114101;
   // Runs one client change of `failedUUID`'s group and returns the member the
   // committed decision advertises clients on (0 when none was chosen).
+  using Arrange = std::function<void(StreamingTestBrain&, ContainerView *)>;
+  bool byHeartbeat = false;
   auto change = [&](uint128_t holderUUID, uint128_t unhealthyUUID, bool holderUndurable, uint64_t seed,
-                    uint128_t *durableHolder = nullptr) -> uint128_t {
+                    uint128_t *durableHolder = nullptr, const Arrange& arrange = {}) -> uint128_t {
     ScopedFreshRing ring = {};
     TestNeuron local = {};
-    local.uuid = 0x77114101;
+    local.uuid = selfUUID;
     NeuronBase *previousNeuron = thisNeuron;
     BrainBase *previousBrain = thisBrain;
     thisNeuron = &local;
@@ -289,8 +396,12 @@ static void testStatefulClientChangeFollowsTheSingleHolder(TestSuite& suite)
     brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
     const uint64_t client = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, 7, 0).client;
     Machine machine = {}; machine.uuid = local.uuid;
+    machine.neuron.machine = &machine;
+    machine.neuron.isFixedFile = machine.neuron.connected = true;
+    machine.neuron.fslot = 80;
     brain.machines.insert(&machine);
     brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.persistedMachineInventoryUploaded.insert(machine.uuid);
 
     ProdigyStatefulServingAuthority authority = {};
     authority.deploymentID = deployment.plan.config.deploymentID();
@@ -353,7 +464,9 @@ static void testStatefulClientChangeFollowsTheSingleHolder(TestSuite& suite)
       *durableHolder = holder == nullptr ? 0 : holder->uuid;
     }
 
-    (void)brain.prepareStatefulClientChange(&deployment, 0, failedUUID);
+    if (arrange) arrange(brain, members);
+    if (byHeartbeat) (void)brain.restoreStatefulServingDecision(&deployment);
+    else (void)brain.prepareStatefulClientChange(&deployment, 0, failedUUID);
     uint128_t selected = 0;
     uint32_t clients = 0;
     for (const auto& decided : brain.masterAuthorityRuntimeState.statefulServingAuthorities)
@@ -374,6 +487,7 @@ static void testStatefulClientChangeFollowsTheSingleHolder(TestSuite& suite)
       while (deployment.containersByShardGroup.eraseEntry(0, &view)) {}
       brain.containers.erase(view.uuid);
     }
+    brain.brains.clear();
     brain.deployments.erase(authority.deploymentID);
     brain.machines.erase(&machine);
     brain.machinesByUUID.erase(machine.uuid);
@@ -422,6 +536,104 @@ static void testStatefulClientChangeFollowsTheSingleHolder(TestSuite& suite)
                  undurable ? "stateful_client_change_ignores_an_undurable_holder_and_picks_at_random"
                            : "stateful_client_change_replaces_a_leaving_holder_at_random_among_eligible_members");
   }
+
+  // The controller refuses such a member as its holder, and no other member
+  // would declare the role any more.
+  Machine silent = {};
+  silent.uuid = selfUUID;
+  const std::pair<const char *, Arrange> unfit[] = {
+      {"stateful_client_change_skips_a_member_on_a_silent_machine", [&](StreamingTestBrain&, ContainerView *views) { views[1].machine = &silent; }},
+      {"stateful_client_change_skips_a_member_whose_process_is_lost", [](StreamingTestBrain&, ContainerView *views) { views[1].processLost = true; }},
+      {"stateful_client_change_skips_a_member_held_by_recovery", [](StreamingTestBrain&, ContainerView *views) { views[1].recoveryHeld = true; }},
+      {"stateful_client_change_skips_a_member_being_updated", [](StreamingTestBrain&, ContainerView *views) { views[1].statefulInPlaceUpdateOpen = true; }},
+      {"stateful_client_change_skips_a_member_with_a_stale_store", [](StreamingTestBrain& brain, ContainerView *views) {
+         views[1].machine->neuron.ioGeneration = views[1].statefulReseedControlGeneration = 1;
+         views[1].statefulReseedAuthorityEpoch = brain.masterAuthorityEpoch;
+         views[1].statefulReseedCrashCount = views[1].nCrashes = 0;
+       }}};
+  for (const auto& [name, arrange] : unfit)
+  {
+    bool skipped = true;
+    for (uint64_t seed = 1; seed <= 16; ++seed) skipped = skipped && change(failedUUID, 0, false, seed, nullptr, arrange) == highUUID;
+    suite.expect(skipped, name);
+  }
+
+  // The view of a lost member stays while a machine is requested for its
+  // replacement. The survivors need not wait for that machine.
+  Machine lost = {};
+  lost.uuid = 0x77114104;
+  lost.state = MachineState::missing;
+  auto lose = [&](bool gone) {
+    return [&, gone](StreamingTestBrain& brain, ContainerView *views) {
+      views[0].machine = &lost;
+      views[0].processLost = true;
+      views[0].state = ContainerState::crashedRestarting;
+      if (!gone) brain.machinesByUUID.insert_or_assign(lost.uuid, &lost);
+      auto states = brain.statefulServingRuntimeStates.get();
+      auto& member = brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().members.front();
+      member.machineUUID = lost.uuid;
+      for (auto& state : states)
+        if (state.plan.uuid == failedUUID) state.machineUUID = lost.uuid, prodigyStatefulServingRuntimeDigest(state, member.planSHA256);
+      brain.statefulServingRuntimeStates = states;
+    };
+  };
+  byHeartbeat = true;
+  suite.expect(change(failedUUID, 0, false, 1, nullptr, lose(false)) == 0, "client_change_waits_while_a_missing_machine_may_return");
+  suite.expect(change(failedUUID, 0, false, 1, nullptr, lose(true)) != 0, "client_change_does_not_wait_for_the_replacement");
+  byHeartbeat = false;
+
+  // The lost member's machine had a Brain too, and this master took over after
+  // it was gone. The other Brain has the current record.
+  Machine peerMachine = {};
+  BrainView peer = {};
+  ProdigyTransportTLSStream peerTransport = {};
+  bool connected = false;
+  const uint128_t taken = change(failedUUID, highUUID, false, 1, nullptr, [&](StreamingTestBrain& brain, ContainerView *) {
+    brain.nBrains = 3;
+    brain.brainConfig.clusterUUID = 0x77114200;
+    brain.boottimens = 771'142'000;
+    brain.transportCredentialBootstrapRequired = brain.hasCompletedInitialMasterElection = true;
+    brain.masterAuthorityRuntimeState.hasCompletedInitialMasterElection = true;
+    for (uint128_t uuid : {uint128_t(0x77114102), uint128_t(0x77114103)})
+    {
+      ClusterMachine member = {}; member.uuid = uuid; member.isBrain = true;
+      brain.authoritativeTopology.machines.push_back(member);
+    }
+    peerMachine.uuid = peer.uuid = 0x77114102;
+    peerMachine.isBrain = true;
+    peer.machine = &peerMachine;
+    peer.boottimens = 771'142'001;
+    peer.ioGeneration = peer.transportEpoch = 1;
+    peer.version = ProdigyBinaryVersion;
+    peer.connected = peer.isFixedFile = peer.registrationFresh = true;
+    peer.fslot = 62;
+    peer.existingMasterUUID = selfUUID;
+    std::array<uint8_t, 32> psk = {};
+    psk.fill(0x77);
+    reserveTransportStream(peer);
+    reserveTransportStream(peerTransport);
+    connected = peer.beginTransportAEGIS(false, psk.data(), "client-change-peer"_ctv, selfUUID, peer.uuid) &&
+        peerTransport.beginTransportAEGIS(true, psk.data(), "client-change-peer"_ctv, peer.uuid, selfUUID) &&
+        completeTransportHandshake(peer, peerTransport);
+    peer.containerRetirementCapabilityAcknowledged = peer.statefulServingAuthorityCapabilityAcknowledged = true;
+    peer.containerRetirementCapabilityUUID = peer.uuid;
+    peer.containerRetirementCapabilityBootNs = peer.boottimens;
+    peer.containerRetirementCapabilityIOGeneration = peer.ioGeneration;
+    brain.brains.insert(&peer);
+    brain.noteProvenBrainCapabilities(&peer);
+    String serialized = {}, digest = {};
+    connected = connected && brain.serializeCurrentMasterAuthorityTransition(serialized, digest);
+    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
+    ProdigyMasterAuthorityStateTransitionAck ack = {};
+    ack.generation = brain.masterAuthorityRuntimeState.generation;
+    ack.peerUUID = peer.uuid;
+    ack.peerBootNs = peer.boottimens;
+    ack.transitionDigest.assign(digest);
+    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
+    connected = connected && brain.containerRetirementAuthorityAcknowledged() && !brain.statefulServingPeersCapable();
+  });
+  suite.expect(connected, "client_change_fixture_has_a_brain_that_is_gone_without_a_proof");
+  suite.expect(taken == lowUUID, "stateful_client_change_needs_no_proof_from_a_brain_that_is_gone");
 }
 
 // Snapshot filtering is deliberately driven by the same canonical runtime

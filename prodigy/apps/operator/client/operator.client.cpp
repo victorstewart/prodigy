@@ -183,6 +183,7 @@ struct ProdigyOperatorSession {
     std::array<uint8_t, prodigyManagementReplyBytes> reply = {};
     std::array<uint8_t, prodigyManagementConfirmationBytes> theirs = {};
     String ours = {};
+    errno = 0;
     const bool sent = prodigyManagementDevicePSK(kind, identity, secret, binding.psk) &&
                       prodigyManagementDeviceHello(session, binding, kind, identity, prodigyManagementWallMs(), hello) &&
                       prodigyManagementWriteAll(fd, hello.data(), hello.size(), deadline);
@@ -196,6 +197,8 @@ struct ProdigyOperatorSession {
              !prodigyManagementVerifyConfirmation(session, theirs.data(), theirs.size()))
       failure = "The cluster could not prove who it is";
     else return true;
+    // An unanswered device was not refused, and can try again.
+    if (errno == ETIMEDOUT) failure = "Could not reach " + address + ": " + std::strerror(ETIMEDOUT);
     return false;
   }
 
@@ -488,7 +491,13 @@ static std::string ask(ProdigyOperatorSession& session, std::string_view questio
     if (number == 0 || exchange.schema.empty() || !prodigyCanonicalOperationUUID(exchange.operationID)) return failed("Invalid request", false);
     const String asked = exchange.operationID;
     if (!session.roundTrip(MothershipTopic::deltaMachineBudget, exchange) || !exchange.operationID.equals(asked)) return failed(lostText, true);
-    if (!exchange.success) return failed(exchange.failure);
+    if (!exchange.success)
+    {
+      // The Brain says this when the change may already be in force. It is no
+      // refusal: a new operation could raise the budget a second time.
+      const std::string_view why = {reinterpret_cast<const char *>(exchange.failure.data()), size_t(exchange.failure.size())};
+      return failed(why.empty() ? "The cluster refused" : why, why.find("Retry with the same") != why.npos);
+    }
     json.field("schema", exchange.schema).field("budget", exchange.budget);
   }
   else

@@ -391,6 +391,31 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
                  "a_refused_plan_reserves_no_referenced_application");
   }
 
+  {
+    // A comparison looks names up and leaves no trace, even of a name that
+    // nobody has reserved yet.
+    auto compared = [&](const char *name, std::initializer_list<const char *> references, DeploymentPlan& plan, String& failure) {
+      return mothership.unitTestPrepareDeploymentPlan("local", roleReferencePlan(name, references).c_str(), plan, failure, false);
+    };
+    const auto reservedBefore = brainIdentity.reserved.size();
+    const uint32_t versionsBefore = brainIdentity.versionRequests;
+    DeploymentPlan plan = {};
+    String unknownPlan = {}, unknownReference = {}, failure = {};
+    const bool refused = !compared("RoleUnseen", {}, plan, unknownPlan) &&
+        !compared("RoleClient", {"${service:RoleUnseenPeer/clients}"}, plan, unknownReference);
+    suite.expect(refused && failureContains(unknownPlan, "RoleUnseen is not reserved on this cluster yet") &&
+                     failureContains(unknownReference, "RoleUnseenPeer is not reserved on this cluster yet"),
+                 "compare_names_an_application_that_is_not_reserved_yet");
+    const bool resolved = compared("RoleClient", {"${service:RoleStore/clients}"}, plan, failure);
+    suite.expect(resolved && plan.config.applicationID == brainIdentity.reserved.find("RoleClient"_ctv)->second &&
+                     plan.config.versionID == 0 && plan.subscriptions.size() == 1 &&
+                     plan.subscriptions[0].service == MeshServices::generateStatefulService(brainIdentity.reserved.find("RoleStore"_ctv)->second, 1),
+                 "compare_resolves_reserved_names");
+    suite.expect(!brainIdentity.lastCreateIfMissing && brainIdentity.reserved.size() == reservedBefore &&
+                     brainIdentity.versionRequests == versionsBefore,
+                 "compare_reserves_nothing");
+  }
+
   mothership.unitTestPullApplicationReport = nullptr;
 }
 
@@ -421,6 +446,29 @@ static void testPlanFieldsAreCompleteAndInRange(TestSuite& suite, Mothership& mo
                            "\"moveConstructively\": true, \"canariesMustLiveForMinutes\": 4294967297"),
                "plan_fields_number_wider_than_its_field_is_refused");
 
+  // A canary needs its soak time wherever the two keys stand.
+  const std::string base = "\"nBase\": 1", stateless = "\"stateless\": {", tail = "\"moveConstructively\": true";
+  bool canariesAccepted = true;
+  for (const auto& [from, to] : {std::pair<std::string, std::string> {stateless, "\"canaryCount\": 1, \"canariesMustLiveForMinutes\": 5, " + stateless},
+                                 {stateless, "\"canaryCount\": 1, " + stateless + "\"canariesMustLiveForMinutes\": 5, "},
+                                 {tail, tail + ", \"canariesMustLiveForMinutes\": 5, \"canaryCount\": 1"},
+                                 {base, base + ", \"canariesMustLiveForMinutes\": 5, \"canaryCount\": 1"}})
+  {
+    DeploymentPlan canary = {};
+    canariesAccepted = canariesAccepted && parses(from, to, &canary) && canary.canaryCount == 1 && canary.canariesMustLiveForMinutes == 5;
+  }
+  std::string split = roleReferencePlan("FieldClient", {});
+  replaceOnce(split, base, base + ", \"canaryCount\": 1");
+  replaceOnce(split, tail, tail + ", \"canariesMustLiveForMinutes\": 5");
+  DeploymentPlan canary = {};
+  String canaryFailure = {};
+  suite.expect(canariesAccepted && mothership.unitTestPrepareDeploymentPlan("local", split.c_str(), canary, canaryFailure) &&
+                   canary.canaryCount == 1 && canary.canariesMustLiveForMinutes == 5,
+               "plan_fields_canary_soak_time_is_accepted_in_any_order");
+  suite.expect(!parses(base, base + ", \"canaryCount\": 1") && !parses(tail, tail + ", \"canaryCount\": 1") &&
+                   !parses(tail, tail + ", \"canaryCount\": 1, \"canariesMustLiveForMinutes\": 0"),
+               "plan_fields_canary_without_soak_time_is_refused");
+
   bool portsChecked = true;
   simdjson::dom::parser parser;
   for (const auto& [text, valid] : {std::pair<const char *, bool> {"1", true}, {"65535", true}, {"0", false}, {"65536", false},
@@ -438,6 +486,62 @@ static void testPlanFieldsAreCompleteAndInRange(TestSuite& suite, Mothership& mo
   suite.expect(parses("\"advertisements\": []", "\"advertisements\": [" + advertisement + "7000}]") &&
                    !parses("\"advertisements\": []", "\"advertisements\": [" + advertisement + "7000}, " + advertisement + "7001}]"),
                "plan_fields_repeated_advertisement_of_one_service_is_refused");
+
+  // Two wormholes that ask for the same public certificate name.
+  auto wormhole = [](const char *name, const char *address, const char *containerPort, const char *identityName) {
+    return std::string("{\"name\": \"") + name + "\", \"source\": \"registeredRoutablePrefix\", " +
+        "\"routablePrefixUUID\": \"00000000000000000000000000dd4401\", \"externalAddress\": \"" + address +
+        "\", \"externalPort\": 443, \"containerPort\": " + containerPort + ", \"layer4\": \"TCP\", " +
+        "\"dns\": {\"provider\": \"cloudflare\", \"credentialName\": \"prod-dns\", \"zone\": \"example.com\", \"name\": \"" + name +
+        ".example.com\", \"ttl\": 300}, " +
+        "\"publicTLS\": {\"enabled\": true, \"identityName\": \"" + identityName + "\"}}";
+  };
+  auto parsesWormholes = [&](const char *secondIdentityName, String& reason) {
+    std::string json = roleReferencePlan("FieldClient", {});
+    replaceOnce(json, "\"advertisements\": []",
+                "\"advertisements\": [], \"wormholes\": [" + wormhole("api", "203.0.113.10", "8443", "api-public") + ", " +
+                    wormhole("api2", "203.0.113.11", "9443", secondIdentityName) + "]");
+    DeploymentPlan parsedPlan = {};
+    return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), parsedPlan, reason);
+  };
+  String reason = {};
+  suite.expect(parsesWormholes("api2-public", reason), "plan_fields_public_tls_names_of_their_own_are_accepted");
+  suite.expect(!parsesWormholes("api-public", reason) &&
+                   reason.equals("publicTLS.identityName api-public is used by wormholes api and api2; each needs its own"_ctv),
+               "plan_fields_repeated_public_tls_name_is_refused_with_both_wormholes");
+
+  for (const auto& [spelling, protocol] : {std::pair<const char *, int> {"\"TCP\"", IPPROTO_TCP}, {"\"tcp\"", IPPROTO_TCP}, {"\"UDP\"", IPPROTO_UDP}, {"\"udp\"", IPPROTO_UDP},
+                                           {"\"Tcp\"", 0}, {"\"sctp\"", 0}, {"\"\"", 0}, {"6", 0}, {"null", 0}})
+  {
+    std::string json = roleReferencePlan("FieldClient", {});
+    replaceOnce(json, "\"advertisements\": []",
+                std::string("\"advertisements\": [], \"wormholes\": [{\"name\": \"api\", \"source\": \"registeredRoutablePrefix\", ") +
+                    "\"routablePrefixUUID\": \"00000000000000000000000000dd4401\", \"externalAddress\": \"203.0.113.10\", " +
+                    "\"externalPort\": 443, \"containerPort\": 8443, \"layer4\": " + spelling + "}]");
+    DeploymentPlan parsedPlan = {};
+    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), parsedPlan, reason);
+    suite.expect(parsed == (protocol != 0) && (parsed == false || (parsedPlan.wormholes.size() == 1 && parsedPlan.wormholes[0].layer4 == protocol)),
+                 (std::string("plan_fields_wormhole_layer4_") + spelling).c_str());
+  }
+
+  // The mode that a vault request is sent with.
+  auto vaultMode = [](uint8_t mode, bool schemeNamed, bool dropOldAuthority, uint32_t importFields) -> int {
+    TlsVaultFactoryUpsertRequest request = {};
+    request.mode = mode;
+    String *fields[] = {&request.importRootCertPem, &request.importRootKeyPem, &request.importIntermediateCertPem, &request.importIntermediateKeyPem};
+    for (uint32_t index = 0; index < importFields; ++index) fields[index]->assign("pem"_ctv);
+    String failure = {};
+    const bool resolved = mothershipResolveTlsVaultMode(request, schemeNamed, dropOldAuthority, failure);
+    return resolved == failure.empty() ? (resolved ? request.mode : -1) : -2;
+  };
+  suite.expect(vaultMode(prodigyTlsVaultGenerate, false, false, 0) == prodigyTlsVaultGenerate && vaultMode(prodigyTlsVaultImport, false, false, 0) == prodigyTlsVaultImport &&
+                   vaultMode(prodigyTlsVaultRotate, true, false, 0) == prodigyTlsVaultRotate && vaultMode(prodigyTlsVaultRotate, false, false, 0) == -1,
+               "tls_vault_mode_without_drop_is_unchanged");
+  suite.expect(vaultMode(prodigyTlsVaultRotate, true, true, 0) == prodigyTlsVaultRotateAtOnce && vaultMode(prodigyTlsVaultImport, false, true, 4) == prodigyTlsVaultImportAtOnce,
+               "tls_vault_mode_drops_the_old_authority");
+  suite.expect(vaultMode(prodigyTlsVaultRotate, false, true, 0) == -1 && vaultMode(prodigyTlsVaultGenerate, true, true, 0) == -1 &&
+                   vaultMode(prodigyTlsVaultImport, false, true, 0) == -1 && vaultMode(prodigyTlsVaultImport, false, true, 3) == -1,
+               "tls_vault_mode_drop_needs_a_new_authority");
 
   DeploymentPlan plan = {};
   String failure = {};

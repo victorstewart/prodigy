@@ -535,6 +535,16 @@ impl Issue {
         number_after(&self.detail, "Needs ").and_then(|text| text.parse().ok()).unwrap_or(1)
     }
 
+    /// The machine answers, but is out of service because its update cannot begin.
+    fn awaits_update(&self) -> bool {
+        self.detail.starts_with("OS update not started")
+    }
+
+    /// A failed OS update ended the rollout; no one machine is away.
+    fn updates_stopped(&self) -> bool {
+        self.detail.starts_with("Stopped after a failed update")
+    }
+
     pub fn title(&self) -> String {
         match self.kind.as_str() {
             "machineBudget" => {
@@ -544,6 +554,8 @@ impl Issue {
                 let word = words.get(count as usize).map_or_else(|| count.to_string(), |word| (*word).to_owned());
                 format!("{name} needs {word} more machine{}", if count == 1 { "" } else { "s" })
             }
+            "machineUnavailable" if self.awaits_update() => format!("{} could not start its OS update", self.subject),
+            "machineUnavailable" if self.updates_stopped() => format!("{} {}", self.subject, if self.open() { "are stopped" } else { "were stopped" }),
             "machineUnavailable" => format!("{} stopped answering", self.subject),
             "machineHardware" => format!("Hardware failed in {}", self.subject),
             "deploymentFailed" => format!("{} failed", self.subject),
@@ -566,7 +578,7 @@ impl Issue {
                     _ => format!("The budget for {schema} machines is used up."),
                 }
             }
-            "machineUnavailable" => "Its containers move to other machines while it is away.".into(),
+            "machineUnavailable" if !self.awaits_update() && !self.updates_stopped() => "Its containers move to other machines while it is away.".into(),
             "credential" => "Replace it before the app that uses it stops working.".into(),
             _ => sentence(&self.detail),
         }
@@ -662,6 +674,13 @@ mod tests {
         assert_eq!(more.needs(), 12);
         assert_eq!(issue("deploymentFailed", "Links version 18", "It crashed").text(), "It crashed.");
         assert_eq!(issue("credential", "Push credential apple", "Expired").title(), "Push credential apple expired");
+        assert_eq!(issue("machineUnavailable", "10.0.0.5", "Not answering, state missing").title(), "10.0.0.5 stopped answering");
+        let update = issue("machineUnavailable", "10.0.0.5", "OS update not started, trying again: disk full");
+        assert_eq!(update.title(), "10.0.0.5 could not start its OS update");
+        assert_eq!(update.text(), "OS update not started, trying again: disk full.");
+        let stopped = issue("machineUnavailable", "OS updates", "Stopped after a failed update. 10.0.0.5: it did not come back");
+        assert_eq!(stopped.title(), "OS updates are stopped");
+        assert_eq!(stopped.text(), "Stopped after a failed update. 10.0.0.5: it did not come back.");
     }
 
     #[test]

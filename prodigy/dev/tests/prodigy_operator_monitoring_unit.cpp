@@ -255,6 +255,23 @@ static void testMetrics()
   exchange.bytes.assign("x"_ctv);
   expect(!operatorPanelRequestValid(exchange), "a_panel_request_carries_no_answer");
 
+  static_assert(uint16_t(MothershipTopic::resumeOSUpdates) == 89);
+  ResumeOSUpdates resume = {}, resumed = {};
+  expect(!resume.requestValid(), "resume_os_updates_names_a_cluster");
+  resume.clusterUUID = 7;
+  String resumeBytes = {}, resumeFrame = {};
+  BitseryEngine::serialize(resumeBytes, resume);
+  Message::construct(resumeFrame, MothershipTopic::resumeOSUpdates, resumeBytes);
+  auto *resumeMessage = reinterpret_cast<Message *>(resumeFrame.data());
+  expect(BitseryEngine::deserializeSafe(resumeBytes, resumed) && resumed.requestValid() && resumed.clusterUUID == 7 &&
+             validateMothershipPayload(resumeMessage->topic, resumeMessage->args, resumeMessage->terminal()) &&
+             !validateMothershipPayload(resumeMessage->topic, resumeMessage->args, resumeMessage->terminal() - 1) &&
+             std::strcmp(prodigyMothershipTopicName(MothershipTopic::resumeOSUpdates), "resumeOSUpdates") == 0,
+         "resume_os_updates_request_passes_ingress");
+  // An enrolled device gets no part in changing a rollout.
+  expect(operatorRoleForTopic(MothershipTopic::resumeOSUpdates) == operatorRoleForTopic(MothershipTopic::configure),
+         "resume_os_updates_is_for_the_owner");
+
   char directory[] = "/tmp/prodigy-panel-XXXXXX";
   const std::string root = ::mkdtemp(directory);
   (void)::mkdir((root + "/globe").c_str(), 0700);

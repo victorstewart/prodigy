@@ -78,7 +78,22 @@ queued launches use the same validation as new admission. An older stored plan
 without a declaration remains readable but cannot launch another container;
 submit an explicit dependency policy before resuming that deployment.
 
+A required credential that is missing or has expired stops a rollout: the new
+version fails, and the one it would replace runs on. A version that already
+serves does not fail. Its containers keep running, restarting and serving, and
+idle ones still retire, but no new one starts: autoscaling, the replacement of a
+lost container, a new shard group and moves off a draining machine all wait.
+The `rolloutHold` line of the application report names the credential, as does
+the Brain log. Everything that waits starts when you register the credential, or
+within five minutes of the moment a registered one becomes active. A newer
+version does not wait for it.
+
 ### Replacing a credential
+
+Each credential can be replaced on its own, even while another one that a
+running deployment requires has expired. The reply then warns that the other
+one is still expired. New containers start only once every required credential
+is available.
 
 A new container always starts with the registered generation. A running one
 keeps what it holds until that credential's refresh window opens, at its
@@ -171,6 +186,11 @@ and acknowledgement and resolution are tracked separately from delivery.
 
 Registering a replacement resolves the notice. A `failing` one also resolves when
 the credential was delivered again and no container has reported it for 15 minutes.
+A `warning` or `expired` notice also resolves when no deployment needs the
+credential any more. If one needs it again before a replacement is registered, the
+notice is open again, and is sent again unless it was already acknowledged.
+A resolved notice is removed once the generation it is about is replaced or
+removed; one of severity `failing` at the earliest 72 hours after it was raised.
 
 Upgrade Mothership before the Brains. A Mothership that predates `failing` rejects
 such a notice; a current master Brain withholds it, but an older Brain that takes
@@ -263,7 +283,7 @@ The Brains store each device's public key, name and role, and no secret. Open in
 | `operator` | Also read logs and task results, change machine budgets, cancel deployments, and read or acknowledge credential notices |
 | `admin` | Also invite, approve, list and revoke devices |
 
-The master checks the role on every request. No device can deploy, change membership, upgrade Prodigy or touch credentials; those stay with Mothership's own key. `revokeDevice` closes the device's connections and refuses its key. Requests above `viewer`, and refused requests, are logged with the device's ID and name.
+The master checks the role on every request. No device can deploy, change membership, upgrade Prodigy or touch credentials; those stay with Mothership's own key. `revokeDevice` closes the device's connections and refuses its key. Every Brain admits devices by itself, so the command succeeds only once all of them hold the change. Otherwise its answer names each Brain that has not confirmed it. Requests above `viewer`, and refused requests, are logged with the device's ID and name.
 
 Once a device is enrolled, the replicated state uses a format that earlier releases cannot read. Revoke every device before returning a Brain to an earlier release.
 

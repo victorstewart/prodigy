@@ -151,6 +151,19 @@ static void serialize(S&& serializer, MothershipCommittedRemoval& removal)
   });
 }
 
+// A removal that still has provider addresses to release or name has its own
+// header, so a binary that cannot read them refuses the record.
+struct MothershipCommittedAddressRemoval {
+  MothershipCommittedRemoval removal;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipCommittedAddressRemoval& removal)
+{
+  serializer.object(removal.removal);
+  serializer.container(removal.removal.record.cluster.removalElasticPrefixes, UINT32_MAX);
+}
+
 // A local membership change records the SHA-256 of its desired cluster in
 // MothershipLocalMembershipCleanupRecord::desiredSpecSHA256, and a retry must
 // reproduce that digest. The hashed bytes are this fixed shape: the cluster
@@ -705,6 +718,7 @@ private:
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
   constexpr static auto localMembershipCleanupColumnFamily = "local_membership_cleanup"_ctv;
   constexpr static auto removalHeader = "PRODIGY-MOTHERSHIP-REMOVAL\nversion=1\n\n"_ctv;
+  constexpr static auto addressRemovalHeader = "PRODIGY-MOTHERSHIP-REMOVAL\nversion=2\n\n"_ctv;
   constexpr static auto clusterRecordV15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
@@ -921,14 +935,18 @@ private:
   static bool deserializeClusterValueRecord(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster)
   {
     cluster = {};
-    const bool removing = valueSize > removalHeader.size() && !std::memcmp(value, removalHeader.data(), removalHeader.size());
+    static_assert(addressRemovalHeader.size() == removalHeader.size());
+    const bool addresses = valueSize > addressRemovalHeader.size() && !std::memcmp(value, addressRemovalHeader.data(), addressRemovalHeader.size());
+    const bool removing = addresses || (valueSize > removalHeader.size() && !std::memcmp(value, removalHeader.data(), removalHeader.size()));
     const size_t offset = removing ? removalHeader.size() : clusterRecordV15Header.size();
     if (valueSize <= offset || (!removing && std::memcmp(value, clusterRecordV15Header.data(), offset))) return false;
     String payload = {};
     payload.append(value + offset, valueSize - offset);
-    MothershipCommittedRemoval wrapper = {};
+    MothershipCommittedAddressRemoval addressRemoval = {};
+    MothershipCommittedRemoval& wrapper = addressRemoval.removal;
     auto& record = wrapper.record;
-    const bool valid = removing ? BitseryEngine::deserializeSafe(payload, wrapper) : BitseryEngine::deserializeSafe(payload, record);
+    const bool valid = addresses ? BitseryEngine::deserializeSafe(payload, addressRemoval) :
+                       removing ? BitseryEngine::deserializeSafe(payload, wrapper) : BitseryEngine::deserializeSafe(payload, record);
     record.cluster.removalCommitted = removing;
     MothershipManagementEndpoint managementEndpoint = record.managementEndpoint;
     record.managementEndpoint.clear();
@@ -969,7 +987,8 @@ private:
 
   static void serializeClusterValue(const MothershipProdigyCluster& cluster, String& serialized)
   {
-    MothershipCommittedRemoval wrapper = {};
+    MothershipCommittedAddressRemoval addressRemoval = {};
+    MothershipCommittedRemoval& wrapper = addressRemoval.removal;
     auto& record = wrapper.record;
     record.managementEndpoint = cluster.managementEndpoint;
     record.osUpdate = cluster.test.osUpdate;
@@ -989,7 +1008,12 @@ private:
     record.acmeAccountName = cluster.acmeAccountName;
     record.publicIngressBindings = cluster.test.fakePublicIngressBindings;
     String payload = {};
-    if (cluster.removalCommitted)
+    if (cluster.removalCommitted && !cluster.removalElasticPrefixes.empty())
+    {
+      BitseryEngine::serialize(payload, addressRemoval);
+      serialized.assign(addressRemovalHeader);
+    }
+    else if (cluster.removalCommitted)
     {
       BitseryEngine::serialize(payload, wrapper);
       serialized.assign(removalHeader);
@@ -3384,6 +3408,84 @@ public:
     return true;
   }
 
+  // An uncommitted cleanup belongs to a request whose outcome Mothership never
+  // recorded. The Brain's current topology settles it: machines that are still
+  // members leave the record, and the others left the cluster and must be
+  // wiped. open is set when a committed record with machines remains.
+  bool settleLocalMembershipCleanup(uint128_t clusterUUID, const ClusterTopology& topology,
+                                    MothershipLocalMembershipCleanupRecord& recorded,
+                                    bool& open, String *failure = nullptr)
+  {
+    recorded = {}; open = false;
+    G6OperationLock lock;
+    String loadFailure = {};
+    if (!lockG6Operations(lock, failure)) return false;
+    if (!loadLocalMembershipCleanup(clusterUUID, recorded, &loadFailure))
+    {
+      const bool absent = loadFailure.equal("record not found"_ctv);
+      if (failure) { if (absent) failure->clear(); else *failure = loadFailure; }
+      return absent;
+    }
+    if (recorded.membershipCommitted)
+    { open = true; if (failure) failure->clear(); return true; }
+    auto left = recorded;
+    left.membershipCommitted = true;
+    left.machines.clear();
+    for (const auto& entry : recorded.machines)
+      if (std::none_of(topology.machines.begin(), topology.machines.end(),
+                       [&](const ClusterMachine& member) { return member.uuid == entry.machine.uuid; }))
+        left.machines.push_back(entry);
+    String key = {}, encoded = {}; key.assignItoh(clusterUUID);
+    if (left.machines.empty())
+    {
+      if (!db.remove(localMembershipCleanupColumnFamily, key, failure)) return false;
+      recorded = {};
+    }
+    else
+    {
+      recorded = left;
+      BitseryEngine::serialize(encoded, left);
+      if (!db.write(localMembershipCleanupColumnFamily, key, encoded, failure)) return false;
+      open = true;
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
+  // A removed local cluster has no Brain left to ask, so each machine that
+  // could not be wiped joins the committed cleanup record. It stays there
+  // until it is wiped or the operator confirms that it is gone.
+  bool recordUnwipedLocalClusterMachines(uint128_t clusterUUID, const String& desiredSpecSHA256,
+                                         const Vector<MothershipProdigyClusterMachine>& machines,
+                                         MothershipLocalMembershipCleanupRecord& recorded, String *failure = nullptr)
+  {
+    G6OperationLock lock;
+    String loadFailure = {};
+    if (!lockG6Operations(lock, failure)) return false;
+    if (!loadLocalMembershipCleanup(clusterUUID, recorded, &loadFailure))
+    {
+      if (!loadFailure.equal("record not found"_ctv)) { if (failure) *failure = loadFailure; return false; }
+      recorded.clusterUUID = clusterUUID;
+      recorded.desiredSpecSHA256 = desiredSpecSHA256;
+    }
+    recorded.membershipCommitted = true;
+    for (const auto& machine : machines)
+      if (std::none_of(recorded.machines.begin(), recorded.machines.end(),
+                       [&](const auto& entry) { return entry.machine.uuid == machine.uuid; }))
+      {
+        MothershipLocalMembershipCleanupMachine entry = {};
+        entry.machine = machine;
+        recorded.machines.push_back(std::move(entry));
+      }
+    if (!mothershipLocalMembershipCleanupRecordValid(recorded))
+    { if (failure) failure->assign("local cluster removal cleanup is invalid"_ctv); return false; }
+    String key = {}, encoded = {}; key.assignItoh(clusterUUID);
+    auto copy = recorded; BitseryEngine::serialize(encoded, copy);
+    if (!db.write(localMembershipCleanupColumnFamily, key, encoded, failure)) return false;
+    if (failure) failure->clear();
+    return true;
+  }
+
   bool completeLocalMembershipCleanupMachine(uint128_t clusterUUID, const String& desiredSpecSHA256,
                                              uint32_t machineIndex,
                                              MothershipLocalMembershipCleanupRecord& recorded,
@@ -3435,6 +3537,45 @@ public:
            lhs.sourceContractSHA256 == rhs.sourceContractSHA256 && lhs.sourceReleaseID == rhs.sourceReleaseID &&
            lhs.sourceProdigySHA256 == rhs.sourceProdigySHA256 && lhs.sourceMothershipSHA256 == rhs.sourceMothershipSHA256 &&
            lhs.targetBundleSHA256 == rhs.targetBundleSHA256 && lhs.targetContractSHA256 == rhs.targetContractSHA256;
+  }
+
+  // A recovery operation seals the SHA-256 of its upgrade admission and checks
+  // it on every resume, abort and withdrawal, so that admission is not
+  // replaced under it.
+  bool upgradeAdmissionSealedByRecovery(uint128_t clusterUUID, uint128_t operationID, bool& sealed, String *failure)
+  {
+    sealed = false;
+    String key = {}, encoded = {}, readFailure = {};
+    remoteRuntimeRecoveryKey(clusterUUID, operationID, key);
+    if (db.read(remoteRuntimeRecoveryCohortsColumnFamily, key, encoded, &readFailure))
+    {
+      sealed = true;
+      return true;
+    }
+    if (!readFailure.equal("record not found"_ctv))
+    {
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    // A handoff is written before its child cohort.
+    Vector<String> handoffs = {};
+    if (!db.listValues(remoteRuntimeRecoveryHandoffsColumnFamily, handoffs, failure)) return false;
+    for (const String& bytes : handoffs)
+    {
+      MothershipRemoteRuntimeRecoveryHandoffRecord handoff = {};
+      if (BitseryEngine::deserializeSafe(bytes, handoff) && handoff.clusterUUID == clusterUUID &&
+          handoff.childOperationID == operationID) sealed = true;
+    }
+    Vector<String> cohorts = {};
+    if (!db.listValues(localAuthorityRecoveryCohortsColumnFamily, cohorts, failure)) return false;
+    for (const String& bytes : cohorts)
+    {
+      MothershipLocalAuthorityRecoveryCohortRecord cohort = {};
+      if (BitseryEngine::deserializeSafe(bytes, cohort) && cohort.request.clusterUUID == clusterUUID &&
+          cohort.request.runtime.upgradeOperationUUID == operationID &&
+          cohort.phase != MothershipLocalAuthorityRecoveryPhase::recovered) sealed = true;
+    }
+    return true;
   }
 
   bool recordUpgradeAdmission(const MothershipUpgradeAdmissionRecord& requested,
@@ -3489,6 +3630,13 @@ public:
         resumed = true;
         if (failure) failure->clear();
         return true;
+      }
+      bool sealed = false;
+      if (!upgradeAdmissionSealedByRecovery(requested.clusterUUID, requested.operationID, sealed, failure)) return false;
+      if (sealed)
+      {
+        if (failure) failure->assign("a runtime recovery operation sealed this upgrade admission; resume that operation or plan with a new operation ID"_ctv);
+        return false;
       }
       MothershipUpgradeAdmissionRecord replacement = requested;
       replacement.rejectedObservations = recorded.rejectedObservations;
@@ -3756,7 +3904,7 @@ public:
   {
     if (declared.version == 0 || observed.version < declared.version || declared.machines.size() != 3 ||
         observed.machines.size() != declared.machines.size()) return false;
-    ClusterTopology normalized = observed;
+    ClusterTopology normalized = prodigyClusterTopologyWithRecordedObservations(declared, observed);
     normalized.version = declared.version;
     for (uint32_t index = 0; index < declared.machines.size(); ++index)
     {
@@ -3785,22 +3933,7 @@ public:
     // Brain persists hardware observations in the authoritative topology after
     // startup. They can advance without changing the admitted machine's
     // configuration or resource totals; both topology hashes remain sealed.
-    bool refreshedHardware = false;
-    for (uint32_t index = 0; index < parent.machines.size(); ++index)
-    {
-      const ClusterMachine& before = parent.machines[index];
-      const ClusterMachine& after = declared.machines[index];
-      ClusterMachine normalized = after;
-      normalized.hardware = before.hardware;
-      if (normalized != before) return false;
-      if (after.hardware != before.hardware)
-      {
-        if (after.hardware.collectedAtMs <= 0 || after.hardware.collectedAtMs <= before.hardware.collectedAtMs ||
-            !prodigyMachineHardwareInventoryReady(after.hardware)) return false;
-        refreshedHardware = true;
-      }
-    }
-    return !refreshedHardware || declared.version > parent.version;
+    return prodigyClusterTopologyDiffersAtMostInObservations(parent, declared);
   }
 
   static bool remoteRuntimeRecoveryHandoffValid(const MothershipRemoteRuntimeRecoveryHandoffRecord& handoff)
@@ -3825,6 +3958,15 @@ public:
     return prodigyIsSHA256HexDigest(handoff.parentRequestSHA256) &&
            prodigyIsSHA256HexDigest(handoff.parentStartupRequestSHA256) &&
            prodigyIsSHA256HexDigest(handoff.parentStartupWitnessesSHA256);
+  }
+
+  // A later report may have moved the registry from the topology the handoff
+  // declared to the racks the cluster already observed at the handoff.
+  static bool remoteRuntimeRecoveryHandoffRegistrationValid(
+      const MothershipRemoteRuntimeRecoveryHandoffRecord& handoff, const ClusterTopology& registered)
+  {
+    return remoteRuntimeRecoveryParentToDeclaredTopologyValid(handoff.declaredTopology, registered) ||
+        remoteRuntimeRecoveryParentToDeclaredTopologyValid(handoff.observedTopology, registered);
   }
 
   static bool remoteRuntimeRecoveryInitialCohortDigest(
@@ -3995,6 +4137,11 @@ public:
     return true;
   }
 
+  // A handed-off parent stays superseded in every phase of its child, also
+  // after the child is withdrawn or aborted: a frozen parent's source was
+  // proven restored before the handoff, and the child left it running. An
+  // activated parent's child is withdrawn only once the release the parent
+  // installed has proven what the parent needed to complete.
   bool remoteRuntimeRecoveryParentSuperseded(
       const MothershipRemoteRuntimeRecoveryCohortRecord& parent, bool& superseded, String *failure = nullptr)
   {
@@ -4056,9 +4203,7 @@ public:
         (!activatedParent && (childAdmission.sourceBundleSHA256 != child.sourceBundleSHA256 || childAdmission.sourceContractSHA256 != child.sourceContractSHA256 ||
         childAdmission.sourceProdigySHA256 != child.sourceProdigySHA256 || childAdmission.sourceMothershipSHA256 != child.sourceMothershipSHA256)) ||
         child.topologySHA256 != observedSHA256 ||
-        !remoteRuntimeRecoveryInitialCohortDigest(child, childSHA256, failure) || childSHA256 != handoff.childCohortSHA256 ||
-        child.phase == MothershipRemoteRuntimeRecoveryPhase::withdrawnBeforeFence ||
-        child.phase == MothershipRemoteRuntimeRecoveryPhase::abortedBeforeInstallation)
+        !remoteRuntimeRecoveryInitialCohortDigest(child, childSHA256, failure) || childSHA256 != handoff.childCohortSHA256)
     { if (failure && failure->empty()) failure->assign("remote runtime recovery child handoff differs"_ctv); return false; }
     for (uint32_t index = 0; index < parent.members.size(); ++index)
       if (parent.members[index].machineUUID != child.members[index].machineUUID ||
@@ -4068,6 +4213,51 @@ public:
             parent.members[index].bootID != child.members[index].bootID)))
       { if (failure) failure->assign("remote runtime recovery child handoff source identity differs"_ctv); return false; }
     superseded = true;
+    if (failure) failure->clear();
+    return true;
+  }
+
+  // What authorized one recorded recovery. Only an upgrade admission does,
+  // except for the successor of an activated parent: that one is bound to the
+  // parent and has no admission.
+  struct RemoteRuntimeRecoveryAuthority
+  {
+    bool handedOff = false;
+    bool activationSuccessor = false;
+    MothershipRemoteRuntimeRecoveryHandoffRecord handoff;
+    MothershipUpgradeAdmissionRecord admission;
+  };
+
+  // Verifies the authority against the digest the cohort recorded.
+  bool loadRemoteRuntimeRecoveryAuthority(
+      const MothershipRemoteRuntimeRecoveryCohortRecord& record,
+      RemoteRuntimeRecoveryAuthority& authority, String *failure = nullptr)
+  {
+    authority = {};
+    String lookupFailure = {};
+    if (loadRemoteRuntimeRecoveryHandoffForChild(record.clusterUUID, record.operationID, authority.handoff, &lookupFailure))
+    {
+      // The parent's own check covers the whole binding: both cohorts, the
+      // child's authority digest, its source artifacts and observed topology.
+      MothershipRemoteRuntimeRecoveryCohortRecord parent = {};
+      bool superseded = false;
+      if (!loadRemoteRuntimeRecoveryCohort(record.clusterUUID, authority.handoff.parentOperationID, parent, failure) ||
+          !remoteRuntimeRecoveryParentSuperseded(parent, superseded, failure)) return false;
+      if (!superseded || authority.handoff.childAdmissionSHA256 != record.admissionRecordSHA256)
+      { if (failure) failure->assign("remote runtime recovery child differs from its recorded handoff"_ctv); return false; }
+      authority.handedOff = true;
+      authority.activationSuccessor = parent.phase == MothershipRemoteRuntimeRecoveryPhase::activationStarted;
+      if (authority.activationSuccessor) { if (failure) failure->clear(); return true; }
+    }
+    else if (!lookupFailure.equal("record not found"_ctv))
+    { if (failure) *failure = lookupFailure; return false; }
+    String admissionBytes = {}, admissionSHA256 = {};
+    if (!loadUpgradeAdmission(record.clusterUUID, record.operationID, authority.admission, failure)) return false;
+    auto admissionCopy = authority.admission;
+    if (!authority.admission.eligible || authority.admission.targetBundleSHA256 != record.targetBundleSHA256 ||
+        !BitseryEngine::serialize(admissionBytes, admissionCopy) ||
+        !prodigyComputeSHA256Hex(admissionBytes, admissionSHA256, failure) || admissionSHA256 != record.admissionRecordSHA256)
+    { if (failure && failure->empty()) failure->assign("remote runtime recovery differs from its recorded upgrade admission"_ctv); return false; }
     if (failure) failure->clear();
     return true;
   }
@@ -4331,6 +4521,20 @@ public:
     return true;
   }
 
+  // Before the fence an operation holds nothing of the source process, so a
+  // restart of the process or its machine changes nothing that it recorded.
+  // The machine itself must be the recorded one; the caller proves the source
+  // release and that no fence or later effect exists.
+  static bool remoteRuntimeRecoveryWithdrawalSourceValid(
+      const MothershipRemoteRuntimeRecoveryMember& recorded,
+      const MothershipRemoteRuntimeRecoveryMember& current, bool& restarted)
+  {
+    restarted = current.bootID != recorded.bootID || current.sourceProcessPID != recorded.sourceProcessPID ||
+        current.sourceProcessStartTicks != recorded.sourceProcessStartTicks;
+    return remoteRuntimeRecoveryMemberIdentityValid(current) && current.machineUUID == recorded.machineUUID &&
+        current.linuxMachineID == recorded.linuxMachineID;
+  }
+
   // This is deliberately not an ordinary phase transition: a controller may
   // abandon only a cohort for which it has proved that no fence (and therefore
   // no frozen-process evidence or target install) was produced.  Retain the
@@ -4580,6 +4784,16 @@ public:
     bool found = false;
     const auto target = proposed.intent.stale.targetContainerUUID;
     if (!loadStatefulReseed(target, current, found, failure)) return false;
+    // A stage of another operation replaces the earlier one only once the Brain
+    // ended that repair (supersedeStatefulReseedStage), and its job with it.
+    bool superseded = false;
+    if (found && current.intent.source.operationUUID != proposed.intent.source.operationUUID) {
+      MothershipStatefulReseedStageRecord stage;
+      bool stageFound = false;
+      if (!loadStatefulReseedStage(target, stage, stageFound, failure)) return false;
+      superseded = stageFound && stage.replacementContainerUUID != current.intent.replacementContainerUUID &&
+          mothershipStatefulReseedStageMatchesIntent(stage, proposed.intent);
+    }
     if (found && current.intent == proposed.intent) {
       if (current.manifestVersion != proposed.manifestVersion || current.donors != proposed.donors) {
         if (failure) failure->assign("reseed donor manifest differs from durable job"_ctv);
@@ -4589,9 +4803,32 @@ public:
         if (failure) failure->assign("reseed conflicts with the durable target or source cut"_ctv);
         return false;
       }
+      // Donors deliver their cuts one at a time. Each one is kept as it first
+      // became durable, and the job's own cut follows only with the last.
+      bool addsDonorCut = false;
+      for (size_t index = 0; index < current.donorEvidence.size(); ++index) {
+        const auto& retained = current.donorEvidence[index];
+        auto& offered = proposed.donorEvidence[index];
+        if (!offered.cut.protocolVersion) { offered = retained; continue; }
+        if (offered.pairingID != retained.pairingID || offered.leaseGeneration != retained.leaseGeneration ||
+            (retained.cut.protocolVersion && retained.cut != offered.cut)) {
+          if (failure) failure->assign("reseed conflicts with a durable donor source cut"_ctv);
+          return false;
+        }
+        addsDonorCut |= !retained.cut.protocolVersion;
+      }
+      // The first donor request follows this write. Refusing it once the
+      // deadline has passed keeps an untouched expired reseed untouched, so a
+      // renewal cannot cross a request that is about to leave.
+      const bool marksDispatch = proposed.donorsDispatched && !current.donorsDispatched;
+      if (marksDispatch && proposed.intent.source.retainUntilMilliseconds <= uint64_t(Time::now<TimeResolution::ms>())) {
+        if (failure) failure->assign("reseed deadline expired before its first donor request"_ctv);
+        return false;
+      }
+      proposed.donorsDispatched |= current.donorsDispatched;
       // The first verified cut and completion receipt remain authoritative,
       // but the terminal retirement acknowledgement is a monotonic later bit.
-      if (!proposed.cut.protocolVersion) {
+      if (!proposed.cut.protocolVersion && !addsDonorCut && !marksDispatch) {
         proposed = std::move(current);
         return true;
       }
@@ -4605,8 +4842,12 @@ public:
         proposed.retirementConfirmed |= confirm;
       }
       proposed.authorityDispatched |= current.authorityDispatched;
+    } else if (found && mothershipStatefulReseedSameOperation(current.intent, proposed.intent)) {
+      if (failure) failure->assign("reseed is already admitted; only a proven renewal may move its source-cut deadline"_ctv);
+      return false;
     } else if (proposed.cut.protocolVersion || proposed.receipt.protocolVersion ||
-               (found && (current.authorityDispatched || current.intent.source.retainUntilMilliseconds > Time::now<TimeResolution::ms>()))) {
+               (found && !superseded &&
+                (current.authorityDispatched || current.intent.source.retainUntilMilliseconds > Time::now<TimeResolution::ms>()))) {
       if (failure) failure->assign("reseed already owns the target or dispatched authority"_ctv);
       return false;
     }
@@ -4623,6 +4864,41 @@ public:
     }
     String key = statefulReseedRecordKey(target), encoded;
     return BitseryEngine::serialize(encoded, proposed) && db.write(statefulReseedColumnFamily, key, encoded, failure);
+  }
+
+  // Gives an admitted reseed a new deadline and changes nothing else. The
+  // stored record, read again under the lock, must prove that its deadline
+  // expired before any request reached a donor or the target.
+  bool renewStatefulReseed(const MothershipStatefulReseedIntent& proposed, MothershipStatefulReseedRecord& renewed,
+                           String *failure = nullptr, uint64_t now = 0) {
+    G6OperationLock lock;
+    auto reject = [&](const char *message) { if (failure) failure->assign(message); return false; };
+    if (!lockG6Operations(lock, failure)) return false;
+    const auto target = proposed.stale.targetContainerUUID;
+    MothershipStatefulReseedRecord current;
+    bool found = false;
+    if (!loadStatefulReseed(target, current, found, failure)) return false;
+    if (!found || !mothershipStatefulReseedSameOperation(current.intent, proposed))
+      return reject("reseed renewal does not name the admitted operation");
+    if (!mothershipStatefulReseedUntouched(current))
+      return reject("reseed may already have reached a donor or its target; its source-cut deadline is fixed");
+    if (!now) now = Time::now<TimeResolution::ms>();
+    const auto deadline = proposed.source.retainUntilMilliseconds;
+    if (current.intent.source.retainUntilMilliseconds > now) return reject("reseed deadline has not expired");
+    if (!mothershipStatefulReseedDeadlineValid(deadline, now))
+      return reject("reseed renewal requires a source-cut deadline within the next hour");
+    MothershipStatefulReseedStageRecord staged;
+    bool stagedFound = false;
+    if (!loadStatefulReseedStage(target, staged, stagedFound, failure)) return false;
+    if (stagedFound && !mothershipStatefulReseedStageMatchesIntent(staged, proposed))
+      return reject("reseed renewal differs from the active stage");
+    current.intent.source.retainUntilMilliseconds = deadline;
+    for (auto& donor : current.donors) donor.source.retainUntilMilliseconds = deadline;
+    if (!mothershipStatefulReseedRecordValid(current)) return reject("reseed renewal produced an invalid record");
+    String key = statefulReseedRecordKey(target), encoded;
+    if (!BitseryEngine::serialize(encoded, current) || !db.write(statefulReseedColumnFamily, key, encoded, failure)) return false;
+    renewed = std::move(current);
+    return true;
   }
 
   bool statefulReseedStageAuthorized(const MothershipStatefulReseedStageRecord& record, String *failure) {
@@ -4669,13 +4945,19 @@ public:
           return false;
         }
         // Brain's member-stage binding does not contain the source-cut deadline.
-        // Only an operation that has yet to enter reseeding may renew it.
+        // Once admitted, only a reseed that renewStatefulReseed will also
+        // accept may renew it.
         MothershipStatefulReseedRecord admitted;
         bool admittedFound = false;
         if (!loadStatefulReseed(target, admitted, admittedFound, failure)) return false;
         if (admittedFound) {
-          if (failure) failure->assign("reseed is already admitted; its source-cut deadline is fixed"_ctv);
-          return false;
+          current.intent.source.retainUntilMilliseconds = admitted.intent.source.retainUntilMilliseconds;
+          if (!mothershipStatefulReseedUntouched(admitted) ||
+              !mothershipStatefulReseedStageMatchesIntent(current, admitted.intent) ||
+              admitted.intent.source.retainUntilMilliseconds > now) {
+            if (failure) failure->assign("reseed is already admitted and may have reached a donor or its target; its source-cut deadline is fixed"_ctv);
+            return false;
+          }
         }
       }
       resumed = true;
@@ -4691,6 +4973,27 @@ public:
     String key = statefulReseedStageKey(target), encoded;
     return statefulReseedStageAuthorized(proposed, failure) && BitseryEngine::serialize(encoded, proposed) &&
         db.write(statefulReseedColumnFamily, key, encoded, failure);
+  }
+
+  // The Brain stages another repair of a member only after the earlier one has
+  // ended. `proposed` names the replacement that it staged for this operation,
+  // which proves that the earlier one, `endedOperationUUID`, lost its own.
+  bool supersedeStatefulReseedStage(const MothershipStatefulReseedStageRecord& proposed, uint128_t endedOperationUUID,
+                                    String *failure = nullptr) {
+    G6OperationLock lock;
+    if (!lockG6Operations(lock, failure) || !statefulReseedStageAuthorized(proposed, failure)) return false;
+    MothershipStatefulReseedStageRecord current; bool found = false;
+    const auto target = proposed.intent.stale.targetContainerUUID;
+    if (!loadStatefulReseedStage(target, current, found, failure)) return false;
+    if (!found || current.intent.source.operationUUID != endedOperationUUID ||
+        proposed.intent.source.operationUUID == endedOperationUUID || !proposed.replacementContainerUUID ||
+        proposed.replacementContainerUUID == current.replacementContainerUUID) {
+      if (failure) failure->assign("reseed staging does not follow the earlier repair of the stale target"_ctv);
+      return false;
+    }
+    auto record = proposed;
+    String key = statefulReseedStageKey(target), encoded;
+    return BitseryEngine::serialize(encoded, record) && db.write(statefulReseedColumnFamily, key, encoded, failure);
   }
 
 private:
@@ -5824,27 +6127,53 @@ public:
     return upsertClusterWithBGPOriginPolicyMode(cluster, true, &heldPolicyLock, storedCluster, failure);
   }
 
-  bool createCluster(const MothershipProdigyCluster& cluster, MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr)
+  // A lost daemon connection can hide that the record was written, so a
+  // failure reads it back: a record with this name and UUID is this creation's
+  // own, and the creation finishes it. mayBeStored tells the caller that the
+  // record could not be read back, so it must not undo what the cluster needs.
+  bool createCluster(const MothershipProdigyCluster& cluster, MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr,
+                     const BGPOriginPolicyLock *heldPolicyLock = nullptr, bool *mayBeStored = nullptr)
   {
-    BGPOriginPolicyLock policyLock = {};
-    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
-    auto section = db.section();
-    bool exists = false;
-    if (clusterExists(cluster.name, exists, failure) == false)
+    if (mayBeStored) *mayBeStored = false;
+    BGPOriginPolicyLock ownedPolicyLock = {};
+    if (heldPolicyLock == nullptr)
     {
-      return false;
+      if (!lockBGPOriginPolicy(ownedPolicyLock, failure)) return false;
+      heldPolicyLock = &ownedPolicyLock;
     }
-
-    if (exists)
+    MothershipProdigyCluster requested = cluster;
+    ensureClusterUUID(requested);
     {
-      if (failure)
+      auto section = db.section();
+      bool exists = false;
+      if (clusterExists(requested.name, exists, failure) == false)
       {
-        failure->assign("cluster already exists");
+        return false;
       }
-      return false;
+
+      if (exists)
+      {
+        if (failure)
+        {
+          failure->assign("cluster already exists");
+        }
+        return false;
+      }
+
+      if (upsertClusterWithBGPOriginPolicyMode(requested, false, heldPolicyLock, storedCluster, failure)) return true;
     }
 
-    return upsertClusterWithBGPOriginPolicyMode(cluster, false, &policyLock, storedCluster, failure);
+    MothershipProdigyCluster written = {};
+    String readFailure = {};
+    if (getCluster(requested.name, written, &readFailure) == false)
+    {
+      if (mayBeStored) *mayBeStored = readFailure.equal("record not found"_ctv) == false;
+      return false;
+    }
+    if (written.clusterUUID != requested.clusterUUID) return false;
+    const bool finished = upsertClusterWithBGPOriginPolicyMode(written, false, heldPolicyLock, storedCluster, failure);
+    if (mayBeStored) *mayBeStored = finished == false;
+    return finished;
   }
 
   // Serializes one cluster's scoped mutations (read the record, a Brain round
@@ -6011,7 +6340,9 @@ public:
     }
     current.lastRefreshMs = observed.lastRefreshMs;
     current.lastRefreshFailure = observed.lastRefreshFailure;
-    if (includesTopology) current.topology = observed.topology;
+    // The Brain raises the version with every change: a lower one was read
+    // before the topology another command stored meanwhile.
+    if (includesTopology && observed.topology.version >= current.topology.version) current.topology = observed.topology;
     return upsertClusterWithBGPOriginPolicyMode(current, false, &policyLock, storedCluster, failure);
   }
 
@@ -6074,7 +6405,20 @@ public:
     String clusterName = {};
     if (db.read(clustersByUUIDColumnFamily, identity, clusterName, &getFailure))
     {
-      return getCluster(clusterName, cluster, failure);
+      if (getCluster(clusterName, cluster, failure) == false)
+      {
+        return false;
+      }
+      // An interrupted removal leaves the index row of a cluster that is gone,
+      // and a later cluster can have its name: that is not the one asked for.
+      String ownKey = {};
+      renderClusterUUIDKey(cluster.clusterUUID, ownKey);
+      if (ownKey.equals(identity))
+      {
+        return true;
+      }
+      cluster = {};
+      getFailure.assign("record not found"_ctv);
     }
 
     if (getFailure.equal("record not found"_ctv) == false)
@@ -6106,6 +6450,7 @@ public:
     }
     current.removalCommitted = true;
     current.removalCloudIDs = ids;
+    current.removalElasticPrefixes = cluster.removalElasticPrefixes;
     String bytes = {};
     serializeClusterValue(current, bytes);
     return db.write(clustersColumnFamily, current.name, bytes, failure);

@@ -56,14 +56,19 @@ public:
       co_return false;
     }
     ProdigyDNSRecordPresence presence = {};
-    if (co_await findRecord(coro, record, relativeName, credential, presence, id, failure) == false)
+    uint32_t liveTTL = 0;
+    if (co_await findRecord(coro, record, relativeName, credential, presence, id, failure, false, &liveTTL) == false)
     {
       co_return false;
     }
     if (presence == ProdigyDNSRecordPresence::exact)
     {
-      failure.clear();
-      co_return true;
+      if (liveTTL == record.ttl)
+      {
+        failure.clear();
+        co_return true;
+      }
+      co_return co_await updateTTL(coro, record, credential, id, failure);
     }
     co_return co_await create(coro, record, relativeName, credential, failure);
   }
@@ -174,6 +179,26 @@ private:
     co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns upsert failed");
   }
 
+  // Vultr keeps every attribute that the request leaves out.
+  ProdigyHostTask<bool> updateTTL(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& id, String& failure)
+  {
+    ProdigyDNSHTTPRequest request = {};
+    request.method = MultiCurlClient::Method::patch;
+    if (vultrURL(record.zone, id, request.url, failure) == false)
+    {
+      co_return false;
+    }
+    request.headers.push_back({"Content-Type"_ctv, "application/json"_ctv});
+    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    {
+      co_return false;
+    }
+    request.body.snprintf<"{\"ttl\":{itoa}}"_ctv>(record.ttl);
+    String response = {};
+    long httpCode = 0;
+    co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns ttl update failed");
+  }
+
   ProdigyHostTask<bool> removeExact(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& id, String& failure)
   {
     ProdigyDNSHTTPRequest request = {};
@@ -193,7 +218,7 @@ private:
 
   // A zone can hold more records than one page; a record on a later page is
   // still present, so every page is read before reporting it missing.
-  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const String& relativeName, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false)
+  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const String& relativeName, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false, uint32_t *liveTTL = nullptr)
   {
     constexpr uint32_t maximumPages = 200;
     presence = ProdigyDNSRecordPresence::missing;
@@ -227,7 +252,7 @@ private:
       {
         co_return false;
       }
-      if (prodigyDNSFindJSONRecord(response, "records", record, relativeName, "data", exactOnly, presence, id, failure) == false)
+      if (prodigyDNSFindJSONRecord(response, "records", record, relativeName, "data", exactOnly, presence, id, failure, liveTTL) == false)
       {
         co_return false;
       }

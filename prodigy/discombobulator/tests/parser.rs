@@ -57,6 +57,29 @@ fn parses_local_base_from_form() {
 }
 
 #[test]
+fn interpolation_preserves_non_ascii_text() {
+    let spec = parse_build_spec(
+        r#"
+      FROM scratch for x86_64
+      ARG CITY
+      ENV GREETING=café-${CITY}-日本
+      SURVIVE /app/überserver
+      EXECUTE ["/app/überserver", "naïve ${CITY}"]
+      "#,
+    )
+    .unwrap();
+
+    let build_args = BTreeMap::from([("CITY".to_string(), "Zürich".to_string())]);
+    let resolved = resolve_build_spec(&spec, OutputKind::App, &build_args).unwrap();
+    assert_eq!(resolved.env[0].1, "café-Zürich-日本");
+    assert_eq!(resolved.survives, ["/app/überserver"]);
+    assert_eq!(
+        resolved.execute.unwrap(),
+        ["/app/überserver", "naïve Zürich"]
+    );
+}
+
+#[test]
 fn rejects_undefined_arg_interpolation() {
     let spec = parse_build_spec(
         r#"

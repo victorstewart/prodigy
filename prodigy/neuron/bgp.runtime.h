@@ -90,6 +90,15 @@ static inline NeuronBGPReconfigurePlan neuronBGPPlanReconfigure(const NeuronBGPC
   return plan;
 }
 
+// A hop limit applies with or without an MD5 key; an empty key sets none.
+template <typename Hub>
+static inline void neuronBGPAddPeer(Hub& hub, const NeuronBGPPeerConfig& peer)
+{
+  if (peer.hopLimit > 0) hub.addPeer(peer.peerASN, peer.peerAddress, peer.sourceAddress, peer.md5Password, peer.hopLimit);
+  else if (peer.md5Password.size() > 0) hub.addPeer(peer.peerASN, peer.peerAddress, peer.sourceAddress, peer.md5Password);
+  else hub.addPeer(peer.peerASN, peer.peerAddress, peer.sourceAddress);
+}
+
 class NeuronBGPRuntime {
 private:
   NeuronBGPHub upstreamHub;
@@ -171,16 +180,6 @@ private:
   {
     for (const IPPrefix& candidate : haystack) if (candidate.equals(needle)) return true;
     return false;
-  }
-
-  static void addPeer(NeuronBGPHub& hub, const NeuronBGPPeerConfig& peer)
-  {
-    if (peer.md5Password.size() > 0)
-    {
-      if (peer.hopLimit > 0) hub.addPeer(peer.peerASN, peer.peerAddress, peer.sourceAddress, peer.md5Password, peer.hopLimit);
-      else hub.addPeer(peer.peerASN, peer.peerAddress, peer.sourceAddress, peer.md5Password);
-    }
-    else hub.addPeer(peer.peerASN, peer.peerAddress, peer.sourceAddress);
   }
 
   static void announce(NeuronBGPHub& hub, const IPPrefix& prefix, const IPAddress& nextHop, uint32_t community)
@@ -267,7 +266,7 @@ public:
     for (uint32_t index : plan.addNextPeers)
     {
       const NeuronBGPPeerConfig& peer = config.peers[index];
-      addPeer(peer.scope == NeuronBGPPeerScope::upstreamPublic ? upstreamHub : internalHub, peer);
+      neuronBGPAddPeer(peer.scope == NeuronBGPPeerScope::upstreamPublic ? upstreamHub : internalHub, peer);
     }
 
     internalNextHop4 = {};

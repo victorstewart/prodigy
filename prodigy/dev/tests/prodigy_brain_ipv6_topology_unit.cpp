@@ -3087,6 +3087,114 @@ int main(void)
     }
   }
 
+  {
+    // The receiver accepts only the inverse of its own route, so both
+    // directions must name one address pair, however each machine lists its
+    // addresses.
+    struct Listed { const char *address; uint8_t cidr; };
+    auto fill = [](Machine& machine, uint64_t uuid, uint32_t fragment, const char *mac, std::initializer_list<Listed> listed) {
+      machine.uuid = uint128_t(uuid);
+      machine.fragment = fragment;
+      machine.hardware.inventoryComplete = true;
+      machine.hardware.cpu.logicalCores = 4;
+      machine.hardware.memory.totalMB = 4096;
+      MachineNicHardwareProfile nic = {};
+      nic.name.assign("eth0"_ctv);
+      nic.mac.assign(mac);
+      nic.up = true;
+      for (const Listed& entry : listed)
+      {
+        ClusterMachinePeerAddress peer = {};
+        peer.address.assign(entry.address);
+        peer.cidr = entry.cidr;
+        machine.peerAddresses.push_back(peer);
+        MachineNicSubnetHardwareProfile subnet = {};
+        subnet.address = IPAddress(entry.address, true);
+        subnet.subnet = IPPrefix(entry.address, true, entry.cidr).canonicalized();
+        nic.subnets.push_back(subnet);
+      }
+      machine.hardware.network.nics.push_back(nic);
+    };
+    auto route = [](TestBrain& brain, Machine& machine, SwitchboardOverlayMachineRoute& selected) -> bool {
+      SwitchboardOverlayRoutingConfig config = {};
+      if (!brain.testBuildSwitchboardOverlayRoutingConfig(&machine, config) || config.machineRoutes.size() != 1) return false;
+      selected = config.machineRoutes[0];
+      return true;
+    };
+    auto expectMirrored = [&](const char *name, std::initializer_list<Listed> first, std::initializer_list<Listed> second) {
+      for (const bool swapped : {false, true})
+      {
+        TestBrain brain = {};
+        brain.brainConfig.datacenterFragment = 1;
+        NoopBrainIaaS iaas = {};
+        brain.iaas = &iaas;
+        Machine a = {}, b = {};
+        fill(a, swapped ? 0x9482 : 0x9481, 0x61, "5e:b7:78:2a:48:7b", first);
+        fill(b, swapped ? 0x9481 : 0x9482, 0x62, "fa:6d:18:7d:9f:5e", second);
+        brain.machines.insert(&a);
+        brain.machines.insert(&b);
+        SwitchboardOverlayMachineRoute there = {}, back = {};
+        suite.expect(route(brain, a, there) && route(brain, b, back) &&
+                         there.nextHop.equals(back.sourceAddress) && there.sourceAddress.equals(back.nextHop) &&
+                         brain.hasSwitchboardWormholeForwardingPath(&a, &b) &&
+                         brain.hasSwitchboardWormholeForwardingPath(&b, &a),
+                     name);
+        // Every pair here shares one link, whichever of its addresses is used.
+        suite.expect(there.useGatewayMAC == false && there.nextHopMAC == "fa:6d:18:7d:9f:5e"_ctv &&
+                         back.useGatewayMAC == false && back.nextHopMAC == "5e:b7:78:2a:48:7b"_ctv,
+                     "build_overlay_routing_config_mirrored_pair_uses_the_peers_mac");
+        brain.machines.clear();
+      }
+    };
+    expectMirrored("build_overlay_routing_config_mirrors_two_ulas_listed_in_different_order",
+                   {{"fd00:71::10", 64}, {"fd00:72::10", 64}}, {{"fd00:72::20", 64}, {"fd00:71::20", 64}});
+    expectMirrored("build_overlay_routing_config_mirrors_static_and_autoconfigured_addresses",
+                   {{"fd00:73::10", 64}, {"fd00:73::5cb7:78ff:fe2a:487b", 64}},
+                   {{"fd00:73::f86d:18ff:fe7d:9f5e", 64}, {"fd00:73::20", 64}});
+    expectMirrored("build_overlay_routing_config_mirrors_a_ula_beside_a_global_address",
+                   {{"fd00:74::10", 64}, {"2001:db8:74::10", 64}}, {{"2001:db8:74::20", 64}, {"fd00:74::20", 64}});
+    expectMirrored("build_overlay_routing_config_mirrors_one_address_each", {{"fd00:75::10", 64}}, {{"fd00:75::20", 64}});
+  }
+
+  {
+    // One machine reaches its peer over its private NIC, the other would use
+    // its public one. Both must take the link-local path of the shared
+    // segment, or both the ordinary one.
+    TestBrain brain = {};
+    brain.brainConfig.datacenterFragment = 1;
+    NoopBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+    Machine a = {}, b = {};
+    a.uuid = uint128_t(0x9483); a.fragment = 0x63;
+    b.uuid = uint128_t(0x9484); b.fragment = 0x64;
+    for (Machine *machine : {&a, &b})
+    {
+      machine->hardware.inventoryComplete = true;
+      machine->hardware.cpu.logicalCores = 4;
+      machine->hardware.memory.totalMB = 4096;
+    }
+    a.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "5e:b7:78:2a:48:7c", "10.76.0.1/24", "fe80::63/64"));
+    a.hardware.network.nics[0].subnets.push_back(makeNic("vpc0", "5e:b7:78:2a:48:7c", "2001:db8:76::1/64").subnets[0]);
+    b.hardware.network.nics.push_back(makeNic("wan0", "fa:6d:18:7d:9f:5e", "2001:db8:77::2/64"));
+    b.hardware.network.nics.push_back(makePrivateOverlayNic("vpc0", "fa:6d:18:7d:9f:5f", "10.76.0.2/24", "fe80::64/64"));
+    brain.machines.insert(&a);
+    brain.machines.insert(&b);
+    SwitchboardOverlayRoutingConfig there = {}, back = {};
+    auto build = [&]() -> bool {
+      return brain.testBuildSwitchboardOverlayRoutingConfig(&a, there) && there.machineRoutes.size() == 1 &&
+             brain.testBuildSwitchboardOverlayRoutingConfig(&b, back) && back.machineRoutes.size() == 1 &&
+             brain.hasSwitchboardWormholeForwardingPath(&a, &b);
+    };
+    suite.expect(build() && there.machineRoutes[0].sourceAddress.equals(IPAddress("fe80::63", true)) &&
+                     back.machineRoutes[0].sourceAddress.equals(IPAddress("fe80::64", true)),
+                 "same_site_link_local_replaces_the_ordinary_route_in_both_directions");
+    a.hardware.network.nics[0].mac.assign("01:b7:78:2a:48:7c"_ctv);
+    suite.expect(build() && there.machineRoutes[0].sourceAddress.equals(IPAddress("2001:db8:76::1", true)) &&
+                     back.machineRoutes[0].sourceAddress.equals(IPAddress("2001:db8:77::2", true)),
+                 "same_site_link_local_needs_a_usable_mac_at_both_ends");
+    brain.machines.clear();
+  }
+
   thisNeuron = nullptr;
 
   if (createdRing)

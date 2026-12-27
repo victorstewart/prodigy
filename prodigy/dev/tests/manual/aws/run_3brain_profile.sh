@@ -307,7 +307,7 @@ users:
     ssh_authorized_keys:
       - {public_key}
 write_files:
-  - path: /etc/ssh/sshd_config.d/99-prodigy-bootstrap.conf
+  - path: /etc/ssh/sshd_config.d/00-prodigy-bootstrap.conf
     owner: root:root
     permissions: '0644'
     content: |

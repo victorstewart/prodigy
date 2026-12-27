@@ -41,9 +41,9 @@ int prodigy_operator_code(const ProdigyOperatorPeer *peer, uint32_t *code);
 ProdigyOperatorSession *prodigy_operator_connect(const ProdigyOperatorPeer *peer, char **failure);
 
 // Asks one question and returns {"ok":true,...} or {"ok":false,"failure":"...",
-// "lost":bool}. lost means the connection ended: the caller closes the session,
-// and an operation may or may not have happened. Release the answer with
-// prodigy_operator_free.
+// "lost":bool}. lost means the connection ended or the cluster cannot say how a
+// raise ended: the caller closes the session, and an operation may or may not
+// have happened. Release the answer with prodigy_operator_free.
 //
 //   self                                 claim    text=device name
 //   report                               issues

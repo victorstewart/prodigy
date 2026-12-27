@@ -496,6 +496,19 @@ static void testPartialReplacementAndBounds(TestSuite& suite)
                    contains(failure, "cloud state may be partial for: machine-0"_ctv),
                "gcp_cluster_destroy_reports_ambiguous_mutation_and_protects_replacement");
 
+  // A server error can follow a delete that took effect: look before failing.
+  ScriptedHttpClient answeredHttp;
+  answeredHttp.add(MultiCurlClient::Status::success, 200, matchingList(1, "abc123"_ctv), true);
+  answeredHttp.add(MultiCurlClient::Status::success, 200, ownership(0, "abc123"_ctv), true);
+  answeredHttp.add(MultiCurlClient::Status::success, 503, {}, true);
+  answeredHttp.add(MultiCurlClient::Status::success, 404, {}, true);
+  ScriptedDelayQueue answeredDelay;
+  CoroutineStack answeredStack;
+  auto answered = transaction(answeredHttp, answeredDelay);
+  answered.run(&answeredStack, "abc123"_ctv, destroyed, failure);
+  suite.expect(destroyed == 1 && failure.empty() && answeredHttp.requests.size() == 4,
+               "gcp_cluster_destroy_confirms_a_deletion_answered_with_a_server_error");
+
   ScriptedHttpClient rejectedHttp;
   rejectedHttp.add(MultiCurlClient::Status::success, 200, matchingList(1, "abc123"_ctv), true);
   rejectedHttp.add(MultiCurlClient::Status::success, 200, ownership(0, "abc123"_ctv), true);

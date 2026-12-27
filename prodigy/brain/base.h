@@ -95,8 +95,12 @@ public:
   int64_t creationTimeMs = 0;
   uint64_t version = 0;
   bool isMasterMissing = false;
+  // This peer has heard from us that the master is missing. Never cleared:
+  // the answer that takes it back can be lost with its stream.
+  bool toldMasterMissing = false;
   bool isMasterBrain = false;
   bool quarantined = false;
+  bool retired = false; // the durable topology dropped this Brain; it never returns on this view
   bool weConnectToIt = false;
   bool forceConnectorOwnershipUntilMasterAck = false;
   bool connected = false;
@@ -106,6 +110,17 @@ public:
   bool placementPolicyCapabilityAcknowledged = false;
   bool provisioningFreezeCapabilityAcknowledged = false;
   bool operatorDevicesCapabilityAcknowledged = false;
+  bool osUpdateStopCapabilityAcknowledged = false;
+  bool shardGrowthCapabilityAcknowledged = false;
+  bool clientTrustCapabilityAcknowledged = false;
+  bool transportCredentialCompactionCapabilityAcknowledged = false;
+  bool retainedContainersCapabilityAcknowledged = false;
+  // It reconciled with this master and has not been told which containers exist.
+  bool retainedContainersDue = false;
+  bool issuedOSUpdatesCapabilityAcknowledged = false;
+  // It reconciled with this master in its current term, so it is told about
+  // every OS update that begins or ends.
+  bool issuedOSUpdatesFollowed = false;
   bool growthMaximumCapabilityAcknowledged = false;
   bool panelsCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
@@ -114,14 +129,13 @@ public:
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool memberRelocationCapabilityAcknowledged = false;
   bool initialServingCohortV1Acknowledged = false;
-  bool conditionalSlotsAcknowledged = false;
-  bool conditionalHandoffAcknowledged = false;
   bool sequentialRelocationCapabilityAcknowledged = false;
   bool lateLaunchHealthGraceCapabilityAcknowledged = false;
   bool machineBudgetReceiptCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   bool authorityElectionAbstentionAcknowledged = false;
+  bool authorityElectionYieldAcknowledged = false;
   bool applicationIDEnrollmentAcknowledged = false;
   bool apiCredentialCollectionAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -138,6 +152,7 @@ public:
   // for a durable revision, so it is neither a voter nor a candidate. Its
   // authorityElectionGeneration then only raises the term a successor opens.
   bool authorityElectionAbstained = false;
+  bool authorityElectionLacksCopies = false;
   uint128_t containerRetirementCapabilityUUID = 0;
   int64_t containerRetirementCapabilityBootNs = 0;
   uint64_t containerRetirementCapabilityIOGeneration = 0;
@@ -159,6 +174,9 @@ public:
   // next reconciliation request clears the marker if it still lacks the blob;
   // a stale completion cannot suppress a fresh peer generation.
   bytell_hash_map<uint64_t, uint32_t> queuedStoreArtifactTransportEpochs = {};
+  // The versions whose plan and image this Brain, as master, asked the peer
+  // for, with the transport that carried the request.
+  bytell_hash_map<uint64_t, uint32_t> requestedCopyTransportEpochs = {};
   uint8_t datacenterFragment = 0;
   String kernel;
   String osID;
@@ -172,6 +190,7 @@ public:
   uint32_t peerAddressIndex = 0;
 
   uint128_t existingMasterUUID = 0; // that master's persistent brain UUID
+  int64_t masterClaimMs = 0; // when the peer last registered with that claim
 
   BrainView()
   {
@@ -207,6 +226,7 @@ public:
     authorityElectionGeneration = 0;
     authorityElectionDigest.clear();
     authorityElectionAbstained = false;
+    authorityElectionLacksCopies = false;
   }
 
   void reset() override
@@ -220,6 +240,14 @@ public:
     placementPolicyCapabilityAcknowledged = false;
     provisioningFreezeCapabilityAcknowledged = false;
     operatorDevicesCapabilityAcknowledged = false;
+    osUpdateStopCapabilityAcknowledged = false;
+    shardGrowthCapabilityAcknowledged = false;
+    clientTrustCapabilityAcknowledged = false;
+    transportCredentialCompactionCapabilityAcknowledged = false;
+    retainedContainersCapabilityAcknowledged = false;
+    retainedContainersDue = false;
+    issuedOSUpdatesCapabilityAcknowledged = false;
+    issuedOSUpdatesFollowed = false;
     growthMaximumCapabilityAcknowledged = false;
     panelsCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
@@ -228,14 +256,13 @@ public:
     memberSeedBootstrapCapabilityAcknowledged = false;
     memberRelocationCapabilityAcknowledged = false;
     initialServingCohortV1Acknowledged = false;
-    conditionalSlotsAcknowledged = false;
-    conditionalHandoffAcknowledged = false;
     sequentialRelocationCapabilityAcknowledged = false;
     lateLaunchHealthGraceCapabilityAcknowledged = false;
     machineBudgetReceiptCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     authorityElectionAbstentionAcknowledged = false;
+    authorityElectionYieldAcknowledged = false;
     applicationIDEnrollmentAcknowledged = false;
     apiCredentialCollectionAcknowledged = false;
     clearAuthorityElectionObservation();
@@ -363,6 +390,7 @@ public:
       return;
     }
 
+    toldMasterMissing = true;
     Message::appendEcho(wBuffer, static_cast<uint16_t>(BrainTopic::masterMissing));
     Ring::queueSend(this);
   }
@@ -374,6 +402,7 @@ public:
       return;
     }
 
+    toldMasterMissing |= status;
     Message::construct(wBuffer, static_cast<uint16_t>(BrainTopic::masterMissing), status);
     Ring::queueSend(this);
   }
@@ -706,8 +735,53 @@ public:
   bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans;
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeRuntimeState;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
+  // The shard groups that are being added, by deployment ID. This master
+  // knows them also while a connected Brain can't read the durable record.
+  Vector<ProdigyShardGrowth> shardGrowthRuntimeState;
+
+  const ProdigyShardGrowth *shardGrowth(uint64_t deploymentID) const
+  {
+    for (const auto& growth : shardGrowthRuntimeState)
+      if (growth.deploymentID == deploymentID) return &growth;
+    return nullptr;
+  }
+
+  // Commits the growths and returns the revision that carries them.
+  virtual uint64_t commitShardGrowths(void) { return 0; }
+  // Whichever Brain leads next knows this revision or a later one.
+  virtual bool authorityRevisionHeld(uint64_t) const { return true; }
+  virtual uint64_t authorityTerm(void) const { return 0; }
+
+  uint64_t openShardGrowth(const ProdigyShardGrowth& growth)
+  {
+    std::erase_if(shardGrowthRuntimeState, [&](const auto& known) { return known.deploymentID == growth.deploymentID; });
+    const auto next = std::find_if(shardGrowthRuntimeState.begin(), shardGrowthRuntimeState.end(),
+                                   [&](const auto& known) { return known.deploymentID > growth.deploymentID; });
+    shardGrowthRuntimeState.insert(next, growth);
+    return commitShardGrowths();
+  }
+
+  uint64_t closeShardGrowth(uint64_t deploymentID)
+  {
+    std::erase_if(shardGrowthRuntimeState, [&](const auto& growth) { return growth.deploymentID == deploymentID; });
+    return commitShardGrowths();
+  }
+
+  // The process of this lost member can't run any more: its machine is gone
+  // for good, or is connected and has reported what it runs without it.
+  virtual bool lostStatefulMemberGone(const ContainerView *) const { return true; }
+  // The same for a member that nobody remembers.
+  virtual bool everyMachineReportedItsContainers(void) const { return true; }
+  virtual bool machineReportedItsContainers(const Machine *) const { return true; }
+  // From now on their machines are told to stop these members, and no report
+  // brings one back. True once every later master knows it too.
+  virtual bool supersedeStatefulMembers(const Vector<ContainerView *>&) { return true; }
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdateRuntimeState;
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
+  // The wall clock minus the clock that never steps, as last seen; 0 before
+  // the first look.
+  int64_t wallClockOffsetMs = 0;
+  void followWallClock(int64_t nowMs, int64_t sinceBootMs);
   virtual void noteLateLaunchHealthGraceChanged(ApplicationDeployment * = nullptr, uint128_t = 0)
   {
     persistLocalRuntimeStateAsync();
@@ -720,11 +794,25 @@ public:
     if (!canControlNeurons() || deploymentLifecycleRecoveryPending() || lateLaunchHealthGraces.empty()) return false;
     const auto before = lateLaunchHealthGraces.size();
     lateLaunchHealthGraces.erase(std::remove_if(lateLaunchHealthGraces.begin(), lateLaunchHealthGraces.end(),
-        [&](const ProdigyLateLaunchHealthGrace& grace) { return !deployments.contains(grace.deploymentID); }),
+        [&](const ProdigyLateLaunchHealthGrace& grace) {
+          return !deployments.contains(grace.deploymentID) && !copiesLackedAtPromotion.contains(grace.deploymentID);
+        }),
         lateLaunchHealthGraces.end());
     if (lateLaunchHealthGraces.size() == before) return false;
     noteLateLaunchHealthGraceChanged();
     return true;
+  }
+  // Versions that this master's own state named when it took over without
+  // their plan. They are not gone while another Brain can still send it.
+  bytell_hash_set<uint64_t> copiesLackedAtPromotion;
+  // Live versions whose image is not in this master's store.
+  bytell_hash_set<uint64_t> imagesLacked;
+  // Those of them whose file is still there but could not be read as the image
+  // that the plan names, or was gone when it was needed.
+  bytell_hash_set<uint64_t> imagesDamaged;
+  virtual void noteStoredImageDamaged(uint64_t deploymentID)
+  {
+    std::fprintf(stderr, "the stored image of deploymentID=%llu is missing or damaged\n", (unsigned long long)deploymentID);
   }
   // Every deployment that has completed a rollout.  Deployment state is not
   // replicated, so this is how a promoted master tells a deployment that
@@ -798,15 +886,60 @@ public:
   }
   uint64_t singleHolderRandom(void);
   bool singleHolderDeclared(const ContainerView *container, uint64_t service) const;
+  bool singleHolderMember(const ContainerView *container, uint64_t service) const;
+  bool singleHolderReleased(uint64_t service) const;
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
+  bool singleHolderFit(const ContainerView *container) const;
   bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
   void sendSingleHolderStatus(ContainerView *member);
   void noteSingleHolderMemberChanged(ContainerView *container);
+  // A same-container rollout of this deployment halted: a resubmission of its
+  // release is a new attempt and needs a new version ID.
+  virtual void retireHaltedInPlaceVersion(uint64_t deploymentID) { (void)deploymentID; }
   void reconcileSingleHolderService(uint64_t service, ContainerView *changedMember = nullptr);
   void reconcileAllSingleHolderServices(void);
   void noteSingleHolderMachineStreamLost(const Machine *machine);
   void resendSingleHolderNoticesToMachine(const Machine *machine);
+
+  // Moves `any` clients between advertisers without a gap
+  // (prodigy/brain/pairing.handover.h).
+  struct PairingSwap {
+    uint128_t subscriber = 0, from = 0, to = 0; // containers
+    uint128_t retiring = 0, replacement = 0; // pairing secrets
+    uint64_t service = 0;
+    int64_t overlapEndsMs = 0;
+    int64_t dueMs = 0; // the retiring pairing is withdrawn then
+    bool announced = false; // the subscriber was told of the replacement
+  };
+  struct PairingDrain {
+    uint128_t member = 0;
+    int64_t dueMs = 0;
+    std::function<void()> resume;
+  };
+  Vector<PairingSwap> pairingSwaps;
+  Vector<PairingDrain> pairingDrains;
+  bytell_hash_map<uint64_t, int64_t> pairingSettledSinceMs; // by service being rebalanced
+  ContainerView *pairingContainer(uint128_t uuid) const;
+  bool pairingSwapInProgress(const ContainerView *from, const ContainerView *subscriber, uint64_t service) const;
+  bool pairingIsMovableClient(const ContainerView *advertiser, MeshNode *subscriber, uint64_t service) const;
+  bool pairingMoveAllowed(ContainerView *from, ContainerView *to, ContainerView *subscriber, uint64_t service) const;
+  bool startPairingSwap(ContainerView *from, ContainerView *to, ContainerView *subscriber, uint64_t service, int64_t nowMs);
+  void announcePairingSwap(PairingSwap& swap, ContainerView *subscriber, int64_t nowMs);
+  bool settlePairingSwap(PairingSwap& swap, int64_t nowMs);
+  void settlePairingSwaps(int64_t nowMs);
+  bool moveClientsFrom(ContainerView *member, int64_t nowMs);
+  void drainPairings(ContainerView *member, int64_t nowMs, std::function<void()> resume);
+  void resumeDrainedMembers(int64_t nowMs);
+  bool rebalanceOnePairing(uint64_t service, const Vector<ContainerView *>& advertisers, int64_t nowMs, bool& later);
+  bool rebalancePairings(uint64_t service, int64_t nowMs);
+  void drivePairingHandovers(int64_t nowMs);
+  void notePairingHandoverAnswer(const Machine *machine, uint128_t subscriber, uint128_t retiring, bool confirmed, int64_t nowMs);
+  // A subscriber is told of a pairing once the advertiser can send to it.
+  static bool confirmsPairingForwarding(const Machine *machine);
+  void askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress);
+  void notePairingForwarding(const Machine *machine, uint128_t advertiser, uint128_t subscriberAddress);
+  void releasePairingsAwaiting(const Machine *machine);
   void demoteSingleHolderForStreamLoss(ContainerView *holder);
   void revokeSingleHolderStreamDemotedUpload(ContainerView *container);
   void restoreSingleHolderStreamDemotedMembers(const Machine *machine);
@@ -857,6 +990,15 @@ public:
   bool failedDeploymentCleanerArmed = false;
   bytell_hash_map<uint64_t, FailedDeploymentRecord> failedDeployments;
 
+  // Rollouts that failed after the operator cancelled them. The cancellation
+  // record stands instead, unless this master cannot make it durable.
+  struct RolloutFailure {
+    String reason;
+    DeploymentStatusReport report;
+    bool preserveRoutableResourceLeases = false;
+  };
+  bytell_hash_map<uint64_t, RolloutFailure> failuresBehindCancellation;
+
   bytell_hash_set<uint32_t> usedMachineFragments;
 
   // only master also
@@ -883,7 +1025,8 @@ public:
     // Followers receive the same history but do not run deployment autoscaling.
     // Enforce retention here before either role captures a persistent snapshot.
     trimContainerMetrics(nowMs);
-    if (lastMetricPersistMs == 0 || (nowMs - lastMetricPersistMs) >= metricPersistMinIntervalMs)
+    // A clock stepped back makes the interval negative: due, not waited out.
+    if (lastMetricPersistMs == 0 || nowMs < lastMetricPersistMs || (nowMs - lastMetricPersistMs) >= metricPersistMinIntervalMs)
     {
       lastMetricPersistMs = nowMs;
       persistLocalRuntimeStateAsync();
@@ -892,7 +1035,7 @@ public:
 
   void trimContainerMetrics(int64_t nowMs)
   {
-    if (lastMetricTrimMs > 0 && (nowMs - lastMetricTrimMs) < metricTrimMinIntervalMs)
+    if (lastMetricTrimMs > 0 && nowMs >= lastMetricTrimMs && (nowMs - lastMetricTrimMs) < metricTrimMinIntervalMs)
     {
       return;
     }
@@ -975,7 +1118,10 @@ public:
     reason->snprintf_add<"; this Brain runs version {itoa}"_ctv>(ProdigyBinaryVersion);
     return true;
   }
-  // Called when a Neuron registers: rollouts held by
+  // Set when a container's reservation on a machine ended; the heartbeat
+  // offers the room to deployments that wait for some.
+  bool machineCapacityFreed = false;
+  // Called when a Neuron registers and on the heartbeat: rollouts held by
   // neuronsBehindBinaryVersion re-check it.
   void resumeInPlaceRolloutsHeldForNeuronVersions(void);
   // A durable snapshot can outlive its unconfirmed boot-state follow-up.
@@ -1128,6 +1274,12 @@ public:
     return !statefulServingDecisionExists(live.deploymentID());
   }
   virtual const ProdigyStatefulServingAuthority *memberRelocation(uint64_t) const { return nullptr; }
+  // Whether the open move of this version can be given up for its successor.
+  virtual bool memberRelocationYieldsToRollout(const ApplicationDeployment *) const { return false; }
+  virtual bool staleMemberDelaysRollout(const ApplicationDeployment *) const { return false; }
+  // No member can start beside the three of its group: one that may not stop
+  // first leaves its machine only through a relocation.
+  virtual bool statefulMembersLeaveByRelocation(const DeploymentPlan&) const { return false; }
   virtual bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&)
   {
     return false;
@@ -1184,6 +1336,22 @@ public:
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
+  // The open member repair that this member belongs to, as its predecessor or
+  // as its replacement.
+  virtual const ProdigyStatefulServingAuthority *statefulReseedRepairOf(const ContainerView *) const { return nullptr; }
+  // Why repairs of this deployment stay open although their replacement is gone.
+  virtual String lostStatefulReseedHold(uint64_t) const { return {}; }
+  virtual String staleServingMemberHold(uint64_t) const { return {}; }
+  virtual String memberWithoutListenerHold(uint64_t) const { return {}; }
+  // Why shard groups of this deployment serve no clients although a serving
+  // record names the member that should.
+  virtual String servingClientHold(uint64_t) const { return {}; }
+  // Why a member that has been replaced does not stop yet.
+  virtual String memberMoveHold(uint64_t) const { return {}; }
+  // The same for the cutover of a topology upgrade.
+  virtual String topologyUpgradeHold(uint64_t) const { return {}; }
+  // Ends the seed-bootstrap mode of a healthy member that no repair names.
+  virtual void settleStatefulSeededMember(ContainerView *) {}
   // A member whose stale store the master has recorded never holds a
   // single-holder role and is never paired as one.
   virtual bool singleHolderReseedFenced(const ContainerView *) const { return false; }
@@ -1202,12 +1370,20 @@ public:
   }
   virtual void deliverStatefulMemberRetirementsTo(ContainerView *) {}
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
-  virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
+  virtual uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const
+  {
+    const auto *growth = shardGrowth(deploymentID);
+    return growth ? growth->shardGroup + 1 : 0;
+  }
   // A promoted master materializes every durable plan before its retained
   // inventory is attested; deployment lifecycles resume only after that
   // inventory recovery barrier opens.
   virtual bool deploymentLifecycleRecoveryPending(void) const { return false; }
   virtual void armDeploymentRecoveryRecheck(void) {}
+  // Whether a planned stateful member without work never reached a Neuron and
+  // no longer can. When that is not proven, `unproven` says what is missing;
+  // it stays empty when another owner decides about the member.
+  virtual bool plannedMemberNeverLaunched(const ContainerView *, String&) const { return false; }
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
       ApplicationDeployment *, const ApplicationConfig&)
   {
@@ -1224,9 +1400,6 @@ public:
   virtual bool resizeAdoptionOutstanding(uint128_t) const { return false; }
   virtual const ProdigyResizeAdoptionRecord *resizeAdoptionRecordView(uint128_t) const { return nullptr; }
   virtual bool prepareStatefulClientChange(ApplicationDeployment *, uint32_t, uint128_t) { return false; }
-  // Empty until a verified all-writer store explicitly opts in across all voters.
-  bytell_hash_set<uint16_t> conditionalSlotApplications;
-  virtual uint64_t conditionalStandbyRevision(uint16_t) { return 0; }
   virtual bool boundedAuthorityEffects() const { return false; }
   virtual bool stageInitialServingCohort(ApplicationDeployment *, uint64_t, const Vector<const ContainerPlan *>&) { return false; }
   virtual bool initialServingLaunchReady(ApplicationDeployment *, uint64_t, const ContainerPlan&, uint128_t) const { return false; }
@@ -1235,7 +1408,26 @@ public:
   {
     return StatefulServingLaunchAdmission::ready;
   }
+  // The same for a member updated in place that returns to `source`. A serving
+  // record of that version puts the plan back that it holds for the member.
+  virtual StatefulServingLaunchAdmission prepareStatefulServingReturn(ApplicationDeployment *source, ContainerView *member,
+                                                                      ContainerPlan& plan, uint128_t machineUUID)
+  {
+    return prepareStatefulServingLaunch(source, member, plan, machineUUID);
+  }
 
+
+  // The new cohort has lost its majority, and the old one can still serve.
+  virtual bool topologyUpgradeFallsBack(const ApplicationDeployment&) const
+  {
+    return false;
+  }
+
+  // The upgrade ends before its cutover, and the old members serve on.
+  virtual bool giveUpTopologyUpgrade(ApplicationDeployment *)
+  {
+    return false;
+  }
 
   virtual bool restoreStatefulServingDecision(ApplicationDeployment *)
   {
@@ -1246,6 +1438,15 @@ public:
   virtual bool statefulTopologyRetirementActivationEnabled(void) const
   {
     return false;
+  }
+
+  // The same for an upgrade whose own serving record stands. A Brain that is
+  // gone no longer holds that one up.
+  virtual bool statefulTopologyUpgradeMayGoOn(uint64_t deploymentID, uint64_t operationID) const
+  {
+    (void)deploymentID;
+    (void)operationID;
+    return statefulTopologyRetirementActivationEnabled();
   }
 
   // Names why statefulTopologyRetirementActivationEnabled() is false.
@@ -1394,6 +1595,10 @@ public:
 
   uint32_t expireFailedDeployments(int64_t nowMs);
 
+  // Whether a member of this version, which just failed, may still have a
+  // process.
+  static bool failedVersionMayServe(const ApplicationDeployment *deployment);
+
   void armFailedDeploymentCleaner(int64_t nowMs = Time::now<TimeResolution::ms>())
   {
     if (failedDeployments.empty())
@@ -1482,6 +1687,19 @@ public:
     armFailedDeploymentCleaner();
   }
 
+  // The cancellation was refused, so its record is gone and a failure that
+  // it hid is this version's outcome after all.
+  void recordFailureBehindRefusedCancellation(ApplicationDeployment *deployment, uint64_t deploymentID)
+  {
+    auto hidden = failuresBehindCancellation.find(deploymentID);
+    if (hidden == failuresBehindCancellation.end()) return;
+    RolloutFailure failure = std::move(hidden->second);
+    failuresBehindCancellation.erase(hidden);
+    if (deployment == nullptr) return;
+    deploymentFailed(deployment, uint16_t(deploymentID >> 48), deploymentID, failure.reason, std::move(failure.report),
+                     failure.preserveRoutableResourceLeases);
+  }
+
   void deploymentFailed(
       ApplicationDeployment *deployment,
       uint16_t applicationID,
@@ -1490,6 +1708,23 @@ public:
       DeploymentStatusReport terminalReport,
       bool preserveRoutableResourceLeases = false)
   {
+    if (auto cancelled = failedDeployments.find(deploymentID);
+        cancelled != failedDeployments.end() && cancelled->second.hasOperatorCancellation)
+    {
+      // The operator's cancellation decides this version's outcome: its
+      // record names the successor that runs next, and its owner releases the
+      // leases once the containers are gone.
+      RolloutFailure& failure = failuresBehindCancellation[deploymentID];
+      failure.reason.assign(reason);
+      failure.report = std::move(terminalReport);
+      failure.preserveRoutableResourceLeases = preserveRoutableResourceLeases;
+      String message = {};
+      message.snprintf<"the rollout failed while it was being cancelled: {}"_ctv>(failure.reason);
+      pushSpinApplicationProgressToMothership(deployment, message);
+      operatorCancellationContainersTerminated(deployment);
+      return;
+    }
+
     spinApplicationFailed(deployment, reason);
 
     FailedDeploymentRecord failed = {};
@@ -1503,7 +1738,11 @@ public:
     // can rebuild a takeover of it (relinkRecoveredFailedVersionTakeover).
     replicateOrdinaryFailedDeployment(failed);
     failedDeployments.insert_or_assign(deploymentID, std::move(failed));
-    if (preserveRoutableResourceLeases == false)
+    // A member that serves on keeps its address, source ports, name and
+    // certificate: released, they could be given to another application under
+    // it. Whoever retires this version releases them, the failed-deployment
+    // cleaner once its last member is gone.
+    if (preserveRoutableResourceLeases == false && failedVersionMayServe(deployment) == false)
     {
       releaseRoutableResourceLeasesForDeployment(deploymentID);
     }
@@ -1836,6 +2075,7 @@ public:
     if (brain == nullptr || brain->canQueueSend() == false ||
         !BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) ||
         deploymentPlan.config.deploymentID() != deploymentID) return false;
+    if (imagesLacked.contains(deploymentID)) return false;
     const uint32_t transportEpoch = brain->transportEpoch;
     auto queued = brain->queuedStoreArtifactTransportEpochs.find(deploymentID);
     if (queued != brain->queuedStoreArtifactTransportEpochs.end())
@@ -1871,26 +2111,27 @@ public:
     auto result = std::make_shared<ReadResult>();
     const uint64_t generation = brain->ioGeneration;
     const uint128_t peerUUID = brain->uuid;
-    const String path = ContainerStore::pathForContainerImage(deploymentID);
+    const String& expectedDigest = deploymentPlan.config.containerBlobSHA256;
+    const String digest(expectedDigest.data(), expectedDigest.size(), Copy::yes, expectedDigest.size());
     const String plan = serializedPlan.substr(0, serializedPlan.size(), Copy::yes);
     const bool submitted = artifactIO->submit(appendBytes + containerBlobBytes,
-        [result, path, plan, containerBlobBytes] {
+        [result, deploymentID, digest, plan, containerBlobBytes] {
           String blob;
-          Filesystem::openReadAtClose(-1, path, blob);
-          if (blob.size() != containerBlobBytes) return;
+          if (!ContainerStore::readAppArtifact(deploymentID, digest, containerBlobBytes, blob)) return;
           Message::construct(result->frame, BrainTopic::replicateDeployment, plan, blob);
           result->success = true;
         },
         [this, brain, generation, peerUUID, deploymentID, transportEpoch, appendBytes, result] {
+          if (result->success == false) noteStoredImageDamaged(deploymentID);
           if (brains.contains(brain) == false || brain->ioGeneration != generation ||
               brain->uuid != peerUUID || brain->canQueueSend() == false) return;
           String failure;
           if (result->success == false)
           {
-            std::fprintf(stderr, "brain stored artifact read/queue failed: %s\n", failure.c_str());
+            // The next read would fail as well, and the stream carries the
+            // quorum, so it is not closed for one image.
             brain->discardArtifactMessageReservation(appendBytes);
-            brain->noteCloseQueuedForCurrentTransport();
-            Ring::queueClose(brain);
+            if (brain->transportEpoch == transportEpoch) brain->queuedStoreArtifactTransportEpochs.erase(deploymentID);
             return;
           }
           if (brain->queueReservedArtifactMessage(std::move(result->frame), appendBytes, &failure) == false)
@@ -1998,6 +2239,9 @@ public:
   // A router that still holds another master's exec carrier refuses every route
   // until its bound reset; the replay after that reset delivers them all.
   virtual bool carrierResetOwesRoutes(const Machine *) const { return false; }
+  // False while a new master still collects the machines' inventories.
+  virtual bool knowsEveryWormholeContainer(void) const { return true; }
+  void appendNeuronWormholeContainers(Machine *machine);
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

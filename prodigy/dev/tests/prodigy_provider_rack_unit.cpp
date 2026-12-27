@@ -204,6 +204,38 @@ static bool stringContains(const String& haystack, const char *needle)
   return haystackView.find(needle) != std::string_view::npos;
 }
 
+static void testVultrVPCCreateOwnsItsConnection(TestSuite& suite)
+{
+  uint64_t previous = 0;
+  for (int attempt = 0; attempt < 2; ++attempt)
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "recovery-metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"vpcs":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    const bool sent = http.requests.size() == 2 && http.requests.back().method == MultiCurlClient::Method::post &&
+        http.requests.back().url.equals("https://api.vultr.com/v2/vpcs"_ctv);
+    const uint64_t connection = sent ? http.requests.back().identityGeneration : 0;
+    suite.expect(sent && connection >= (uint64_t(1) << 63) && connection != previous &&
+                     http.requests.front().identityGeneration == 0,
+                 "vultr_vpc_create_never_reuses_a_connection");
+    previous = connection;
+    if (sent) http.complete(MultiCurlClient::Status::transportFailure, 0);
+    suite.expect(!stack.hasSuspendedCoroutines() && http.requests.size() == 2 && machines.empty() &&
+                     stringContains(failure, "vultr vpc create failed"), "vultr_vpc_create_is_sent_once");
+  }
+}
+
 static void testVultrFailedPurchase(TestSuite& suite)
 {
   enum class VultrCreateCut { recovered, missingMeta, interrupted, siblingMissing, siblingCreated, siblingAlias };
@@ -438,6 +470,7 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-failed-purchase") == 0)
   {
     testVultrFailedPurchase(suite);
+    testVultrVPCCreateOwnsItsConnection(suite);
     testVultrBoundPurchase(suite);
     std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
@@ -1318,6 +1351,7 @@ int main(void)
   }
 
   testVultrFailedPurchase(suite);
+  testVultrVPCCreateOwnsItsConnection(suite);
   testVultrBoundPurchase(suite);
 
   {
@@ -1472,14 +1506,15 @@ int main(void)
     suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 2,
                  "vultr_cluster_cleanup_lists_tagged_bare_metal_before_vpc_cleanup");
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 3 &&
-                     http.requests[2].method == MultiCurlClient::Method::get,
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 4 &&
+                     http.requests[3].method == MultiCurlClient::Method::get,
                  "vultr_cluster_cleanup_lists_scoped_vpc_after_machine_cleanup");
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"id":"legacy","region":"ewr","description":"prodigy-managed-vpc-ewr"},{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 4 &&
-                     http.requests[3].method == MultiCurlClient::Method::delete_ &&
-                     stringContains(http.requests[3].url, "/vpcs/scoped"),
+    suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 5 &&
+                     http.requests[4].method == MultiCurlClient::Method::delete_ &&
+                     stringContains(http.requests[4].url, "/vpcs/scoped"),
                  "vultr_cluster_cleanup_deletes_only_exact_scoped_vpc");
     http.complete(MultiCurlClient::Status::success, 404);
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && destroyed == 0,
@@ -1496,20 +1531,21 @@ int main(void)
     provider.destroyClusterMachines(&stack, "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"id":"other","region":"ewr","description":"other"}],"meta":{"links":{"next":"page-two"}}})json"_ctv);
-    const bool cursorRequested = http.requests.size() == 4 &&
-        http.requests[3].method == MultiCurlClient::Method::get &&
-        stringContains(http.requests[3].url, "cursor=page-two");
-    if (http.requests.size() == 4 && !cursorRequested)
-      std::fprintf(stderr, "Vultr VPC next-page request URL: %s\n", http.requests[3].url.c_str());
+    const bool cursorRequested = http.requests.size() == 5 &&
+        http.requests[4].method == MultiCurlClient::Method::get &&
+        stringContains(http.requests[4].url, "cursor=page-two");
+    if (http.requests.size() == 5 && !cursorRequested)
+      std::fprintf(stderr, "Vultr VPC next-page request URL: %s\n", http.requests[4].url.c_str());
     suite.expect(stack.hasSuspendedCoroutines() && cursorRequested,
                  "vultr_cluster_cleanup_scans_next_vpc_page_before_delete");
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 5 &&
-                     http.requests[4].method == MultiCurlClient::Method::delete_ &&
-                     stringContains(http.requests[4].url, "/vpcs/scoped"),
+    suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 6 &&
+                     http.requests[5].method == MultiCurlClient::Method::delete_ &&
+                     stringContains(http.requests[5].url, "/vpcs/scoped"),
                  "vultr_cluster_cleanup_deletes_exact_later_page_vpc");
     http.complete(MultiCurlClient::Status::success, 204);
     suite.expect(!stack.hasSuspendedCoroutines() && failure.empty(),
@@ -1527,6 +1563,7 @@ int main(void)
     provider.destroyClusterMachines(&stack, "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     if (scenario == 2)
     {
       http.complete(MultiCurlClient::Status::success, 200,
@@ -1549,8 +1586,8 @@ int main(void)
       }
     }
     suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() == false &&
-                     http.requests.size() == 4 &&
-                     http.requests[3].method == MultiCurlClient::Method::get,
+                     http.requests.size() == 5 &&
+                     http.requests[4].method == MultiCurlClient::Method::get,
                  "vultr_cluster_cleanup_full_vpc_scan_failure_never_deletes");
   }
 
@@ -1566,6 +1603,7 @@ int main(void)
     provider.destroyClusterMachines(&stack, clusterUUID, destroyed, failure);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 400,
@@ -1574,8 +1612,8 @@ int main(void)
                      delay.delays.size() == 1 &&
                      delay.delays[0] == uint64_t(vultrManagedVPCDeleteRetryMs) * 1'000u,
                  "vultr_cluster_cleanup_waits_for_lingering_vpc_attachment");
-    suite.expect(delay.complete() && http.requests.size() == 5 &&
-                     http.requests[4].method == MultiCurlClient::Method::delete_,
+    suite.expect(delay.complete() && http.requests.size() == 6 &&
+                     http.requests[5].method == MultiCurlClient::Method::delete_,
                  "vultr_cluster_cleanup_retries_exact_vpc_delete_after_attachment_delay");
     http.complete(MultiCurlClient::Status::success, 204);
     suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() && destroyed == 0,
@@ -1592,9 +1630,10 @@ int main(void)
     provider.destroyClusterMachines(&stack, "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"id":"legacy","region":"ewr","description":"prodigy-managed-vpc-ewr"}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && http.requests.size() == 3,
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && http.requests.size() == 4,
                  "vultr_cluster_cleanup_never_deletes_legacy_region_vpc");
   }
 
@@ -1608,11 +1647,12 @@ int main(void)
     provider.destroyClusterMachines(&stack, "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"id":"one","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20},{"id":"two","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     suite.expect(stack.hasSuspendedCoroutines() == false &&
                      failure == "vultr managed vpc cleanup 'prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef' is ambiguous"_ctv &&
-                     http.requests.size() == 3,
+                     http.requests.size() == 4,
                  "vultr_cluster_cleanup_rejects_ambiguous_scoped_vpc");
   }
 
@@ -1626,11 +1666,12 @@ int main(void)
     provider.destroyClusterMachines(&stack, "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.complete(MultiCurlClient::Status::success, 200,
                   R"json({"vpcs":[{"id":"collision","region":"ewr","description":"prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef","v4_subnet":"10.1.0.0","v4_subnet_mask":20}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     suite.expect(stack.hasSuspendedCoroutines() == false &&
                      failure == "vultr managed vpc cleanup 'prodigy-managed-vpc-ewr-0123456789abcdef0123456789abcdef' does not match its subnet identity"_ctv &&
-                     http.requests.size() == 3,
+                     http.requests.size() == 4,
                  "vultr_cluster_cleanup_rejects_description_collision_with_other_subnet");
   }
 

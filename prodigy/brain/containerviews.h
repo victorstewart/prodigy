@@ -27,6 +27,10 @@ public:
   Vector<uint32_t> assignedGPUMemoryMBs;
   Vector<AssignedGPUDevice> assignedGPUDevices;
   uint8_t fragment;
+  // The port that this member's process bound for its group's client role when
+  // it started, or 0. A serving record can keep the member from declaring the
+  // role meanwhile. The Neuron's inventory carries it to a new master.
+  uint16_t clientListenerPort = 0;
 
   uint32_t nCrashes;
   uint64_t statefulReseedControlGeneration = 0;
@@ -100,6 +104,9 @@ public:
   // A same-container binary update was sent and its Neuron receipt has not
   // arrived.  Health from the old process must not count for the new plan.
   bool inPlaceUpdateReceiptPending = false;
+  // What an aboutToDestroy member was before its retirement was planned. Only
+  // one that was healthy is still in its deployment's healthy counts.
+  ContainerState stateBeforeRetirement = ContainerState::healthy;
   // Its machine failed. Withdraw pairings and exclude this placement from
   // single-holder selection. A planned view clears this Brain-local flag
   // when it gets a new placement.
@@ -135,6 +142,10 @@ public:
   uint32_t credentialFailurePushes = 0;
   uint32_t credentialDeliveryRepeats = 0;
   bool credentialFailureRefusalLogged = false;
+  // Why its Neuron has no control connection to it, or empty: it runs and
+  // serves, but nothing reaches it from the Neuron. Soft state, sent again to
+  // a new master.
+  String controlAbsenceReason;
   // Restored from the revision-bound desired bytes, never from a terminal ACK.
   uint64_t replacementTCPDrain = 0;
   bytell_hash_map<uint32_t, uint64_t> replacementTCPRouterAcks;
@@ -149,11 +160,15 @@ public:
   bytell_hash_map<uint32_t, ReplacementTCPRouterRenewal> replacementTCPRouterRenewals;
   uint64_t replacementTCPStopGeneration = 0;
   int64_t replacementTCPStopSentAtMs = 0;
+  // Since when the owner's Neuron has not answered, on one stream.
+  int64_t replacementTCPStopUnansweredSinceMs = 0;
   bool replacementTCPStopSent = false;
   // The successor was lost before the stop: the restore marker is out and
   // the source returns to the rings once every router confirms it. Restored
   // from the revision-bound desired bytes like replacementTCPDrain.
   bool replacementRestoring = false;
+  // Brain-local: the restore passed its bound while nothing else served.
+  bool replacementRestoreHeld = false;
   // Brain-local: after a restore, the successor deployment this source
   // still waits on; the drain starts again once it covers every endpoint.
   uint64_t replacementAwaitingSuccessor = 0;
@@ -199,11 +214,17 @@ public:
   // ContainerPlan::initialEmptyStoreAuthorized: set at a genesis
   // construction, cleared at the first healthy report and never set again.
   bool initialEmptyStoreAuthorized = false;
+  // Whether this member ever reported healthy; empty while this Brain can't
+  // tell. A Neuron keeps reporting `scheduled` for one that never did.
+  std::optional<bool> reportedHealthy;
 
   // Runtime resource assignments tracked on the brain
   uint16_t runtime_nLogicalCores = 0;
   uint32_t runtime_memoryMB = 0;
   uint32_t runtime_storageMB = 0;
+  // The storage grant it holds when that is above its plan's: a volume that an
+  // update in place grew stays grown when the update is taken back.
+  uint32_t keptStorageMB = 0;
 
   bytell_hash_set<uint16_t> advertisingOnPorts;
 
@@ -457,6 +478,102 @@ public:
       holdPairing(heldAdvertisementPairings, pairing);
   }
 
+  // Subscriptions that this container is not told of yet: the advertiser's
+  // Neuron was asked whether the advertiser can send here, and has not
+  // answered. Nothing durable: a new master finds the advertiser's half alone,
+  // withdraws it and pairs again.
+  struct AwaitedSubscription {
+    uint128_t secret = 0, address = 0, advertiser = 0;
+    uint64_t service = 0, askedIOGeneration = 0;
+    bool replayRuntime = false;
+  };
+  Vector<AwaitedSubscription> awaitedSubscriptions;
+
+  bool holdsSubscriptionPairing(uint128_t secret) const
+  {
+    for (const auto& [address, pairings] : heldSubscriptionPairings)
+      for (const SubscriptionPairing& pairing : pairings)
+        if (pairing.secret == secret) return true;
+    return false;
+  }
+
+  ContainerView *advertiserAt(uint64_t service, uint128_t address)
+  {
+    const auto edges = subscribedTo.find(service);
+    if (edges == subscribedTo.end()) return nullptr;
+    for (MeshNode *node : edges->second)
+      if (node != nullptr && node->pairingAddress() == address) return static_cast<ContainerView *>(node);
+    return nullptr;
+  }
+
+  // True when the advertiser was asked on its current stream and has not
+  // answered yet for this address.
+  bool forgetAwaitedSubscription(uint128_t address, uint64_t service, uint64_t ioGeneration = 0)
+  {
+    bool asked = false;
+    for (auto it = awaitedSubscriptions.begin(); it != awaitedSubscriptions.end();)
+    {
+      asked = asked || (it->address == address && it->askedIOGeneration == ioGeneration);
+      if (it->address == address && it->service == service) it = awaitedSubscriptions.erase(it);
+      else ++it;
+    }
+    return asked;
+  }
+
+  // Only a machine that can still answer is waited for. On one machine, the
+  // Neuron itself orders both halves.
+  bool awaitAdvertiserForwarding(uint128_t secret, uint128_t address, uint64_t service, bool replayRuntime)
+  {
+    ContainerView *advertiser = advertiserAt(service, address);
+    if (advertiser == nullptr || thisBrain == nullptr || advertiser->machine == machine ||
+        !thisBrain->confirmsPairingForwarding(advertiser->machine) || !thisBrain->confirmsPairingForwarding(machine)) return false;
+    const uint64_t ioGeneration = advertiser->machine->neuron.ioGeneration;
+    const bool asked = forgetAwaitedSubscription(address, service, ioGeneration);
+    awaitedSubscriptions.push_back({secret, address, advertiser->uuid, service, ioGeneration, replayRuntime});
+    if (!asked) thisBrain->askPairingForwarding(advertiser, pairingAddress());
+    return true;
+  }
+
+  // Whatever changed meanwhile is checked again. A pairing that cannot be told
+  // now is delivered by the event that makes it possible, as any other.
+  void deliverAwaitedSubscriptions(uint128_t advertiserUUID)
+  {
+    Vector<AwaitedSubscription> due = {};
+    for (auto it = awaitedSubscriptions.begin(); it != awaitedSubscriptions.end();)
+    {
+      if (it->advertiser != advertiserUUID)
+      {
+        ++it;
+        continue;
+      }
+      due.push_back(*it);
+      it = awaitedSubscriptions.erase(it);
+    }
+    for (const AwaitedSubscription& awaited : due)
+    {
+      ContainerView *advertiser = advertiserAt(awaited.service, awaited.address);
+      if (advertiser == nullptr || advertiser->uuid != advertiserUUID || !readyForSubscriptionPairingNotifications() ||
+          !advertiser->servesPeers() || advertiser->advertisementGated(awaited.service) || advertiser->advertisementGatedTo(this) ||
+          thisBrain->mesh->pairingSecretFor(advertiser, this, awaited.service) != awaited.secret) continue;
+      tellSubscriptionPairing(awaited.secret, awaited.address, awaited.service,
+                              thisBrain->mesh->pairingPortFor(advertiser, this, awaited.service), advertiser->applicationID,
+                              awaited.replayRuntime);
+    }
+  }
+
+  void tellSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port,
+                               uint16_t advertiserApplicationID, bool replayRuntime)
+  {
+    // The advertiser member is its service's own group. The peer is named
+    // from the advertiser's own application, never from the service number,
+    // which a plan does not choose.
+    SubscriptionPairing pairing(secret, address, service, port, prodigyPairingServiceShardGroup(service),
+                                pairingPeerName(advertiserApplicationID));
+    if (sendPairing(NeuronTopic::subscriptionPairing, secret, address, service, port, pairing.peerShardGroup,
+                    pairing.peerApplicationName, true, replayRuntime))
+      holdPairing(heldSubscriptionPairings, pairing);
+  }
+
   void deliverSubscriptionPairing(uint128_t secret, uint128_t address, uint64_t service, uint16_t port,
                                   uint16_t advertiserApplicationID, bool activate, bool replayRuntime)
   {
@@ -480,6 +597,7 @@ public:
                    unsigned(state),
                    int(runtimeReady));
       PRODIGY_DEBUG_FLUSH();
+      forgetAwaitedSubscription(address, service);
       if (held == nullptr) return;
       if (sendPairing(NeuronTopic::subscriptionPairing, held->secret, address, service, held->port, held->peerShardGroup,
                       held->peerApplicationName, false, false))
@@ -487,20 +605,55 @@ public:
       return;
     }
 
-    // The advertiser member is its service's own group. The peer is named
-    // from the advertiser's own application, never from the service number,
-    // which a plan does not choose.
-    SubscriptionPairing pairing(secret, address, service, port, prodigyPairingServiceShardGroup(service),
-                                pairingPeerName(advertiserApplicationID));
+    // A container that already holds a pairing with this peer was reached.
+    const bool reached = heldSubscriptionPairings.contains(address);
     if (held != nullptr && (held->secret != secret || held->port != port))
     {
       if (sendPairing(NeuronTopic::subscriptionPairing, held->secret, address, service, held->port, held->peerShardGroup,
                       held->peerApplicationName, false, false) == false) return;
       eraseHeldPairing(heldSubscriptionPairings, address, service);
     }
-    if (sendPairing(NeuronTopic::subscriptionPairing, secret, address, service, port, pairing.peerShardGroup,
-                    pairing.peerApplicationName, true, replayRuntime))
-      holdPairing(heldSubscriptionPairings, pairing);
+    if (!reached && awaitAdvertiserForwarding(secret, address, service, replayRuntime)) return;
+    forgetAwaitedSubscription(address, service);
+    tellSubscriptionPairing(secret, address, service, port, advertiserApplicationID, replayRuntime);
+  }
+
+  // Both ends keep a pairing the mesh made while this member's stream was
+  // down, so no later mesh event repeats it. A repeated activation the report
+  // merely predates changes nothing at the Neuron.
+  void deliverMissedPairings(void)
+  {
+    if (readyForPairingNotifications())
+    {
+      for (const auto& [service, subscribers] : advertisingTo)
+      {
+        if (advertisementGated(service)) continue;
+        for (MeshNode *subscriber : subscribers)
+        {
+          const uint128_t address = subscriber->pairingAddress();
+          const uint128_t secret = thisBrain->mesh->pairingSecretFor(this, subscriber, service);
+          if (secret != 0 && !findHeldPairing(heldAdvertisementPairings, address, service) &&
+              !advertisementGatedTo(subscriber))
+            advertisementPairingFor(subscriber, secret, address, service, true);
+        }
+      }
+    }
+    if (readyForSubscriptionPairingNotifications())
+    {
+      for (const auto& [service, advertisers] : subscribedTo)
+      {
+        for (MeshNode *advertiser : advertisers)
+        {
+          const uint128_t address = advertiser->pairingAddress();
+          const uint128_t secret = thisBrain->mesh->pairingSecretFor(advertiser, this, service);
+          if (secret != 0 && !findHeldPairing(heldSubscriptionPairings, address, service) &&
+              advertiser->readyForPairingNotifications() && !advertiser->advertisementGated(service) &&
+              !advertiser->advertisementGatedTo(this))
+            subscriptionPairing(secret, address, service, thisBrain->mesh->pairingPortFor(advertiser, this, service),
+                                advertiser->applicationID, true);
+        }
+      }
+    }
   }
 
   // A withdrawal that could not be sent (its Neuron stream was down) leaves
@@ -510,7 +663,8 @@ public:
   // mesh. One the mesh no longer pairs is withdrawn now. One the mesh pairs
   // under another secret or port is replaced by the live pairing, or only
   // withdrawn while the pair cannot be notified yet; its activation follows
-  // when it can.
+  // when it can. An activation can be missed the same way: a live pairing the
+  // process was not told about is delivered now.
   void reconcileHeldPairingsWithMesh(PriorPairings& prior)
   {
     if (thisBrain == nullptr || thisBrain->mesh == nullptr) return;
@@ -559,6 +713,7 @@ public:
       else
         deliverAdvertisementPairing(held.secret, held.address, held.service, 0, nullptr, false, false);
     }
+    deliverMissedPairings();
     // A stale report may have named an old key while its replacement was
     // temporarily unready. Restore only known deliveries still in the mesh.
     retainLiveDeliveries(prior);
@@ -613,7 +768,7 @@ public:
     {
       port = Random::generateNumberWithNBits<16, uint16_t>();
 
-    } while (port < 1024 || advertisingOnPorts.contains(port));
+    } while (port < 1024 || port == clientListenerPort || advertisingOnPorts.contains(port));
 
     return port;
   }
@@ -630,17 +785,34 @@ public:
     return count;
   }
 
+  // Its state apart from a retirement that is only planned. Such a member
+  // serves on until the retirement runs, which can take a whole rollout, or
+  // the wait for a successor.
+  ContainerState serviceState(void) const
+  {
+    return state == ContainerState::aboutToDestroy ? stateBeforeRetirement : state;
+  }
+
   bool readyForPairingNotifications(void) const override
   {
-    return runtimeReady && state != ContainerState::destroyed && state != ContainerState::destroying && state != ContainerState::aboutToDestroy;
+    return runtimeReady && state != ContainerState::destroyed && state != ContainerState::destroying;
+  }
+
+  // Also while only the acknowledgement of its public routes is outstanding,
+  // which withholds readiness from a process that has it.
+  bool servesPeers(void) const
+  {
+    return (runtimeReady || wormholeRuntimeFailureSuppressedReady) && state != ContainerState::destroyed &&
+           state != ContainerState::destroying;
   }
 
   bool readyForSubscriptionPairingNotifications(void) const override
   {
+    const ContainerState serving = serviceState();
     return canProxySendToNeuron() &&
-           (state == ContainerState::scheduled ||
-            state == ContainerState::healthy ||
-           state == ContainerState::crashedRestarting);
+           (serving == ContainerState::scheduled ||
+            serving == ContainerState::healthy ||
+            serving == ContainerState::crashedRestarting);
   }
 
   uint64_t pairingDeploymentID(void) const override
@@ -654,6 +826,8 @@ public:
     return machine;
   }
 
+  bool leavingService(void) const override { return inPlaceUpdateReceiptPending || state == ContainerState::aboutToDestroy; }
+
   bool advertisementGated(uint64_t service) const override
   {
     (void)service;
@@ -663,21 +837,6 @@ public:
   bool advertisementGatedTo(const MeshNode *subscriber) const override
   {
     return thisBrain != nullptr && thisBrain->singleHolderPairingGated(this, subscriber);
-  }
-
-  bool permitsSubscriptionPairing(const MeshNode *advertiser, uint64_t service) const override
-  {
-    // Only the relocating standby takes its initial seed from a single
-    // incarnation. Its sibling stream still pairs with the entire group.
-    if (!explicitStatefulTopology.conditionalSlotRevision || explicitStatefulTopology.conditionalSlot ||
-        !service || service != explicitStatefulMeshRoles.seeding) return true;
-    if (!thisBrain) return false;
-    const auto *move = thisBrain->memberRelocation(deploymentID);
-    if (!move || move->replacementContainerUUID != uuid) return true;
-    auto source = thisBrain->containers.find(move->relocationSourceUUID);
-    return source != thisBrain->containers.end() && source->second && source->second == advertiser &&
-        source->second->uuid == move->relocationSourceUUID && source->second->deploymentID == deploymentID &&
-        source->second->shardGroup == shardGroup;
   }
 
   bool excludesPairingWith(const MeshNode *peer) const override

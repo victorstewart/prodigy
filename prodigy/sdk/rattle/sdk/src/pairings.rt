@@ -24,6 +24,8 @@ pub struct PairingBook
 {
    advertisements: BTreeMap<[u8; 16], Pairing>,
    subscriptions: BTreeMap<[u8; 16], Pairing>,
+   /// Each retiring subscription and its replacement, while both are held.
+   handovers: Vec<([u8; 16], [u8; 16])>,
 }
 
 impl PairingBook
@@ -69,7 +71,29 @@ impl PairingBook
       {
          return None;
       }
+      if !pairing.activate
+      {
+         self.handovers.retain(|it| it.0 != secret && it.1 != secret);
+      }
       Some(if pairing.activate { Activation::ConnectSubscriber(pairing) } else { Activation::DeactivateSubscriber(secret) })
+   }
+
+   /// Records a `Dispatch::pairing_handover` notice. False, and nothing is recorded, unless both subscriptions are held.
+   pub fn apply_pairing_handover(&mut self, retiring: &[u8; 16], replacement: &[u8; 16]) -> bool
+   {
+      if self.subscription(retiring).is_none() || self.subscription(replacement).is_none()
+      {
+         return false;
+      }
+      self.handovers.retain(|it| it.0 != *retiring);
+      self.handovers.push((*retiring, *replacement));
+      true
+   }
+
+   /// Whether new work belongs on another pairing: true from the notice until either pairing is revoked.
+   pub fn is_retiring(&self, secret: &[u8; 16]) -> bool
+   {
+      self.handovers.iter().any(|it| it.0 == *secret)
    }
 }
 

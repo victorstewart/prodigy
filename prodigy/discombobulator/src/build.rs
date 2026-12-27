@@ -10,7 +10,7 @@ use crate::registry::{
 };
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use metalor::runtime::{
     build_unshare_reexec_command, prepare_runtime_emulator,
     run_isolated_container_command, ContainerRunCommand, RUN_HELPER_DIR,
@@ -23,13 +23,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -39,12 +39,16 @@ use tempfile::TempDir;
 use walkdir::WalkDir;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-const STEP_CACHE_VERSION: &str = "discombobulator-step-cache-v2";
+const STEP_CACHE_VERSION: &str = "discombobulator-step-cache-v4";
 const ARTIFACT_CACHE_VERSION: &str = "discombobulator-artifact-cache-v6";
 const METALOR_RUNTIME_DIR_NAME: &str = ".metalor-runtime";
 const SESSION_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 const LOCK_EXCLUSIVE: i32 = 2;
+const LOCK_NONBLOCKING: i32 = 4;
 const LOCK_UNLOCK: i32 = 8;
+const UMOUNT_NOFOLLOW: i32 = 8;
+const MOUNTINFO_PATH: &str = "/proc/self/mountinfo";
+const SESSION_LEASE_NAME: &str = "lease.json";
 const TEST_FAULT_ENV: &str = "DISCOMBOBULATOR_TEST_FAULT";
 const LOOPBACK_BTRFS_SETUP_LOCK_PATH: &str = "/tmp/discombobulator-loopback-btrfs.lock";
 const MAX_BUNDLE_CONTAINER_PLAN_BYTES: u64 = 1024 * 1024;
@@ -82,6 +86,8 @@ enum FullyCachedBase {
 struct BuildSession {
     work_root: PathBuf,
     tmp_root: PathBuf,
+    // Open and locked for as long as this process lives.
+    leases: Vec<fs::File>,
 }
 
 type CopyMatchCache = RefCell<BTreeMap<(String, String), Vec<PathBuf>>>;
@@ -101,6 +107,16 @@ struct SessionLease {
     pid: u32,
     started_at: u64,
     boot_id: Option<String>,
+    // The owner holds a lock on this file until it ends. Leases of older
+    // builds do not say so and are judged by their process id.
+    #[serde(default)]
+    locked: bool,
+}
+
+enum SessionOwner {
+    Alive,
+    Dead,
+    Unknown,
 }
 
 impl BuildSession {
@@ -115,23 +131,25 @@ impl BuildSession {
         );
         let work_root = storage.work_dir().join(&session_id);
         let tmp_root = storage.tmp_dir().join(&session_id);
-        fs::create_dir_all(&work_root)?;
-        fs::create_dir_all(&tmp_root)?;
-        let lease = SessionLease {
+        let lease = serde_json::to_vec_pretty(&SessionLease {
             pid: std::process::id(),
             started_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
             boot_id: current_boot_id(),
-        };
-        let lease_bytes = serde_json::to_vec_pretty(&lease)?;
-        fs::write(work_root.join("lease.json"), &lease_bytes)?;
-        fs::write(tmp_root.join("lease.json"), &lease_bytes)?;
-        Ok(Self {
+            locked: true,
+        })?;
+        let mut session = Self {
             work_root,
             tmp_root,
-        })
+            leases: Vec::new(),
+        };
+        for root in [session.work_root.clone(), session.tmp_root.clone()] {
+            fs::create_dir_all(&root)?;
+            session.leases.push(hold_session_lease(&root, &lease)?);
+        }
+        Ok(session)
     }
 
     fn work_root(&self) -> &Path {
@@ -145,9 +163,24 @@ impl BuildSession {
 
 impl Drop for BuildSession {
     fn drop(&mut self) {
-        let _ = remove_existing_path(&self.work_root);
-        let _ = remove_existing_path(&self.tmp_root);
+        warn_unless_removed(&self.work_root);
+        warn_unless_removed(&self.tmp_root);
     }
+}
+
+// Written and locked under another name first, so that a lease is never seen
+// half written or not yet locked.
+fn hold_session_lease(root: &Path, lease: &[u8]) -> Result<fs::File> {
+    let staged = root.join("lease.json.new");
+    let mut file = fs::File::create_new(&staged)
+        .with_context(|| format!("failed to create {}", staged.display()))?;
+    if unsafe { libc_flock(file.as_raw_fd(), LOCK_EXCLUSIVE | LOCK_NONBLOCKING) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to lock {}", staged.display()));
+    }
+    file.write_all(lease)?;
+    fs::rename(&staged, root.join(SESSION_LEASE_NAME))?;
+    Ok(file)
 }
 
 impl<'a> BuildCtx<'a> {
@@ -333,7 +366,7 @@ pub fn run_internal(command: InternalRunCommand) -> Result<()> {
     let env = command
         .env
         .iter()
-        .map(|entry| parse_key_value(entry, "--env"))
+        .map(|entry| parse_run_env(entry))
         .collect::<Result<Vec<_>>>()?;
     let request = ContainerRunCommand {
         root: command.root,
@@ -345,6 +378,16 @@ pub fn run_internal(command: InternalRunCommand) -> Result<()> {
         argv: command.argv,
     };
     run_isolated_container_command(&request)
+}
+
+// Unlike a command-line option, a variable may be set to nothing.
+fn parse_run_env(argument: &str) -> Result<(String, String)> {
+    match argument.split_once('=') {
+        Some((name, value)) if name.is_empty() == false => {
+            Ok((name.to_string(), value.to_string()))
+        }
+        _ => bail!("--env must use name=value syntax: {argument}"),
+    }
 }
 
 fn ensure_root() -> Result<()> {
@@ -424,6 +467,7 @@ fn execute_supported_subset(
     let runtime_root = session.work_root().join(METALOR_RUNTIME_DIR_NAME);
     let workspace_root = runtime_root.join("workspace");
     fs::create_dir_all(&workspace_root)?;
+    fs::set_permissions(&workspace_root, fs::Permissions::from_mode(0o755))?;
 
     let (final_step_key, artifact_root) = match fully_cached_base {
         Some(FullyCachedBase::Rootfs(step_key, rootfs)) => (step_key, rootfs),
@@ -445,13 +489,13 @@ fn execute_supported_subset(
             )?;
             let artifact_root = match output_kind {
                 OutputKind::App => {
+                    let _umask = ImageUmask::enter();
                     let projected_root = session.work_root().join("final");
                     assemble_app_tree(&workspace_root, &projected_root, resolved)?;
 
                     let artifact_root = session.work_root().join("artifact");
                     // The isolated container user must traverse this host-owned
-                    // envelope to reach its rootfs. Keep that access independent
-                    // of the builder's umask.
+                    // envelope to reach its rootfs.
                     fs::create_dir_all(&artifact_root)?;
                     fs::set_permissions(&artifact_root, fs::Permissions::from_mode(0o755))?;
                     let private_root = artifact_root.join(".prodigy-private");
@@ -533,30 +577,101 @@ fn remove_stale_entries_in_dir(root: &Path, session_only: bool) -> Result<()> {
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let path = entry.path();
-        let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
-        let is_session_entry = file_name.starts_with("session-");
+        let is_session_entry = entry.file_name().to_string_lossy().starts_with("session-");
         if session_only && is_session_entry == false {
             continue;
         }
-        let should_reap = if is_session_entry {
-            is_stale_entry(&path, now)? || session_entry_process_is_dead(&path, boot_id.as_deref())?
+        let owner = if is_session_entry {
+            session_owner(&path, boot_id.as_deref())
         } else {
-            is_stale_entry(&path, now)?
+            SessionOwner::Unknown
+        };
+        let should_reap = match owner {
+            SessionOwner::Alive => false,
+            SessionOwner::Dead => true,
+            SessionOwner::Unknown => is_stale_entry(&path, now),
         };
         if should_reap {
-            remove_existing_path(&path)?;
+            warn_unless_removed(&path);
         }
     }
 
     Ok(())
 }
 
-fn is_stale_entry(path: &Path, now: SystemTime) -> Result<bool> {
-    let metadata = fs::metadata(path)?;
-    let modified = metadata.modified().unwrap_or(now);
-    let age = now.duration_since(modified).unwrap_or_default();
-    Ok(age >= SESSION_STALE_AFTER)
+// What cannot be read is not old: another builder may just have removed it.
+fn is_stale_entry(path: &Path, now: SystemTime) -> bool {
+    fs::symlink_metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| {
+            now.duration_since(modified).unwrap_or_default() >= SESSION_STALE_AFTER
+        })
+}
+
+// Leftovers cost space, not correctness, so failing to remove them does not
+// fail the build that found them. The next build tries again.
+fn warn_unless_removed(path: &Path) {
+    warn_unless(remove_abandoned_tree(path), path);
+}
+
+fn warn_unless(removed: Result<()>, path: &Path) {
+    if let Err(error) = removed {
+        eprintln!(
+            "discombobulator: warning: {} was not cleaned up: {error:#}",
+            path.display()
+        );
+    }
+}
+
+// A build that was killed leaves its loopback image mounted, and deleting
+// through a mount would delete what is mounted there. The unmount is not lazy:
+// a mount that something still uses stays, and the tree with it.
+fn remove_abandoned_tree(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) == false {
+        return remove_existing_path(path);
+    }
+    let root = path.canonicalize()?;
+    for mount_point in mount_points_under(&fs::read(MOUNTINFO_PATH)?, &root) {
+        if mount_point != root {
+            let target = CString::new(mount_point.as_os_str().as_bytes())?;
+            if unsafe { umount2(target.as_ptr(), UMOUNT_NOFOLLOW) } != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("failed to unmount {}", mount_point.display()));
+            }
+        }
+    }
+    if let Some(mount_point) = mount_points_under(&fs::read(MOUNTINFO_PATH)?, &root).first() {
+        bail!("{} is still mounted", mount_point.display());
+    }
+    remove_existing_path(&root)
+}
+
+// The mount points at or below `root`, deepest first.
+fn mount_points_under(mountinfo: &[u8], root: &Path) -> Vec<PathBuf> {
+    let mut mount_points: Vec<PathBuf> = mountinfo
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.split(|byte| *byte == b' ').nth(4))
+        .map(unescape_mount_point)
+        .filter(|mount_point| mount_point.starts_with(root))
+        .collect();
+    mount_points.sort_by_key(|mount_point| std::cmp::Reverse(mount_point.components().count()));
+    mount_points
+}
+
+// The kernel writes a space, tab, newline or backslash as three octal digits.
+fn unescape_mount_point(field: &[u8]) -> PathBuf {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut rest = field;
+    while let Some((&byte, tail)) = rest.split_first() {
+        let escaped = tail
+            .get(..3)
+            .filter(|_| byte == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        bytes.push(escaped.unwrap_or(byte));
+        rest = if escaped.is_some() { &tail[3..] } else { tail };
+    }
+    PathBuf::from(OsString::from_vec(bytes))
 }
 
 fn current_boot_id() -> Option<String> {
@@ -566,22 +681,36 @@ fn current_boot_id() -> Option<String> {
         .filter(|value| value.is_empty() == false)
 }
 
-fn session_entry_process_is_dead(path: &Path, current_boot_id: Option<&str>) -> Result<bool> {
-    let lease_path = path.join("lease.json");
-    if lease_path.exists() == false {
-        return Ok(false);
+fn session_owner(path: &Path, current_boot_id: Option<&str>) -> SessionOwner {
+    let Ok(mut file) = fs::File::open(path.join(SESSION_LEASE_NAME)) else {
+        return SessionOwner::Unknown;
+    };
+    if unsafe { libc_flock(file.as_raw_fd(), LOCK_EXCLUSIVE | LOCK_NONBLOCKING) } != 0 {
+        return match std::io::Error::last_os_error().kind() {
+            std::io::ErrorKind::WouldBlock => SessionOwner::Alive,
+            _ => SessionOwner::Unknown,
+        };
     }
-    let lease: SessionLease = serde_json::from_slice(&fs::read(&lease_path)?)
-        .with_context(|| format!("failed to parse session lease {}", lease_path.display()))?;
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return SessionOwner::Unknown;
+    }
+    let Ok(lease) = serde_json::from_slice::<SessionLease>(&bytes) else {
+        return SessionOwner::Unknown;
+    };
+    if lease.locked {
+        return SessionOwner::Dead;
+    }
     if let (Some(expected), Some(current)) = (lease.boot_id.as_deref(), current_boot_id) {
         if expected != current {
-            return Ok(true);
+            return SessionOwner::Dead;
         }
     }
-    if lease.pid == std::process::id() {
-        return Ok(false);
+    if Path::new("/proc").join(lease.pid.to_string()).exists() {
+        SessionOwner::Alive
+    } else {
+        SessionOwner::Dead
     }
-    Ok(Path::new("/proc").join(lease.pid.to_string()).exists() == false)
 }
 
 fn reap_stale_unreferenced_cached_state(storage: &StorageRoot) -> Result<()> {
@@ -592,7 +721,32 @@ fn reap_stale_unreferenced_cached_state(storage: &StorageRoot) -> Result<()> {
         registry.list_oci_import_paths()?.into_iter().collect();
     remove_stale_unreferenced_artifacts(storage, &referenced_artifacts)?;
     remove_stale_unreferenced_imports(storage, &referenced_imports)?;
+    remove_stale_unreachable_steps(storage)?;
     Ok(())
+}
+
+// A step's key covers the version of the cache, so a build of this version
+// never looks for the entries of another one.
+fn remove_stale_unreachable_steps(storage: &StorageRoot) -> Result<()> {
+    let root = storage.step_cache_dir("");
+    if root.exists() == false {
+        return Ok(());
+    }
+    let mut reachable = BTreeSet::new();
+    for entry in WalkDir::new(&root).min_depth(2).max_depth(2) {
+        let path = entry?.into_path();
+        let metadata = fs::read(path.join("metadata.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let version = metadata
+            .as_ref()
+            .and_then(|value| value["version"].as_str());
+        // What cannot be read is not proven to belong to another version.
+        if version.is_none_or(|version| version == STEP_CACHE_VERSION) {
+            reachable.insert(path);
+        }
+    }
+    remove_stale_unreferenced_leaf_entries(storage, &root, &reachable)
 }
 
 fn remove_stale_unreferenced_artifacts(
@@ -601,7 +755,7 @@ fn remove_stale_unreferenced_artifacts(
 ) -> Result<()> {
     for kind in ["apps", "bases"] {
         let kind_root = storage.root().join("artifacts").join(kind);
-        remove_stale_unreferenced_leaf_entries(&kind_root, referenced_artifacts)?;
+        remove_stale_unreferenced_leaf_entries(storage, &kind_root, referenced_artifacts)?;
     }
     Ok(())
 }
@@ -610,10 +764,22 @@ fn remove_stale_unreferenced_imports(
     storage: &StorageRoot,
     referenced_imports: &BTreeSet<PathBuf>,
 ) -> Result<()> {
-    remove_stale_unreferenced_leaf_entries(&storage.imports_dir(), referenced_imports)
+    remove_stale_unreferenced_leaf_entries(storage, &storage.imports_dir(), referenced_imports)
+}
+
+// Whatever stands under a name in a cache is used as whole. An entry leaves its
+// name in one step, before anything in it is deleted, so that a removal that is
+// stopped or fails half way leaves nothing that a build could take for it.
+fn remove_cache_entry(storage: &StorageRoot, path: &Path) -> Result<()> {
+    let name = path.file_name().context("cache entry has no name")?;
+    let removed = TempDir::new_in(storage.tmp_dir())?.keep();
+    fs::rename(path, removed.join(name))
+        .with_context(|| format!("failed to take {} out of its cache", path.display()))?;
+    remove_abandoned_tree(&removed)
 }
 
 fn remove_stale_unreferenced_leaf_entries(
+    storage: &StorageRoot,
     root: &Path,
     referenced_paths: &BTreeSet<PathBuf>,
 ) -> Result<()> {
@@ -637,8 +803,8 @@ fn remove_stale_unreferenced_leaf_entries(
             if referenced_paths.contains(&path) {
                 continue;
             }
-            if is_stale_entry(&path, now)? {
-                remove_existing_path(&path)?;
+            if is_stale_entry(&path, now) {
+                warn_unless(remove_cache_entry(storage, &path), &path);
             }
         }
     }
@@ -1025,12 +1191,12 @@ fn copy_bundle_ebpf_objects(
 }
 
 fn emit_flat_bundle(stage_root: &Path, output_path: &Path) -> Result<()> {
-    let output_parent = output_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(std::env::current_dir()?);
-    fs::create_dir_all(&output_parent)?;
-    let output_temp = output_path.with_extension("tmp");
+    replace_output(output_path, |staged| {
+        archive_flat_bundle(stage_root, staged)
+    })
+}
+
+fn archive_flat_bundle(stage_root: &Path, archive: &Path) -> Result<()> {
     let mut command = Command::new("tar");
     command
         .arg("--zstd")
@@ -1041,13 +1207,11 @@ fn emit_flat_bundle(stage_root: &Path, output_path: &Path) -> Result<()> {
         .arg("--numeric-owner")
         .arg("--pax-option=delete=atime,delete=ctime")
         .arg("-cf")
-        .arg(&output_temp)
+        .arg(archive)
         .arg("-C")
         .arg(stage_root)
         .arg(".");
-    run_command(&mut command, "flat bundle archive creation")?;
-    fs::rename(&output_temp, output_path)?;
-    Ok(())
+    run_command(&mut command, "flat bundle archive creation")
 }
 
 fn parse_build_args(raw_build_args: &[String]) -> Result<BTreeMap<String, String>> {
@@ -1155,10 +1319,15 @@ fn execute_steps(
             restore_workspace_from_cache(&rootfs, ctx.workspace_root)?;
         }
 
-        match step {
-            ResolvedBuildStep::Copy(copy) => apply_copy(&ctx, copy)?,
-            ResolvedBuildStep::Run(run) => {
-                execute_run_step(ctx.workspace_root, ctx.host_arch, ctx.target_arch, run)?
+        {
+            let _umask = ImageUmask::enter();
+            match step {
+                ResolvedBuildStep::Copy(copy) => {
+                    apply_copy(&ctx, copy, step, &parent_key, &step_key)?
+                }
+                ResolvedBuildStep::Run(run) => {
+                    execute_run_step(ctx.workspace_root, ctx.host_arch, ctx.target_arch, run)?
+                }
             }
         }
         publish_step_cache(
@@ -1174,6 +1343,117 @@ fn execute_steps(
         restore_workspace_from_cache(&rootfs, ctx.workspace_root)?;
     }
     Ok(parent_key)
+}
+
+// What a build writes into an image, itself or through RUN, must not depend on
+// who runs the builder. The builder's own files keep the caller's umask.
+struct ImageUmask(u32);
+
+impl ImageUmask {
+    fn enter() -> Self {
+        Self(unsafe { umask(0o022) })
+    }
+}
+
+impl Drop for ImageUmask {
+    fn drop(&mut self) {
+        unsafe { umask(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod image_umask_tests {
+    use super::*;
+    use crate::plan::FromSpec;
+
+    const CALLER_UMASK: &str = "DISCOMBOBULATOR_TEST_CALLER_UMASK";
+
+    // The umask belongs to the whole process, so each one has its own.
+    #[test]
+    fn image_modes_do_not_follow_the_callers_umask() {
+        let Some(mask) = std::env::var_os(CALLER_UMASK) else {
+            for mask in ["077", "002"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture"])
+                    .arg("build::image_umask_tests::image_modes_do_not_follow_the_callers_umask")
+                    .env(CALLER_UMASK, mask)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "umask {mask}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        };
+        let mask = u32::from_str_radix(mask.to_str().unwrap(), 8).unwrap();
+        unsafe { umask(mask) };
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        let project = tempfile::tempdir().unwrap();
+        let context = project.path().join("context");
+        fs::create_dir(&context).unwrap();
+        fs::write(context.join("server"), b"server").unwrap();
+        fs::set_permissions(context.join("server"), fs::Permissions::from_mode(0o755)).unwrap();
+        let contexts = BTreeMap::from([("src".to_string(), context)]);
+        let resolved = ResolvedBuildSpec {
+            from: FromSpec {
+                source: FromSource::Scratch,
+                arch: host_architecture().unwrap(),
+            },
+            declared_args: BTreeSet::new(),
+            env: Vec::new(),
+            workdir: "/".into(),
+            steps: vec![ResolvedBuildStep::Copy(crate::plan::ResolvedCopy {
+                context: "src".into(),
+                source: "server".into(),
+                destination: "/opt/app/server".into(),
+            })],
+            copies: Vec::new(),
+            runs: Vec::new(),
+            survives: vec!["/opt/app/server".into()],
+            execute: None,
+        };
+        let storage = StorageRoot::discover(project.path().to_path_buf());
+        let session = BuildSession::start(&storage).unwrap();
+        // Executed first, then restored from its cache entry.
+        for name in ["executed", "restored"] {
+            let workspace = session.work_root().join(name);
+            fs::create_dir_all(&workspace).unwrap();
+            fs::set_permissions(&workspace, fs::Permissions::from_mode(0o711)).unwrap();
+            if name == "restored" {
+                fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            execute_steps(
+                &storage, &session, &workspace, "scratch", &resolved, &contexts,
+            )
+            .unwrap();
+            assert_eq!(mode(&workspace), 0o711, "{name}");
+            assert_eq!(mode(&workspace.join("opt")), 0o755, "{name}");
+            assert_eq!(mode(&workspace.join("opt/app")), 0o755, "{name}");
+        }
+
+        let mut layer = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(0);
+        header.set_mode(0o600);
+        oci_import_budget_tests::own_entry(&mut header);
+        layer
+            .append_data(&mut header, "usr/share/file", &[][..])
+            .unwrap();
+        let layer = layer.into_inner().unwrap();
+        let rootfs = tempfile::tempdir().unwrap();
+        apply_oci_archive(&mut Archive::new(layer.as_slice()), rootfs.path(), 16).unwrap();
+        assert_eq!(mode(&rootfs.path().join("usr/share")), 0o755);
+        assert_eq!(mode(&rootfs.path().join("usr/share/file")), 0o600);
+
+        // The caller's own files keep the caller's umask.
+        let own = project.path().join("own");
+        fs::create_dir(&own).unwrap();
+        assert_eq!(mode(&own), 0o777 & !mask);
+    }
 }
 
 fn execute_run_step(
@@ -1437,8 +1717,9 @@ fn publish_step_cache(
     if let Some(parent) = cache_root.parent() {
         fs::create_dir_all(parent)?;
     }
+    sync_staged(&staged_cache_root)?;
     match fs::rename(&staged_cache_root, &cache_root) {
-        Ok(()) => Ok(()),
+        Ok(()) => sync_parent(&cache_root),
         Err(error) if cache_root.exists() => {
             let _ = error;
             Ok(())
@@ -1446,6 +1727,28 @@ fn publish_step_cache(
         Err(error) => Err(error)
             .with_context(|| format!("failed to publish step cache {}", cache_root.display())),
     }
+}
+
+// What a cache holds under a name is reused without another look, so its bytes
+// reach the disk before the name does: after a power loss a tree is whole or
+// absent. One flush of the filesystem beats one for each file of a tree.
+fn sync_staged(staged: &Path) -> Result<()> {
+    let directory = fs::File::open(staged)?;
+    if unsafe { syncfs(directory.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to sync {}", staged.display()));
+    }
+    Ok(())
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() == false => parent,
+        _ => Path::new("."),
+    };
+    fs::File::open(parent)?
+        .sync_all()
+        .with_context(|| format!("failed to sync {}", parent.display()))
 }
 
 fn build_run_env_pairs(env: &[(String, String)]) -> Vec<(String, String)> {
@@ -1576,6 +1879,30 @@ fn cleanup_run_emulator(workspace_root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn reuse_remote_import(
+    registry: &Registry,
+    storage: &StorageRoot,
+    remote: &RemoteRecord,
+    image: &str,
+    arch: Architecture,
+) -> Result<Option<MaterializedBase>> {
+    let Some(import_record) = registry.lookup_oci_import(remote, image, arch.as_str())? else {
+        return Ok(None);
+    };
+    let rootfs = storage
+        .import_root(arch.as_str(), &import_record.manifest_digest)
+        .join("rootfs");
+    if rootfs.exists() == false {
+        return Ok(None);
+    }
+    registry.touch_remote_last_used(&remote.name)?;
+    registry.touch_oci_import_last_used(remote, image, arch.as_str())?;
+    Ok(Some(MaterializedBase {
+        root: rootfs,
+        identity: format!("remote-manifest:{}", import_record.manifest_digest),
+    }))
+}
+
 fn materialize_remote_base_root(
     registry: &Registry,
     storage: &StorageRoot,
@@ -1585,43 +1912,28 @@ fn materialize_remote_base_root(
     arch: Architecture,
     force_refresh: bool,
 ) -> Result<MaterializedBase> {
-    if force_refresh == false {
-        if let Some(import_record) =
-            registry.lookup_oci_import(remote_name, image, arch.as_str())?
-        {
-            let rootfs = Path::new(&import_record.path).join("rootfs");
-            if rootfs.exists() {
-                registry.touch_remote_last_used(remote_name)?;
-                registry.touch_oci_import_last_used(remote_name, image, arch.as_str())?;
-                return Ok(MaterializedBase {
-                    root: rootfs,
-                    identity: format!("remote-manifest:{}", import_record.manifest_digest),
-                });
-            }
-        }
-    }
-
     let remote = registry
         .lookup_remote(remote_name)?
         .with_context(|| format!("unknown remote {remote_name}"))?;
+    if force_refresh == false {
+        if let Some(cached) = reuse_remote_import(registry, storage, &remote, image, arch)? {
+            return Ok(cached);
+        }
+    }
+
     let _lock = FileLockGuard::acquire(
         storage,
         "oci-import",
-        &format!("{}:{remote_name}:{image}", arch.as_str()),
+        &format!(
+            "{}:{remote_name}:{}:{}:{image}",
+            arch.as_str(),
+            remote.registry_host,
+            remote.repository_prefix.as_deref().unwrap_or_default()
+        ),
     )?;
     if force_refresh == false {
-        if let Some(import_record) =
-            registry.lookup_oci_import(remote_name, image, arch.as_str())?
-        {
-            let rootfs = Path::new(&import_record.path).join("rootfs");
-            if rootfs.exists() {
-                registry.touch_remote_last_used(remote_name)?;
-                registry.touch_oci_import_last_used(remote_name, image, arch.as_str())?;
-                return Ok(MaterializedBase {
-                    root: rootfs,
-                    identity: format!("remote-manifest:{}", import_record.manifest_digest),
-                });
-            }
+        if let Some(cached) = reuse_remote_import(registry, storage, &remote, image, arch)? {
+            return Ok(cached);
         }
     }
     let client = RegistryHttpClient::new(&remote)?;
@@ -1633,7 +1945,7 @@ fn materialize_remote_base_root(
         let identity = format!("remote-manifest:{}", resolved_image.manifest_digest);
         maybe_inject_test_fault("registry-update");
         registry.upsert_oci_import(&OciImportRecord {
-            remote_name: remote_name.to_string(),
+            remote: remote.clone(),
             image: image.to_string(),
             arch: arch.as_str().to_string(),
             manifest_digest: resolved_image.manifest_digest,
@@ -1650,6 +1962,7 @@ fn materialize_remote_base_root(
     let staged_import_root = import_staging.path().join("import");
     let staged_rootfs = staged_import_root.join("rootfs");
     fs::create_dir_all(&staged_rootfs)?;
+    fs::set_permissions(&staged_rootfs, fs::Permissions::from_mode(0o755))?;
 
     // Layers are streamed to private files beside the staged import rather
     // than buffered in memory, then unpacked through the expansion budget.
@@ -1682,8 +1995,9 @@ fn materialize_remote_base_root(
     if let Some(parent) = import_root.parent() {
         fs::create_dir_all(parent)?;
     }
+    sync_staged(&staged_import_root)?;
     match fs::rename(&staged_import_root, &import_root) {
-        Ok(()) => {}
+        Ok(()) => sync_parent(&import_root)?,
         Err(error) if import_root.exists() => {
             let _ = error;
         }
@@ -1700,7 +2014,7 @@ fn materialize_remote_base_root(
     let identity = format!("remote-manifest:{}", resolved_image.manifest_digest);
     maybe_inject_test_fault("registry-update");
     registry.upsert_oci_import(&OciImportRecord {
-        remote_name: remote_name.to_string(),
+        remote,
         image: image.to_string(),
         arch: arch.as_str().to_string(),
         manifest_digest: resolved_image.manifest_digest,
@@ -2000,11 +2314,12 @@ impl RegistryHttpClient {
         if let Some(value) = accept {
             request = request.header(ACCEPT, value);
         }
-        if let Some((username, password)) = &self.basic_auth {
-            request = request.basic_auth(username, Some(password));
-        }
+        // The token stands in for the credentials that obtained it.  Sending
+        // both would put two Authorization headers on the request.
         if let Some(token) = bearer_token {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        } else if let Some((username, password)) = &self.basic_auth {
+            request = request.basic_auth(username, Some(password));
         }
         request.send().context("registry request failed")
     }
@@ -2137,6 +2452,13 @@ fn resolve_remote_image(
         apply_remote_repository_prefix(remote.repository_prefix.as_deref(), &image.repository);
     validate_oci_repository_name(&repository)?;
     let manifest_response = client.fetch_manifest(&repository, &image.reference, None)?;
+    // A pin names an index as often as a single manifest, so the bytes are
+    // bound to it before either is read.
+    let manifest_digest = verify_manifest_digest(
+        &manifest_response.bytes,
+        reference_digest(&image.reference),
+        manifest_response.digest.as_deref(),
+    )?;
     let manifest_value: serde_json::Value = serde_json::from_slice(&manifest_response.bytes)?;
 
     if manifest_value.get("manifests").is_some() {
@@ -2176,11 +2498,6 @@ fn resolve_remote_image(
         );
     }
 
-    let manifest_digest = verify_manifest_digest(
-        &manifest_response.bytes,
-        reference_digest(&image.reference),
-        manifest_response.digest.as_deref(),
-    )?;
     resolve_remote_manifest(
         client,
         &repository,
@@ -2542,8 +2859,403 @@ mod run_emulator_tests {
 }
 
 #[cfg(test)]
+mod janitor_tests {
+    use super::*;
+
+    fn storage(project: &TempDir) -> StorageRoot {
+        let storage = StorageRoot::discover(project.path().to_path_buf());
+        storage.ensure_layout().unwrap();
+        storage
+    }
+
+    fn make_old(path: &Path) {
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * SESSION_STALE_AFTER)
+            .unwrap();
+    }
+
+    // A session directory as its owner left it, with `lease` as written.
+    fn abandoned(storage: &StorageRoot, name: &str, lease: Option<&str>) -> PathBuf {
+        let session = storage.work_dir().join(name);
+        fs::create_dir_all(session.join("workspace")).unwrap();
+        fs::write(session.join("workspace/file"), "left\n").unwrap();
+        if let Some(lease) = lease {
+            fs::write(session.join(SESSION_LEASE_NAME), lease).unwrap();
+        }
+        session
+    }
+
+    #[test]
+    fn a_running_session_is_kept_whatever_its_age_and_an_ended_one_is_not() {
+        let project = TempDir::new().unwrap();
+        let storage = storage(&project);
+        let running = BuildSession::start(&storage).unwrap();
+        for root in [running.work_root(), running.tmp_root()] {
+            fs::create_dir(root.join("workspace")).unwrap();
+            make_old(root);
+        }
+        let lease = fs::read_to_string(running.work_root().join(SESSION_LEASE_NAME)).unwrap();
+        assert!(!running.work_root().join("lease.json.new").exists());
+        // The same process id and boot, but nobody holds the lock.
+        let ended = abandoned(&storage, "session-ended", Some(&lease));
+
+        reap_stale_builder_state(&storage).unwrap();
+        assert!(running.work_root().join("workspace").exists());
+        assert!(running.tmp_root().join("workspace").exists());
+        assert!(!ended.exists());
+
+        let (work, tmp) = (running.work_root.clone(), running.tmp_root.clone());
+        drop(running);
+        assert!(!work.exists() && !tmp.exists());
+    }
+
+    #[test]
+    fn a_session_with_an_unreadable_lease_is_judged_by_its_age() {
+        let project = TempDir::new().unwrap();
+        let storage = storage(&project);
+        let leases = [
+            ("session-none", None),
+            ("session-empty", Some("")),
+            ("session-torn", Some("{\"pid\": 1")),
+        ];
+        let sessions = leases.map(|(name, lease)| abandoned(&storage, name, lease));
+        reap_stale_builder_state(&storage).unwrap();
+        for session in &sessions {
+            assert!(session.exists(), "{}", session.display());
+            make_old(session);
+        }
+        reap_stale_builder_state(&storage).unwrap();
+        for session in &sessions {
+            assert!(!session.exists(), "{}", session.display());
+        }
+    }
+
+    #[test]
+    fn a_session_of_an_older_build_is_judged_by_its_process() {
+        let project = TempDir::new().unwrap();
+        let storage = storage(&project);
+        let boot_id = current_boot_id().unwrap();
+        let lease = |pid: u32, boot_id: &str| {
+            format!(r#"{{"pid":{pid},"started_at":1,"boot_id":"{boot_id}"}}"#)
+        };
+        let alive = lease(std::process::id(), &boot_id);
+        let running = abandoned(&storage, "session-running", Some(&alive));
+        // Above the largest process id the kernel hands out.
+        let ended = lease(u32::MAX, &boot_id);
+        let ended = abandoned(&storage, "session-ended", Some(&ended));
+        let rebooted = lease(std::process::id(), "another boot");
+        let rebooted = abandoned(&storage, "session-rebooted", Some(&rebooted));
+        make_old(&running);
+        reap_stale_builder_state(&storage).unwrap();
+        assert!(running.exists());
+        assert!(!ended.exists());
+        assert!(!rebooted.exists());
+    }
+
+    #[test]
+    fn steps_cached_by_another_version_expire_and_those_of_this_one_do_not() {
+        let project = TempDir::new().unwrap();
+        let storage = storage(&project);
+        let step = |key: &str, metadata: Option<&str>| {
+            let root = storage.step_cache_root("arm64", key);
+            fs::create_dir_all(root.join("rootfs")).unwrap();
+            if let Some(metadata) = metadata {
+                fs::write(root.join("metadata.json"), metadata).unwrap();
+            }
+            root
+        };
+        let current = format!(r#"{{"version":"{STEP_CACHE_VERSION}"}}"#);
+        let current = step("current", Some(&current));
+        let unknown = step("unknown", None);
+        let older = r#"{"version":"discombobulator-step-cache-v0"}"#;
+        let recent = step("recent", Some(older));
+        let older = step("older", Some(older));
+        for root in [&current, &unknown, &older] {
+            make_old(root);
+        }
+        reap_stale_builder_state(&storage).unwrap();
+        assert!(current.exists() && unknown.exists() && recent.exists());
+        assert!(!older.exists());
+    }
+
+    #[test]
+    fn an_import_that_could_not_be_removed_whole_is_not_found_again() {
+        let project = TempDir::new().unwrap();
+        let storage = storage(&project);
+        let import = storage.import_root("arm64", "sha256:expired");
+        let stuck = import.join("rootfs/stuck");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(import.join("metadata.json"), "{}").unwrap();
+        fs::write(stuck.join("file"), "left\n").unwrap();
+        // Only root can delete what is in it.
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0)).unwrap();
+        make_old(&import);
+
+        reap_stale_builder_state(&storage).unwrap();
+        assert!(!import.exists());
+        for entry in WalkDir::new(storage.tmp_dir()).into_iter().flatten() {
+            if entry.file_name() == "stuck" {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_session_never_follows_a_link_out_of_it() {
+        let project = TempDir::new().unwrap();
+        let storage = storage(&project);
+        let outside = project.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("file"), "kept\n").unwrap();
+        let session = abandoned(&storage, "session-links", None);
+        symlink(&outside, session.join("workspace/link")).unwrap();
+        let link = storage.work_dir().join("session-link");
+        symlink(&outside, &link).unwrap();
+        for path in [&session, &link] {
+            remove_abandoned_tree(path).unwrap();
+            assert!(fs::symlink_metadata(path).is_err());
+        }
+        remove_abandoned_tree(&session).unwrap();
+        assert!(outside.join("file").exists());
+    }
+
+    #[test]
+    fn mount_points_are_listed_deepest_first_and_only_below_the_root() {
+        let mountinfo = b"22 1 0:20 / / rw - ext4 /dev/vda rw\n\
+            30 22 7:1 / /state/tmp/session-1/a rw shared:3 - btrfs /dev/loop1 rw\n\
+            31 30 0:9 / /state/tmp/session-1/a/b\\040c\\134d rw - tmpfs tmpfs rw\n\
+            32 22 7:2 / /state/tmp/session-10/a rw - btrfs /dev/loop2 rw\n\
+            33 22 7:3 / /state/tmp rw - btrfs /dev/loop3 rw\n";
+        assert_eq!(
+            mount_points_under(mountinfo, Path::new("/state/tmp/session-1")),
+            [
+                PathBuf::from("/state/tmp/session-1/a/b c\\d"),
+                PathBuf::from("/state/tmp/session-1/a")
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod registry_authorization_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    // Answers like a registry that trades credentials for a bearer token, and
+    // returns the Authorization headers of every request it saw.
+    fn serve_token_registry(listener: TcpListener) -> Vec<Vec<String>> {
+        let realm = format!("http://{}/token", listener.local_addr().unwrap());
+        let challenge = format!("WWW-Authenticate: Bearer realm=\"{realm}\"\r\n");
+        let token = r#"{"token":"issued"}"#;
+        let mut authorizations = Vec::new();
+        for (status, header, body) in [
+            ("401 Unauthorized", challenge.as_str(), ""),
+            ("200 OK", "", token),
+            ("200 OK", "", "blob"),
+        ] {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(": ") {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        seen.push(value.to_string());
+                    }
+                }
+            }
+            authorizations.push(seen);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\n{header}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        authorizations
+    }
+
+    #[test]
+    fn bearer_token_replaces_the_credentials_that_obtained_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = RegistryHttpClient::new(&RemoteRecord {
+            name: "fixture".to_string(),
+            registry_host: format!("http://{}", listener.local_addr().unwrap()),
+            repository_prefix: None,
+        })
+        .unwrap();
+        client.basic_auth = Some(("builder".to_string(), "s3cret".to_string()));
+        let server = std::thread::spawn(move || serve_token_registry(listener));
+        let response = client
+            .get_bytes("/v2/sample/blobs/layer", None, 16)
+            .unwrap();
+        assert_eq!(response.bytes, b"blob");
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("builder:s3cret")
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                vec![basic.clone()],
+                vec![basic],
+                vec!["Bearer issued".to_string()]
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod manifest_digest_tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    // A registry that answers every request for the pinned digest with `root`
+    // and anything else with what `routes` holds for the path.
+    fn serve_registry(
+        root: Vec<u8>,
+        routes: BTreeMap<String, Vec<u8>>,
+        digest_header: bool,
+    ) -> RemoteRecord {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = RemoteRecord {
+            name: "fixture".to_string(),
+            registry_host: format!("http://{}", listener.local_addr().unwrap()),
+            repository_prefix: None,
+        };
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let body = routes.get(path).unwrap_or(&root);
+                let header = if digest_header && path.contains("/manifests/") {
+                    format!("Docker-Content-Digest: {}\r\n", sha256_prefixed(body))
+                } else {
+                    String::new()
+                };
+                let mut stream = reader.into_inner();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{header}Connection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+        remote
+    }
+
+    #[test]
+    fn an_import_is_not_served_for_the_same_remote_at_another_registry() {
+        let image = |text: &str| {
+            let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(text.len() as u64);
+            oci_import_budget_tests::own_entry(&mut header);
+            archive
+                .append_data(&mut header, "origin", text.as_bytes())
+                .unwrap();
+            let layer = archive.into_inner().unwrap();
+            let manifest = format!(
+                r#"{{"config":{{"digest":"{}","size":{}}},"layers":[{{"digest":"{}","size":{},"mediaType":"application/vnd.oci.image.layer.v1.tar"}}]}}"#,
+                sha256_prefixed(&config),
+                config.len(),
+                sha256_prefixed(&layer),
+                layer.len()
+            )
+            .into_bytes();
+            let blobs = [config, layer]
+                .map(|blob| (format!("/v2/sample/blobs/{}", sha256_prefixed(&blob)), blob));
+            serve_registry(manifest, BTreeMap::from(blobs), true)
+        };
+        let project = TempDir::new().unwrap();
+        let storage = StorageRoot::discover(project.path().to_path_buf());
+        storage.ensure_layout().unwrap();
+        let registry = Registry::open(&storage).unwrap();
+        let session = BuildSession::start(&storage).unwrap();
+        let fetch = |remote: &RemoteRecord| {
+            registry
+                .upsert_remote(&remote.name, &remote.registry_host, None)
+                .unwrap();
+            let base = materialize_remote_base_root(
+                &registry,
+                &storage,
+                &session,
+                &remote.name,
+                "sample:latest",
+                Architecture::X86_64,
+                false,
+            )
+            .unwrap();
+            fs::read_to_string(base.root.join("origin")).unwrap()
+        };
+        let (first, second) = (image("first"), image("second"));
+        assert_eq!(fetch(&first), "first");
+        assert_eq!(fetch(&second), "second");
+        registry.remove_remote("fixture").unwrap();
+        assert_eq!(fetch(&first), "first");
+        assert_eq!(fetch(&second), "second");
+    }
+
+    #[test]
+    fn a_pinned_reference_binds_an_index_as_it_binds_a_manifest() {
+        let config = br#"{"architecture":"amd64","os":"linux"}"#.to_vec();
+        let manifest = format!(
+            r#"{{"config":{{"digest":"{}","size":{}}},"layers":[]}}"#,
+            sha256_prefixed(&config),
+            config.len()
+        )
+        .into_bytes();
+        let child = sha256_prefixed(&manifest);
+        let index = format!(
+            r#"{{"manifests":[{{"digest":"{child}","size":{},"platform":{{"architecture":"amd64","os":"linux"}}}}]}}"#,
+            manifest.len()
+        )
+        .into_bytes();
+        let routes = BTreeMap::from([
+            (format!("/v2/sample/manifests/{child}"), manifest.clone()),
+            (
+                format!("/v2/sample/blobs/{}", sha256_prefixed(&config)),
+                config,
+            ),
+        ]);
+        let foreign = sha256_prefixed(b"the image the build file names");
+        for root in [index, manifest] {
+            for digest_header in [false, true] {
+                let remote = serve_registry(root.clone(), routes.clone(), digest_header);
+                let client = RegistryHttpClient::new(&remote).unwrap();
+                let resolve = |digest: &str| {
+                    let image = parse_remote_image_reference(&format!("sample@{digest}")).unwrap();
+                    resolve_remote_image(&client, &remote, &image, Architecture::X86_64)
+                };
+                assert_eq!(
+                    resolve(&sha256_prefixed(&root)).unwrap().manifest_digest,
+                    child
+                );
+                let error = format!("{:#}", resolve(&foreign).unwrap_err());
+                assert!(
+                    error.contains("does not match received manifest"),
+                    "digest header {digest_header}: {error}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn manifest_digest_binds_received_bytes() {
@@ -2801,7 +3513,9 @@ fn open_oci_layer_decoder(path: &Path, media_type: Option<&str>) -> Result<Box<d
         .map(|value| value.contains("+gzip") || value.contains(".gzip"))
         .unwrap_or_else(|| magic.starts_with(&[0x1f, 0x8b]));
     if gzip {
-        Ok(Box::new(GzDecoder::new(std::io::BufReader::new(file))))
+        // A layer may be several gzip members back to back, one per file in
+        // eStargz images.
+        Ok(Box::new(MultiGzDecoder::new(std::io::BufReader::new(file))))
     } else {
         Ok(Box::new(std::io::BufReader::new(file)))
     }
@@ -2812,12 +3526,19 @@ fn apply_oci_archive<R: Read>(
     rootfs: &Path,
     entry_limit: u64,
 ) -> Result<u64> {
+    let _umask = ImageUmask::enter();
     let mut entries = 0_u64;
+    let mut written = BTreeSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         entries += 1;
         if entries > entry_limit {
             return Err(OciEntryBudgetExceeded.into());
+        }
+        let entry_type = entry.header().entry_type();
+        // Defaults for the entries after it, under a name that is no file's.
+        if entry_type.is_pax_global_extensions() {
+            continue;
         }
         let relative = normalize_archive_entry_path(&entry.path()?)?;
         if relative.as_os_str().is_empty() {
@@ -2825,16 +3546,18 @@ fn apply_oci_archive<R: Read>(
         }
 
         if let Some(action) = classify_whiteout(&relative) {
-            apply_whiteout(rootfs, action)?;
+            apply_whiteout(rootfs, action, &written)?;
             continue;
         }
+        refuse_unsupported_layer_entry(&mut entry, &relative)?;
+        let metadata = LayerEntryMetadata::read(&mut entry, &relative)?;
+        written.insert(relative.clone());
 
-        let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
             let destination = prepare_rootfs_destination(rootfs, &relative)?;
             match fs::symlink_metadata(&destination) {
-                Ok(metadata) => {
-                    if metadata.file_type().is_symlink() || metadata.is_dir() == false {
+                Ok(existing) => {
+                    if existing.file_type().is_symlink() || existing.is_dir() == false {
                         remove_existing_path(&destination)?;
                         fs::create_dir(&destination)?;
                     }
@@ -2844,10 +3567,7 @@ fn apply_oci_archive<R: Read>(
                 }
                 Err(error) => return Err(error.into()),
             }
-            fs::set_permissions(
-                &destination,
-                fs::Permissions::from_mode(entry.header().mode().unwrap_or(0o755)),
-            )?;
+            metadata.apply(&destination, 0o755)?;
             continue;
         }
 
@@ -2859,6 +3579,7 @@ fn apply_oci_archive<R: Read>(
                 .link_name()?
                 .context("OCI symlink entry missing target")?;
             symlink(target, &destination)?;
+            metadata.apply_owner(&destination)?;
             continue;
         }
 
@@ -2872,28 +3593,115 @@ fn apply_oci_archive<R: Read>(
             continue;
         }
 
-        if entry_type.is_character_special()
-            || entry_type.is_block_special()
-            || entry_type.is_fifo()
-        {
-            bail!(
-                "OCI special file entry types are not supported: {}",
-                relative.display()
-            );
-        }
-
-        if entry_type.is_file() == false {
-            continue;
-        }
-
         entry.unpack(&destination)?;
-        fs::set_permissions(
-            &destination,
-            fs::Permissions::from_mode(entry.header().mode().unwrap_or(0o644)),
-        )?;
+        metadata.apply(&destination, 0o644)?;
     }
 
     Ok(entries)
+}
+
+// What a layer says about a file besides its bytes. A service that runs under
+// its own user, or on a file capability, does not work without it.
+struct LayerEntryMetadata {
+    uid: u32,
+    gid: u32,
+    mode: Option<u32>,
+    xattrs: Vec<(std::ffi::CString, Vec<u8>)>,
+}
+
+impl LayerEntryMetadata {
+    fn read<R: Read>(entry: &mut tar::Entry<'_, R>, relative: &Path) -> Result<Self> {
+        let header = entry.header();
+        let owner = |id: std::io::Result<u64>| match u32::try_from(id.unwrap_or(0)) {
+            Ok(id) if id != u32::MAX => Ok(id),
+            _ => bail!("OCI layer entry has no valid owner: {}", relative.display()),
+        };
+        let (uid, gid) = (owner(header.uid())?, owner(header.gid())?);
+        let mode = header.mode().ok();
+        let mut xattrs = Vec::new();
+        if let Some(extensions) = entry.pax_extensions()? {
+            for extension in extensions {
+                let extension = extension?;
+                let Some(name) = extension.key_bytes().strip_prefix(b"SCHILY.xattr.") else {
+                    continue;
+                };
+                // The others, such as security labels and overlay markers,
+                // belong to the machine the layer was packed on.
+                if name == b"security.capability" || name.starts_with(b"user.") {
+                    xattrs.push((
+                        std::ffi::CString::new(name)?,
+                        extension.value_bytes().to_vec(),
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            uid,
+            gid,
+            mode,
+            xattrs,
+        })
+    }
+
+    fn apply_owner(&self, destination: &Path) -> Result<()> {
+        std::os::unix::fs::lchown(destination, Some(self.uid), Some(self.gid))
+            .with_context(|| format!("failed to set the owner of {}", destination.display()))
+    }
+
+    fn apply(&self, destination: &Path, default_mode: u32) -> Result<()> {
+        // chown clears set-id bits and security.capability, so it goes first.
+        self.apply_owner(destination)?;
+        fs::set_permissions(
+            destination,
+            fs::Permissions::from_mode(self.mode.unwrap_or(default_mode)),
+        )?;
+        for (name, value) in &self.xattrs {
+            set_xattr(destination, name, value)?;
+        }
+        Ok(())
+    }
+}
+
+// An entry that cannot be unpacked as it was packed fails the import: an image
+// that lacks a file, or has a wrong one, must not pass for the real one.
+fn refuse_unsupported_layer_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    relative: &Path,
+) -> Result<()> {
+    let entry_type = entry.header().entry_type();
+    if entry_type.is_character_special() || entry_type.is_block_special() || entry_type.is_fifo() {
+        bail!(
+            "OCI special file entry types are not supported: {}",
+            relative.display()
+        );
+    }
+    // The holes of a sparse file expand outside the byte budget.
+    let mut sparse = entry_type.is_gnu_sparse();
+    if let Some(extensions) = entry.pax_extensions()? {
+        for extension in extensions {
+            sparse |= extension?.key_bytes().starts_with(b"GNU.sparse.");
+        }
+    }
+    if sparse {
+        bail!(
+            "OCI sparse file entries are not supported: {}; pack the layer without sparse files",
+            relative.display()
+        );
+    }
+    // A contiguous file is a regular file with a hint about its placement.
+    if entry_type.is_dir()
+        || entry_type.is_symlink()
+        || entry_type.is_hard_link()
+        || entry_type.is_file()
+        || entry_type.is_contiguous()
+    {
+        return Ok(());
+    }
+    bail!(
+        "OCI layer entry has unsupported type {:?}: {}",
+        char::from(entry_type.as_byte()),
+        relative.display()
+    );
 }
 
 fn prepare_rootfs_destination(rootfs: &Path, relative: &Path) -> Result<PathBuf> {
@@ -2988,11 +3796,23 @@ fn classify_whiteout(path: &Path) -> Option<WhiteoutAction> {
     Some(WhiteoutAction::Remove(parent.join(removed)))
 }
 
-fn apply_whiteout(rootfs: &Path, action: WhiteoutAction) -> Result<()> {
+fn apply_whiteout(
+    rootfs: &Path,
+    action: WhiteoutAction,
+    written: &BTreeSet<PathBuf>,
+) -> Result<()> {
     match action {
         WhiteoutAction::Remove(path) => {
             let target = prepare_rootfs_destination(rootfs, &path)?;
-            remove_existing_path(&target)
+            if layer_wrote(written, &path) == false {
+                return remove_existing_path(&target);
+            }
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) if metadata.is_dir() => {
+                    remove_lower_layer_entries(rootfs, &path, written)
+                }
+                _ => Ok(()),
+            }
         }
         WhiteoutAction::Opaque(path) => {
             let directory = prepare_rootfs_destination(rootfs, &path)?;
@@ -3004,17 +3824,41 @@ fn apply_whiteout(rootfs: &Path, action: WhiteoutAction) -> Result<()> {
                             path.display()
                         );
                     }
-                    for entry in fs::read_dir(&directory)? {
-                        let entry = entry?;
-                        remove_existing_path(&entry.path())?;
-                    }
-                    Ok(())
+                    remove_lower_layer_entries(rootfs, &path, written)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
             }
         }
     }
+}
+
+// Whether this layer already wrote the path or anything beneath it. Paths order
+// by component, so whatever lies beneath one sorts directly after it.
+fn layer_wrote(written: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    written
+        .range(path.to_path_buf()..)
+        .next()
+        .is_some_and(|candidate| candidate.starts_with(path))
+}
+
+// A whiteout hides what lower layers left, wherever it stands in its own
+// archive, so entries this layer has already written stay.
+fn remove_lower_layer_entries(
+    rootfs: &Path,
+    directory: &Path,
+    written: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(rootfs.join(directory))? {
+        let entry = entry?;
+        let relative = directory.join(entry.file_name());
+        if layer_wrote(written, &relative) == false {
+            remove_existing_path(&entry.path())?;
+        } else if entry.file_type()?.is_dir() {
+            remove_lower_layer_entries(rootfs, &relative, written)?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_existing_path(path: &Path) -> Result<()> {
@@ -3032,7 +3876,13 @@ fn remove_existing_path(path: &Path) -> Result<()> {
     }
 }
 
-fn apply_copy(ctx: &BuildCtx, copy: &crate::plan::ResolvedCopy) -> Result<()> {
+fn apply_copy(
+    ctx: &BuildCtx,
+    copy: &crate::plan::ResolvedCopy,
+    step: &ResolvedBuildStep,
+    parent_key: &str,
+    step_key: &str,
+) -> Result<()> {
     let (context_root, matches) =
         resolve_context_matches_for_copy(ctx.contexts, Some(&ctx.copy_match_cache), copy)?;
     copy_context_matches(
@@ -3040,7 +3890,18 @@ fn apply_copy(ctx: &BuildCtx, copy: &crate::plan::ResolvedCopy) -> Result<()> {
         &context_root,
         &matches,
         &copy.destination,
-    )
+    )?;
+    // The key was computed before the copy, and restoring a large workspace can
+    // lie in between. A source edited meanwhile must not be cached under the key
+    // of its earlier content: every later build of that content would reuse it.
+    if compute_step_cache_key(parent_key, ctx.target_arch, step, ctx.contexts, None)? != step_key {
+        bail!(
+            "COPY source {} in context {} changed while it was copied; build again",
+            copy.source,
+            copy.context
+        );
+    }
+    Ok(())
 }
 
 // COPY runs on the builder host as root, so every destination is resolved in
@@ -3052,13 +3913,28 @@ fn copy_context_matches(
     matches: &[PathBuf],
     destination: &str,
 ) -> Result<()> {
-    let destination_is_directory = matches.len() > 1 || destination.ends_with('/');
+    let destination_is_directory = copies_into_directory(matches, destination);
     let destination = Path::new(destination);
     if destination_is_directory {
         confined_workspace_path(workspace_root, destination, true, true)?;
     }
 
     for source in matches {
+        // The context root has no name of its own: only its contents go into
+        // the directory, whatever the host calls it.
+        if destination_is_directory && is_context_root(context_root, source) {
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                copy_context_entry(
+                    context_root,
+                    &entry.path(),
+                    workspace_root,
+                    &destination.join(entry.file_name()),
+                )?;
+            }
+            continue;
+        }
+
         let metadata = fs::symlink_metadata(&source)?;
         if metadata.file_type().is_socket() {
             bail!("COPY rejects sockets: {}", source.display());
@@ -3071,7 +3947,7 @@ fn copy_context_matches(
         }
 
         let target = if destination_is_directory {
-            destination.join(source.file_name().unwrap_or_else(|| OsStr::new("copy")))
+            destination.join(copy_target_name(source))
         } else {
             destination.to_path_buf()
         };
@@ -3080,6 +3956,20 @@ fn copy_context_matches(
     }
 
     Ok(())
+}
+
+fn copies_into_directory(matches: &[PathBuf], destination: &str) -> bool {
+    matches.len() > 1 || destination.ends_with('/')
+}
+
+fn is_context_root(context_root: &Path, source: &Path) -> bool {
+    source
+        .strip_prefix(context_root)
+        .is_ok_and(|relative| relative.components().all(|part| part == Component::CurDir))
+}
+
+fn copy_target_name(source: &Path) -> &OsStr {
+    source.file_name().unwrap_or_else(|| OsStr::new("copy"))
 }
 
 // Resolve the absolute container `path` beneath `workspace_root` the way the
@@ -3194,8 +4084,8 @@ fn copy_survivors(
         .filter(|pattern| !pattern.contains('*'))
         .map(|pattern| workspace_root.join(pattern.trim_start_matches('/')))
         .collect::<BTreeSet<_>>();
-    // A leaf-only SURVIVE still needs its parents. Creating them implicitly
-    // would use the builder's umask and can make EXECUTE unreachable.
+    // A leaf-only SURVIVE still needs its parents, with the modes they have in
+    // the workspace.
     let mut parents = BTreeSet::new();
     for source in matched {
         let relative = source.strip_prefix(workspace_root)?;
@@ -3241,9 +4131,6 @@ fn assemble_app_tree(
     resolved: &ResolvedBuildSpec,
 ) -> Result<()> {
     fs::create_dir_all(final_tree)?;
-    // rootfs is the public portion of an artifact envelope. Its descendants
-    // retain their copied source modes, while the root must remain traversable.
-    fs::set_permissions(final_tree, fs::Permissions::from_mode(0o755))?;
     if resolved.survives.is_empty() {
         bail!("app builds require at least one SURVIVE path");
     }
@@ -3254,6 +4141,9 @@ fn assemble_app_tree(
     }
 
     copy_survivors(workspace_root, final_tree, &matched, &resolved.survives)?;
+    // rootfs is the public portion of an artifact envelope. Its descendants
+    // retain their copied source modes, while the root must remain traversable.
+    fs::set_permissions(final_tree, fs::Permissions::from_mode(0o755))?;
 
     let execute = resolved
         .execute
@@ -3360,6 +4250,8 @@ fn resolve_survivors(workspace_root: &Path, patterns: &[String]) -> Result<Vec<P
     for pattern in patterns {
         let relative_pattern = pattern.trim_start_matches('/');
         if relative_pattern.contains('*') {
+            let mut selected = false;
+            let mut linked_parents = Vec::new();
             for entry in WalkDir::new(workspace_root)
                 .follow_links(false)
                 .min_depth(1)
@@ -3369,7 +4261,26 @@ fn resolve_survivors(workspace_root: &Path, patterns: &[String]) -> Result<Vec<P
                 let relative = path_to_unix(relative);
                 if match_pattern(relative_pattern, &relative)? {
                     results.insert(entry.path().to_path_buf());
+                    selected = true;
+                } else if entry.path_is_symlink()
+                    && matches_parent_of_pattern(relative_pattern, &relative)?
+                    && workspace_runtime_path(workspace_root, &Path::new("/").join(&relative), true)
+                        .is_ok_and(|target| target.is_dir())
+                {
+                    linked_parents.push(relative);
                 }
+            }
+            // Nothing beneath a symlinked directory is ever selected, as for a
+            // literal path. The recipe's author has to hear of it.
+            linked_parents.sort();
+            if let Some(parent) = linked_parents.first() {
+                if selected == false {
+                    bail!("SURVIVE {pattern} traverses symlinked parent /{parent}");
+                }
+                eprintln!(
+                    "discombobulator: warning: SURVIVE {pattern} selects nothing beneath symlinked /{}",
+                    linked_parents.join(", /")
+                );
             }
         } else {
             // Inspect the workspace entry itself: `.exists()` would follow an
@@ -3473,8 +4384,9 @@ fn publish_cached_artifact(
     if let Some(parent) = cached_artifact.parent() {
         fs::create_dir_all(parent)?;
     }
+    fs::File::open(&staged_blob)?.sync_all()?;
     match fs::rename(&staged_blob, &cached_artifact) {
-        Ok(()) => {}
+        Ok(()) => sync_parent(&cached_artifact)?,
         Err(error) if cached_artifact.exists() => {
             let _ = error;
         }
@@ -3592,8 +4504,6 @@ fn emit_btrfs_blob(
     let mount = LoopbackBtrfs::new_in(temp_root, artifact_root)?;
     let subvolume = mount.create_subvolume("artifact")?;
     copy_tree(artifact_root, &subvolume)?;
-    // copy_tree preserves children; the newly created subvolume has its own mode.
-    fs::set_permissions(&subvolume, fs::metadata(artifact_root)?.permissions())?;
     mount.send_subvolume(&subvolume, &output_temp, artifact_key)?;
     fs::rename(&output_temp, output_path)?;
     Ok(())
@@ -3608,6 +4518,22 @@ fn materialize_output_blob(
         return Ok(());
     }
 
+    replace_output(output_path, |staged| {
+        if let Some(prefix_bytes) = prefix {
+            let mut output = fs::File::create(staged)?;
+            output.write_all(prefix_bytes)?;
+            let mut input = fs::File::open(cached_artifact)?;
+            std::io::copy(&mut input, &mut output)?;
+            Ok(())
+        } else {
+            copy_blob_file(cached_artifact, staged)
+        }
+    })
+}
+
+// Two builds may write the same output at once. Each writes under a name of its
+// own, so the output is always the whole file of one of them.
+fn replace_output(output_path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let output_parent = output_path
         .parent()
         .map(Path::to_path_buf)
@@ -3619,17 +4545,10 @@ fn materialize_output_blob(
             .file_name()
             .unwrap_or_else(|| OsStr::new("artifact.zst")),
     );
-    if let Some(prefix_bytes) = prefix {
-        let mut output = fs::File::create(&staged_output)?;
-        output.write_all(prefix_bytes)?;
-        let mut input = fs::File::open(cached_artifact)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.sync_all()?;
-    } else {
-        copy_blob_file(cached_artifact, &staged_output)?;
-    }
+    write(&staged_output)?;
+    fs::File::open(&staged_output)?.sync_all()?;
     fs::rename(&staged_output, output_path)?;
-    Ok(())
+    sync_parent(output_path)
 }
 
 fn copy_blob_file(source: &Path, destination: &Path) -> Result<()> {
@@ -3667,6 +4586,7 @@ fn copy_elf_runtime_closure(
     let mut copying = BTreeSet::new();
     let mut pending = BTreeSet::new();
     let mut inspected = BTreeSet::new();
+    let mut unresolved = Vec::new();
     for source in matched {
         let relative = source.strip_prefix(workspace_root)?;
         let virtual_path = Path::new("/").join(relative);
@@ -3708,9 +4628,10 @@ fn copy_elf_runtime_closure(
             )?;
             pending.insert(interpreter);
         }
-        for dependency in
-            resolve_elf_needed_libraries(workspace_root, &path, environment, target_arch)?
-        {
+        let (needed, missing) =
+            resolve_elf_needed_libraries(workspace_root, &path, environment, target_arch)?;
+        unresolved.extend(missing.into_iter().map(|library| (path.clone(), library)));
+        for dependency in needed {
             let dependency = copy_runtime_path(
                 workspace_root,
                 &dependency,
@@ -3720,6 +4641,39 @@ fn copy_elf_runtime_closure(
             )?;
             pending.insert(dependency);
         }
+    }
+    if unresolved.is_empty() {
+        return Ok(());
+    }
+
+    // The target loader also accepts a library its process has already loaded
+    // under that soname, from any directory: a JDK's launcher loads libjvm.so
+    // before libjava.so, which needs it. What the artifact holds may do so.
+    let mut provided = BTreeMap::new();
+    for path in inspected {
+        let Ok(source) = workspace_runtime_path(final_tree, &path, true) else {
+            continue;
+        };
+        if elf_matches_target_architecture(&source, target_arch)? {
+            if let Some(soname) = read_elf_dynamic_names(&source, "(SONAME)")?.pop() {
+                provided.entry(soname).or_insert(path);
+            }
+        }
+    }
+    for (path, library) in unresolved {
+        let Some(provider) = provided.get(&library) else {
+            bail!(
+                "unable to resolve target ELF dependency {} for {} inside workspace {}",
+                library,
+                path.display(),
+                workspace_root.display()
+            );
+        };
+        eprintln!(
+            "discombobulator: warning: {} finds {library} only if its process has loaded {} before",
+            path.display(),
+            provider.display()
+        );
     }
     Ok(())
 }
@@ -3837,6 +4791,14 @@ fn read_bundle_ldd_dependencies(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn read_elf_needed_libraries(path: &Path) -> Result<Vec<String>> {
+    let mut needed = read_elf_dynamic_names(path, "(NEEDED)")?;
+    needed.sort();
+    needed.dedup();
+    Ok(needed)
+}
+
+// The names that the dynamic entries of one kind hold.
+fn read_elf_dynamic_names(path: &Path, tag: &str) -> Result<Vec<String>> {
     let output = Command::new("readelf")
         .env("LC_ALL", "C")
         .arg("-d")
@@ -3847,9 +4809,9 @@ fn read_elf_needed_libraries(path: &Path) -> Result<Vec<String>> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut needed = Vec::new();
+    let mut names = Vec::new();
     for line in stdout.lines() {
-        if line.contains("(NEEDED)") == false {
+        if line.contains(tag) == false {
             continue;
         }
         let Some(start) = line.find('[') else {
@@ -3858,11 +4820,9 @@ fn read_elf_needed_libraries(path: &Path) -> Result<Vec<String>> {
         let Some(end) = line[start + 1..].find(']') else {
             continue;
         };
-        needed.push(line[start + 1..start + 1 + end].to_string());
+        names.push(line[start + 1..start + 1 + end].to_string());
     }
-    needed.sort();
-    needed.dedup();
-    Ok(needed)
+    Ok(names)
 }
 
 fn read_elf_dynamic_search_paths(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
@@ -4043,17 +5003,19 @@ fn target_multiarch_directory(target_arch: Architecture) -> &'static str {
     }
 }
 
+// The libraries an ELF needs, and the names its own search does not find.
 fn resolve_elf_needed_libraries(
     workspace_root: &Path,
     elf_path: &Path,
     environment: &[(String, String)],
     target_arch: Architecture,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let source = workspace_runtime_path(workspace_root, elf_path, true)?;
     let needed = read_elf_needed_libraries(&source)?;
     let (rpath, runpath) = read_elf_dynamic_search_paths(&source)?;
     let search = runtime_search_paths(elf_path, environment, &rpath, &runpath, target_arch)?;
     let mut resolved = Vec::new();
+    let mut missing = Vec::new();
     for library in needed {
         let direct = Path::new(&library);
         let candidate = if direct.is_absolute() {
@@ -4077,19 +5039,14 @@ fn resolve_elf_needed_libraries(
             }
             selected
         };
-        let Some(path) = candidate else {
-            bail!(
-                "unable to resolve target ELF dependency {} for {} inside workspace {}",
-                library,
-                elf_path.display(),
-                workspace_root.display()
-            );
-        };
-        resolved.push(path);
+        match candidate {
+            Some(path) => resolved.push(path),
+            None => missing.push(library),
+        }
     }
     resolved.sort();
     resolved.dedup();
-    Ok(resolved)
+    Ok((resolved, missing))
 }
 
 fn copy_runtime_path(
@@ -4107,6 +5064,12 @@ fn copy_runtime_path(
         bail!("target runtime symlink cycle at {}", normalized.display());
     }
     let source_path = workspace_runtime_path(workspace_root, &normalized, false)?;
+    if let Some(target) = projected_link_target(workspace_root, final_tree, &normalized)? {
+        copy_runtime_path(workspace_root, &target, final_tree, copied, copying)?;
+        copying.remove(&normalized);
+        copied.insert(normalized.clone());
+        return Ok(normalized);
+    }
     let destination = runtime_destination_path(final_tree, &normalized)?;
     let canonical = Path::new("/").join(source_path.strip_prefix(workspace_root)?);
     if canonical != normalized {
@@ -4179,6 +5142,35 @@ fn copy_runtime_path(
     copying.remove(&normalized);
     copied.insert(normalized.clone());
     Ok(normalized)
+}
+
+// SURVIVE copies symlinks as they are, so the artifact may already hold the
+// workspace's own link at `path` or at one of its parents.  Return where that
+// link leads: only its target can still be missing.  Any other symlink there is
+// left for runtime_destination_path to reject.
+fn projected_link_target(
+    workspace_root: &Path,
+    final_tree: &Path,
+    path: &Path,
+) -> Result<Option<PathBuf>> {
+    let mut components = path.strip_prefix("/")?.components();
+    let mut parent = PathBuf::new();
+    while let Some(component) = components.next() {
+        let current = parent.join(component);
+        let projected = fs::read_link(final_tree.join(&current)).ok();
+        if projected != fs::read_link(workspace_root.join(&current)).ok() {
+            return Ok(None);
+        }
+        if let Some(target) = projected {
+            let target = Path::new("/")
+                .join(&parent)
+                .join(target)
+                .join(components.as_path());
+            return Ok(Some(PathBuf::from(normalize_absolute_path(&target)?)));
+        }
+        parent = current;
+    }
+    Ok(None)
 }
 
 fn runtime_destination_path(final_tree: &Path, path: &Path) -> Result<PathBuf> {
@@ -4264,6 +5256,24 @@ mod runtime_closure_tests {
     use super::*;
 
     #[test]
+    fn two_writers_of_one_output_do_not_share_a_file() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("out/prodigy.bundle.tar.zst");
+        replace_output(&output, |outer| {
+            fs::write(outer, "outer")?;
+            replace_output(&output, |inner| Ok(fs::write(inner, "inner")?))?;
+            assert_eq!(fs::read(&output)?, b"inner");
+            assert_eq!(fs::read(outer)?, b"outer");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"outer");
+        replace_output(&output, |_| bail!("stopped")).unwrap_err();
+        assert_eq!(fs::read(&output).unwrap(), b"outer");
+        assert_eq!(fs::read_dir(output.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn literal_directory_projects_descendants_without_following_links() {
         let workspace = tempfile::tempdir().unwrap();
         let app = workspace.path().join("app");
@@ -4281,6 +5291,67 @@ mod runtime_closure_tests {
             assert_eq!(fs::read_link(projected.join("link")).unwrap(), Path::new("../other"));
             assert_eq!(output.path().join("other").exists(), pattern == "/");
         }
+    }
+
+    #[test]
+    fn wildcard_matches_names_that_repeat_its_last_literal() {
+        let workspace = tempfile::tempdir().unwrap();
+        for name in ["config.json.js", "config.js", "config.json", "js"] {
+            fs::write(workspace.path().join(name), name).unwrap();
+        }
+        let expected = ["config.js", "config.json.js"].map(|name| workspace.path().join(name));
+        assert_eq!(
+            resolve_survivors(workspace.path(), &["/*.js".into()]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve_context_matches(workspace.path(), "./*.js").unwrap(),
+            expected
+        );
+        assert!(component_matches("a*a", "a") == false);
+        assert!(component_matches("lib*.so*", "libfoo.so.1"));
+    }
+
+    #[test]
+    fn wildcard_through_a_symlinked_directory_is_never_silent() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        fs::create_dir_all(root.join("usr/lib")).unwrap();
+        fs::write(root.join("usr/lib/libc.so.6"), b"c").unwrap();
+        symlink("usr/lib", root.join("lib")).unwrap();
+        fs::create_dir_all(root.join("app/v1")).unwrap();
+        fs::write(root.join("app/v1/tool"), b"tool").unwrap();
+        symlink("/app/v1", root.join("app/current")).unwrap();
+        symlink("v1/tool", root.join("app/tool")).unwrap();
+        symlink("/gone", root.join("opt")).unwrap();
+        let resolve = |pattern: &str| resolve_survivors(root, &[pattern.to_string()]);
+
+        for (pattern, parent) in [
+            ("/lib/*", "/lib"),
+            ("/l*/libc.so.*", "/lib"),
+            ("/app/current/*", "/app/current"),
+            ("/app/c*/tool", "/app/current"),
+            ("/lib/tls/*", "/lib"),
+        ] {
+            let error = resolve(pattern).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!("SURVIVE {pattern} traverses symlinked parent {parent}")
+            );
+        }
+        // A literal path says the same.
+        assert!(resolve("/lib/libc.so.6")
+            .unwrap_err()
+            .to_string()
+            .contains("traverses symlinked parent /lib"));
+
+        // The link itself, a pattern that finds something, and one that has
+        // nothing to find stay what they were.
+        assert_eq!(resolve("/li*").unwrap(), [root.join("lib")]);
+        assert_eq!(resolve("/app/*/tool").unwrap(), [root.join("app/v1/tool")]);
+        assert!(resolve("/app/tool/*").unwrap().is_empty());
+        assert!(resolve("/opt/*").unwrap().is_empty());
+        assert!(resolve("/usr/share/*").unwrap().is_empty());
     }
 
     #[test]
@@ -4611,6 +5682,119 @@ mod runtime_closure_tests {
         );
     }
 
+    // The least a shared library needs for its dynamic section to be read.
+    fn shared_library(arch: Architecture, soname: Option<&str>, needed: &[&str]) -> Vec<u8> {
+        let machine = match arch {
+            Architecture::X86_64 => 62u16,
+            Architecture::Arm64 => 183u16,
+            Architecture::Riscv64 => 243u16,
+        };
+        let mut strings = vec![0u8];
+        let mut dynamic = Vec::<(u64, u64)>::new();
+        for (tag, name) in needed
+            .iter()
+            .map(|name| (1, *name))
+            .chain(soname.map(|name| (14, name)))
+        {
+            dynamic.push((tag, strings.len() as u64));
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+        }
+        let dynamic_offset = 64 + 2 * 56u64;
+        let dynamic_size = (dynamic.len() as u64 + 3) * 16;
+        let strings_offset = dynamic_offset + dynamic_size;
+        dynamic.extend([(5, strings_offset), (10, strings.len() as u64), (0, 0)]);
+        let size = strings_offset + strings.len() as u64;
+
+        let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+        elf.resize(16, 0);
+        elf.extend(3u16.to_le_bytes());
+        elf.extend(machine.to_le_bytes());
+        elf.extend(1u32.to_le_bytes());
+        for value in [0u64, 64, 0] {
+            elf.extend(value.to_le_bytes());
+        }
+        elf.extend(0u32.to_le_bytes());
+        for value in [64u16, 56, 2, 0, 0, 0] {
+            elf.extend(value.to_le_bytes());
+        }
+        for (kind, offset, length) in [(1u32, 0, size), (2, dynamic_offset, dynamic_size)] {
+            elf.extend(kind.to_le_bytes());
+            elf.extend(4u32.to_le_bytes());
+            for value in [offset, offset, offset, length, length, 8] {
+                elf.extend(value.to_le_bytes());
+            }
+        }
+        for (tag, value) in dynamic {
+            elf.extend(tag.to_le_bytes());
+            elf.extend(value.to_le_bytes());
+        }
+        elf.extend(strings);
+        elf
+    }
+
+    #[test]
+    fn runtime_closure_accepts_a_soname_the_artifact_provides_elsewhere() {
+        let target_arch = host_architecture().unwrap();
+        let foreign = match target_arch {
+            Architecture::X86_64 => Architecture::Arm64,
+            Architecture::Arm64 | Architecture::Riscv64 => Architecture::X86_64,
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        fs::create_dir_all(root.join("opt/jdk/lib/server")).unwrap();
+        fs::create_dir_all(root.join("usr/lib")).unwrap();
+        let write = |path: &str, bytes: Vec<u8>| fs::write(root.join(path), bytes).unwrap();
+        write(
+            "opt/jdk/lib/libjava.so",
+            shared_library(target_arch, Some("libjava.so"), &["libjvm.so", "libc.so.6"]),
+        );
+        write(
+            "usr/lib/libc.so.6",
+            shared_library(target_arch, Some("libc.so.6"), &[]),
+        );
+        let provider = "opt/jdk/lib/server/libjvm.so";
+        let close = |survive: &str| {
+            let output = tempfile::tempdir().unwrap();
+            let patterns = [survive.to_string()];
+            let matched = resolve_survivors(root, &patterns)?;
+            copy_survivors(root, output.path(), &matched, &patterns)?;
+            copy_elf_runtime_closure(root, output.path(), &matched, &[], target_arch)?;
+            Ok::<_, anyhow::Error>(output)
+        };
+        let refused = |survive: &str| {
+            let error = format!("{:#}", close(survive).unwrap_err());
+            assert!(
+                error.contains(
+                    "unable to resolve target ELF dependency libjvm.so for /opt/jdk/lib/libjava.so"
+                ),
+                "{error}"
+            );
+        };
+
+        write(
+            provider,
+            shared_library(target_arch, Some("libjvm.so"), &["libc.so.6"]),
+        );
+        let output = close("/opt/jdk").unwrap();
+        assert!(output.path().join(provider).is_file());
+        assert!(output.path().join("usr/lib/libc.so.6").is_file());
+        // In the workspace, but not in the artifact.
+        refused("/opt/jdk/lib/libjava.so");
+        // The loader compares sonames, not file names.
+        write(provider, shared_library(target_arch, None, &[]));
+        refused("/opt/jdk");
+        fs::remove_file(root.join(provider)).unwrap();
+        refused("/opt/jdk");
+        // A library of another architecture never gets that far.
+        write(provider, shared_library(foreign, Some("libjvm.so"), &[]));
+        let error = format!("{:#}", close("/opt/jdk").unwrap_err());
+        assert!(
+            error.contains("target ELF architecture mismatch"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn runtime_closure_rejects_elf_for_the_wrong_target_architecture() {
         let executable = std::env::current_exe().unwrap();
@@ -4679,6 +5863,45 @@ mod runtime_closure_tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("symlink cycle"));
+    }
+
+    #[test]
+    fn runtime_closure_follows_workspace_links_a_survivor_projected() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir_all(workspace.path().join("usr/lib")).unwrap();
+        fs::write(workspace.path().join("usr/lib/libfoo.so.1.2"), b"foo").unwrap();
+        symlink(
+            "libfoo.so.1.2",
+            workspace.path().join("usr/lib/libfoo.so.1"),
+        )
+        .unwrap();
+        symlink("usr/lib", workspace.path().join("lib")).unwrap();
+        for (pattern, dependency) in [
+            ("/usr/lib", "/usr/lib/libfoo.so.1"),
+            ("/usr/lib/libfoo.so.1", "/usr/lib/libfoo.so.1"),
+            ("/", "/lib/libfoo.so.1"),
+            ("/lib", "/lib/libfoo.so.1"),
+        ] {
+            let output = tempfile::tempdir().unwrap();
+            let patterns = [pattern.to_string()];
+            let matched = resolve_survivors(workspace.path(), &patterns).unwrap();
+            copy_survivors(workspace.path(), output.path(), &matched, &patterns).unwrap();
+            copy_runtime_path(
+                workspace.path(),
+                Path::new(dependency),
+                output.path(),
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            )
+            .unwrap();
+            let library = output.path().join(dependency.trim_start_matches('/'));
+            assert_eq!(fs::read(&library).unwrap(), b"foo", "{pattern}");
+            assert_eq!(
+                fs::read_link(&library).unwrap(),
+                Path::new("libfoo.so.1.2"),
+                "{pattern}"
+            );
+        }
     }
 
     #[test]
@@ -4809,6 +6032,123 @@ mod workspace_confinement_tests {
     }
 
     #[test]
+    fn copy_replaces_an_inherited_hard_link_instead_of_writing_through_it() {
+        let fixture = fixture();
+        let bin = fixture.workspace.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("busybox"), b"busybox").unwrap();
+        fs::hard_link(bin.join("busybox"), bin.join("wget")).unwrap();
+        copy_context_matches(
+            &fixture.workspace,
+            &fixture.context,
+            &[fixture.context.join("payload.txt")],
+            "/bin/wget",
+        )
+        .unwrap();
+        assert_eq!(fs::read(bin.join("wget")).unwrap(), b"payload");
+        assert_eq!(fs::read(bin.join("busybox")).unwrap(), b"busybox");
+    }
+
+    // `COPY {src} . /app/` puts the context's contents in `/app`, so what the
+    // host calls the context directory reaches neither the image nor the key.
+    #[test]
+    fn copy_refuses_a_source_that_changed_after_its_key_was_computed() {
+        let project = TempDir::new().unwrap();
+        let storage = StorageRoot::discover(project.path().to_path_buf());
+        storage.ensure_layout().unwrap();
+        let session = BuildSession::start(&storage).unwrap();
+        let context = project.path().join("context");
+        let workspace = project.path().join("workspace");
+        fs::create_dir_all(context.join("app")).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fs::write(context.join("app/config"), b"before").unwrap();
+        let contexts = BTreeMap::from([("src".to_string(), context.clone())]);
+        let ctx = BuildCtx::new(
+            &storage,
+            &session,
+            &workspace,
+            Architecture::X86_64,
+            &contexts,
+        )
+        .unwrap();
+        let copy = crate::plan::ResolvedCopy {
+            context: "src".to_string(),
+            source: "app/*".to_string(),
+            destination: "/app/".to_string(),
+        };
+        let step = ResolvedBuildStep::Copy(copy.clone());
+        let key = |cache| {
+            compute_step_cache_key("parent", ctx.target_arch, &step, &contexts, cache).unwrap()
+        };
+
+        let before = key(Some(&ctx.copy_match_cache));
+        apply_copy(&ctx, &copy, &step, "parent", &before).unwrap();
+        for (name, content) in [("config", "after"), ("added", "new")] {
+            let keyed = key(None);
+            fs::write(context.join("app").join(name), content).unwrap();
+            let error = apply_copy(&ctx, &copy, &step, "parent", &keyed).unwrap_err();
+            assert!(format!("{error:#}").contains("changed while it was copied"));
+        }
+        ctx.copy_match_cache.borrow_mut().clear();
+        apply_copy(&ctx, &copy, &step, "parent", &key(None)).unwrap();
+        assert_eq!(fs::read(workspace.join("app/config")).unwrap(), b"after");
+    }
+
+    #[test]
+    fn context_root_copy_ignores_the_host_directory_name() {
+        let fixture = fixture();
+        fs::create_dir(fixture.context.join("sub")).unwrap();
+        fs::write(fixture.context.join("sub/.hidden"), b"hidden").unwrap();
+        fs::set_permissions(&fixture.context, fs::Permissions::from_mode(0o700)).unwrap();
+        for (source, destination) in [(".", "/app/"), ("./", "/")] {
+            let destination_root = fixture.workspace.join(&destination[1..]);
+            fs::create_dir_all(&destination_root).unwrap();
+            fs::set_permissions(&destination_root, fs::Permissions::from_mode(0o755)).unwrap();
+            copy_context_matches(
+                &fixture.workspace,
+                &fixture.context,
+                &resolve_context_matches(&fixture.context, source).unwrap(),
+                destination,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(destination_root.join("payload.txt")).unwrap(),
+                b"payload"
+            );
+            assert_eq!(
+                fs::read(destination_root.join("sub/.hidden")).unwrap(),
+                b"hidden"
+            );
+            assert!(!destination_root.join("context").exists());
+            let mode = fs::metadata(&destination_root)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
+        let renamed = fixture.context.with_file_name("renamed");
+        fs::create_dir_all(renamed.join("sub")).unwrap();
+        fs::write(renamed.join("payload.txt"), b"payload").unwrap();
+        fs::write(renamed.join("sub/.hidden"), b"hidden").unwrap();
+        fs::set_permissions(&renamed, fs::Permissions::from_mode(0o700)).unwrap();
+        let key = |context: &Path, source: &str| {
+            let step = ResolvedBuildStep::Copy(crate::plan::ResolvedCopy {
+                context: "src".to_string(),
+                source: source.to_string(),
+                destination: "/app/".to_string(),
+            });
+            let contexts = BTreeMap::from([("src".to_string(), context.to_path_buf())]);
+            compute_step_cache_key("parent", Architecture::X86_64, &step, &contexts, None).unwrap()
+        };
+        assert_eq!(key(&fixture.context, "."), key(&renamed, "."));
+        assert_eq!(
+            key(&fixture.context, "payload.txt"),
+            key(&renamed, "payload.txt")
+        );
+    }
+
+    #[test]
     fn workdir_creation_resolves_absolute_symlinks_inside_the_workspace() {
         let fixture = fixture();
         let created = confined_workspace_path(
@@ -4872,8 +6212,9 @@ fn copy_context_entry(
     }
 
     let destination = confined_workspace_path(workspace_root, destination, false, false)?;
-    // Replace an inherited leaf symlink; never write through it.
-    if fs::symlink_metadata(&destination).is_ok_and(|existing| existing.file_type().is_symlink()) {
+    // Replace an inherited leaf; never write through a symlink, nor into the
+    // other names of a hard link.
+    if fs::symlink_metadata(&destination).is_ok_and(|existing| existing.is_dir() == false) {
         fs::remove_file(&destination)?;
     }
     fs::copy(source, &destination)?;
@@ -4930,10 +6271,11 @@ fn copy_internal_entry(source: &Path, destination: &Path) -> Result<()> {
     copy_xattrs(source, destination)
 }
 
-// Preserves hardlinks within the copied tree in addition to what
-// copy_internal_entry preserves per entry.
+// Preserves hardlinks within the copied tree and the mode of its root, in
+// addition to what copy_internal_entry preserves per entry.
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)?;
+    fs::set_permissions(destination, fs::metadata(source)?.permissions())?;
     let mut linked = BTreeMap::<(u64, u64), PathBuf>::new();
     // Inode allocation order is observable in the Btrfs send stream.
     for entry in WalkDir::new(source)
@@ -4975,7 +6317,6 @@ fn make_fifo(path: &Path) -> Result<()> {
 
 fn copy_xattrs(source: &Path, destination: &Path) -> Result<()> {
     let source_c = path_cstring(source)?;
-    let destination_c = path_cstring(destination)?;
     let names = read_xattr_buffer(source, |buffer, size| unsafe {
         llistxattr(source_c.as_ptr(), buffer.cast(), size)
     })?;
@@ -4984,24 +6325,30 @@ fn copy_xattrs(source: &Path, destination: &Path) -> Result<()> {
         let value = read_xattr_buffer(source, |buffer, size| unsafe {
             lgetxattr(source_c.as_ptr(), name_c.as_ptr(), buffer.cast(), size)
         })?;
-        if unsafe {
-            lsetxattr(
-                destination_c.as_ptr(),
-                name_c.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
+        set_xattr(destination, &name_c, &value)?;
+    }
+    Ok(())
+}
+
+fn set_xattr(path: &Path, name: &std::ffi::CStr, value: &[u8]) -> Result<()> {
+    let path_c = path_cstring(path)?;
+    if unsafe {
+        lsetxattr(
+            path_c.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "failed to set extended attribute {} on {}",
+                name.to_string_lossy(),
+                path.display()
             )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error()).with_context(|| {
-                format!(
-                    "failed to copy extended attribute {} to {}",
-                    String::from_utf8_lossy(name),
-                    destination.display()
-                )
-            });
-        }
+        });
     }
     Ok(())
 }
@@ -5075,6 +6422,13 @@ fn match_pattern(pattern: &str, candidate: &str) -> Result<bool> {
     Ok(true)
 }
 
+// Whether the pattern could select something beneath the candidate.
+fn matches_parent_of_pattern(pattern: &str, candidate: &str) -> Result<bool> {
+    let pattern_parts: Vec<&str> = pattern.split('/').collect();
+    let depth = candidate.split('/').count();
+    Ok(depth < pattern_parts.len() && match_pattern(&pattern_parts[..depth].join("/"), candidate)?)
+}
+
 fn component_matches(pattern: &str, candidate: &str) -> bool {
     if pattern == "*" {
         return true;
@@ -5096,6 +6450,11 @@ fn component_matches(pattern: &str, candidate: &str) -> bool {
             offset += part.len();
             first = false;
             continue;
+        }
+
+        // The last literal must end the name, however often it occurs before.
+        if parts.peek().is_none() {
+            return candidate[offset..].ends_with(part);
         }
 
         if let Some(index) = candidate[offset..].find(part) {
@@ -5229,8 +6588,14 @@ impl LoopbackBtrfs {
 
 impl Drop for LoopbackBtrfs {
     fn drop(&mut self) {
-        let _ = Command::new("umount").arg(self.mount_dir.path()).status();
-        let _ = self.image_dir.path();
+        let unmounted = Command::new("umount")
+            .arg(self.mount_dir.path())
+            .status()
+            .is_ok_and(|status| status.success());
+        // Removing the directory of a mount that is still in use would delete
+        // through it. The session's own cleanup tries again.
+        self.mount_dir.disable_cleanup(unmounted == false);
+        self.image_dir.disable_cleanup(unmounted == false);
     }
 }
 
@@ -5320,6 +6685,9 @@ const ENOTSUP: i32 = 95;
 
 unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
+    fn umount2(path: *const std::ffi::c_char, flags: i32) -> i32;
+    fn syncfs(fd: i32) -> i32;
+    fn umask(mask: u32) -> u32;
     fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
     fn llistxattr(path: *const std::ffi::c_char, list: *mut std::ffi::c_char, size: usize)
         -> isize;
@@ -5368,6 +6736,15 @@ mod oci_import_budget_tests {
 
     const MIB: u64 = 1024 * 1024;
 
+    // Only root may give files away: these tests keep what they unpack.
+    pub(super) fn own_entry(header: &mut tar::Header) {
+        unsafe extern "C" {
+            fn getegid() -> u32;
+        }
+        header.set_uid(unsafe { libc_geteuid() }.into());
+        header.set_gid(unsafe { getegid() }.into());
+    }
+
     fn tar_with_files(files: &[(&str, u64)]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for (path, size) in files {
@@ -5375,6 +6752,7 @@ mod oci_import_budget_tests {
             header.set_entry_type(tar::EntryType::Regular);
             header.set_mode(0o644);
             header.set_size(*size);
+            own_entry(&mut header);
             header.set_cksum();
             builder
                 .append_data(&mut header, path, std::io::repeat(0).take(*size))
@@ -5511,6 +6889,261 @@ mod oci_import_budget_tests {
             ),
             "OCI image exceeds its archive entry budget",
         );
+    }
+
+    #[test]
+    fn gzip_layer_of_several_members_is_unpacked_whole() {
+        let archive = tar_with_files(&[("first", 1), ("second", 1)]);
+        // Each file takes a header block and a data block.
+        let mut layer = gzip(&archive[..1024]);
+        layer.extend(gzip(&archive[1024..]));
+        let mut fixture = Fixture::new();
+        fixture
+            .unpack(&layer, "application/vnd.oci.image.layer.v1.tar+gzip")
+            .unwrap();
+        assert!(fixture.rootfs.join("first").exists());
+        assert!(fixture.rootfs.join("second").exists());
+    }
+
+    #[test]
+    fn opaque_whiteout_keeps_what_its_own_layer_already_wrote() {
+        let lower = tar_with_files(&[
+            ("home/.profile", 1),
+            ("home/sub/old", 1),
+            ("home/sub-old/file", 1),
+            ("other/file", 1),
+        ]);
+        let upper = tar_with_files(&[
+            ("home/.bashrc", 1),
+            ("home/sub/new", 1),
+            ("home/.wh..wh..opq", 0),
+            ("home/zshrc", 1),
+        ]);
+        let mut fixture = Fixture::new();
+        for layer in [lower, upper] {
+            fixture
+                .unpack(&layer, "application/vnd.oci.image.layer.v1.tar")
+                .unwrap();
+        }
+        for (path, kept) in [
+            ("home/.profile", false),
+            ("home/sub/old", false),
+            ("home/sub-old", false),
+            ("other/file", true),
+            ("home/.bashrc", true),
+            ("home/sub/new", true),
+            ("home/zshrc", true),
+        ] {
+            assert_eq!(fixture.rootfs.join(path).exists(), kept, "{path}");
+        }
+    }
+
+    #[test]
+    fn whiteout_of_a_name_keeps_what_its_own_layer_wrote() {
+        let lower = tar_with_files(&[
+            ("etc/app/old.conf", 1),
+            ("etc/app/keep/old", 1),
+            ("etc/app-old/file", 1),
+            ("etc/replaced", 1),
+            ("etc/gone", 1),
+        ]);
+        let added = [
+            ("etc/app/new.conf", 2),
+            ("etc/app/keep/new", 2),
+            ("etc/replaced", 2),
+        ];
+        let whiteouts = [
+            ("etc/.wh.app", 0),
+            ("etc/.wh.replaced", 0),
+            ("etc/.wh.gone", 0),
+        ];
+        for upper in [
+            [&added[..], &whiteouts[..]].concat(),
+            [&whiteouts[..], &added[..]].concat(),
+        ] {
+            let mut fixture = Fixture::new();
+            for layer in [&lower, &tar_with_files(&upper)] {
+                fixture
+                    .unpack(layer, "application/vnd.oci.image.layer.v1.tar")
+                    .unwrap();
+            }
+            for (path, size) in [
+                ("etc/app/old.conf", None),
+                ("etc/app/keep/old", None),
+                ("etc/gone", None),
+                ("etc/app-old/file", Some(1)),
+                ("etc/app/new.conf", Some(2)),
+                ("etc/app/keep/new", Some(2)),
+                ("etc/replaced", Some(2)),
+            ] {
+                let found = fs::metadata(fixture.rootfs.join(path))
+                    .map(|metadata| metadata.len())
+                    .ok();
+                assert_eq!(found, size, "{path}");
+            }
+        }
+    }
+
+    fn tar_with_entry(
+        entry_type: tar::EntryType,
+        path: &str,
+        data: &[u8],
+        adjust: impl FnOnce(&mut tar::Header),
+    ) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_mode(0o600);
+        header.set_size(data.len() as u64);
+        own_entry(&mut header);
+        adjust(&mut header);
+        builder.append_data(&mut header, path, data).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_contiguous_file_is_unpacked_like_a_regular_one() {
+        let mut fixture = Fixture::new();
+        fixture
+            .unpack(
+                &tar_with_entry(tar::EntryType::Continuous, "file", b"data", |_| {}),
+                "application/vnd.oci.image.layer.v1.tar",
+            )
+            .unwrap();
+        assert_eq!(fs::read(fixture.rootfs.join("file")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn entries_that_cannot_be_unpacked_whole_fail_the_layer() {
+        let hole = 64 * MIB;
+        let sparse = tar_with_entry(tar::EntryType::GNUSparse, "sparse", b"", |header| {
+            let header = header.as_gnu_mut().unwrap();
+            let octal = format!("{hole:011o}\0");
+            header.realsize.copy_from_slice(octal.as_bytes());
+            header.sparse[0].offset.copy_from_slice(octal.as_bytes());
+            header.sparse[0].numbytes.copy_from_slice(b"00000000000\0");
+        });
+        let mut pax_sparse = tar::Builder::new(Vec::new());
+        pax_sparse
+            .append_pax_extensions([
+                ("GNU.sparse.major", b"1".as_slice()),
+                ("GNU.sparse.name", b"sparse".as_slice()),
+            ])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o600);
+        header.set_size(4);
+        pax_sparse
+            .append_data(&mut header, "GNUSparseFile.0/sparse", b"0\n\n\n".as_slice())
+            .unwrap();
+        let unknown = tar_with_entry(tar::EntryType::new(b'V'), "volume", b"", |_| {});
+        for (layer, message) in [
+            (sparse, "sparse file entries are not supported: sparse"),
+            (
+                pax_sparse.into_inner().unwrap(),
+                "sparse file entries are not supported",
+            ),
+            (unknown, "unsupported type 'V': volume"),
+        ] {
+            let mut fixture = Fixture::new();
+            for name in ["sparse", "volume"] {
+                fs::write(fixture.rootfs.join(name), "lower").unwrap();
+            }
+            expect_error(
+                fixture.unpack(&layer, "application/vnd.oci.image.layer.v1.tar"),
+                message,
+            );
+            for name in ["sparse", "volume"] {
+                assert_eq!(fs::read(fixture.rootfs.join(name)).unwrap(), b"lower");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layer_names_the_owner_mode_and_capabilities_of_its_files() {
+        let read = |layer: Vec<u8>| {
+            let mut archive = Archive::new(layer.as_slice());
+            let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
+            LayerEntryMetadata::read(&mut entry, Path::new("file"))
+        };
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([
+                ("uid", b"3000000".as_slice()),
+                (
+                    "SCHILY.xattr.security.capability",
+                    b"\x01\0\0\x02".as_slice(),
+                ),
+                ("SCHILY.xattr.user.note", b"kept".as_slice()),
+                ("SCHILY.xattr.security.selinux", b"label".as_slice()),
+                ("SCHILY.xattr.trusted.overlay.opaque", b"y".as_slice()),
+            ])
+            .unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o4755);
+        header.set_size(0);
+        header.set_uid(1);
+        header.set_gid(999);
+        builder
+            .append_data(&mut header, "file", std::io::empty())
+            .unwrap();
+        let metadata = read(builder.into_inner().unwrap()).unwrap();
+        assert_eq!((metadata.uid, metadata.gid), (3_000_000, 999));
+        assert_eq!(metadata.mode, Some(0o4755));
+        let xattrs: Vec<_> = metadata
+            .xattrs
+            .iter()
+            .map(|(name, value)| (name.to_str().unwrap(), value.as_slice()))
+            .collect();
+        assert_eq!(
+            xattrs,
+            [
+                ("security.capability", b"\x01\0\0\x02".as_slice()),
+                ("user.note", b"kept".as_slice()),
+            ]
+        );
+
+        // chown(2) takes the largest ID for "leave it as it is".
+        for id in [u64::from(u32::MAX), u64::MAX] {
+            let layer = tar_with_entry(tar::EntryType::Regular, "file", b"", |header| {
+                header.set_uid(id)
+            });
+            assert!(read(layer).is_err());
+        }
+    }
+
+    #[test]
+    fn a_global_pax_header_is_not_a_file() {
+        let mut layer = tar_with_entry(
+            tar::EntryType::XGlobalHeader,
+            "pax_global_header",
+            b"13 comment=x\n",
+            |_| {},
+        );
+        // Drop the end-of-archive blocks so that the next entry follows.
+        layer.truncate(1024);
+        layer.extend(tar_with_files(&[("file", 1)]));
+        let mut fixture = Fixture::new();
+        fs::write(fixture.rootfs.join("pax_global_header"), "lower").unwrap();
+        fixture
+            .unpack(&layer, "application/vnd.oci.image.layer.v1.tar")
+            .unwrap();
+        assert!(fixture.rootfs.join("file").exists());
+        assert!(fixture.rootfs.join("pax_global_header").exists());
+    }
+
+    #[test]
+    fn run_environment_may_hold_an_empty_value() {
+        assert_eq!(
+            parse_run_env("EMPTY=").unwrap(),
+            ("EMPTY".to_string(), String::new())
+        );
+        assert_eq!(
+            parse_run_env("A=b=c").unwrap(),
+            ("A".to_string(), "b=c".to_string())
+        );
+        assert!(parse_run_env("=value").is_err());
+        assert!(parse_run_env("NAME").is_err());
     }
 
     #[test]

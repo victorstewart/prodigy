@@ -12,18 +12,64 @@
 #include <switchboard/kernel/tunnel.policy.h>
 #include <switchboard/kernel/wormhole.local.h>
 
-__attribute__((__always_inline__)) static inline bool switchboardPrivateDirectLinkLocalRouteMatches(
-    struct ethhdr *eth, void *end, struct ipv6hdr *outer)
+// Link-local addresses do not name a device, so the host routing table cannot
+// carry an envelope between them. Hand it to ct_link_ingress with the machine
+// whose route built it, which the envelope still names: a wormhole's provenance
+// header, or the destination of the packet inside.
+__attribute__((noinline)) static int containerHandOffLinkLocalEnvelope(struct __sk_buff *skb)
 {
-  if ((void *)(outer + 2) > end || outer->nexthdr != IPPROTO_IPV6 ||
-      outer->saddr.s6_addr[0] != 0xfe || (outer->saddr.s6_addr[1] & 0xc0) != 0x80 ||
-      outer->daddr.s6_addr[0] != 0xfe || (outer->daddr.s6_addr[1] & 0xc0) != 0x80) return false;
-  struct ipv6hdr *inner = outer + 1;
-  if (!switchboardContainerNetworkPrefixMatchesIPv6(inner->saddr.s6_addr) ||
-      !switchboardContainerNetworkPrefixMatchesIPv6(inner->daddr.s6_addr)) return false;
-  struct switchboard_overlay_machine_route_key key = {};
-  if (!overlayRouteKeyFromIPv6(inner->daddr.s6_addr32, &key)) return false;
-  struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(key.fragment);
+  void *end = (void *)(long)skb->data_end;
+  struct ethhdr *eth = (void *)(long)skb->data;
+  struct ipv6hdr *outer = (void *)(eth + 1);
+  if ((void *)(outer + 1) > end || eth->h_proto != BE_ETH_P_IPV6 ||
+      !overlayLinkLocal(outer->saddr.s6_addr) || !overlayLinkLocal(outer->daddr.s6_addr)) return 0;
+  __u32 machine = 0;
+  if (outer->nexthdr == IPPROTO_GRE)
+  {
+    struct switchboard_wormhole_overlay_header *wormhole = (void *)(outer + 1);
+    if ((void *)(wormhole + 1) > end) return 0;
+    machine = switchboardMakeOverlayMachineIdentity(wormhole->container[0], ((__u32)wormhole->container[1] << 16) |
+                                                                                ((__u32)wormhole->container[2] << 8) |
+                                                                                (__u32)wormhole->container[3]);
+  }
+  else if (outer->nexthdr == IPPROTO_IPV6)
+  {
+    struct ipv6hdr *inner = outer + 1;
+    if ((void *)(inner + 1) > end) return 0;
+    struct switchboard_overlay_machine_route_key key = {};
+    if (overlayRouteKeyFromIPv6(inner->daddr.s6_addr32, &key)) machine = key.fragment;
+    else lookupHostedIngressMachineFragmentIPv6(inner->daddr.s6_addr32, &machine);
+  }
+  else if (outer->nexthdr == IPPROTO_IPIP)
+  {
+    struct iphdr *inner = (void *)(outer + 1);
+    if ((void *)(inner + 1) > end) return 0;
+    lookupHostedIngressMachineFragmentIPv4(inner->daddr, &machine);
+  }
+  if (machine == 0) return 0;
+  skb->mark = SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK;
+  skb->priority = machine;
+  return 0;
+}
+
+__attribute__((__always_inline__)) static inline bool switchboardLinkLocalEnvelopeMatchesRoute(
+    struct ethhdr *eth, void *end, struct ipv6hdr *outer, __u32 machine)
+{
+  if ((void *)(outer + 1) > end || !overlayLinkLocal(outer->saddr.s6_addr) || !overlayLinkLocal(outer->daddr.s6_addr) ||
+      (outer->nexthdr != IPPROTO_IPV6 && outer->nexthdr != IPPROTO_IPIP && outer->nexthdr != IPPROTO_GRE)) return false;
+  if (machine == 0)
+  {
+    // A container program that names no machine hands over only traffic
+    // between containers.
+    struct ipv6hdr *inner = outer + 1;
+    struct switchboard_overlay_machine_route_key key = {};
+    if ((void *)(inner + 1) > end || outer->nexthdr != IPPROTO_IPV6 ||
+        !switchboardContainerNetworkPrefixMatchesIPv6(inner->saddr.s6_addr) ||
+        !switchboardContainerNetworkPrefixMatchesIPv6(inner->daddr.s6_addr) ||
+        !overlayRouteKeyFromIPv6(inner->daddr.s6_addr32, &key)) return false;
+    machine = key.fragment;
+  }
+  struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(machine);
   return route != NULL && route->family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 &&
       route->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC &&
       bpf_memcmp(outer->saddr.s6_addr, route->source6, sizeof(route->source6)) == 0 &&
@@ -31,20 +77,23 @@ __attribute__((__always_inline__)) static inline bool switchboardPrivateDirectLi
       bpf_memcmp(eth->h_dest, route->next_hop_mac, sizeof(route->next_hop_mac)) == 0;
 }
 
-// Runs on the host endpoint after NETKIT_PASS. The peer only creates this
-// marker after the same exact link-local direct route has passed this check.
-// This hook repeats the proof before choosing the physical device, so a mark
-// from untrusted traffic cannot authorize transit.
+// Runs on the host endpoint after NETKIT_PASS. The peer clears both fields of
+// every container packet and sets them only on an envelope it built itself.
+// This hook still proves that the envelope is exactly the named machine's
+// direct link-local route before choosing the physical device, so a mark from
+// untrusted traffic cannot authorize transit.
 SEC("tcx/ingress")
 int ct_link_ingress(struct __sk_buff *skb)
 {
   if (skb->mark != SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK) return TC_ACT_OK;
+  const __u32 machine = skb->priority;
   skb->mark = 0;
+  skb->priority = 0;
   void *end = (void *)(long)skb->data_end;
   struct ethhdr *eth = (void *)(long)skb->data;
   if ((void *)(eth + 1) > end || eth->h_proto != BE_ETH_P_IPV6) return TC_ACT_SHOT;
   struct ipv6hdr *outer = (void *)(eth + 1);
-  if (!switchboardPrivateDirectLinkLocalRouteMatches(eth, end, outer)) return TC_ACT_SHOT;
+  if (!switchboardLinkLocalEnvelopeMatchesRoute(eth, end, outer, machine)) return TC_ACT_SHOT;
   struct switchboard_overlay_egress_device6_value *egress = overlayEgressDevice6Lookup(outer->saddr.s6_addr);
   if (egress == NULL || !egress->ifindex) return TC_ACT_SHOT;
   bpf_memcpy(eth->h_source, egress->source_mac, ETH_ALEN);
@@ -100,6 +149,7 @@ __attribute__((__always_inline__)) static inline int containerEncapRemoteWormhol
   {
     return NETKIT_DROP;
   }
+  containerHandOffLinkLocalEnvelope(skb);
   return NETKIT_PASS;
 }
 
@@ -525,14 +575,9 @@ forward_to_host: ;
   if (outbound_action == TC_ACT_REDIRECT) return NETKIT_REDIRECT;
   if (outbound_action != TC_ACT_OK) return NETKIT_DROP;
 
-  data_end = (void *)(long)skb->data_end;
-  eth = (struct ethhdr *)(long)skb->data;
-  if ((void *)(eth + 1) > data_end) return NETKIT_DROP;
-  // Only the ordinary private, direct, link-local route crosses this handoff.
+  // Only an envelope between link-local addresses crosses this handoff.
   // Routed ULA/global paths retain their established host-stack behavior.
-  if (eth->h_proto == BE_ETH_P_IPV6 &&
-      switchboardPrivateDirectLinkLocalRouteMatches(eth, data_end, (struct ipv6hdr *)(eth + 1)))
-    skb->mark = SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK;
+  containerHandOffLinkLocalEnvelope(skb);
 
   // L3 netkit packets carry only a synthetic Ethernet placeholder, so a
   // direct bpf_redirect() to a MAC device is rejected by skb_do_redirect().

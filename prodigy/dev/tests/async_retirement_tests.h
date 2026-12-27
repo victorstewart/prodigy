@@ -146,4 +146,44 @@ static void testAsyncMachineRetirementJournalDurability(TestSuite& suite)
                      provider.transitions.empty(),
                  "retirement_final_clear_rejects_malformed_existing_carrier");
   }
+
+  // Another change is made while the journal is being written.
+  for (const auto& [uuid, first, second] : std::initializer_list<std::tuple<uint32_t, bool, bool>>{
+           {0x9914, true, true}, {0x9915, false, true}, {0x9916, false, false}})
+  {
+    TestBrain brain;
+    FenceIaaS provider;
+    brain.iaas = &provider;
+    brain.weAreMaster = true;
+    brain.nBrains = 1;
+    brain.holdRuntimePersistence = true;
+    auto [identityID, admitted, result] = beginRetirement(brain, uuid);
+    brain.commitMasterAuthorityStateChangeAsync({});
+    const uint64_t laterGeneration = brain.masterAuthorityRuntimeState.generation;
+    brain.finishRuntimePersistence(first);
+    if (first == false)
+    {
+      suite.expect(admitted && result->completions == 0 && brain.machineRetirementPersistencePending &&
+                       brain.retiredMachineIdentities.contains(identityID),
+                   "retirement_journal_failed_write_waits_for_the_later_revision_that_contains_it");
+      brain.finishRuntimePersistence(second);
+    }
+    if (first || second)
+    {
+      suite.expect(admitted && result->completions == 1 && result->durable && provider.active &&
+                       !brain.machineRetirementPersistencePending &&
+                       brain.retiredMachineIdentities.contains(identityID) &&
+                       brain.machineRetirementJournalPresent(brain.masterAuthorityRuntimeState),
+                   "retirement_journal_durable_under_a_later_revision_proceeds");
+    }
+    else
+    {
+      suite.expect(admitted && result->completions == 1 && !result->durable && !provider.active &&
+                       !brain.machineRetirementPersistencePending &&
+                       !brain.retiredMachineIdentities.contains(identityID) &&
+                       !brain.machineRetirementJournalPresent(brain.masterAuthorityRuntimeState) &&
+                       brain.masterAuthorityRuntimeState.generation > laterGeneration,
+                   "retirement_journal_superseded_failure_withdraws_only_its_journal");
+    }
+  }
 }

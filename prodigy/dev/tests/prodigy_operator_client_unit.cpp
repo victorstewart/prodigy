@@ -82,6 +82,16 @@ int main(void)
   expect(has(ask(session, "raise", "large", 1, operation), "\"budget\":7"), "budget_is_raised");
   expect(has(ask(session, "raise", "large", 1, operation), "\"budget\":7"), "a_retry_raises_it_once");
   expect(has(ask(session, "raise", "large", 1, "no"), "\"ok\":false"), "a_raise_needs_an_operation");
+  // The change commits but the Brain cannot say so: the app must repeat this
+  // operation, as after a lost connection, and not start another.
+  operation = "11111111-2222-4333-8444-666666666666";
+  cluster.unsureRaises = 1;
+  expect(has(ask(session, "raise", "large", 1, operation), "\"lost\":true"), "an_unknown_raise_is_not_a_refusal");
+  prodigy_operator_close(session);
+  session = connect(admin);
+  if (!session) return 1;
+  expect(has(ask(session, "raise", "large", 1, operation), "\"budget\":8"), "repeating_an_unknown_raise_raises_it_once");
+  expect(has(ask(session, "raise", "small", 1, operation), "\"lost\":false"), "a_refused_raise_is_final");
 
   // A second device waits for this administrator.
   cluster.approveAfterMs = -1;
@@ -116,6 +126,24 @@ int main(void)
   wrong.cluster_key[4] ^= 1;
   expect(connect(wrong) == nullptr, "another_cluster_is_refused");
   prodigy_operator_close(session);
+
+  // Something accepts the connection and never answers, as behind a slow network.
+  const int silent = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof(address);
+  expect(::bind(silent, reinterpret_cast<sockaddr *>(&address), length) == 0 && ::listen(silent, 1) == 0 &&
+             ::getsockname(silent, reinterpret_cast<sockaddr *>(&address), &length) == 0, "silent_listener_starts");
+  const std::string unanswered = "127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+  wrong = admin;
+  wrong.addresses = unanswered.c_str();
+  char *reason = nullptr;
+  session = prodigy_operator_connect(&wrong, &reason);
+  const std::string why = reason ? reason : "";
+  prodigy_operator_free(reason);
+  expect(!session && has(why, "Could not reach") && !has(why, "did not accept"), "no_answer_is_not_a_refusal");
+  ::close(silent);
   std::printf("failures=%d\n", failures);
   return failures == 0 ? 0 : 1;
 }

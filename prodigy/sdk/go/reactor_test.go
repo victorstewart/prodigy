@@ -211,6 +211,60 @@ func TestReactorHandleSendsRuntimeReadyOnce(t *testing.T) {
 	_ = hub.Close()
 }
 
+type handoverDispatch struct {
+	DispatchBase
+	notices chan<- PairingHandover
+}
+
+func (dispatch handoverDispatch) PairingHandover(_ *NeuronHub, retiring U128, replacement U128, deadlineMs uint32) {
+	dispatch.notices <- PairingHandover{Retiring: retiring, Replacement: replacement, DeadlineMs: deadlineMs}
+}
+
+func TestReactorHandlePairingHandover(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	notices := make(chan PairingHandover, 1)
+	hub, err := NewNeuronHubFromParameters(handoverDispatch{notices: notices}, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	defer hub.Close()
+	reactor := NewReactor[reactorEvent]()
+	handle, err := reactor.AttachNeuron(hub)
+	if err != nil {
+		t.Fatalf("attach neuron: %v", err)
+	}
+	exchange := func(expected []byte, reply []byte) {
+		t.Helper()
+		got := make([]byte, len(expected))
+		if _, err := io.ReadFull(fdReader(peer), got); err != nil || string(got) != string(expected) {
+			t.Fatalf("read %x, %v, want %x", got, err, expected)
+		}
+		if _, err := syscall.Write(peer, reply); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+
+	if err := handle.DeclarePairingHandover(); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	exchange(BuildMessageFrame(ContainerTopicPing, nil), fixtureBytes(t, "frame.pong.capabilities_handover.bin"))
+	exchange(fixtureBytes(t, "frame.pairing_handover.declare.bin"), fixtureBytes(t, "frame.pairing_handover.notice.bin"))
+	handover := <-notices
+	if err := handle.ConfirmPairingHandover(handover.Retiring); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	exchange(fixtureBytes(t, "frame.pairing_handover.confirm.bin"), nil)
+
+	_ = syscall.Close(peer)
+	if event, err := reactor.Wait(); err != nil || event.Neuron == nil || *event.Neuron != NeuronEventClosed {
+		t.Fatalf("unexpected close event: err=%v event=%+v", err, event)
+	}
+}
+
 func mustReadyPayload(t *testing.T) []byte {
 	t.Helper()
 	payload, err := EncodeResizeAdoptionDeclaration(ResizeAdoptionDeclaration{AdoptionTimeoutSeconds: ResizeAdoptionDefaultTimeoutSeconds})

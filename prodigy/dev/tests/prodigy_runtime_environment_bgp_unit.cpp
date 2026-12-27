@@ -3,14 +3,15 @@
 #include <networking/bgp.h>
 #include <services/debug.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <vector>
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <sys/mman.h>
-#include <unistd.h>
 #endif
 
 class TestNeuron final : public NeuronBase {
@@ -509,6 +510,73 @@ static void testBGPPeerReconnectBackoffIsBounded(TestSuite& suite)
   suite.expect(BGPHub::reconnectDelayMs(UINT32_MAX) == 64'000, "bgp_reconnect_large_failure_cap");
 }
 
+static void testBGPPeersReconnectIndependently(TestSuite& suite)
+{
+  constexpr int64_t startMs = 1'000'000;
+  BGPPeer unreachable;
+  BGPPeer dropped;
+  unreachable.reconnectFailures = 6;
+  BGPHub::scheduleReconnect(unreachable, startMs);
+  BGPHub::scheduleReconnect(dropped, startMs + 5000);
+  suite.expect(dropped.reconnectFailures == 1 && BGPHub::reconnectDue(dropped, startMs + 5999) == false &&
+                   BGPHub::reconnectDue(dropped, startMs + 6000),
+               "bgp_reconnect_dropped_peer_ignores_unreachable_peer_backoff");
+  suite.expect(unreachable.reconnectFailures == 7 && BGPHub::reconnectDue(unreachable, startMs + 6000) == false &&
+                   BGPHub::reconnectDue(unreachable, startMs + 63'999) == false &&
+                   BGPHub::reconnectDue(unreachable, startMs + 64'000),
+               "bgp_reconnect_unreachable_peer_keeps_its_own_backoff");
+  // Its socket is still closing, or a connect is already in flight.
+  dropped.awaitingReconnect = false;
+  suite.expect(BGPHub::reconnectDue(dropped, startMs + 6000) == false,
+               "bgp_reconnect_waits_for_the_close_completion");
+}
+
+class RecordingBGPHub {
+public:
+
+  uint32_t passwordBytes = 0;
+  uint32_t hopLimit = 0;
+
+  void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& sourceAddress)
+  {
+    (void)peerASN;
+    (void)peerAddress;
+    (void)sourceAddress;
+    passwordBytes = 0;
+    hopLimit = 0;
+  }
+
+  void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& sourceAddress, const String& md5Password)
+  {
+    addPeer(peerASN, peerAddress, sourceAddress);
+    passwordBytes = uint32_t(md5Password.size());
+  }
+
+  void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& sourceAddress, const String& md5Password, uint8_t limit)
+  {
+    addPeer(peerASN, peerAddress, sourceAddress, md5Password);
+    hopLimit = limit;
+  }
+};
+
+static void testBGPPeerHopLimitNeedsNoPassword(TestSuite& suite)
+{
+  NeuronBGPPeerConfig peer = {};
+  peer.peerASN = 64'515;
+  RecordingBGPHub hub;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 0 && hub.hopLimit == 0, "bgp_peer_without_password_or_hop_limit");
+  peer.hopLimit = 2;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 0 && hub.hopLimit == 2, "bgp_peer_hop_limit_applies_without_password");
+  peer.md5Password = "secret"_ctv;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 6 && hub.hopLimit == 2, "bgp_peer_hop_limit_and_password");
+  peer.hopLimit = 0;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 6 && hub.hopLimit == 0, "bgp_peer_password_without_hop_limit");
+}
+
 int main(void)
 {
   TestSuite suite = {};
@@ -522,6 +590,8 @@ int main(void)
   testBGPEndOfRibEncoding(suite);
   testBGPIPv6WithdrawalEncoding(suite);
   testBGPPeerReconnectBackoffIsBounded(suite);
+  testBGPPeersReconnectIndependently(suite);
+  testBGPPeerHopLimitNeedsNoPassword(suite);
   testPublicExportTracksSwitchboard(suite);
 
   prodigySetPrimaryNetworkDeviceOverride("lo");
@@ -724,6 +794,26 @@ int main(void)
     vultr.configureRuntimeEnvironment(runtime);
 
     VultrBGPRefreshProbe probe(vultr);
+    // One line for every change of the account's state, none for a repeat.
+    std::fflush(stderr);
+    const int savedStderr = ::dup(STDERR_FILENO);
+    std::FILE *log = std::tmpfile();
+    ::dup2(::fileno(log), STDERR_FILENO);
+    for (const char *answer : {"no json", "no json", "{}", "{}", "no json"})
+    {
+      VultrBGPRefreshProbe failing(vultr);
+      failing.refresh();
+      http.complete(String(answer));
+    }
+    std::fflush(stderr);
+    ::dup2(savedStderr, STDERR_FILENO);
+    ::close(savedStderr);
+    char written[4096];
+    const ssize_t size = ::pread(::fileno(log), written, sizeof(written), 0);
+    std::fclose(log);
+    suite.expect(size > 0 && std::count(written, written + size, '\n') == 3,
+                 "vultr_bgp_refresh_logs_each_account_state_once");
+
     probe.refresh();
     http.complete(R"json({"enabled":true,"asn":35870})json"_ctv);
     suite.expect(probe.complete && probe.ready == false,

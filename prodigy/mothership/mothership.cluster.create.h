@@ -597,6 +597,21 @@ static inline void mothershipBuildMachineSchemaPatches(const MothershipProdigyCl
   }
 }
 
+static inline uint32_t mothershipClusterPurchasesBeyondSeed(const MothershipProdigyCluster& cluster);
+
+// Must match supportsDurableProvisioningRetryIdentity() of the providers: on the
+// others Prodigy buys the seed machine only.
+static inline bool mothershipProviderRetriesPurchases(MothershipClusterProvider provider)
+{
+  return provider == MothershipClusterProvider::aws || provider == MothershipClusterProvider::vultr;
+}
+
+static inline void mothershipRefuseUnbuyableCluster(const MothershipProdigyCluster& cluster, String& failure)
+{
+  failure.snprintf<"provider can create only the seed machine: Prodigy cannot yet safely retry a machine purchase on it, and this cluster needs {itoa} more; adopt the other machines, or use nBrains 1 and a total machine schema budget of 1"_ctv>(
+      mothershipClusterPurchasesBeyondSeed(cluster));
+}
+
 // Apply only to new requests. Stored and adopted clusters retain their own shape.
 static inline bool mothershipPrepareNewCloudBrainSchema(
     MothershipProdigyCluster& cluster, bool hasBrainCount, const String& brainMachineSchema, String& failure)
@@ -615,10 +630,22 @@ static inline bool mothershipPrepareNewCloudBrainSchema(
     return false;
   }
 
-  constexpr uint32_t brainCount = 3;
+  // Without a second machine there is no quorum to build: the seed is the only
+  // Brain. The request must say so, because it gives up the redundancy.
+  const bool seedOnly = !mothershipProviderRetriesPurchases(cluster.provider);
+  const uint32_t brainCount = seedOnly ? 1 : 3;
+  if (seedOnly && !hasBrainCount)
+  {
+    cluster.nBrains = 3;
+  }
+  if (seedOnly && mothershipClusterPurchasesBeyondSeed(cluster) > 0)
+  {
+    mothershipRefuseUnbuyableCluster(cluster, failure);
+    return false;
+  }
   if (hasBrainCount && cluster.nBrains != brainCount)
   {
-    failure.assign("new cloud clusters require nBrains=3 including the seed"_ctv);
+    failure.snprintf<"new cloud clusters on this provider require nBrains={itoa} including the seed"_ctv>(brainCount);
     return false;
   }
 
@@ -638,7 +665,7 @@ static inline bool mothershipPrepareNewCloudBrainSchema(
   }
   if (chosen == schemas.end())
   {
-    failure.assign("brainMachineSchema must name a reserved or ondemand machine schema with providerMachineType and budget >= 3 including the seed"_ctv);
+    failure.snprintf<"brainMachineSchema must name a reserved or ondemand machine schema with providerMachineType and budget >= {itoa} including the seed"_ctv>(brainCount);
     return false;
   }
 
@@ -759,6 +786,12 @@ static inline uint32_t mothershipClusterPurchasesBeyondSeed(const MothershipProd
   const uint64_t purchases = std::max(budgeted, missingBrains);
   return uint32_t(std::min<uint64_t>(purchases > 1 ? purchases - 1 : 0, UINT32_MAX));
 }
+
+// The provider bounds its readiness wait by the provisioning timeout. The job
+// around it also prepares the provider's network and, when the wait runs out,
+// deletes the machine it bought, so it lasts longer.
+constexpr inline std::chrono::milliseconds mothershipSeedProvisioningJobTimeout =
+    std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs) + std::chrono::minutes(5);
 
 static inline void mothershipProvisionCreatedSeedMachine(
     CoroutineStack *coro,
@@ -886,8 +919,7 @@ static inline void mothershipProvisionCreatedSeedMachine(
   {
     if (failure)
     {
-      failure->snprintf<"provider can create only the seed machine: Prodigy cannot yet safely retry a machine purchase on it, and this cluster needs {itoa} more; adopt the other machines, or use nBrains 1 and a total machine schema budget of 1"_ctv>(
-          mothershipClusterPurchasesBeyondSeed(cluster));
+      mothershipRefuseUnbuyableCluster(cluster, *failure);
     }
     finalizeTiming();
     co_return;
@@ -1073,6 +1105,15 @@ public:
   virtual bool resolveLocalSeedMachine(const MothershipProdigyCluster& cluster, ClusterMachine& seedMachine, String *failure = nullptr) = 0;
   virtual bool bootstrapLocalSeed(const ProdigyPersistentBootState& bootState, const ProdigyPersistentLocalBrainState *initialLocalState = nullptr, String *failure = nullptr) = 0;
   virtual bool createSeedMachine(const MothershipProdigyCluster& cluster, const CreateMachinesInstruction& instruction, ClusterMachine& seedMachine, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
+  // Stores the seed the provider just created, before Prodigy runs on it. A
+  // creation that is killed later then still names the machine to reach,
+  // resume or remove. The end of the creation writes the whole record again.
+  virtual bool recordCreatedSeed(const MothershipProdigyCluster& cluster, String *failure = nullptr)
+  {
+    (void)cluster;
+    if (failure) failure->assign("recording a created seed is not supported by these create hooks"_ctv);
+    return false;
+  }
   virtual bool destroyCreatedSeedMachine(const MothershipProdigyCluster& cluster, const ClusterMachine& seedMachine, String *failure = nullptr) = 0;
   // After a failed creation destroyed its seed (and so its Brain), destroys
   // the machines that Brain bought: the created machines the topology names
@@ -1208,20 +1249,36 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
     return true;
   }
 
-  // A retained adopted seed is not a provider recovery.  Admit only the
-  // durable, failed-before-configuration shape: one exact selected adopted
-  // seed among declared machines that are all adopted.  The declared machine
-  // count is the operator's choice and does not change resume safety.
   if (expectedSeedCloudID.empty() || cluster.lastRefreshFailure.empty() ||
       cluster.topology.machines.size() != 1 ||
-      cluster.machines.empty() ||
-      cluster.topology.machines[0].source != ClusterMachineSource::adopted ||
       cluster.topology.machines[0].cloud.cloudID != expectedSeedCloudID)
   {
     return false;
   }
 
   MothershipClusterSeedPlan seedPlan = {};
+  // A resume that failed after it found the created seed recorded it.  The
+  // same recovery path may run again for exactly that seed: the provider hook
+  // finds it again and never buys or deletes one, and its bootstrap refuses a
+  // server that already holds Prodigy.
+  if (cluster.machines.empty())
+  {
+    const ClusterMachine& seed = cluster.topology.machines[0];
+    return seed.source == ClusterMachineSource::created && seed.backing == ClusterMachineBacking::cloud &&
+        seed.isBrain && mothershipSelectClusterSeedPlan(cluster, seedPlan) &&
+        seedPlan.mode == MothershipClusterSeedMode::created &&
+        seed.cloud.schema.equals(seedPlan.createInstruction.cloud.schema);
+  }
+
+  // A retained adopted seed is not a provider recovery.  Admit only the
+  // durable, failed-before-configuration shape: one exact selected adopted
+  // seed among declared machines that are all adopted.  The declared machine
+  // count is the operator's choice and does not change resume safety.
+  if (cluster.topology.machines[0].source != ClusterMachineSource::adopted)
+  {
+    return false;
+  }
+
   if (!mothershipSelectClusterSeedPlan(cluster, seedPlan) ||
       seedPlan.mode != MothershipClusterSeedMode::adopted ||
       seedPlan.seedMachine.cloud.cloudID != expectedSeedCloudID ||
@@ -1236,8 +1293,24 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
   });
 }
 
+// The record of a creation that has its seed but has not finished. The refresh
+// failure is what admits a resume, and the end of the creation replaces it.
+static inline MothershipProdigyCluster mothershipUnfinishedCreationRecord(const MothershipProdigyCluster& cluster)
+{
+  MothershipProdigyCluster record = cluster;
+  record.lastRefreshFailure.assign("cluster creation has not finished"_ctv);
+  return record;
+}
+
+// Whether a resume admitted above recovers a provider-created seed.  Its hooks
+// must then be bound to the seed's cloud ID, or they could buy a second one.
+static inline bool mothershipVultrSeedResumeIsProviderRecovery(const MothershipProdigyCluster& cluster)
+{
+  return cluster.machines.empty();
+}
+
 // Reading the seed is possible before stand-up has configured its environment.
-// Preserve the failed creation while that exact adopted seed is still alone.
+// Preserve the failed creation while that exact seed is still alone.
 static inline void mothershipApplyObservedClusterTopology(MothershipProdigyCluster& cluster,
                                                          const ClusterTopology *observed)
 {
@@ -1514,6 +1587,12 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     cluster.topology = seedTopology;
 
     String localFailure;
+    if (seedPlan.mode == MothershipClusterSeedMode::created && cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+        hooks.recordCreatedSeed(cluster, &localFailure) == false)
+    {
+      if (localFailure.empty()) localFailure.assign("the created seed could not be recorded"_ctv);
+      return failWithCleanup(localFailure);
+    }
     ProdigyInitialTransportCredentialProjection initialTransportProjection = {};
     const ProdigyInitialTransportCredentialProjection *initialTransportProjectionPtr = nullptr;
     // The test provider builds the complete virtual-machine credential cohort

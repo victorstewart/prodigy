@@ -60,6 +60,12 @@ public:
   {
     if (bytes.empty() == false)
     {
+      // Consumed frames only move the head. Under steady traffic the buffer
+      // never empties, so take their room back before growing it.
+      if (bytes.size() > rBuffer.remainingCapacity())
+      {
+        rBuffer.shiftHeadToZero();
+      }
       rBuffer.append(bytes.data(), bytes.size());
     }
   }

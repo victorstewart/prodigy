@@ -1,15 +1,21 @@
 #include <cassert>
+#include <stdexcept>
 #include <prodigy/mothership/mothership.tidesdb.migration.h>
 
 class Hooks final : public MothershipTidesDBMigrationHooks {
 public:
   Vector<String> paths, absent, corrupt;
   uint32_t copies = 0, exports = 0, imports = 0, checkpoints = 0, renames = 0, validatesBeforeFirstRename = 0;
-  uint32_t failRenameAt = 0, failPersistAt = 0;
+  uint32_t failRenameAt = 0, failPersistAt = 0, probes = 0, unansweredProbe = 0;
 
   void observe(const MothershipTidesDBMigrationDatabase& database) const { assert(database.label.size() != 0 && database.livePath.size() != 0); }
   bool listed(const Vector<String>& values, const String& path) const { for (const String& value : values) if (value == path) return true; return false; }
-  bool exists(const MothershipTidesDBMigrationDatabase& database, const String& path) override { observe(database); return !listed(absent, path) && listed(paths, path); }
+  bool exists(const MothershipTidesDBMigrationDatabase& database, const String& path) override
+  {
+    observe(database);
+    if (++probes == unansweredProbe) throw std::runtime_error("unanswered");
+    return !listed(absent, path) && listed(paths, path);
+  }
   void add(const String& path) { if (!listed(paths, path)) paths.push_back(path); }
   bool copySource(const MothershipTidesDBMigrationDatabase& d, String *) override { observe(d); ++copies; add(d.copiedV9Path); return true; }
   bool runExport(const String&, const MothershipTidesDBMigrationDatabase& d, String *) override { observe(d); ++exports; add(d.streamPath); return true; }
@@ -113,6 +119,20 @@ int main()
   // Interrupt the validation checkpoint and every per-database checkpoint.
   // Checkpoint 2 is exactly after database zero's second rename.
   for (uint32_t checkpoint = 1; checkpoint <= 9; ++checkpoint) assertResumeAfterCheckpoint(checkpoint);
+
+  // Every probe that finds no answer stops the migration at once. A repeat
+  // reaches the same end from there, with no second copy, export or import.
+  for (uint32_t probe = 1;; ++probe) {
+    Hooks hooks;
+    MothershipTidesDBMigrationReceipt value = receipt(hooks);
+    String failure = {};
+    hooks.unansweredProbe = probe;
+    bool stopped = false;
+    try { assert(migrate(value, hooks, failure)); } catch (const std::runtime_error&) { stopped = true; }
+    if (!stopped) { assert(probe > 100); break; }
+    assert(hooks.probes == probe);
+    assertCompleted(value, hooks, failure);
+  }
 
   {
     Hooks hooks;

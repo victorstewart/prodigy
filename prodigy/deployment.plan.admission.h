@@ -126,6 +126,26 @@ static inline bool prodigyValidateDeploymentPlanPanels(const DeploymentPlan& pla
   return failure.empty();
 }
 
+// A public certificate is known by its application and identity name, so each
+// wormhole of a plan needs a name of its own.
+static inline bool prodigyValidateDeploymentPlanPublicTLSNames(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  for (uint32_t index = 0; index < plan.publicTLS.size(); ++index)
+  {
+    for (uint32_t earlier = 0; earlier < index; ++earlier)
+    {
+      if (plan.publicTLS[earlier].identityName.equals(plan.publicTLS[index].identityName))
+      {
+        failure.snprintf<"publicTLS.identityName {} is used by wormholes {} and {}; each needs its own"_ctv>(
+            plan.publicTLS[index].identityName, plan.publicTLS[earlier].wormholeName, plan.publicTLS[index].wormholeName);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Growth maximums bound autoscaling only, so one below what the plan itself
 // starts with contradicts the plan. A successor of a store that has already
 // grown past its maximum is admitted: it keeps its size and grows no further.

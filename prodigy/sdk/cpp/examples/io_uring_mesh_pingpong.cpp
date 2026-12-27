@@ -102,7 +102,7 @@ Result sendLine(int fd, const char *label, unsigned value)
   std::size_t remaining = static_cast<std::size_t>(length);
   while (remaining > 0)
   {
-    const ssize_t bytesWritten = ::send(fd, cursor, remaining, 0);
+    const ssize_t bytesWritten = ::send(fd, cursor, remaining, MSG_NOSIGNAL);
     if (bytesWritten == 0)
     {
       return Result::io;
@@ -496,7 +496,7 @@ Result handleAdvertiserReadable(
         return reactor.onceReadable(state.listenFD, Event::listenReadable);
       }
 
-      if (errno == EINTR)
+      if (errno == EINTR || errno == ECONNABORTED)
       {
         continue;
       }
@@ -504,7 +504,7 @@ Result handleAdvertiserReadable(
       return Result::io;
     }
 
-    if (state.succeeded || state.sessionFD >= 0 || state.allowsPeer(peer) == false)
+    if (state.sessionFD >= 0 || state.allowsPeer(peer) == false)
     {
       (void)::close(acceptedFD);
       continue;
@@ -542,13 +542,15 @@ Result handleSessionReadable(
     State& state)
 {
   char buffer[256];
+  bool ended = false;
   while (true)
   {
     const ssize_t bytesRead = ::recv(state.sessionFD, buffer, sizeof(buffer), 0);
     if (bytesRead == 0)
     {
-      state.closeSession();
-      return Result::ok;
+      // The peer closes right after its last line, which still counts.
+      ended = true;
+      break;
     }
 
     if (bytesRead < 0)
@@ -611,6 +613,7 @@ Result handleSessionReadable(
       if (value >= requiredRounds)
       {
         Result result = maybeSignalReady(neuron, state);
+        state.succeeded = true;
         state.closeSession();
         return result;
       }
@@ -623,8 +626,9 @@ Result handleSessionReadable(
     }
   }
 
-  if (state.sessionFD < 0)
+  if (ended)
   {
+    state.closeSession();
     return Result::ok;
   }
 
@@ -719,6 +723,13 @@ int main(int argc, char *argv[])
         break;
       case Event::sessionReadable:
         result = handleSessionReadable(reactor, handle, state);
+        if (result == Result::io || (state.advertiser && result == Result::protocol))
+        {
+          // The session broke, not this process: an advertiser serves the
+          // next subscriber, and a subscriber connects again.
+          state.closeSession();
+          result = Result::ok;
+        }
         break;
     }
 

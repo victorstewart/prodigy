@@ -160,10 +160,12 @@ two-thirds-lifetime deadline plus bounded deterministic jitter. Refreshed
 private leafs are distributed through the existing `CredentialDelta.updatedTls`
 path. Deployment-level `tls.leafValidityDays` overrides shorten that leaf
 schedule for the shared vault. Managed private vaults rotate root/intermediate
-material when those authorities reach their renewal deadline; imported/manual
-vaults still refresh generated leafs automatically, but record a failure when
-imported authority material reaches its renewal deadline until the operator
-refreshes that material.
+material when those authorities reach their renewal deadline, and the operator
+can replace them earlier (see below). Prodigy cannot
+renew an imported authority, so imported/manual vaults keep refreshing generated
+leafs until that authority expires. From its renewal deadline each refresh logs
+that the operator must replace it, and 30 days before it expires Mothership shows
+a `private-tls-authority` expiry notice.
 
 The master brain owns renewal. Its periodic lifecycle tick starts Certbot
 asynchronously for due public certificates so DNS and import hooks can call
@@ -284,6 +286,64 @@ exists for the application:
 }
 ```
 
+Repeating this keeps the root and the intermediate. It issues new leaves with
+the settings given and leaves the others as they are. `"mode": "import"` installs
+the authority in `importRootCertPem`, `importRootKeyPem`,
+`importIntermediateCertPem` and `importIntermediateKeyPem`; without these it
+changes the settings of a vault that was imported. An import holds private keys,
+so pass it to `upsertTlsVaultFactory` as `@path` or, with `-`, on standard input,
+and keep the file private. `"generate"` is refused for such a vault. `"mode": "rotate"`, which needs a `scheme`, replaces the authority
+of either kind of vault with a new generated one.
+
+A new authority takes over in steps, so that containers keep accepting each
+other while some already have new certificates and others do not. First every
+container receives certificates of the old authority with both roots in
+`chain_pem`. Once all have acknowledged them, or theirs have expired, the new
+authority signs. The old root stays trusted for another `defaultLeafValidityDays`,
+for clients from `mintClientTlsIdentity` that were minted earlier. For clients
+minted with a `validityDays` above that default, or under a higher default than
+the current one, it stays trusted until the last of them ends, but never longer than the old authority itself is valid (see
+below). An application has to trust every
+self-signed certificate in `chain_pem`, not only one, and to send the whole chain
+with its own certificate. While containers still hold certificates of the old
+authority after the switch, another replacement is refused. An authority that has
+expired is replaced at once.
+
+The cluster records, for each root, when the last client minted for longer than
+the default ends. When `defaultLeafValidityDays` is lowered, it records when the
+last client that could have been minted under the higher default ends. Because only two authorities can overlap, a second `"rotate"`,
+or an import with a new root, is refused while recorded clients still need the
+oldest root. The error names the date. `dropOldAuthority` goes ahead anyway and
+ends the trust in these clients. The automatic renewal of a managed authority
+waits for them too, but only until the authority is halfway from its renewal
+deadline to its end; then it goes ahead, and the clients of the oldest root have
+to be minted again. A record is removed once its date has passed.
+
+`mintClientTlsIdentity` answers such a request, and `upsertTlsVaultFactory` one
+that lowers the default, only once the record is stored on this Brain and on a
+majority of Brains. Both are refused while a Brain is unreachable or runs a
+release that cannot store the record. Then only a validity up to the default is
+possible, and the default cannot be lowered, except together with
+`dropOldAuthority`. While there are records, the cluster
+cannot go back to such a release either. What an earlier release did is not recorded: neither the clients that it minted
+for longer than the default, nor that it lowered the default. Mint such clients
+again within the default after a rotation.
+
+If a key of the authority may be stolen, add `"dropOldAuthority": true` to
+`"mode": "rotate"`, or to `"mode": "import"` with a new authority. It installs the
+new authority alone, also while another one is taking over, and nothing issued
+before is trusted by a container that has its new certificates. Until all have
+them, containers may not accept each other, and every client has to be minted
+again. An imported authority needs a new root even if only the intermediate key
+is stolen, and an import that still contains the old root is refused. `"rotate"`
+always generates another authority, also when a new one is already taking over;
+to keep an imported one that is, import it again with `dropOldAuthority`.
+
+`scheme` is the key type of a generated authority. The certificates of an
+imported one follow the type of its intermediate key, which can be Ed25519,
+ECDSA or RSA. A plan is refused if the vault cannot issue one of the identities
+it names.
+
 The `tls` section issues for the plan's own application, named by its
 top-level `name`; a `tls.applicationID` is rejected.
 
@@ -344,6 +404,12 @@ deployment can consume it without restating the IP:
 ```
 
 Inline `dns` records are deployment-owned and removed with the deployment.
+A new version may keep the name and change the address. The record stays on the
+old address until the new version is healthy and the old one has stopped, then
+Prodigy replaces it. Clients that cached the old address fail until `ttl` runs
+out, so lower `ttl` in an earlier version first, or keep the address.
+A new version that changes only `ttl` updates the live record in place. While
+Cloudflare proxies a record, it sets the TTL itself.
 `dns.bindingName` consumes an operator-owned binding until `deleteDNSBinding`
 removes it. Use cluster DNS for public API names, customer-facing wormholes, or
 any route Prodigy should own. Skip it for internal-only tests, raw-IP testing,

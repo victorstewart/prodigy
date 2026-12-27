@@ -14,15 +14,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <mutex>
+#include <set>
+#include <string>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <vector>
 
 #ifdef __linux__
 #include <linux/fs.h>
@@ -1462,14 +1467,50 @@ static inline void prodigyAppendInstallRootRecoveryCommand(const String& install
   command.append("; fi"_ctv);
 }
 
+// The root-owned 0700 directory remote bootstrap stages its payload in, and
+// holds its install lock in.
+static constexpr auto prodigyRemoteBootstrapStageDirectory = "/var/lib/prodigy/remote-bootstrap"_ctv;
+
+// Everything that stages or replaces an install root in service takes the lock
+// file beside it: a Brain or worker from preparing its successor until the
+// exec or the discard, an installer while it replaces the root. The kernel
+// releases it with its holder. Whoever cannot get it in time gives up, and its
+// caller tries again.
+static constexpr uint32_t prodigyInstallRootLockWaitSeconds = 30;
+
+static inline void prodigyInstallRootLockPath(const String& installRoot, String& path)
+{
+  path.assign(installRoot);
+  path.append(".install.lock"_ctv);
+}
+
+// Appends one command that takes the lock on descriptor 9 and fails when it is
+// busy. A host without flock, or a directory that takes no lock file, has no
+// other holder either, so the install goes on.
+static inline void prodigyAppendInstallRootLockCommand(const String& installRoot, String& command)
+{
+  String lockPath = {}, waitSeconds = {};
+  prodigyInstallRootLockPath(installRoot, lockPath);
+  waitSeconds.assignItoa(uint64_t(prodigyInstallRootLockWaitSeconds));
+  command.append("if command -v flock >/dev/null 2>&1 && ( : >>"_ctv);
+  prodigyAppendShellSingleQuoted(command, lockPath);
+  command.append(" ) 2>/dev/null; then exec 9>>"_ctv);
+  prodigyAppendShellSingleQuoted(command, lockPath);
+  command.append("; flock -w "_ctv);
+  command.append(waitSeconds);
+  command.append(" 9 || { echo 'another Prodigy install is replacing this install root; try again later' >&2; false; }; fi"_ctv);
+}
+
 class ProdigyPreparedBundleInstall;
 static inline void prodigyBuildBundleExtractionCommand(const String& bundlePath, const String& targetRoot, String& command);
 static inline bool prodigyDiscardPreparedBundleInstall(ProdigyPreparedBundleInstall& prepared, String *failure);
 
 // Render the shared installer for execution locally or by Mothership's SSH owner.
 // The caller must approve the bundle first. Remote callers additionally compare
-// its uploaded digest before executing this command.
-static inline void prodigyBuildBundleInstallCommand(const String& bundlePath, const String& installRoot, String& command)
+// its uploaded digest before executing this command. A root in service is
+// replaced under its lock; a private staging root belongs to its operation.
+static inline void prodigyBuildBundleInstallCommand(const String& bundlePath, const String& installRoot, String& command,
+                                                    bool rootInService = false)
 {
   ProdigyInstallRootPaths paths = {};
   prodigyBuildInstallRootPaths(installRoot, paths);
@@ -1481,6 +1522,11 @@ static inline void prodigyBuildBundleInstallCommand(const String& bundlePath, co
   prodigyResolveBundleSHA256Path(tempBundlePath, tempBundleSHA256Path);
 
   command.assign("set -eu; "_ctv);
+  if (rootInService)
+  {
+    prodigyAppendInstallRootLockCommand(installRoot, command);
+    command.append("; "_ctv);
+  }
   prodigyAppendInstallRootRecoveryCommand(installRoot, command);
   command.append("; rm -rf "_ctv);
   prodigyAppendShellSingleQuoted(command, paths.installRootTemp);
@@ -1518,7 +1564,7 @@ static inline void prodigyBuildBundleInstallCommand(const String& bundlePath, co
   prodigyAppendShellSingleQuoted(command, paths.installRootPrevious);
   command.append("; sync -f "_ctv);
   prodigyAppendShellSingleQuoted(command, installParent);
-
+  if (rootInService) command.append("; exec 9>&-"_ctv);
 }
 
 // Render only the private extraction and durability portion of installation.
@@ -1564,12 +1610,18 @@ public:
   String executableDigest;
   ProdigyBundleArtifactFD sourceRootFD;
   ProdigyBundleArtifactFD stageRootFD;
+  // Held until the exec closes it or the transaction ends; -1 where this
+  // install root takes no lock file.
+  ProdigyBundleArtifactFD installLockFD;
   uint64_t sourceDevice = 0, sourceInode = 0;
   uint64_t stageDevice = 0, stageInode = 0;
   bool prepared = false;
   bool published = false;
   bool predecessorRetained = false;
   bool restoreCompleted = false;
+  // The newest container control hand-over the staged image reads, set by
+  // prodigyReadStagedContainerControlHandoff; 0 for one that adopts nothing.
+  uint32_t containerControlHandoffVersion = 0;
 
   ProdigyPreparedBundleInstall() = default;
   ProdigyPreparedBundleInstall(const ProdigyPreparedBundleInstall&) = delete;
@@ -1591,8 +1643,10 @@ static inline void prodigyClearPreparedBundleInstall(ProdigyPreparedBundleInstal
   prepared.executableDigest.clear();
   prepared.sourceRootFD = -1;
   prepared.stageRootFD = -1;
+  prepared.installLockFD = -1;
   prepared.sourceDevice = prepared.sourceInode = prepared.stageDevice = prepared.stageInode = 0;
   prepared.prepared = prepared.published = prepared.predecessorRetained = prepared.restoreCompleted = false;
+  prepared.containerControlHandoffVersion = 0;
 }
 
 static inline bool prodigyPreparedBundleInstallIdentityMatchesPath(
@@ -1657,12 +1711,49 @@ static inline bool prodigyInstalledRuntimeELF(const String& root, String& execut
   return prodigyComputeFileSHA256Hex(paths.binaryPath, executableDigest, failure);
 }
 
+enum class ProdigyInstallRootLock : uint8_t { held, busy, unavailable };
+
+// Worker-thread only: waits up to waitMs for the lock.
+static inline ProdigyInstallRootLock prodigyLockInstallRoot(
+    const String& installRoot, uint32_t waitMs, ProdigyBundleArtifactFD& lock)
+{
+  String path = {};
+  prodigyInstallRootLockPath(installRoot, path);
+  constexpr uint32_t pollMs = 100;
+  for (uint32_t waitedMs = 0;; waitedMs += pollMs)
+  {
+    lock = ::open(path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lock < 0) return ProdigyInstallRootLock::unavailable;
+    if (::flock(lock, LOCK_EX | LOCK_NB) == 0)
+    {
+      // Removing a cluster deletes the file, and a deleted one excludes nobody.
+      if (prodigyBundleArtifactFDMatchesPath(lock, path)) return ProdigyInstallRootLock::held;
+    }
+    else if (errno != EWOULDBLOCK && errno != EINTR)
+    {
+      lock = -1;
+      return ProdigyInstallRootLock::unavailable;
+    }
+    lock = -1;
+    if (waitedMs >= waitMs) return ProdigyInstallRootLock::busy;
+    (void)::usleep(pollMs * 1000);
+  }
+}
+
+// Names the stage it lies in. Only a stage that was never published still has
+// that name: the exchange gives it to the predecessor.
+inline constexpr const char *prodigyInstallStageMarkerName = ".prodigy-install-stage-v1";
+
+static inline bool prodigyWriteSelfExecBundleRecordAll(int fd, const String& payload);
+static inline void prodigySweepAbandonedInstallStages(const String& installRoot);
+
 // Prepare is reversible: it creates a unique same-parent stage, verifies the
 // source archive and the extracted runtime, and never renames the live root.
 static inline bool prodigyPrepareBundleInstall(const String& bundlePath, const String& installRoot,
                                                const String& expectedBundleDigest,
                                                const String& expectedExecutableDigest,
-                                               ProdigyPreparedBundleInstall& prepared, String *failure = nullptr)
+                                               ProdigyPreparedBundleInstall& prepared, String *failure = nullptr,
+                                               uint32_t lockWaitMs = prodigyInstallRootLockWaitSeconds * 1000)
 {
   if (failure) failure->clear();
   if (prepared.prepared)
@@ -1691,6 +1782,17 @@ static inline bool prodigyPrepareBundleInstall(const String& bundlePath, const S
     return false;
   }
 
+  const ProdigyInstallRootLock lock = prodigyLockInstallRoot(installRoot, lockWaitMs, prepared.installLockFD);
+  if (lock == ProdigyInstallRootLock::busy)
+  {
+    (void)::close(sourceRootFD);
+    if (failure) failure->assign("another Prodigy install holds the install root lock; try again later"_ctv);
+    return false;
+  }
+  // Before the new stage needs the room. Without a lock file nobody can prove
+  // that a stage is abandoned, so all of them stay.
+  if (lock == ProdigyInstallRootLock::held) prodigySweepAbandonedInstallStages(installRoot);
+
   String templatePath = {};
   templatePath.assign(installRoot);
   templatePath.append(".incoming.XXXXXX"_ctv);
@@ -1698,8 +1800,10 @@ static inline bool prodigyPrepareBundleInstall(const String& bundlePath, const S
   char *stage = ::mkdtemp(native.data());
   if (stage == nullptr)
   {
+    const int error = errno;
     (void)::close(sourceRootFD);
-    if (failure) failure->snprintf<"failed to create private install stage errno={itoa}"_ctv>(uint64_t(errno));
+    prepared.installLockFD = -1;
+    if (failure) failure->snprintf<"failed to create private install stage errno={itoa}"_ctv>(uint64_t(error));
     return false;
   }
 
@@ -1721,6 +1825,13 @@ static inline bool prodigyPrepareBundleInstall(const String& bundlePath, const S
   prepared.stageDevice = uint64_t(stageMetadata.st_dev);
   prepared.stageInode = uint64_t(stageMetadata.st_ino);
   prepared.prepared = true;
+  {
+    // Without it the stage only stays longer if this process dies now.
+    ProdigyBundleArtifactFD marker;
+    marker = ::openat(prepared.stageRootFD, prodigyInstallStageMarkerName,
+        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (marker >= 0) (void)prodigyWriteSelfExecBundleRecordAll(marker, prepared.stageRoot);
+  }
   String command = {};
   prodigyBuildBundleExtractionCommand(bundlePath, prepared.stageRoot, command);
   if (!prodigyRunLocalShellCommand(command, failure))
@@ -2226,6 +2337,8 @@ static inline bool prodigyWriteSelfExecBundleRetirementRecord(
     (void)::fsync(prepared.stageRootFD);
     if (failure) failure->snprintf<"cannot persist self-exec retirement record errno={itoa}"_ctv>(uint64_t(error));
   }
+  // The record names this stage as well, and the successor needs no marker.
+  else (void)::unlinkat(prepared.stageRootFD, prodigyInstallStageMarkerName, 0);
   return durable;
 }
 
@@ -2277,6 +2390,140 @@ static inline bool prodigyReadSelfExecBundleRetirementRecord(
   }
   present = true;
   return true;
+}
+
+// The holder of a stage keeps the install root lock, except in an earlier
+// version, which knows no lock. Its stage is in use from the extraction until
+// the exec: minutes, and longer only while work in flight drains. A day is far
+// beyond that, and costs no more than the space of one copy meanwhile.
+inline constexpr int64_t prodigyAbandonedInstallStageSeconds = 24 * 60 * 60;
+
+// Whether this stage was never published, or was taken back after a failed
+// exec. Without such proof it can be the copy an update kept for a rollback.
+static inline bool prodigyInstallStageUnpublished(int stageFD, const String& stageRoot, uint64_t inode)
+{
+  ProdigySelfExecBundleRetirementRecord record;
+  struct stat metadata = {};
+  bool present = false;
+  if (!prodigyReadSelfExecBundleRetirementRecord(stageFD, record, metadata, present)) return false;
+  if (present) return record.targetInode == inode && record.predecessorStageRoot == stageRoot;
+
+  ProdigyBundleArtifactFD marker;
+  marker = ::openat(stageFD, prodigyInstallStageMarkerName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (marker >= 0)
+  {
+    char name[PATH_MAX];
+    const ssize_t bytes = ::read(marker, name, sizeof(name));
+    if (bytes > 0 && uint64_t(bytes) == stageRoot.size() &&
+        std::memcmp(name, stageRoot.data(), size_t(bytes)) == 0) return true;
+  }
+  // Every installer writes the bundle's digest last, before it publishes.
+  return ::fstatat(stageFD, "prodigy.bundle.tar.zst.sha256", &metadata, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT;
+}
+
+// Removes the stages that a Brain or worker left when it died between
+// preparing its successor and the exec: each is a whole copy of the runtime.
+// The caller holds the install root lock. Nothing here fails an install; what
+// is not proven abandoned stays. Returns the number of stages removed.
+static inline uint32_t prodigySweepAbandonedInstallStages(
+    const String& installRoot, const String& bootstrapLockPath, uid_t owner, int64_t nowSeconds)
+{
+  // Once per process and path; the lock keeps other sweeps out.
+  auto keep = [](const String& path, const char *why) {
+    static std::mutex mutex;
+    static std::set<std::string> reported;
+    std::lock_guard<std::mutex> guard(mutex);
+    std::string name(reinterpret_cast<const char *>(path.data()), path.size());
+    if (reported.insert(name).second) std::fprintf(stderr, "kept install stage %s: %s\n", name.c_str(), why);
+  };
+
+  // A bootstrap moves the roots that hold the records. Never wait for it.
+  String bootstrapLock = {};
+  bootstrapLock.assign(bootstrapLockPath);
+  ProdigyBundleArtifactFD bootstrapFD;
+  bootstrapFD = ::open(bootstrapLock.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  if (bootstrapFD < 0 ? errno != ENOENT : ::flock(bootstrapFD, LOCK_EX | LOCK_NB) != 0) return 0;
+
+  ProdigyInstallRootPaths paths = {};
+  prodigyBuildInstallRootPaths(installRoot, paths);
+  // The live root first: an installer moves it to .prev, never back past us.
+  struct stat live = {}, confirmed = {};
+  Vector<ProdigySelfExecBundleRetirementRecord> records;
+  for (String *root : {&paths.installRoot, &paths.installRootPrevious, &paths.installRootTemp})
+  {
+    ProdigyBundleArtifactFD rootFD;
+    rootFD = ::open(root->c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (rootFD < 0 && errno == ENOENT && root != &paths.installRoot) continue;
+    ProdigySelfExecBundleRetirementRecord record;
+    struct stat metadata = {};
+    bool present = false;
+    if (rootFD < 0 || (root == &paths.installRoot && ::fstat(rootFD, &live) != 0) ||
+        !prodigyReadSelfExecBundleRetirementRecord(rootFD, record, metadata, present))
+    {
+      keep(*root, "its retirement record cannot be read, so no stage is removed");
+      return 0;
+    }
+    if (present) records.push_back(std::move(record));
+  }
+  if (::lstat(paths.installRoot.c_str(), &confirmed) != 0 ||
+      confirmed.st_dev != live.st_dev || confirmed.st_ino != live.st_ino) return 0;
+
+  String parent = {};
+  prodigyDirname(installRoot, parent);
+  std::string prefix(reinterpret_cast<const char *>(paths.installRoot.data()), paths.installRoot.size());
+  prefix = prefix.substr(prefix.rfind('/') + 1) + ".incoming.";
+  std::vector<std::string> names;
+  DIR *directory = ::opendir(parent.c_str());
+  if (directory == nullptr) return 0;
+  while (dirent *entry = ::readdir(directory))
+    if (std::strncmp(entry->d_name, prefix.c_str(), prefix.size()) == 0) names.emplace_back(entry->d_name);
+  (void)::closedir(directory);
+
+  uint32_t removed = 0;
+  for (const std::string& name : names)
+  {
+    String path = {};
+    path.assign(parent);
+    if (path[path.size() - 1] != '/') path.append('/');
+    path.append(name.data(), name.size());
+    struct stat stage = {};
+    if (::lstat(path.c_str(), &stage) != 0) continue;
+    if (!prodigyPreparedBundleInstallPredecessorRecordValid(
+            installRoot, path, uint64_t(stage.st_dev), uint64_t(stage.st_ino)) ||
+        !S_ISDIR(stage.st_mode) || stage.st_uid != owner || stage.st_dev != live.st_dev)
+    {
+      keep(path, "not a stage of this installer");
+      continue;
+    }
+    bool recorded = false;
+    for (const ProdigySelfExecBundleRetirementRecord& record : records)
+      recorded = recorded || record.predecessorStageRoot == path || record.predecessorInode == uint64_t(stage.st_ino);
+    // Unlike the modification time, tar cannot restore the change time.
+    if (recorded || nowSeconds - int64_t(stage.st_ctime) < prodigyAbandonedInstallStageSeconds) continue;
+
+    ProdigyBundleArtifactFD stageFD;
+    stageFD = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    String failure = {};
+    if (stageFD < 0 || !prodigyInstallStageUnpublished(stageFD, path, uint64_t(stage.st_ino)))
+      keep(path, "it can be the copy an earlier update kept");
+    else if (!prodigyRetirePreparedBundleInstallPredecessor(
+                 installRoot, path, uint64_t(stage.st_dev), uint64_t(stage.st_ino), &failure))
+      keep(path, failure.c_str());
+    else
+    {
+      ++removed;
+      std::fprintf(stderr, "removed abandoned install stage %s\n", path.c_str());
+    }
+  }
+  return removed;
+}
+
+static inline void prodigySweepAbandonedInstallStages(const String& installRoot)
+{
+  String bootstrapLockPath = {};
+  bootstrapLockPath.assign(prodigyRemoteBootstrapStageDirectory);
+  bootstrapLockPath.append("/install.lock"_ctv);
+  (void)prodigySweepAbandonedInstallStages(installRoot, bootstrapLockPath, ::geteuid(), int64_t(::time(nullptr)));
 }
 
 // This is deliberately not a common-startup action. A later Brain update
@@ -2394,7 +2641,8 @@ static inline bool prodigyPrepareSelfExecBundleInstall(
   return false;
 }
 
-static inline bool prodigyInstallBundleToRoot(const String& bundlePath, const String& installRoot, String *failure = nullptr)
+static inline bool prodigyInstallBundleToRoot(const String& bundlePath, const String& installRoot, String *failure = nullptr,
+                                              bool rootInService = false)
 {
   if (failure)
   {
@@ -2410,6 +2658,6 @@ static inline bool prodigyInstallBundleToRoot(const String& bundlePath, const St
   }
 
   String command = {};
-  prodigyBuildBundleInstallCommand(bundlePath, installRoot, command);
+  prodigyBuildBundleInstallCommand(bundlePath, installRoot, command, rootInService);
   return prodigyRunLocalShellCommand(command, failure);
 }

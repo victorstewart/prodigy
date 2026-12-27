@@ -88,6 +88,15 @@ static void testRetiredDataAuthorityFailsClosed()
   encoded.clear(); authority.phase = StatefulWorkerTopologyUpgradePhase::none;
   BitseryEngine::serialize(encoded, authority);
   check(BitseryEngine::deserializeSafe(encoded, decodedAuthority), "steady serving phase still decodes");
+  // The phase byte follows the deployment, application, operation and
+  // revision. Its bit 0x20 announced the retired conditional handoff.
+  check(encoded.size() > 26 && encoded.data()[26] == 0, "an ordinary phase byte carries no retired bit");
+  if (encoded.size() > 26) encoded.data()[26] = 0x20;
+  prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+  check(!BitseryEngine::deserializeSafe(encoded, decodedAuthority) &&
+        prodigyMasterAuthorityRuntimeStateRetiredStateFailure == prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure,
+        "a retired conditional handoff is refused by name");
+  prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
 
   StatefulTopology topology;
   topology.shardGroup = 1; topology.topologyEpoch = 2; topology.workerCount = 2;
@@ -217,83 +226,18 @@ static void testBridgeWireAndSteadyNormalization()
         "active legacy operation retains bridge and direction for recovery");
 }
 
-static void testConditionalSlotAssignments()
-{
-  constexpr auto steady = StatefulWorkerTopologyUpgradePhase::none;
-  auto states = cohort(steady, true);
-  for (auto& state : states)
-  {
-    state.plan.state = ContainerState::scheduled;
-    state.plan.initialEmptyStoreAuthorized = true;
-    state.plan.nShardGroups = 1;
-  }
-  auto& a = states[0].plan;
-  auto& b = states[1].plan;
-  auto& c = states[2].plan;
-  check(!prodigyAssignInitialConditionalSlots({&a, &a, &b}, 10) &&
-        !prodigyAssignInitialConditionalSlots({&c, nullptr, &b}, 10) &&
-        !prodigyAssignInitialConditionalSlots({&c, &a, &b}, 0), "no partial, repeated or unversioned assignment");
-  c.initialEmptyStoreAuthorized = false;
-  check(!prodigyAssignInitialConditionalSlots({&a, &b, &c}, 10), "all three require empty-store admission");
-  c.initialEmptyStoreAuthorized = true;
-  check(prodigyAssignInitialConditionalSlots({&c, &a, &b}, 10), "complete cohort seals atomically");
-  for (unsigned i = 0; i < states.size(); ++i)
-    check(states[i].plan.statefulTopology.conditionalSlot == i + 1 &&
-          states[i].plan.statefulTopology.conditionalSlotRevision == 10, "stable UUID rank and authority revision");
-  check(!prodigyAssignInitialConditionalSlots({&a, &b, &c}, 11), "refresh cannot renumber an existing cohort");
-  StatefulTopology refreshed, standby;
-  prodigyPreserveConditionalSlot(refreshed, b.statefulTopology, true);
-  prodigyPreserveConditionalSlot(standby, b.statefulTopology, false);
-  check(refreshed.conditionalSlot == 2 && refreshed.conditionalSlotRevision == 10 &&
-        !standby.conditionalSlot && standby.conditionalSlotRevision == 10, "only the same occupant retains its slot");
-
-  auto valid = [&] {
-    auto initial = authorityFor(states, steady, true);
-    initial.initialCohortV1 = true;
-    initial.sourceEpoch = initial.targetEpoch;
-    return prodigyValidateStatefulServingAuthority(initial, states, 10);
-  };
-  check(valid(), "canonical positional triple");
-  b.statefulTopology.conditionalSlot = 1;
-  check(!valid(), "duplicate position rejected with fresh member digests");
-  a.statefulTopology.conditionalSlot = 2;
-  check(!valid(), "permuted positions rejected at genesis");
-  a.statefulTopology.conditionalSlot = 1;
-  b.statefulTopology.conditionalSlot = 2;
-  b.statefulTopology.conditionalSlotRevision = 9;
-  check(!valid(), "mixed initial revisions rejected");
-  b.statefulTopology.conditionalSlot = b.statefulTopology.conditionalSlotRevision = 0;
-  check(!valid(), "legacy and positional members cannot mix");
-}
-
-static void testConditionalRelocation()
+static void testMemberRelocation()
 {
   using Phase = StatefulWorkerTopologyUpgradePhase;
-  using Ack = ProdigyConditionalHandoffPhase;
   auto states = cohort(Phase::none, true);
-  for (unsigned i = 0; i < 3; ++i)
-  {
-    auto& plan = states[i].plan;
-    plan.nShardGroups = 1;
-    plan.state = ContainerState::healthy;
-    plan.statefulTopology.conditionalSlot = i + 1;
-    plan.statefulTopology.conditionalSlotRevision = 7;
-  }
   auto destination = states.front();
   destination.machineUUID = 103;
-  auto& standby = destination.plan;
-  standby.uuid = 13;
-  standby.state = ContainerState::scheduled;
-  standby.statefulTopology.conditionalSlot = 0;
+  destination.plan.uuid = 13;
   constexpr uint64_t seed = 1025;
-  auto& predecessor = states.front().plan;
-  predecessor.statefulMeshRoles.seeding = standby.statefulMeshRoles.seeding = seed;
-  predecessor.addresses.emplace_back(uint128_t(101), uint8_t(128));
-  standby.addresses.emplace_back(uint128_t(104), uint8_t(128));
-  const auto from = prodigyConditionalPlanAddress(predecessor), to = prodigyConditionalPlanAddress(standby);
-  predecessor.advertisements.emplace(seed, Advertisement(seed, ContainerState::healthy, ContainerState::destroying, 3210));
-  standby.subscriptions.emplace(seed, Subscription(seed, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
-  standby.subscriptionPairings.emplace(seed, 1, from, seed, 3210, 0, String{});
+  states.front().plan.statefulMeshRoles.seeding = destination.plan.statefulMeshRoles.seeding = seed;
+  states.front().plan.advertisements.emplace(seed, Advertisement(seed, ContainerState::healthy, ContainerState::destroying, 3210));
+  destination.plan.subscriptions.emplace(seed, Subscription(seed, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  destination.plan.subscriptionPairings.emplace(seed, 1, 101, seed, 3210, 0, String{});
   states.push_back(std::move(destination));
 
   auto move = [&](Phase phase) {
@@ -313,174 +257,24 @@ static void testConditionalRelocation()
     return a;
   };
   auto valid = [&](const auto& a) { return prodigyValidateStatefulServingAuthority(a, states, a.revision); };
-  auto paired = move(Phase::relocatingMember);
-  check(valid(paired), "healthy listener pairs a seeded, slotless standby beside its predecessor");
-  auto queued = paired;
-  queued.pendingRelocations.push_back({11, 104});
-  check(!valid(queued), "no queued conditional relocation");
-  states.front().plan.state = ContainerState::scheduled;
-  check(!valid(move(Phase::relocatingMember)), "early pairing requires a live predecessor");
-  states.front().plan.state = ContainerState::healthy;
+  check(!valid(move(Phase::relocatingMember)), "a move cannot advertise its destination early");
   auto& target = states.back().plan;
-  auto& feeders = target.subscriptionPairings.map.at(seed);
-  feeders.front().address = 102;
-  check(!valid(move(Phase::relocatingMember)), "a sibling cannot supply the standby base");
-  feeders.front().address = from;
-  feeders.front().secret = 0;
-  check(!valid(move(Phase::relocatingMember)), "a seed edge must be authenticated");
-  feeders.front().secret = 1;
-  ++feeders.front().port;
-  check(!valid(move(Phase::relocatingMember)), "seed must use the predecessor listener");
-  --feeders.front().port;
-  feeders.emplace_back(2, 102, seed, 3211);
-  check(!valid(move(Phase::relocatingMember)), "the predecessor must be the only feeder");
-  feeders.pop_back();
-  target.statefulTopology.conditionalSlotRevision = 8;
-  check(!valid(move(Phase::relocatingMember)), "standby must inherit predecessor revision");
-  target.statefulTopology.conditionalSlotRevision = 7;
-  target.subscriptions.at(seed).startAt = ContainerState::healthy;
-  check(!valid(move(Phase::relocatingMember)), "early pairing still requires scheduled donors");
-  target.subscriptions.at(seed).startAt = ContainerState::scheduled;
-  for (auto& state : states) state.plan.statefulTopology.conditionalSlotRevision = state.plan.statefulTopology.conditionalSlot = 0;
-  auto legacy = move(Phase::relocatingMember);
-  check(!valid(legacy), "legacy launch cannot advertise early");
   target.advertisements.at(99).startAt = ContainerState::none;
-  legacy = move(Phase::relocatingMember);
-  legacy.members.front().advertiseClient = false;
-  check(valid(legacy), "legacy move retains its dormant listener");
-  target.advertisements.at(99).startAt = ContainerState::healthy;
-  for (unsigned i = 0; i < states.size(); ++i)
-  {
-    states[i].plan.statefulTopology.conditionalSlot = i < 3 ? i + 1 : 0;
-    states[i].plan.statefulTopology.conditionalSlotRevision = 7;
-  }
-
-  auto fenced = paired;
-  auto& ack = fenced.conditionalHandoff;
-  ack.phase = Ack::fenceOld;
-  ack.response = ack.ready = true;
-  ack.operationID = ack.newRevision = 9;
-  ack.deploymentID = paired.deploymentID;
-  ack.sourceEpoch = 22;
-  ack.predecessorUUID = 10;
-  ack.predecessorMachineUUID = 100;
-  ack.successorUUID = 13;
-  ack.successorMachineUUID = 103;
-  ack.predecessorAddress = from;
-  ack.successorAddress = to;
-  ack.baseProof.assign("abcdef0123456789abcdef0123456789"_ctv);
-  ack.slot = 1;
-  ack.oldRevision = ack.standbyRevision = 7;
-  ack.proof.assign("0123456789abcdef0123456789abcdef"_ctv);
-  auto prepared = fenced;
-  prepared.conditionalHandoff.phase = Ack::prepareStandby;
-  prepared.conditionalHandoff.proof.clear();
-  check(valid(prepared) && prodigyConditionalHandoffTransitionValid(paired, prepared), "confirmed paired standby");
-  check(valid(fenced) && prodigyConditionalHandoffTransitionValid(prepared, fenced), "fence acknowledgment binds both placements");
-  auto wrong = fenced;
-  wrong.conditionalHandoff.baseProof[31] = 0;
-  check(!prodigyConditionalHandoffTransitionValid(prepared, wrong), "the fence must echo the prepared base");
-  wrong = fenced;
-  wrong.conditionalHandoff.predecessorAddress++;
-  check(!valid(wrong), "proof must name the predecessor endpoint");
-  wrong = fenced;
-  wrong.conditionalHandoff.successorAddress++;
-  check(!valid(wrong), "proof must name the standby endpoint");
-  wrong = fenced;
-  wrong.conditionalHandoff.successorMachineUUID++;
-  check(!valid(wrong) && !prodigyConditionalHandoffTransitionValid(prepared, wrong), "cannot rebind the standby");
-  wrong = fenced;
-  wrong.conditionalHandoff.ready = false;
-  check(!valid(wrong), "a pending response is not a durable confirmation");
+  auto relocating = move(Phase::relocatingMember);
+  check(valid(relocating), "a move retains its dormant listener");
   String bytes;
-  BitseryEngine::serialize(bytes, fenced);
   ProdigyStatefulServingAuthority decoded;
-  check(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == fenced, "authority retains the confirmed proof");
-  decoded.conditionalHandoff.proof[31] = 0;
-  check(decoded != fenced && !prodigyConditionalHandoffTransitionValid(fenced, decoded), "cannot change the proof");
-  check(!prodigyConditionalHandoffTransitionValid(fenced, paired), "cannot forget a fence");
-  bytes.clear();
-  BitseryEngine::serialize(bytes, legacy);
-  check(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == legacy,
-        "legacy authority has no handoff and clears previous proof");
+  BitseryEngine::serialize(bytes, relocating);
+  check(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == relocating, "a move round trips");
+  target.subscriptions.at(seed).startAt = ContainerState::healthy;
+  check(!valid(move(Phase::relocatingMember)), "a destination needs its scheduled donors");
+  target.subscriptions.at(seed).startAt = ContainerState::scheduled;
 
-  // The standby is lost before the cutover. The Brain commits the reopening
-  // with the three original members, then records the predecessor's answer.
-  {
-    const auto lost = states.back();
-    states.pop_back();
-    auto abort = move(Phase::none);
-    abort.conditionalHandoff = ack;
-    check(!valid(abort) && !prodigyConditionalHandoffTransitionValid(fenced, abort), "a fence cannot be left behind by an abort");
-    abort.conditionalHandoff.phase = Ack::reopenOld;
-    abort.conditionalHandoff.ready = false;
-    abort.conditionalHandoff.proof.clear();
-    check(valid(abort) && prodigyConditionalHandoffTransitionValid(fenced, abort) &&
-          prodigyConditionalHandoffTransitionValid(prepared, abort) && prodigyConditionalHandoffTransitionValid(paired, abort),
-          "a lost standby returns the slot to its predecessor from every earlier phase");
-    String wire;
-    ProdigyStatefulServingAuthority reread;
-    BitseryEngine::serialize(wire, abort);
-    check(BitseryEngine::deserializeSafe(wire, reread) && reread == abort, "the reopening is durable before it is answered");
-    auto other = abort;
-    other.conditionalHandoff.successorUUID++;
-    check(!prodigyConditionalHandoffTransitionValid(fenced, other), "an abort names the standby it gives up");
-    auto silent = abort;
-    silent.conditionalHandoff = {};
-    check(!prodigyConditionalHandoffTransitionValid(fenced, silent) && !prodigyConditionalHandoffTransitionValid(prepared, silent) &&
-          prodigyConditionalHandoffTransitionValid(paired, silent), "only a move without a base may end without a reopening");
-    auto later = silent;
-    later.operationID++;
-    check(!prodigyConditionalHandoffTransitionValid(abort, later), "the next move waits for the reopening");
-    auto answered = abort;
-    answered.conditionalHandoff.ready = true;
-    check(valid(answered) && prodigyConditionalHandoffTransitionValid(abort, answered) &&
-          prodigyConditionalHandoffTransitionValid(answered, later) && !prodigyConditionalHandoffTransitionValid(answered, abort),
-          "an answered reopening is final and yields to the next move");
-    check(!prodigyConditionalHandoffTransitionValid(abort, fenced) && !prodigyConditionalHandoffTransitionValid(answered, fenced),
-          "a given-up standby can never resume");
-    states.push_back(lost);
-    check(!valid(abort), "a reopened predecessor has no standby beside it");
-  }
-
+  target.advertisements.at(99).startAt = ContainerState::healthy;
   states.front().plan.advertisements.erase(99);
-  auto retiring = move(Phase::retiringMember);
-  retiring.conditionalHandoff = ack;
-  check(!valid(retiring), "a fence alone cannot retire the predecessor");
-  retiring.conditionalHandoff.phase = Ack::verifyReplacement;
-  check(valid(retiring) && prodigyConditionalHandoffTransitionValid(fenced, retiring), "verified but still slotless");
+  check(valid(move(Phase::retiringMember)), "the cutover withdraws the predecessor and serves the destination");
   states.erase(states.begin());
-  auto stale = move(Phase::none);
-  stale.conditionalHandoff = retiring.conditionalHandoff;
-  check(!valid(stale), "steady decision must seal the assignment before activation");
-  states.back().plan.statefulTopology.conditionalSlot = 1;
-  states.back().plan.statefulTopology.conditionalSlotRevision = 9;
-  auto steady = move(Phase::none);
-  steady.conditionalHandoff = retiring.conditionalHandoff;
-  check(valid(steady) && prodigyConditionalHandoffTransitionValid(retiring, steady),
-        "higher slot revision sealed with verification and predecessor absent");
-  auto missing = steady;
-  missing.conditionalHandoff = {};
-  check(!prodigyConditionalHandoffTransitionValid(steady, missing), "cannot forget a verified standby");
-  auto activated = steady;
-  activated.conditionalHandoff.phase = Ack::activateReplacement;
-  check(valid(activated) && prodigyConditionalHandoffTransitionValid(steady, activated), "activation retains the sealed slot");
-  wrong = activated;
-  wrong.conditionalHandoff.baseProof[31] = 0;
-  check(!prodigyConditionalHandoffTransitionValid(steady, wrong), "activation must retain the prepared base");
-  check(!prodigyConditionalHandoffTransitionValid(activated, steady), "cannot regress an activation");
-  for (const auto *cutover : {&retiring, &steady, &activated})
-  {
-    auto late = *cutover;
-    late.phase = Phase::none;
-    late.conditionalHandoff.phase = Ack::reopenOld;
-    late.conditionalHandoff.ready = false;
-    late.conditionalHandoff.proof.clear();
-    check(!prodigyConditionalHandoffTransitionValid(*cutover, late), "no reopening after the cutover");
-  }
-  missing.operationID++;
-  check(prodigyConditionalHandoffTransitionValid(activated, missing) &&
-        !prodigyConditionalHandoffTransitionValid(steady, missing), "only an activated operation may yield to a newer one");
+  check(valid(move(Phase::none)), "the settled group keeps the destination");
 }
 
 static void testInitialServingCohort()
@@ -565,8 +359,7 @@ static void testInitialServingCohort()
 
 int main()
 {
-  testConditionalSlotAssignments();
-  testConditionalRelocation();
+  testMemberRelocation();
   testInitialServingCohort();
   testBridgeWireAndSteadyNormalization();
   testRetiredDataAuthorityFailsClosed();

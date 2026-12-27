@@ -354,7 +354,8 @@ public:
     value.clear();
     if (!admit(columnFamilyName, failure)) return false;
     if (MothershipStoreBackend *backend = forwarding()) return backend->read(identity(), columnFamilyName, key, value, failure);
-    return TidesDB::read(columnFamilyName, key, value, failure);
+    return MothershipInlineTidesDBStore::readPastContention(
+        [&](String *why) { return TidesDB::read(columnFamilyName, key, value, why); }, failure);
   }
 
   bool remove(const String& columnFamilyName, const String& key, String *failure = nullptr)

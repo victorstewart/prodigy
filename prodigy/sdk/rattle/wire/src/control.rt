@@ -576,6 +576,55 @@ impl SingleHolderNotice
    }
 }
 
+pub const PAIRING_HANDOVER_MAX_DEADLINE_MS: u32 = 600000;
+
+/// The subscription pairing that Prodigy is about to revoke and the one that takes over from it, by secret. Prodigy
+/// waits at most this long for the confirmation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PairingHandover
+{
+   pub retiring: [u8; 16],
+   pub replacement: [u8; 16],
+   pub deadline_ms: u32,
+}
+
+impl PairingHandover
+{
+   pub fn decode_payload(bytes: &[u8]) -> Result<PairingHandover, WireError>
+      ensures { (it : _) → result ≡ Ok it → bytes.now ≡ specs.pairing_handover it }
+   {
+      let mut reader = Reader::new(bytes);
+      let it = PairingHandover {
+         retiring: reader.array::<16>()?,
+         replacement: reader.array::<16>()?,
+         deadline_ms: reader.u32()?,
+      };
+      reader.finish()?;
+      let zero = [0u8; 16];
+      if it.retiring == zero
+         || it.replacement == zero
+         || it.retiring == it.replacement
+         || it.deadline_ms == 0
+         || it.deadline_ms > PAIRING_HANDOVER_MAX_DEADLINE_MS
+      {
+         return Err(WireError::InvalidPairingHandover);
+      }
+      Ok(it)
+   }
+}
+
+pub fn pairing_handover_confirm_payload(retiring: &[u8; 16]) -> Result<Vec<u8>, WireError>
+   ensures { (bytes : _) → result ≡ Ok bytes → bytes ≡ retiring.now }
+{
+   if *retiring == [0u8; 16]
+   {
+      return Err(WireError::InvalidPairingHandover);
+   }
+   let mut writer = Writer::new();
+   writer.raw(retiring.as_slice());
+   Ok(writer.finish())
+}
+
 /// Which delivered credential a failure names, by `ApiCredential::name`, `TlsIdentity::name` or
 /// `TlsResumptionSnapshot::wormhole_name`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -14,12 +14,15 @@
 #include <prodigy/sdk/cpp/opinionated/aegis_stream.h>
 #include <prodigy/neuron.hub.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
+#include <vector>
 #include <sys/un.h>
 #include <unistd.h>
 #include <signal.h>
@@ -108,24 +111,20 @@ public:
   using Neuron::queueNeuronStateUpload;
 
   uint32_t rawPollCompletions = 0;
-  uint32_t closeCompletions = 0;
-  uint32_t stopAfterCloseCompletions = 0;
-
-  void closeHandler(void *socket) override
-  {
-    Neuron::closeHandler(socket);
-    closeCompletions += 1;
-    if (stopAfterCloseCompletions != 0 && closeCompletions >= stopAfterCloseCompletions)
-    {
-      Ring::exit = true;
-    }
-  }
 
   void rawFDPollHandler(void *owner, uint64_t generation, uint64_t ticket, int result) override
   {
     Neuron::rawFDPollHandler(owner, generation, ticket, result);
     rawPollCompletions += 1;
     Ring::exit = true;
+  }
+
+  // This runtime is the ring's only interface here, so it also dispatches the
+  // timer of the test itself.
+  void timeoutHandler(TimeoutPacket *packet, int result) override
+  {
+    if (packet != nullptr && packet->dispatcher != nullptr) packet->dispatcher->dispatchTimeout(packet);
+    else Neuron::timeoutHandler(packet, result);
   }
 
   bool inventoryComplete = false;
@@ -185,6 +184,11 @@ public:
     recvHandler(socket, result);
   }
 
+  void testTimeoutHandler(TimeoutPacket *packet, int result)
+  {
+    timeoutHandler(packet, result);
+  }
+
   void testConnectHandler(void *socket, int result)
   {
     connectHandler(socket, result);
@@ -194,6 +198,11 @@ public:
   {
     if (held) pendingAdvertisementPairings[container].push_back(String("pairing"_ctv));
     else pendingAdvertisementPairings.erase(container);
+  }
+
+  void testAwaitInventoryAfterBundleExec()
+  {
+    inheritedWorkerExecSnapshot.emplace();
   }
 
   bool testRetireContainerControlBeforeRestart(Container *container)
@@ -845,6 +854,59 @@ static void testNeuronResizeWaitsForPendingLaunch(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// While an in-place update stops a member's process, neither that process's
+// late answer nor the adoption timer may change the grant the update was
+// admitted with: the plan would then name cores the member does not hold.
+static void testNeuronResizeIsHeldWhileAnUpdateStopsTheProcess(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &runtime;
+
+  Container member = {};
+  member.plan.uuid = 0x7a590021;
+  member.plan.config.nLogicalCores = 2;
+  member.plan.config.memoryMB = 1024;
+  member.resizeDeclarationSeen = true;
+  member.resizeDeclaration.acknowledgesResize = true;
+  member.resizeDeclaration.adoptionTimeoutSeconds = 9;
+  runtime.containers.insert_or_assign(member.plan.uuid, &member);
+
+  ProdigyWire::ResourceDelta request = {};
+  request.deltaID = 21;
+  request.nLogicalCores = 1;
+  request.cpuMillis = 1000;
+  request.memoryMB = 512;
+  request.isDownscale = true;
+  (void)member.resize.admit(request, 2);
+  (void)member.resize.current.begin(request, {2, 2000, 1024, 0}, member.resizeDeclaration);
+  member.inPlaceUpdateInProgress = true;
+  member.inPlaceStopNoticeSent = true;
+
+  ProdigyWire::ResourceDelta adopted = request;
+  adopted.phase = ProdigyWire::ResourceDeltaPhase::adopted;
+  String payload = {}, frame = {};
+  suite.expect(ProdigyWire::serializeResourceDelta(payload, adopted) &&
+                   ProdigyWire::constructPackedFrame(frame, ContainerTopic::resourceDelta, payload),
+               "neuron_resize_held_by_update_builds_the_answer");
+  runtime.containerHandler(&member, reinterpret_cast<Message *>(frame.data()));
+  suite.expect(member.resize.active && member.resize.current.stage == ProdigyResizeAdoption::Stage::asking &&
+                   member.plan.config.nLogicalCores == 2 && member.plan.config.memoryMB == 1024,
+               "neuron_resize_answer_of_a_stopping_process_changes_nothing");
+
+  TimeoutPacket *expired = new TimeoutPacket();
+  expired->identifier = member.plan.uuid;
+  expired->flags = uint64_t(NeuronTimeoutFlags::resizeAdoptionTimeout);
+  member.resourceDeltaTimer = expired;
+  runtime.testTimeoutHandler(expired, -ETIME);
+  suite.expect(member.resize.active && member.resourceDeltaTimer != nullptr,
+               "neuron_resize_timeout_waits_for_the_update_to_end");
+  if (member.resourceDeltaTimer) Ring::queueCancelTimeout(std::exchange(member.resourceDeltaTimer, nullptr));
+
+  runtime.containers.erase(member.plan.uuid);
+  thisNeuron = previousNeuron;
+}
+
 static void testNeuronRetiredBrainCloseDoesNotDeleteReplacement(TestSuite& suite)
 {
   TestNeuronControlRuntime runtime = {};
@@ -961,59 +1023,178 @@ static void testContainerUnixSocketRecreate(TestSuite& suite)
   }
 }
 
+// The path a container's process listens on for its Neuron.
+class ControlListener final {
+public:
+
+  std::string directory = prodigyTestScratchTemplate("neuron-control-XXXXXX");
+  String path;
+  int fd = -1;
+
+  ControlListener()
+  {
+    if (::mkdtemp(directory.data()) == nullptr)
+    {
+      directory.clear();
+      return;
+    }
+    path.assign((directory + "/neuron.soc").c_str());
+    prodigyTestRequireSocketPathFits(path.c_str());
+  }
+
+  ~ControlListener()
+  {
+    stop();
+    if (path.size() > 0) (void)::unlink(path.c_str());
+    if (directory.empty() == false) (void)::rmdir(directory.c_str());
+  }
+
+  bool start()
+  {
+    stop();
+    (void)::unlink(path.c_str());
+    sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.data(), size_t(path.size()));
+    fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    return fd >= 0 && ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 && ::listen(fd, 4) == 0;
+  }
+
+  // The path stays, as after a process closed the listener it inherited.
+  void stop()
+  {
+    if (fd >= 0) ::close(fd);
+    fd = -1;
+  }
+};
+
+static bool runRingUntil(const std::function<bool()>& done)
+{
+  class Tick final : public TimeoutDispatcher {
+  public:
+
+    const std::function<bool()> *done = nullptr;
+    std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    bool reached = false;
+
+    void dispatchTimeout(TimeoutPacket *packet) override
+    {
+      reached = (*done)();
+      if (reached || std::chrono::steady_clock::now() >= end)
+      {
+        Ring::exit = true;
+        return;
+      }
+      packet->clear();
+      packet->setTimeoutMs(5);
+      Ring::queueTimeout(packet);
+    }
+  } tick;
+  TimeoutPacket packet = {};
+  tick.done = &done;
+  packet.dispatcher = &tick;
+  packet.setTimeoutMs(5);
+  Ring::exit = false;
+  Ring::queueTimeout(&packet);
+  Ring::start();
+  Ring::exit = false;
+  return tick.reached;
+}
+
+static void readAvailable(int fd, String& output)
+{
+  uint8_t bytes[16'384];
+  ssize_t count = 0;
+  while ((count = ::recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT)) > 0) output.append(bytes, uint64_t(count));
+}
+
+static bool sendAll(int fd, const uint8_t *bytes, uint64_t size)
+{
+  return ::send(fd, bytes, size_t(size), MSG_NOSIGNAL) == ssize_t(size);
+}
+
+class ScopedNeuronRuntime final {
+public:
+
+  NeuronBase *previousNeuron = thisNeuron;
+  RingInterface *previousInterfacer = Ring::interfacer;
+
+  explicit ScopedNeuronRuntime(TestNeuronControlRuntime& runtime)
+  {
+    thisNeuron = &runtime;
+    Ring::interfacer = &runtime;
+  }
+
+  ~ScopedNeuronRuntime()
+  {
+    thisNeuron = previousNeuron;
+    Ring::interfacer = previousInterfacer;
+  }
+};
+
+// Leaves no timer or operation of a runtime that is about to go away.
+static bool endContainerControls(TestNeuronControlRuntime& runtime)
+{
+  for (const auto& [uuid, container] : runtime.containers)
+  {
+    (void)uuid;
+    container->pid = -1;
+    if (container->controlReconnectTimer != nullptr) Ring::queueCancelTimeout(container->controlReconnectTimer);
+  }
+  const bool ended = runRingUntil([&] {
+    bool drained = runtime.quiesceContainerControlSocketsForBundleExec(false);
+    for (const auto& [uuid, container] : runtime.containers) drained = drained && container->controlReconnectTimer == nullptr;
+    return drained;
+  });
+  runtime.containers.clear();
+  return ended;
+}
+
 static void testContainerControlExecQuiesce(TestSuite& suite)
 {
   TestNeuronControlRuntime runtime = {};
-  NeuronBase *previousNeuron = thisNeuron;
-  RingInterface *previousInterfacer = Ring::interfacer;
-  thisNeuron = &runtime;
-  Ring::interfacer = &runtime;
+  ScopedNeuronRuntime scope(runtime);
+  ControlListener listener;
 
   int socketPair[2] = {-1, -1};
-  suite.expect(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, socketPair) == 0,
-               "container_control_exec_quiesce_creates_socketpair");
-  if (socketPair[0] < 0)
-  {
-    Ring::interfacer = previousInterfacer;
-    thisNeuron = previousNeuron;
-    return;
-  }
+  suite.expect(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, socketPair) == 0 && listener.start(),
+               "container_control_exec_quiesce_creates_sockets");
+  if (socketPair[0] < 0 || listener.fd < 0) return;
 
   Container retained = {};
   retained.plan.uuid = 993;
   retained.pid = ::getpid();
-  retained.neuronListenerPath.assign("/tmp/prodigy-neuron-control-reconnect-unit"_ctv);
+  retained.neuronListenerPath.assign(listener.path);
+  retained.rBuffer.reserve(8_KB);
   runtime.containers.insert_or_assign(retained.plan.uuid, &retained);
 
-  // An ordinary live close still recreates and queues the addressful control
-  // stream. Bundle exec must suppress only this rearm, not normal recovery.
+  // An ordinary live close dials the addressful control stream again. Bundle
+  // exec must suppress only this, not normal recovery.
   runtime.testCloseHandler(&retained);
-  suite.expect(runtime.testRawStreamIsActive(&retained) && retained.pendingConnectUserData != 0,
-               "container_control_exec_quiesce_normal_close_rearms_connect");
-  runtime.closeCompletions = 0;
+  suite.expect(runtime.testRawStreamIsActive(&retained) && retained.pendingRecv,
+               "container_control_exec_quiesce_normal_close_reconnects");
 
   Container draining = {};
   draining.plan.uuid = 994;
   draining.pid = ::getpid();
   draining.fd = socketPair[0];
-  Ring::installFDIntoFixedFileSlot(&draining);
+  draining.rBuffer.reserve(8_KB);
   runtime.containers.insert_or_assign(draining.plan.uuid, &draining);
   Ring::queueRecv(&draining);
   suite.expect(runtime.testRawStreamIsActive(&draining) && draining.pendingRecv,
                "container_control_exec_quiesce_arms_real_control_recv");
 
+  // For a successor that adopts nothing, every connection closes.
   NeuronBase *bundleExecNeuron = &runtime;
-  suite.expect(bundleExecNeuron->quiesceContainerControlSocketsForBundleExec() == false,
+  suite.expect(bundleExecNeuron->quiesceContainerControlSocketsForBundleExec(false) == false,
                "container_control_exec_quiesce_base_dispatch_starts_latch_and_waits_for_close_cqe");
   const int closingFD = retained.fd;
-  const uint64_t closingConnectUserData = retained.pendingConnectUserData;
   const bool closing = Ring::socketIsClosing(&retained);
   runtime.testConnectHandler(&retained, -ECONNREFUSED);
-  suite.expect(closing && Ring::socketIsClosing(&retained) && retained.fd == closingFD &&
-                   retained.pendingConnectUserData == closingConnectUserData,
+  suite.expect(closing && Ring::socketIsClosing(&retained) && retained.fd == closingFD,
                "container_control_exec_quiesce_blocks_connect_failure_rearm_after_close_queued");
 
-  suite.expect(runtime.quiesceContainerControlSocketsForBundleExec() == false,
+  suite.expect(runtime.quiesceContainerControlSocketsForBundleExec(false) == false,
                "container_control_exec_quiesce_waits_for_control_close_cqe");
   suite.expect(Ring::socketIsClosing(&retained) && Ring::socketIsClosing(&draining) &&
                    runtime.containers.find(retained.plan.uuid) != runtime.containers.end() &&
@@ -1021,15 +1202,14 @@ static void testContainerControlExecQuiesce(TestSuite& suite)
                    retained.pid == ::getpid() && draining.pid == ::getpid(),
                "container_control_exec_quiesce_preserves_live_container_owner");
 
-  runtime.stopAfterCloseCompletions = 2;
-  Ring::exit = false;
-  Ring::start();
-  Ring::exit = false;
-  suite.expect(runtime.closeCompletions == 2 && runtime.testRawStreamIsActive(&retained) == false &&
-                   runtime.testRawStreamIsActive(&draining) == false && retained.pendingConnectUserData == 0 &&
+  suite.expect(runRingUntil([&] { return !Ring::socketIsClosing(&retained) && !Ring::socketIsClosing(&draining); }) &&
+                   runtime.testRawStreamIsActive(&retained) == false &&
+                   runtime.testRawStreamIsActive(&draining) == false && retained.pendingRecv == false &&
                    draining.pendingRecv == false,
                "container_control_exec_quiesce_drains_cancelled_control_operations");
-  suite.expect(runtime.quiesceContainerControlSocketsForBundleExec() &&
+  Vector<int> descriptors;
+  suite.expect(runtime.quiesceContainerControlSocketsForBundleExec(false) &&
+                   runtime.passContainerControlsForBundleExec(descriptors) == false && descriptors.empty() &&
                    runtime.containers.find(retained.plan.uuid) != runtime.containers.end() &&
                    runtime.containers.find(draining.plan.uuid) != runtime.containers.end() &&
                    retained.pid == ::getpid() && draining.pid == ::getpid(),
@@ -1053,8 +1233,463 @@ static void testContainerControlExecQuiesce(TestSuite& suite)
   runtime.containers.erase(draining.plan.uuid);
   runtime.containers.erase(pendingDestroy.plan.uuid);
   ::close(socketPair[1]);
-  Ring::interfacer = previousInterfacer;
-  thisNeuron = previousNeuron;
+}
+
+static String controlFrame(ContainerTopic topic, const String& payload)
+{
+  String frame = {};
+  (void)ProdigyWire::constructPackedFrame(frame, topic, payload);
+  return frame;
+}
+
+// One Neuron ends in the middle of a frame in each direction and the next one
+// continues both. The descriptors and the sealed carrier are the ones a real
+// exec passes on; prodigy_neuron_artifact_unit takes them through one.
+static void testContainerControlContinuesAcrossBundleExec(TestSuite& suite)
+{
+  int sockets[2] = {-1, -1};
+  const int sendBuffer = 4096;
+  suite.expect(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0 &&
+                   ::setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &sendBuffer, sizeof(sendBuffer)) == 0,
+               "container_control_handover_creates_connection");
+  if (sockets[0] < 0) return;
+  const int connection = sockets[0], process = sockets[1];
+  const uint128_t uuid = 0x7a590031, absentUUID = 0x7a590032;
+
+  const String ping = controlFrame(ContainerTopic::ping, {});
+  const String offer = controlFrame(ContainerTopic::applicationMetrics, {});
+  const uint64_t half = offer.size() / 2;
+  String payload = {};
+  for (uint32_t i = 0; i < 300'000; ++i) payload.append(uint8_t(i * 7 + (i >> 8)));
+  const String large = controlFrame(ContainerTopic::credentialsRefresh, payload);
+  String expected = {}, received = {};
+
+  {
+    TestNeuronControlRuntime predecessor = {};
+    ScopedNeuronRuntime scope(predecessor);
+    Container container = {};
+    container.plan.uuid = uuid;
+    container.pid = ::getpid();
+    container.fd = connection;
+    container.rBuffer.reserve(8_KB);
+    container.plan.runtimeReady = true;
+    predecessor.containers.insert_or_assign(uuid, &container);
+    // It never took a connection, and the operator knows.
+    Container absent = {};
+    absent.plan.uuid = absentUUID;
+    absent.pid = ::getpid();
+    absent.controlAbsence = ProdigyContainerControlAbsence::notListening;
+    absent.controlError = ECONNREFUSED;
+    absent.controlAbsentSinceMs = 1;
+    absent.controlReportedReason.assign("reported"_ctv);
+    predecessor.containers.insert_or_assign(absentUUID, &absent);
+
+    Ring::queueRecv(&container);
+    suite.expect(sendAll(process, ping.data(), ping.size()) && sendAll(process, offer.data(), half) &&
+                     runRingUntil([&] {
+                       readAvailable(process, received);
+                       return container.controlCapabilitiesTold != 0 && container.pendingSend == false &&
+                           container.rBuffer.outstandingBytes() == half && received.size() > 0;
+                     }),
+                 "container_control_handover_receives_a_frame_and_a_half");
+    expected.append(received);
+    expected.append(large);
+
+    container.wBuffer.append(large);
+    Ring::queueSend(&container);
+    suite.expect(runRingUntil([&] { return container.wBuffer.outstandingBytes() < large.size() && container.pendingSend; }),
+                 "container_control_handover_sends_part_of_a_frame");
+    suite.expect(runRingUntil([&] { return predecessor.quiesceContainerControlSocketsForBundleExec(true); }) &&
+                     predecessor.testRawStreamIsActive(&container) && container.fd == connection &&
+                     container.wBuffer.outstandingBytes() > 0 && container.rBuffer.outstandingBytes() == half &&
+                     container.offersApplicationMetrics == false,
+                 "container_control_handover_quiesce_keeps_the_connection_and_its_bytes");
+
+    Vector<int> descriptors;
+    predecessor.exposeContainerControlsForBundleExec(descriptors);
+    bool inheritable = descriptors.size() == 2 && descriptors[1] == connection;
+    for (const int fd : descriptors) inheritable = inheritable && (::fcntl(fd, F_GETFD) & FD_CLOEXEC) == 0;
+    suite.expect(inheritable, "container_control_handover_names_the_carrier_and_every_connection");
+    predecessor.containers.clear();
+  }
+
+  // The rest arrives while no Neuron runs.
+  suite.expect(sendAll(process, offer.data() + half, offer.size() - half), "container_control_handover_process_continues");
+  Neuron::claimInheritedContainerControls();
+  suite.expect((::fcntl(connection, F_GETFD) & FD_CLOEXEC) != 0 && ProdigyContainerControlExecCarrier::selected() == false,
+               "container_control_handover_claim_hides_the_connection_from_children");
+
+  TestNeuronControlRuntime successor = {};
+  ScopedNeuronRuntime scope(successor);
+  successor.testAwaitInventoryAfterBundleExec();
+  Container container = {}, absent = {};
+  container.plan.uuid = uuid;
+  container.pid = ::getpid();
+  absent.plan.uuid = absentUUID;
+  absent.pid = ::getpid();
+  successor.containers.insert_or_assign(absentUUID, &absent);
+  successor.adoptContainerControl(&absent);
+  suite.expect(successor.testRawStreamIsActive(&absent) == false && successor.workerExecContainerControlsReady() &&
+                   absent.controlReportedReason.equal("reported"_ctv),
+               "container_control_handover_does_not_wait_for_a_process_that_had_no_connection");
+  successor.containers.insert_or_assign(uuid, &container);
+  successor.adoptContainerControl(&container);
+  suite.expect(container.fd == connection && successor.workerExecContainerControlsReady() == false,
+               "container_control_handover_waits_until_the_connection_is_read");
+  successor.openAdoptedContainerControl(&container);
+  suite.expect(runRingUntil([&] {
+                 readAvailable(process, received);
+                 return container.offersApplicationMetrics && received.size() >= expected.size();
+               }),
+               "container_control_handover_successor_completes_the_received_frame");
+  readAvailable(process, received);
+  suite.expect(received.equal(expected), "container_control_handover_sends_every_byte_once_in_order");
+  suite.expect(container.plan.runtimeReady && successor.workerExecContainerControlsReady() && container.pendingRecv,
+               "container_control_handover_successor_knows_the_announcements_and_receives");
+
+  // The connection still serves both directions.
+  suite.expect(sendAll(process, ping.data(), ping.size()) && runRingUntil([&] {
+                 readAvailable(process, received);
+                 return received.size() > expected.size();
+               }),
+               "container_control_handover_connection_stays_in_use");
+
+  suite.expect(endContainerControls(successor), "container_control_handover_releases_the_connection");
+  ::close(process);
+}
+
+// A connection ends inside a frame with state queued behind it. The next one
+// starts that frame again and carries what still counts, once and in an order
+// the process can follow.
+static void testContainerControlBreakKeepsQueuedState(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  ScopedNeuronRuntime scope(runtime);
+  ControlListener listener;
+  int sockets[2] = {-1, -1};
+  const int sendBuffer = 4096;
+  suite.expect(listener.start() && ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0 &&
+                   ::setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &sendBuffer, sizeof(sendBuffer)) == 0,
+               "container_control_break_creates_connection");
+  if (sockets[0] < 0) return;
+
+  Container container = {};
+  container.plan.uuid = 0x7a590061;
+  container.pid = ::getpid();
+  container.fd = sockets[0];
+  container.neuronListenerPath.assign(listener.path);
+  container.rBuffer.reserve(8_KB);
+  runtime.containers.insert_or_assign(container.plan.uuid, &container);
+  Ring::queueRecv(&container);
+
+  auto holder = [](uint64_t generation, bool holds) {
+    ProdigySingleHolderNotice notice = {};
+    notice.role = 1;
+    notice.generation = generation;
+    notice.isHolder = holds;
+    String body = {};
+    prodigyEncodeSingleHolderNotice(notice, body);
+    return controlFrame(ContainerTopic::singleHolder, body);
+  };
+  auto shardGroups = [](uint8_t version, uint32_t groups) {
+    StatefulShardGroupsNotice notice = {};
+    notice.version = version;
+    notice.groups = groups;
+    String body = {}, frame = {};
+    BitseryEngine::serialize(body, notice);
+    Message::construct(frame, ContainerTopic::statefulShardGroups, body);
+    return frame;
+  };
+  auto resize = [&](uint64_t deltaID, uint32_t memoryMB) {
+    const ProdigyResizeGrant held = Neuron::currentResizeGrant(&container);
+    ProdigyWire::ResourceDelta delta = {};
+    delta.deltaID = deltaID;
+    delta.nLogicalCores = held.cores;
+    delta.cpuMillis = held.cpuMillis;
+    delta.memoryMB = memoryMB;
+    delta.storageMB = held.storageMB;
+    String body = {};
+    (void)ProdigyWire::serializeResourceDelta(body, delta);
+    return controlFrame(ContainerTopic::resourceDelta, body);
+  };
+  container.plan.config.nLogicalCores = 1;
+  container.plan.config.memoryMB = 512;
+  String payload = {};
+  for (uint32_t i = 0; i < 300'000; ++i) payload.append(uint8_t(i * 7 + (i >> 8)));
+  const String large = controlFrame(ContainerTopic::credentialsRefresh, payload);
+  const String activation = controlFrame(ContainerTopic::subscriptionPairing, "activate"_ctv);
+  const String handover = controlFrame(ContainerTopic::pairingHandover, "move"_ctv);
+  const String revocation = controlFrame(ContainerTopic::subscriptionPairing, "revoke"_ctv);
+  const String wormholes = controlFrame(ContainerTopic::wormholesRefresh, "current"_ctv);
+  const String stop = controlFrame(ContainerTopic::stop, {});
+
+  container.wBuffer.append(large);
+  Ring::queueSend(&container);
+  suite.expect(runRingUntil([&] { return container.wBuffer.outstandingBytes() < large.size() && container.pendingSend; }),
+               "container_control_break_sends_part_of_a_frame");
+  for (const String& frame : {activation, holder(4, true), shardGroups(prodigyStatefulShardGroupsNoticeVersion, 2),
+                              controlFrame(ContainerTopic::panel, "request"_ctv), handover, controlFrame(ContainerTopic::wormholesRefresh, "earlier"_ctv),
+                              shardGroups(prodigyStatefulShardGroupsNoticeWithdrawnVersion, 2), revocation, holder(5, false), wormholes,
+                              resize(9, 512), shardGroups(prodigyStatefulShardGroupsNoticeVersion, 3), stop})
+    container.wBuffer.append(frame);
+
+  ::close(sockets[1]);
+  int process = -1;
+  String received = {}, expected = {};
+  for (const String& frame : {holder(5, false), large, activation, handover, revocation, resize(9, 512), wormholes,
+                              shardGroups(prodigyStatefulShardGroupsNoticeWithdrawnVersion, 2),
+                              shardGroups(prodigyStatefulShardGroupsNoticeVersion, 3), stop})
+    expected.append(frame);
+  suite.expect(runRingUntil([&] {
+                 if (process < 0) process = ::accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
+                 if (process >= 0) readAvailable(process, received);
+                 return received.size() >= expected.size() && container.pendingSend == false;
+               }),
+               "container_control_break_connects_again");
+  suite.expect(received.equal(expected), "container_control_break_delivers_queued_state_once_in_order");
+  suite.expect(container.controlQueue.undelivered.empty() && container.controlQueue.sentPart.empty(), "container_control_break_keeps_nothing_that_was_sent");
+
+  // While there is no connection a resize was undone. The process must not
+  // take up memory it no longer has.
+  container.wBuffer.append(large);
+  Ring::queueSend(&container);
+  suite.expect(process >= 0 && runRingUntil([&] { return container.wBuffer.outstandingBytes() < large.size() && container.pendingSend; }),
+               "container_control_break_sends_part_of_another_frame");
+  container.wBuffer.append(resize(10, 1024));
+  listener.stop();
+  if (process >= 0) ::close(process);
+  process = -1;
+  received.clear();
+  suite.expect(runRingUntil([&] { return container.controlAbsence == ProdigyContainerControlAbsence::notListening; }) && listener.start() &&
+                   runRingUntil([&] {
+                     if (process < 0) process = ::accept4(listener.fd, nullptr, nullptr, SOCK_CLOEXEC);
+                     if (process >= 0) readAvailable(process, received);
+                     return received.size() >= large.size() && container.pendingSend == false;
+                   }) &&
+                   received.equal(large),
+               "container_control_break_drops_a_resize_that_no_longer_holds");
+
+  // Another process of the container starts from the plan.
+  Container restarted = {};
+  restarted.wBuffer.append(activation);
+  restarted.clearQueuedSendBytes();
+  const bool kept = restarted.controlQueue.undelivered.equal(activation);
+  restarted.reset();
+  suite.expect(kept && restarted.takeUndeliveredControlFrames().empty(), "container_control_break_keeps_nothing_for_another_process");
+
+  suite.expect(endContainerControls(runtime), "container_control_break_releases_its_connection");
+  if (process >= 0) ::close(process);
+}
+
+// A successor that adopts nothing cannot send what is queued, so the process
+// gets what its socket still takes before the connection ends.
+static void testContainerControlExecQuiesceWritesTheQueue(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  ScopedNeuronRuntime scope(runtime);
+  int sockets[2] = {-1, -1};
+  const int sendBuffer = 4096;
+  suite.expect(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0 &&
+                   ::setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &sendBuffer, sizeof(sendBuffer)) == 0,
+               "container_control_exec_flush_creates_connection");
+  if (sockets[0] < 0) return;
+  Container container = {};
+  container.plan.uuid = 0x7a590071;
+  container.pid = ::getpid();
+  container.fd = sockets[0];
+  container.rBuffer.reserve(8_KB);
+  runtime.containers.insert_or_assign(container.plan.uuid, &container);
+  Ring::queueRecv(&container);
+
+  String payload = {};
+  for (uint32_t i = 0; i < 300'000; ++i) payload.append(uint8_t(i * 7 + (i >> 8)));
+  String expected = controlFrame(ContainerTopic::credentialsRefresh, payload), received = {};
+  container.wBuffer.append(expected);
+  Ring::queueSend(&container);
+  suite.expect(runRingUntil([&] { return container.wBuffer.outstandingBytes() < expected.size() && container.pendingSend; }),
+               "container_control_exec_flush_sends_part_of_a_frame");
+  const String revocation = controlFrame(ContainerTopic::subscriptionPairing, "revoke"_ctv);
+  container.wBuffer.append(revocation);
+  expected.append(revocation);
+
+  // The process empties its socket only now, so the send is still waiting.
+  const int roomy = 1 << 20;
+  suite.expect(runtime.quiesceContainerControlSocketsForBundleExec(false) == false && Ring::socketIsClosing(&container) == false &&
+                   ::setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &roomy, sizeof(roomy)) == 0,
+               "container_control_exec_flush_ends_the_send_first");
+  suite.expect(runRingUntil([&] {
+                 readAvailable(sockets[1], received);
+                 return runtime.quiesceContainerControlSocketsForBundleExec(false);
+               }) && runtime.testRawStreamIsActive(&container) == false,
+               "container_control_exec_flush_closes_the_connection");
+  readAvailable(sockets[1], received);
+  uint8_t end = 0;
+  suite.expect(received.equal(expected) && ::recv(sockets[1], &end, 1, MSG_DONTWAIT) == 0,
+               "container_control_exec_flush_process_reads_every_frame_and_then_the_end");
+  Vector<int> descriptors;
+  suite.expect(runtime.passContainerControlsForBundleExec(descriptors) == false && container.controlQueue.undelivered.empty(),
+               "container_control_exec_flush_leaves_nothing_behind");
+  runtime.containers.clear();
+  ::close(sockets[1]);
+}
+
+// An older predecessor passes nothing on, so every container is dialed. What
+// the process itself refuses is settled; what this Neuron cannot reach is not.
+static void testContainerControlReconnectTellsCausesApart(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  ScopedNeuronRuntime scope(runtime);
+  runtime.testAwaitInventoryAfterBundleExec();
+  ControlListener listening, closed, missing;
+  suite.expect(listening.start() && closed.start(), "container_control_reconnect_creates_listeners");
+  closed.stop();
+
+  Container reached = {}, refused = {}, unreachable = {};
+  uint32_t next = 0x7a590041;
+  for (auto [container, listener] : {std::pair {&reached, &listening}, std::pair {&refused, &closed}, std::pair {&unreachable, &missing}})
+  {
+    container->plan.uuid = next++;
+    container->pid = ::getpid();
+    container->rBuffer.reserve(8_KB);
+    container->neuronListenerPath.assign(listener->path);
+    runtime.containers.insert_or_assign(container->plan.uuid, container);
+    runtime.adoptContainerControl(container);
+    runtime.openAdoptedContainerControl(container);
+  }
+  // The previous connection ended inside a frame.
+  reached.rBuffer.append("stale tail"_ctv);
+
+  suite.expect(runtime.workerExecContainerControlsReady() == false, "container_control_reconnect_withholds_until_dialed");
+  suite.expect(runRingUntil([&] {
+                 return reached.pendingRecv && refused.controlAbsence != ProdigyContainerControlAbsence::none &&
+                     unreachable.controlAbsence != ProdigyContainerControlAbsence::none;
+               }),
+               "container_control_reconnect_always_has_a_result");
+  suite.expect(refused.controlAbsence == ProdigyContainerControlAbsence::notListening && refused.controlError == ECONNREFUSED &&
+                   Neuron::containerControlSettled(&refused),
+               "container_control_refused_reconnect_settles_the_container");
+  suite.expect(unreachable.controlAbsence == ProdigyContainerControlAbsence::unreachable && unreachable.controlError == ENOENT &&
+                   Neuron::containerControlSettled(&unreachable) == false &&
+                   runtime.unsettledWorkerExecContainerControl() == &unreachable,
+               "container_control_missing_path_still_withholds_the_inventory");
+
+  const int process = ::accept4(listening.fd, nullptr, nullptr, SOCK_CLOEXEC);
+  const String offer = controlFrame(ContainerTopic::applicationMetrics, {});
+  suite.expect(process >= 0 && sendAll(process, offer.data(), offer.size()) &&
+                   runRingUntil([&] { return reached.offersApplicationMetrics; }),
+               "container_control_reconnect_starts_with_a_whole_frame");
+
+  suite.expect(missing.start() && runRingUntil([&] { return unreachable.pendingRecv; }) &&
+                   runtime.workerExecContainerControlsReady(),
+               "container_control_reconnect_releases_the_inventory_once_the_path_is_back");
+
+  suite.expect(endContainerControls(runtime), "container_control_reconnect_releases_its_connections");
+  if (process >= 0) ::close(process);
+}
+
+// The operator hears of a lasting absence once, and once when it ended.
+static void testContainerControlAbsenceIsReported(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  ScopedNeuronRuntime scope(runtime);
+  NeuronBrainControlStream control = {};
+  control.connected = true;
+  control.isFixedFile = true;
+  control.fslot = 0;
+  control.pendingSend = true; // Capture frames without scheduling host I/O.
+  runtime.brain = &control;
+
+  Container container = {};
+  container.plan.uuid = 0x7a590051;
+  container.pid = ::getpid();
+  runtime.containers.insert_or_assign(container.plan.uuid, &container);
+
+  auto reports = [&]() -> std::vector<std::string> {
+    std::vector<std::string> found;
+    for (uint64_t offset = 0; offset + Message::headerBytes <= control.wBuffer.size();)
+    {
+      Message *message = reinterpret_cast<Message *>(control.wBuffer.data() + offset);
+      if (message->size < Message::headerBytes || message->size > control.wBuffer.size() - offset) return {"malformed"};
+      if (NeuronTopic(message->topic) == NeuronTopic::containerControlAbsent)
+      {
+        uint8_t *args = message->args, *terminal = message->terminal();
+        if (!ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, args, terminal)) return {"refused"};
+        uint128_t uuid = 0;
+        String reason = {};
+        Message::extractArg<ArgumentNature::fixed>(args, uuid);
+        Message::extractToStringView(args, reason);
+        found.push_back(uuid == container.plan.uuid ? std::string(reinterpret_cast<const char *>(reason.data()), size_t(reason.size())) : "other");
+      }
+      offset += message->size;
+    }
+    control.wBuffer.clear();
+    return found;
+  };
+  constexpr auto notListening = ProdigyContainerControlAbsence::notListening;
+  const String reasonText = prodigyContainerControlAbsenceReason(notListening, ECONNREFUSED);
+  const std::string reason(reinterpret_cast<const char *>(reasonText.data()), size_t(reasonText.size()));
+
+  runtime.noteContainerControlAbsent(&container, notListening, ECONNREFUSED);
+  container.controlAbsentSinceMs -= Neuron::containerControlReportDelayMs;
+  runtime.noteContainerControlAbsent(&container, notListening, ECONNREFUSED);
+  suite.expect(container.controlReportedReason.equal(reasonText) && reports().empty(),
+               "container_control_absence_is_not_sent_to_a_brain_that_did_not_ask");
+
+  String request = {};
+  Message::construct(request, NeuronTopic::containerControlAbsent);
+  runtime.neuronHandler(reinterpret_cast<Message *>(request.data()));
+  suite.expect(reports() == std::vector<std::string> {reason}, "container_control_absence_answers_the_request_with_the_current_state");
+  runtime.noteContainerControlAbsent(&container, notListening, ECONNREFUSED);
+  runtime.noteContainerControlAbsent(&container, ProdigyContainerControlAbsence::hungUp, 0);
+  suite.expect(reports().empty(), "container_control_absence_is_reported_once_per_interval");
+  runtime.noteContainerControlLasted(&container);
+  suite.expect(reports() == std::vector<std::string> {""} && container.controlAbsentSinceMs == 0,
+               "container_control_absence_ends_with_an_empty_reason");
+  runtime.noteContainerControlLasted(&container);
+  suite.expect(reports().empty(), "container_control_presence_is_not_repeated");
+
+  runtime.brain = nullptr;
+  runtime.containers.clear();
+}
+
+// A live process whose control listener is gone refuses every connection.
+// Reconnects are spaced, and end when the process does.
+static void testContainerControlReconnectIsSpaced(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  ScopedNeuronRuntime scope(runtime);
+  ControlListener listener;
+  suite.expect(listener.start(), "container_control_reconnect_creates_listener");
+  listener.stop();
+
+  Container live = {};
+  live.plan.uuid = 0x7a590022;
+  live.pid = ::getpid();
+  live.neuronListenerPath.assign(listener.path);
+  runtime.containers.insert_or_assign(live.plan.uuid, &live);
+
+  const auto started = std::chrono::steady_clock::now();
+  runtime.testCloseHandler(&live);
+  suite.expect(runtime.testRawStreamIsActive(&live) == false && live.controlError == ECONNREFUSED &&
+                   live.controlReconnectTimer != nullptr,
+               "container_control_first_reconnect_is_immediate_and_waits_on_its_timer");
+  uint32_t attempts = 0;
+  int64_t lastAttemptMs = live.controlReconnectAtMs;
+  suite.expect(runRingUntil([&] {
+                 if (live.controlReconnectAtMs != lastAttemptMs) attempts += 1;
+                 lastAttemptMs = live.controlReconnectAtMs;
+                 return attempts == 2;
+               }),
+               "container_control_refused_reconnect_is_tried_again");
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+  suite.expect(elapsedMs >= 400, "container_control_refused_reconnects_are_spaced");
+
+  live.pid = -1;
+  suite.expect(runRingUntil([&] { return live.controlReconnectTimer == nullptr; }) &&
+                   runtime.testRawStreamIsActive(&live) == false,
+               "container_control_reconnect_ends_with_the_process");
+
+  runtime.containers.erase(live.plan.uuid);
 }
 
 static void testRetainedNonChildPidfdExecQuiesce(TestSuite& suite)
@@ -2232,12 +2867,19 @@ int main(void)
   {
     ScopedRing ring = {};
     testContainerControlExecQuiesce(suite);
+    testContainerControlContinuesAcrossBundleExec(suite);
+    testContainerControlBreakKeepsQueuedState(suite);
+    testContainerControlExecQuiesceWritesTheQueue(suite);
+    testContainerControlReconnectTellsCausesApart(suite);
+    testContainerControlAbsenceIsReported(suite);
+    testContainerControlReconnectIsSpaced(suite);
     testRetainedNonChildPidfdExecQuiesce(suite);
     testNeuronHubCanQueueToNeuron(suite);
     testNeuronHubFlushesBufferedFramesWhenNeuronBecomesSendable(suite);
     testNeuronHubRetainsBuffersUntilCloseRetirement(suite);
     testNeuronResourceObservationReply(suite);
   testNeuronResizeWaitsForPendingLaunch(suite);
+    testNeuronResizeIsHeldWhileAnUpdateStopsTheProcess(suite);
     testNeuronRetiredBrainCloseDoesNotDeleteReplacement(suite);
     testNeuronActiveBrainCloseRetainsPendingStreamUntilRecvDrain(suite);
     testContainerRestartWaitsForControlRetirement(suite);

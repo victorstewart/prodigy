@@ -280,6 +280,47 @@ static inline bool mothershipRunProviderMachineDestroyJob(
       });
 }
 
+// Deletes one elastic address the cluster allocated; one that is already gone
+// is a success. The provider refuses if the name now means another address.
+template <typename Runtime>
+static inline bool mothershipRunProviderElasticReleaseJob(
+    Runtime& runtime,
+    const MothershipProviderCredential& credential,
+    const ProdigyRuntimeEnvironmentConfig& sourceEnvironment,
+    uint128_t clusterUUID,
+    const DistributableExternalSubnet& prefix,
+    String& failure,
+    MultiCurlClient::TimePoint deadline)
+{
+  failure.clear();
+  ProdigyRuntimeEnvironmentConfig environment = sourceEnvironment;
+  if (sourceEnvironment.kind == ProdigyEnvironmentKind::gcp &&
+      MothershipProviderCredentialRegistry::prepareGcpRingRuntimeEnvironment(
+          credential, sourceEnvironment, environment, &failure, deadline) == false)
+  {
+    return false;
+  }
+  ProviderElasticAddressRelease release = {};
+  while (release.transactionNonce == 0) release.transactionNonce = Random::generateNumberWithNBits<128, uint128_t>();
+  release.kind = prefix.kind;
+  release.assignedPrefix = prefix.subnet;
+  release.allocationID.assign(prefix.providerAllocationID);
+  release.associationID.assign(prefix.providerAssociationID);
+  release.releaseOnRemove = prefix.releaseOnRemove;
+  return mothershipRunProviderHostJob(
+      runtime, environment, deadline, "elastic address release", failure,
+      [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+        provider.configureClusterIdentity(clusterUUID);
+        if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+              provider.releaseProviderElasticAddress(coro, release, jobFailure);
+            }))
+        {
+          co_await coro->suspendAtIndex(suspendIndex);
+        }
+        completed = jobFailure.empty();
+      });
+}
+
 // Sweep tagged machines on the host Ring, leaving excluded identities alone.
 template <typename Runtime>
 static inline bool mothershipRunProviderClusterSweepJob(

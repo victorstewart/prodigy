@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <system_error>
 #include <unistd.h>
@@ -665,6 +666,69 @@ static void testManagementEndpointStoreRoundTrip(TestSuite& suite)
   }
 }
 
+// An installer that a machine refuses must leave what the machine stores as it
+// was: its earlier Prodigy starts from it again.
+static void testRefusedInstallerSeedKeepsStoredBootState(TestSuite& suite)
+{
+  ScopedPersistentRoot root = {};
+  ProdigyPersistentStateStore store(root.path);
+  const auto ownBrain = projectionEnrollment(0x7281, 0x7280, 10);
+  const auto ownNeuron = projectionNeuronEnrollment(0x7284, 0x7280, 10);
+  const Vector<ProdigyTransportCredentialEnrollment> ledger = {ownBrain, ownNeuron};
+  ProdigyPersistentLocalBrainState stored = {};
+  String failure = {};
+  const bool ready = prodigyBuildLocalTransportCredentialState(projectionCredentialAuthorityRoot(), ledger, ownBrain.nodeUUID,
+                         ProdigyTransportCredentialNodeRole::brain, stored, 10) &&
+      store.saveLocalBrainState(stored, &failure) && store.saveBootState(runtimePersistenceBootState(), &failure);
+  suite.expect(ready, "runtime_installer_seed_fixture");
+  if (!ready) return;
+
+  ProdigyPersistentBootState installerBoot = runtimePersistenceBootState();
+  installerBoot.bootstrapSshUser.assign("installer-user"_ctv);
+  installerBoot.bootstrapConfig.controlSocketPath.assign("/run/prodigy/control.sock"_ctv);
+  String bootJSON = {};
+  renderProdigyPersistentBootStateJSON(installerBoot, bootJSON);
+  String seedPath = {};
+  seedPath.snprintf<"{}/seed.json"_ctv>(root.path);
+  const auto install = [&](const ProdigyPersistentLocalBrainState& seed) {
+    String json = {};
+    renderProdigyPersistentLocalBrainStateJSON(seed, json);
+    std::ofstream(seedPath.c_str(), std::ios::trunc).write(reinterpret_cast<const char *>(json.data()), std::streamsize(json.size()));
+    failure.clear();
+    return loadProdigyStartupState(bootJSON, true, failure, store, seedPath);
+  };
+  const auto storedUserIs = [&](const String& user) {
+    ProdigyPersistentBootState boot = {};
+    return store.loadBootState(boot) && boot.bootstrapSshUser.equals(user);
+  };
+
+  const auto refusedBecause = [&](const char *reason) {
+    return std::string_view(reinterpret_cast<const char *>(failure.data()), size_t(failure.size())).find(reason) != std::string_view::npos;
+  };
+
+  ProdigyPersistentLocalBrainState otherCluster = {};
+  otherCluster.uuid = stored.uuid;
+  otherCluster.ownerClusterUUID = stored.ownerClusterUUID + 1;
+  const bool clusterRefused = !install(otherCluster) && refusedBecause("already belongs to cluster") &&
+      storedUserIs("bootstrap-user"_ctv);
+  ProdigyPersistentLocalBrainState otherMachine = {};
+  otherMachine.uuid = stored.uuid + 1;
+  otherMachine.ownerClusterUUID = stored.ownerClusterUUID;
+  const bool machineRefused = !install(otherMachine) && refusedBecause("already holds Prodigy machine") &&
+      storedUserIs("bootstrap-user"_ctv);
+  suite.expect(clusterRefused && machineRefused, "runtime_refused_installer_seed_keeps_the_stored_boot_state");
+
+  auto retry = stored;
+  retry.transportCredentials.committedAuthorityGeneration += 1;
+  suite.expect(install(retry) && storedUserIs("installer-user"_ctv), "runtime_retried_installer_seed_stores_its_boot_state");
+
+  store.close();
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  effectiveBootstrapConfig = {};
+}
+
 static void testTerminalLocalBrainFenceOverridesOlderSnapshot(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -951,6 +1015,8 @@ static void testRuntimeAwareBrainDefersProviderReplacementAcrossSuspension(TestS
                "runtime_provider_reconfiguration_retry_applies_after_cancellation");
 }
 
+#include <prodigy/dev/tests/runtime_provider_fence_tests.h>
+
 static void testRuntimeAwareNeuronActivatesOnlyTheAsyncPersistenceOwner(TestSuite& suite)
 {
   const ProdigyPersistentBootState boot = runtimePersistenceBootState();
@@ -1016,6 +1082,117 @@ static void testBootPersistenceAdmissionRejectionHasNoReceipt(TestSuite& suite)
   neuron.configureBootstrapTopology(boot.bootstrapConfig);
   suite.expect(neuronAdmissions == 1 && neuronReceipts == 0,
                "runtime_persistence_neuron_handles_boot_admission_rejection");
+}
+
+class WorkerPersistenceTestNeuron final : public ProdigyNeuron {
+public:
+  using ProdigyNeuron::ProdigyNeuron;
+  using ProdigyNeuron::persistenceRecoveryDelayMs;
+};
+
+// A machine without a Brain has no maintenance tick. Its Neuron reopens the
+// writer after a failed commit, at most once per interval, and saves the boot
+// state that nobody else sends again. An OS update that cannot begin leaves
+// persistence open.
+static void testWorkerNeuronRecoversPersistence(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "worker_persistence_worker_starts");
+  if (!io) return;
+  std::atomic<bool> diskFull = true;
+  std::atomic<uint32_t> failedCommits = 0, bootCommits = 0;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io, [&](auto&, auto& request) {
+    if (diskFull.load())
+    {
+      ++failedCommits;
+      request.result.failure.assign("injected full disk"_ctv);
+      return;
+    }
+    if (request.writeLocalState) request.result.durable = true;
+    else
+    {
+      ++bootCommits;
+      request.result.bootStateDurable = true;
+    }
+  });
+  const auto savedLocal = persistentLocalBrainState;
+  const auto savedBoot = persistentBootState;
+  BrainBase *const savedBrain = std::exchange(thisBrain, nullptr);
+  persistentLocalBrainState = {};
+  persistentLocalBrainState.uuid = 0x9911;
+  persistentBootState = runtimePersistenceBootState();
+  persistentBootState.bootstrapConfig.nodeRole = ProdigyBootstrapNodeRole::neuron;
+  livePersistentWriter = writer;
+  ProdigyHostControlNetwork network;
+  {
+    WorkerPersistenceTestNeuron neuron(network);
+    neuron.persistenceRecoveryDelayMs = 100;
+    RingDispatcher::installMultiplexee(&neuron, &neuron);
+    const ProdigyBootstrapConfig config = persistentBootState.bootstrapConfig;
+    const int64_t startedAtMs = Time::msSinceBoot();
+    int64_t fullForMs = 0;
+    uint32_t ticks = 0, settled = 0, saved = 0;
+    ring.tickAction = [&] {
+      ++ticks;
+      if (ticks <= 40) liveRuntimeAwareNeuronIaaS->configureBootstrapTopology(config);
+      if (ticks == 40)
+      {
+        fullForMs = Time::msSinceBoot() - startedAtMs;
+        diskFull = false;
+      }
+      // Three more intervals: a saved boot state is not written again.
+      if (bootCommits.load() > 0) ++settled;
+      if (settled == 20) saved = bootCommits.load();
+      if (settled > 80) { Ring::exit = true; return; }
+      ring.armTick(5);
+    };
+    ring.armTick(5); ring.armDeadline(runtimePersistenceHangGuardMs);
+    Ring::start();
+    suite.expect(!ring.timedOut && failedCommits.load() >= 1 &&
+                     int64_t(failedCommits.load()) <= 2 + fullForMs / neuron.persistenceRecoveryDelayMs,
+                 "worker_persistence_full_disk_costs_one_commit_per_interval");
+    suite.expect(saved > 0 && bootCommits.load() == saved && !writer->failureLatched(),
+                 "worker_persistence_saves_the_refused_boot_state_and_stops");
+
+    // A file in place of the log directory: the update cannot begin.
+    const std::string blocked = std::string(root.path.c_str()) + "/blocked";
+    if (int fd = ::open(blocked.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600); fd >= 0) ::close(fd);
+    const std::string logs = blocked + "/logs";
+    neuron.osUpdateDirectory = logs.c_str();
+    bool answered = false, started = true, durable = false;
+    String reason = {};
+    ring.tickAction = {};
+    Ring::exit = false;
+    neuron.startOperatingSystemUpdateAsync("ubuntu"_ctv, "24.04"_ctv, "true"_ctv, [&](bool didStart, String failure) {
+      answered = true;
+      started = didStart;
+      reason.assign(failure);
+      Ring::exit = true;
+    });
+    if (!answered) Ring::start();
+    suite.expect(!ring.timedOut && answered && !started && reason.size() > 0, "worker_persistence_os_update_cannot_begin");
+    Ring::exit = false;
+    const bool admitted = writer->submitLocalBrainMutation(persistentLocalBrainState, [](auto&, String&) { return true; },
+        [&](auto&& result) {
+          durable = result.durable;
+          Ring::exit = true;
+        });
+    if (admitted) Ring::start();
+    suite.expect(!ring.timedOut && admitted && durable, "worker_persistence_stays_open_after_an_update_that_cannot_begin");
+    RingDispatcher::eraseMultiplexee(&neuron);
+  }
+  livePersistentWriter.reset();
+  writer.reset();
+  io->stop(); ring.drainStoppedIO(); io.reset();
+  (void)network.shutdown();
+  store.close();
+  persistentStateStore.close();
+  thisBrain = savedBrain;
+  persistentLocalBrainState = savedLocal;
+  persistentBootState = savedBoot;
 }
 
 static void testProductionPersistenceAPI(TestSuite& suite)
@@ -3219,6 +3396,15 @@ static void testFollowerMetricIngestionTrimsBeforePersistence(TestSuite& suite)
   suite.expect(brain.metrics.series.at(7).at(0xABC).at(1).size() == 2 &&
                    brain.metrics.fleetSeries.at(7).at(1).size() == 2,
                "follower_metric_retention_preserves_recent_instance_and_fleet_samples");
+
+  // The clock was an hour ahead when the last save and trim ran, then was
+  // corrected. Both must go on now, not an hour later.
+  brain.lastMetricPersistMs = nowMs + 3'600'000;
+  brain.lastMetricTrimMs = nowMs + 3'600'000;
+  brain.metrics.record(7, 0xDEF, 1, nowMs - BrainBase::metricRetentionMs - 60'000, 4);
+  brain.recordContainerMetric(7, 0xABC, 1, nowMs, 5);
+  suite.expect(brain.receipts == 2 && brain.capturedSamples == 3,
+               "metric_save_and_trim_continue_after_the_clock_steps_back");
 }
 
 
@@ -3268,8 +3454,29 @@ static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suit
     suite.expect(brain.snapshotProjectionAdmission(snapshot) == BrainBase::UpdateSelfPersistenceAdmission::admitted,
                  "legacy_snapshot_admitted_after_candidate_receipt");
     brain.retryDeferredPersistenceBackpressureContinuations();
+    // The elected master's topology replaces a later version that only this
+    // Brain saved. The caller repeats one that the store refuses, so it is
+    // never held back and put over a newer one afterwards.
+    const ClusterTopology elected = runtimePersistenceTopology(5, 0x7b02);
+    bool olderRefused = false, heldRefused = false, electedReceipt = false, electedDurable = false, laterSnapshotHasIt = false;
+    ClusterTopology saved = {};
     ring.tickAction = [&] {
-      if (topologyReceipt) { Ring::exit = true; return; }
+      if (electedReceipt) { Ring::exit = true; return; }
+      if (topologyReceipt && saved.version == 0)
+      {
+        (void)brain.loadAuthoritativeClusterTopology(saved);
+        brain.persistAuthoritativeClusterTopologyAsync(elected, [&](bool durable) { olderRefused = !durable; });
+        brain.pendingReplicatedMasterAuthorityTransition = std::make_shared<Brain::PendingReplicatedMasterAuthorityTransition>();
+        brain.replaceAuthoritativeClusterTopologyAsync(elected, [&](bool durable) { heldRefused = !durable; });
+        brain.pendingReplicatedMasterAuthorityTransition.reset();
+        brain.replaceAuthoritativeClusterTopologyAsync(elected, [&](bool durable) {
+          electedReceipt = true;
+          electedDurable = durable;
+        });
+        ClusterTopology newest = {};
+        laterSnapshotHasIt = brain.loadAuthoritativeClusterTopologyForMutation(newest) && newest == elected &&
+            brain.buildPersistentBrainSnapshot().topology == elected;
+      }
       ring.armTick(1);
     };
     ring.armTick(1);
@@ -3277,9 +3484,11 @@ static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suit
     Ring::start();
     ProdigyPersistentBrainSnapshot stored = {};
     String failure;
-    suite.expect(!ring.timedOut && topologyReceipt && topologyDurable &&
-                     store.loadBrainSnapshot(stored, &failure) && stored.topology == topology,
+    suite.expect(!ring.timedOut && topologyReceipt && topologyDurable && saved == topology,
                  "legacy_topology_held_behind_candidate_lands_after_receipt");
+    suite.expect(olderRefused && heldRefused && laterSnapshotHasIt && electedDurable &&
+                     store.loadBrainSnapshot(stored, &failure) && stored.topology == elected,
+                 "elected_topology_replaces_a_later_version");
   }
   writer.reset();
   io->stop();
@@ -3894,6 +4103,12 @@ static void testApplicationIDCandidateProjection(TestSuite& suite)
   ordinary.reservedApplicationIDsByName.insert_or_assign("Archive"_ctv, 92);
   suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
                "v12_newer_snapshot_retains_forward_index");
+  // The live apply decides when a later term replaces what this Brain saved alone.
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false, true) == Admission::admitted,
+               "v12_candidate_of_a_later_term_replaces_the_saved_history");
+  ordinary.runtimeState.generation = package.runtimeState.generation - 1;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false, true) == Admission::rejected,
+               "v12_candidate_of_a_later_term_retains_generation");
 
   // A durable follower snapshot can precede live apply. A newer ordinary
   // projection must retain the receipt at every subsequent generation.
@@ -4841,6 +5056,7 @@ int main(void)
         "stateupload-inventory-diagnostics",
         "topology-snapshot-overlap",
         "worker-carrier-rebind",
+        "worker-persistence-recovery",
         "writer-schema-detachment"}) == false) return 2;
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "serving-record-projection") == 0)
@@ -4919,7 +5135,14 @@ int main(void)
     std::printf("STATEUPLOAD_INVENTORY_DIAGNOSTICS_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "worker-persistence-recovery") == 0)
+  {
+    testWorkerNeuronRecoversPersistence(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
   testExplicitBrainSnapshotResetSkipsInvalidSnapshotDecode(suite);
+  testRefusedInstallerSeedKeepsStoredBootState(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "reentrant-update-persistence") == 0)
   {
@@ -5017,8 +5240,10 @@ int main(void)
   testRuntimeAwareBrainActivatesOnlyTheAsyncPersistenceOwner(suite);
   testRuntimeProvisioningCallsStayIndependent(suite);
   testRuntimeAwareBrainDefersProviderReplacementAcrossSuspension(suite);
+  testRuntimeProviderFences(suite);
   testRuntimeAwareNeuronActivatesOnlyTheAsyncPersistenceOwner(suite);
   testBootPersistenceAdmissionRejectionHasNoReceipt(suite);
+  testWorkerNeuronRecoversPersistence(suite);
   testNeuronTransportCredentialPeerProjectionDurabilityAndStreamFence(suite);
   testNeuronStatefulReseedRelayRequiresAuthenticatedAEGISMaster(suite);
   testPromotedMasterRebindsInheritedWorkerCarrier(suite);

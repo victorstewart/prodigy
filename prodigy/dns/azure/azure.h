@@ -22,11 +22,14 @@ public:
       co_return false;
     }
     ProdigyDNSRecordPresence presence = {};
-    if (co_await findRecord(coro, record, credential, url, presence, failure) == false)
+    uint32_t liveTTL = 0;
+    if (co_await findRecord(coro, record, credential, url, presence, failure, &liveTTL) == false)
     {
       co_return false;
     }
-    if (presence == ProdigyDNSRecordPresence::exact)
+    // Azure replaces a record set in one step, so a changed TTL is written over
+    // the live one.
+    if (presence == ProdigyDNSRecordPresence::exact && liveTTL == record.ttl)
     {
       failure.clear();
       co_return true;
@@ -186,7 +189,7 @@ private:
     co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "azure dns delete failed");
   }
 
-  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& url, ProdigyDNSRecordPresence& presence, String& failure)
+  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& url, ProdigyDNSRecordPresence& presence, String& failure, uint32_t *liveTTL = nullptr)
   {
     presence = ProdigyDNSRecordPresence::missing;
     String recordValue = {};
@@ -196,7 +199,7 @@ private:
     }
     Vector<String> values = {};
     bool found = false;
-    if (co_await loadRecord(coro, record, credential, url, values, found, failure) == false)
+    if (co_await loadRecord(coro, record, credential, url, values, found, failure, liveTTL) == false)
     {
       co_return false;
     }
@@ -214,7 +217,7 @@ private:
     co_return true;
   }
 
-  ProdigyHostTask<bool> loadRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& url, Vector<String>& values, bool& found, String& failure)
+  ProdigyHostTask<bool> loadRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& url, Vector<String>& values, bool& found, String& failure, uint32_t *liveTTL = nullptr)
   {
     ProdigyDNSHTTPRequest request = {};
     request.method = MultiCurlClient::Method::get;
@@ -240,6 +243,6 @@ private:
     {
       co_return false;
     }
-    co_return prodigyDNSCollectAzureRecordValues(response, record, values, found, failure);
+    co_return prodigyDNSCollectAzureRecordValues(response, record, values, found, failure, liveTTL);
   }
 };

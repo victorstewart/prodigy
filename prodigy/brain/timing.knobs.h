@@ -153,6 +153,13 @@
 #define PRODIGY_BRAIN_HARD_REBOOT_RECONNECT_WINDOW_MS 29'000u
 #endif
 
+// How long a machine may be away after it was told to exec its new bundle. The
+// process is healthy and its containers run on, so a slow start is given more
+// room than one after a reboot: remediation would interrupt it.
+#ifndef PRODIGY_BRAIN_BUNDLE_STEP_RECONNECT_WINDOW_MS
+#define PRODIGY_BRAIN_BUNDLE_STEP_RECONNECT_WINDOW_MS 120'000u
+#endif
+
 // OS update commands are user-supplied and may legitimately spend minutes in
 // package-manager shutdown/reboot paths. Successful recovery is still
 // event-driven; this only bounds a dead update/reboot.
@@ -236,6 +243,7 @@ constexpr inline uint32_t prodigyBrainNeuronControlHandshakeTimeoutMs = PRODIGY_
 constexpr inline uint32_t prodigyBrainPeerHandshakeTimeoutMs = PRODIGY_BRAIN_PEER_HANDSHAKE_TIMEOUT_MS;
 constexpr inline uint32_t prodigyBrainHardRebootWatchdogMs = PRODIGY_BRAIN_HARD_REBOOT_WATCHDOG_MS;
 constexpr inline uint32_t prodigyBrainHardRebootReconnectWindowMs = PRODIGY_BRAIN_HARD_REBOOT_RECONNECT_WINDOW_MS;
+constexpr inline uint32_t prodigyBrainBundleStepReconnectWindowMs = PRODIGY_BRAIN_BUNDLE_STEP_RECONNECT_WINDOW_MS;
 constexpr inline uint32_t prodigyBrainOSUpdateCommandRebootDeadlineMs = PRODIGY_BRAIN_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS;
 constexpr inline uint32_t prodigyBrainOSUpdateRebootWatchdogMs = PRODIGY_BRAIN_OS_UPDATE_REBOOT_WATCHDOG_MS;
 constexpr inline uint32_t prodigyBrainOSUpdateReconnectWindowMs = PRODIGY_BRAIN_OS_UPDATE_RECONNECT_WINDOW_MS;

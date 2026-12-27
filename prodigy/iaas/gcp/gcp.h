@@ -812,7 +812,23 @@ private:
       trimTrailingAsciiWhitespace(zone);
     }
 
-    return projectId.size() > 0 && zone.size() > 0;
+    return projectZoneResolved();
+  }
+
+  // The region follows the zone wherever it resolves: a new master validates
+  // a journaled elastic address plan against it before running any elastic
+  // operation of its own.
+  bool projectZoneResolved()
+  {
+    if (projectId.size() == 0 || zone.size() == 0)
+    {
+      return false;
+    }
+    if (region.size() == 0)
+    {
+      (void)deriveRegionFromZone(zone, region);
+    }
+    return true;
   }
 
   static void assignMetadataZone(String metadataZone, String& output)
@@ -903,7 +919,7 @@ protected:
       }
     }
 
-    success = projectId.size() > 0 && zone.size() > 0;
+    success = projectZoneResolved();
   }
 
   static void trimTrailingAsciiWhitespace(String& value)
@@ -2635,7 +2651,7 @@ public:
     {
       co_await coro->suspendAtIndex(suspendIndex);
     }
-    if (identityReady == false || (region.empty() && deriveRegionFromZone(zone, region) == false))
+    if (identityReady == false || region.empty())
     {
       failure.assign("gcp elastic address project, zone, or region unavailable"_ctv);
       co_return;

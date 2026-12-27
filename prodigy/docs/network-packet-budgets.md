@@ -72,6 +72,14 @@ while mesh and any other more-specific destination retain their own route
 metrics. The default metric is installed with route replacement so retained
 container network namespaces cannot preserve the former jumbo default route.
 
+A machine can receive public traffic on one interface and reach its siblings
+over another. An envelope leaves on the interface that holds its outer source
+address, and that interface's MTU sets the budget: a private network with a
+1450-byte MTU carries 1410 bytes of private container traffic and 1398 bytes of
+public ingress per packet. Larger public packets are answered with Packet Too
+Big. XDP can only transmit on the link a packet arrived on, so public ingress
+that leaves on another interface is encapsulated by host TC instead.
+
 The control-plane `TCP_MAXSEG` value is derived from `interContainerMTU` and
 therefore applies only to Prodigy's private control-plane sockets. It is not a
 public-Wormhole MSS clamp. The Wormhole default-route metric presents the
@@ -84,6 +92,8 @@ assuming the private jumbo budget applies to an external path.
 - Public ingress local-vs-remote split:
   - `switchboard/kernel/balancer.ebpf.c`
   - `switchboard/kernel/encap.h`
+  - `switchboard/kernel/host.ingress.router.ebpf.c`
+  - `switchboard/kernel/overlay.egress.device.h`
 - Cross-machine private overlay encapsulation:
   - `switchboard/kernel/egress.routing.h`
 - Container public egress rewrite:

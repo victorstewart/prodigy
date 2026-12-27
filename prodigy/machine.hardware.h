@@ -3678,6 +3678,113 @@ static inline bool prodigyParseIperf3JSON(const String& output, uint32_t& sentMb
   return sentMbps > 0 || receivedMbps > 0;
 }
 
+// Visit every JSON object the official CLI prints: with progress enabled it
+// writes one event per line and the result last. A line cut short by a kill
+// is skipped.
+template <typename Visitor>
+static inline void prodigyForEachSpeedtestEvent(const String& output, Visitor&& visit)
+{
+  simdjson::dom::parser parser;
+  uint64_t start = 0;
+  while (start < output.size())
+  {
+    uint64_t end = start;
+    while (end < output.size() && output[end] != '\n')
+    {
+      end += 1;
+    }
+
+    if (output[start] == '{')
+    {
+      String line = output.substr(start, end - start, Copy::yes);
+      simdjson::dom::element doc;
+      std::string_view type;
+      if (parser.parse(line.data(), line.size()).get(doc) == simdjson::SUCCESS && doc["type"].get(type) == simdjson::SUCCESS)
+      {
+        visit(type, doc, line);
+      }
+    }
+
+    start = end + 1;
+  }
+}
+
+static inline bool prodigySpeedtestNumber(simdjson::dom::element object, const char *field, double& value)
+{
+  value = 0.0;
+  simdjson::dom::element node;
+  if (object[field].get(node) != simdjson::SUCCESS)
+  {
+    return false;
+  }
+
+  // get_double also converts either integer type.
+  return node.get_double().get(value) == simdjson::SUCCESS && std::isfinite(value);
+}
+
+// What a run stopped at its byte cap still proves about the link. The rate of
+// a stage is the bytes it moved over its duration, never above the CLI's own
+// figure and never over less than one second, so the link is at least that
+// fast. An upload stopped within its first second stays unmeasured (zero):
+// until then the count can be bytes that only reached the socket buffers.
+static inline bool prodigyParseInterruptedSpeedtest(
+    const String& output,
+    uint32_t& latencyMs,
+    uint32_t& minimumDownloadMbps,
+    uint32_t& minimumUploadMbps,
+    String& endpointLine)
+{
+  latencyMs = 0;
+  minimumDownloadMbps = 0;
+  minimumUploadMbps = 0;
+  endpointLine.clear();
+
+  auto minimumMbps = [](simdjson::dom::element stage, double minimumElapsedMs) -> uint32_t {
+    double bytes = 0.0;
+    double elapsedMs = 0.0;
+    double bandwidth = 0.0;
+    if (prodigySpeedtestNumber(stage, "bytes", bytes) == false || prodigySpeedtestNumber(stage, "elapsed", elapsedMs) == false ||
+        prodigySpeedtestNumber(stage, "bandwidth", bandwidth) == false || elapsedMs < minimumElapsedMs)
+    {
+      return 0;
+    }
+
+    const double bytesPerSecond = std::min(bandwidth, bytes * 1000.0 / std::max(elapsedMs, 1000.0));
+    const double mbps = std::floor(bytesPerSecond * 8.0 / 1000000.0);
+    return mbps >= 1.0 && mbps <= double(UINT32_MAX) ? uint32_t(mbps) : 0;
+  };
+
+  prodigyForEachSpeedtestEvent(output, [&](std::string_view type, simdjson::dom::element doc, const String& line) {
+    simdjson::dom::element stage;
+    double latency = 0.0;
+    if (type == "testStart")
+    {
+      endpointLine.assign(line);
+    }
+    else if (type == "ping" && doc["ping"].get(stage) == simdjson::SUCCESS && prodigySpeedtestNumber(stage, "latency", latency) &&
+             latency > 0.0 && latency < double(INT32_MAX))
+    {
+      latencyMs = std::max<uint32_t>(1, uint32_t(std::lround(latency)));
+    }
+    else if (type == "download" && doc["download"].get(stage) == simdjson::SUCCESS)
+    {
+      minimumDownloadMbps = minimumMbps(stage, 0.0);
+    }
+    else if (type == "upload" && doc["upload"].get(stage) == simdjson::SUCCESS)
+    {
+      minimumUploadMbps = minimumMbps(stage, 1000.0);
+    }
+  });
+
+  return latencyMs > 0 && minimumDownloadMbps > 0;
+}
+
+static inline void prodigyParseSpeedtestEndpoint(
+    simdjson::dom::element doc,
+    String *serverName,
+    String *interfaceName,
+    IPAddress *sourceAddress);
+
 static inline bool prodigyParseSpeedtestJSON(
     const String& output,
     uint32_t& latencyMs,
@@ -3703,42 +3810,22 @@ static inline bool prodigyParseSpeedtestJSON(
     *sourceAddress = {};
   }
 
+  // The result is the last event of a run that reports progress, and the only
+  // output of one that does not.
+  String result = {};
+  prodigyForEachSpeedtestEvent(output, [&](std::string_view type, simdjson::dom::element, const String& line) {
+    if (type == "result")
+    {
+      result.assign(line);
+    }
+  });
+
   simdjson::dom::parser parser;
   simdjson::dom::element doc;
-  if (parser.parse(output.data(), output.size()).get(doc))
+  if (result.size() == 0 || parser.parse(result.data(), result.size()).get(doc))
   {
     return false;
   }
-
-  auto parseDoubleValue = [](simdjson::dom::element object, const char *field, double& value) -> bool {
-    value = 0.0;
-    simdjson::dom::element node;
-    if (object[field].get(node) != simdjson::SUCCESS)
-    {
-      return false;
-    }
-
-    if (node.get_double().get(value) == simdjson::SUCCESS)
-    {
-      return true;
-    }
-
-    uint64_t unsignedValue = 0;
-    if (node.get_uint64().get(unsignedValue) == simdjson::SUCCESS)
-    {
-      value = double(unsignedValue);
-      return true;
-    }
-
-    int64_t signedValue = 0;
-    if (node.get_int64().get(signedValue) == simdjson::SUCCESS)
-    {
-      value = double(signedValue);
-      return true;
-    }
-
-    return false;
-  };
 
   simdjson::dom::element pingNode;
   simdjson::dom::element downloadNode;
@@ -3751,7 +3838,7 @@ static inline bool prodigyParseSpeedtestJSON(
   double pingLatency = 0.0;
   double downloadBytesPerSecond = 0.0;
   double uploadBytesPerSecond = 0.0;
-  if (parseDoubleValue(pingNode, "latency", pingLatency) == false || parseDoubleValue(downloadNode, "bandwidth", downloadBytesPerSecond) == false || parseDoubleValue(uploadNode, "bandwidth", uploadBytesPerSecond) == false)
+  if (prodigySpeedtestNumber(pingNode, "latency", pingLatency) == false || prodigySpeedtestNumber(downloadNode, "bandwidth", downloadBytesPerSecond) == false || prodigySpeedtestNumber(uploadNode, "bandwidth", uploadBytesPerSecond) == false)
   {
     return false;
   }
@@ -3764,7 +3851,17 @@ static inline bool prodigyParseSpeedtestJSON(
   latencyMs = std::max<uint32_t>(1, uint32_t(std::lround(pingLatency)));
   downloadMbps = std::max<uint32_t>(1, uint32_t(std::lround((downloadBytesPerSecond * 8.0) / 1000000.0)));
   uploadMbps = std::max<uint32_t>(1, uint32_t(std::lround((uploadBytesPerSecond * 8.0) / 1000000.0)));
+  prodigyParseSpeedtestEndpoint(doc, serverName, interfaceName, sourceAddress);
+  return true;
+}
 
+// The server and local endpoint, which the first event and the result carry.
+static inline void prodigyParseSpeedtestEndpoint(
+    simdjson::dom::element doc,
+    String *serverName,
+    String *interfaceName,
+    IPAddress *sourceAddress)
+{
   if (serverName)
   {
     simdjson::dom::element serverNode;
@@ -3853,8 +3950,6 @@ static inline bool prodigyParseSpeedtestJSON(
 
     parseIPAddressField("internalIp", sourceAddress);
   }
-
-  return true;
 }
 
 static inline void prodigyTagInternetReachableNicSubnets(MachineNetworkHardwareProfile& network)
@@ -3920,6 +4015,9 @@ public:
   uint32_t busyThresholdMbps = 100;
   uint32_t busySampleMs = 2'000;
   uint32_t timeoutSeconds = 45;
+  // A run that reaches this publishes the rates it had proven as minimums, so
+  // a fast link is never unknown. A link that uses all of it on the download
+  // has no upload figure until the cap is raised.
   uint64_t maxBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
   // Ookla endpoint selection. Empty means the CLI's own nearest-server pick.
   String serverID;
@@ -4054,7 +4152,9 @@ static inline void prodigyLoadInternetBenchmarkPolicyFromEnvironment(ProdigyInte
 enum class ProdigyInternetBenchmarkOutcome : uint8_t {
   measured = 0,
   failed = 1,
-  busy = 2
+  busy = 2,
+  // Stopped at the byte cap: the published rates are proven minimums.
+  minimum = 3
 };
 
 enum class ProdigyInternetBenchmarkDecision : uint8_t {
@@ -4180,7 +4280,7 @@ public:
     haveLastRun = true;
     lastRunStartedMs = inFlightStartedMs;
     runs += 1;
-    if (outcome == ProdigyInternetBenchmarkOutcome::measured)
+    if (outcome == ProdigyInternetBenchmarkOutcome::measured || outcome == ProdigyInternetBenchmarkOutcome::minimum)
     {
       nextDueMs = nowMs + policy.refreshIntervalMs + nextJitterMs();
     }
@@ -4351,17 +4451,23 @@ using ProdigyNetworkByteSampler = std::function<bool(uint64_t&)>;
 
 // Run one command in its own process group under a wall-clock deadline, a
 // byte budget measured on the given interface counters, and a stdout cap.
-// Any breach kills the whole group and reports failure.
+// Any breach kills the whole group and reports failure. The output is kept
+// only when byteCapReached reports the byte budget as the reason.
 static inline bool prodigyRunBoundedLocalCommandCaptureStdout(
     const String& command,
     uint32_t timeoutMs,
     uint64_t maxBytes,
     const ProdigyNetworkByteSampler& sampleBytes,
     String& output,
-    String& failure)
+    String& failure,
+    bool *byteCapReached = nullptr)
 {
   output.clear();
   failure.clear();
+  if (byteCapReached != nullptr)
+  {
+    *byteCapReached = false;
+  }
   prodigyEnsureMachineHardwareCommandSigchldWaitable();
 
   const char *shellPath = "/bin/sh";
@@ -4482,6 +4588,10 @@ static inline bool prodigyRunBoundedLocalCommandCaptureStdout(
     {
       failure.snprintf<"internet benchmark exceeded its {itoa} byte cap"_ctv>(maxBytes);
       killed = true;
+      if (byteCapReached != nullptr)
+      {
+        *byteCapReached = true;
+      }
       break;
     }
 
@@ -4518,7 +4628,10 @@ static inline bool prodigyRunBoundedLocalCommandCaptureStdout(
   {
     // Reap nothing else, but make sure no grandchild outlives the cap.
     (void)prodigySignalProcessGroup(pid, SIGKILL);
-    output.clear();
+    if (byteCapReached == nullptr || *byteCapReached == false)
+    {
+      output.clear();
+    }
     return false;
   }
 
@@ -4578,7 +4691,7 @@ static inline void prodigyAppendInternetBenchmarkCommand(String& command, const 
   }
   command.append(" "_ctv);
   prodigyAppendMachineHardwareShellSingleQuoted(command, toolPath);
-  command.append(" --accept-license --accept-gdpr --format=json --progress=no"_ctv);
+  command.append(" --accept-license --accept-gdpr --format=json --progress=yes"_ctv);
   if (prodigyInternetBenchmarkServerIDValid(policy.serverID))
   {
     command.append(" --server-id="_ctv);
@@ -4591,15 +4704,22 @@ static inline void prodigyAppendInternetBenchmarkCommand(String& command, const 
   }
 }
 
-// One bounded speedtest. Success fills every figure. Any failure leaves the
-// figures zero with a failure reason, which reads as unknown, never as zero.
+// One bounded speedtest. Success fills every figure. A run stopped at its byte
+// cap succeeds with the rates it had proven, as minimums, and says so in
+// minimum; uploadMbps is zero if the upload was not reached. Any failure leaves
+// the figures zero with a failure reason, which reads as unknown, never as zero.
 static inline bool prodigyMeasureInternetBenchmark(
     MachineInternetBenchmarkProfile& benchmark,
     const ProdigyInternetBenchmarkPolicy& policy,
-    const ProdigyNetworkByteSampler& sampleBytes)
+    const ProdigyNetworkByteSampler& sampleBytes,
+    bool *minimum = nullptr)
 {
   benchmark = {};
   benchmark.attempted = true;
+  if (minimum != nullptr)
+  {
+    *minimum = false;
+  }
 
   String toolPath = {};
   if (prodigyResolveInternetBenchmarkTool(policy, toolPath) == false)
@@ -4613,10 +4733,35 @@ static inline bool prodigyMeasureInternetBenchmark(
 
   String output = {};
   String failure = {};
-  const bool ran = prodigyRunBoundedLocalCommandCaptureStdout(command, policy.timeoutSeconds * 1000u, policy.maxBytes, sampleBytes, output, failure);
-  prodigyRecordMachineToolCapture(benchmark.captures, "speedtest"_ctv, "internet"_ctv, command, output, true, ran, ran ? 0 : -1, failure);
+  bool byteCapReached = false;
+  const bool ran = prodigyRunBoundedLocalCommandCaptureStdout(command, policy.timeoutSeconds * 1000u, policy.maxBytes, sampleBytes, output, failure, &byteCapReached);
+  // The last event alone: progress would add hundreds of lines to the profile.
+  String lastEvent = {};
+  prodigyForEachSpeedtestEvent(output, [&](std::string_view, simdjson::dom::element, const String& line) {
+    lastEvent.assign(line);
+  });
+  prodigyRecordMachineToolCapture(benchmark.captures, "speedtest"_ctv, "internet"_ctv, command, lastEvent.size() > 0 ? lastEvent : output, true, ran, ran ? 0 : -1, failure);
+  String endpointLine = {};
+  if (byteCapReached && prodigyParseInterruptedSpeedtest(output, benchmark.latencyMs, benchmark.downloadMbps, benchmark.uploadMbps, endpointLine))
+  {
+    simdjson::dom::parser parser;
+    simdjson::dom::element endpoint;
+    if (endpointLine.size() > 0 && parser.parse(endpointLine.data(), endpointLine.size()).get(endpoint) == simdjson::SUCCESS)
+    {
+      prodigyParseSpeedtestEndpoint(endpoint, &benchmark.serverName, &benchmark.interfaceName, &benchmark.sourceAddress);
+    }
+    if (minimum != nullptr)
+    {
+      *minimum = true;
+    }
+    benchmark.failure.clear();
+    return true;
+  }
   if (ran == false)
   {
+    benchmark.latencyMs = 0;
+    benchmark.downloadMbps = 0;
+    benchmark.uploadMbps = 0;
     benchmark.failure = failure.size() > 0 ? failure : "speedtest failed"_ctv;
     return false;
   }
@@ -4668,9 +4813,12 @@ static inline ProdigyInternetBenchmarkOutcome prodigyRunInternetBenchmarkWorker(
     }
   }
 
-  return prodigyMeasureInternetBenchmark(benchmark, policy, sampleBytes)
-             ? ProdigyInternetBenchmarkOutcome::measured
-             : ProdigyInternetBenchmarkOutcome::failed;
+  bool minimum = false;
+  if (prodigyMeasureInternetBenchmark(benchmark, policy, sampleBytes, &minimum) == false)
+  {
+    return ProdigyInternetBenchmarkOutcome::failed;
+  }
+  return minimum ? ProdigyInternetBenchmarkOutcome::minimum : ProdigyInternetBenchmarkOutcome::measured;
 }
 
 // What the Neuron publishes to the Brain: no tool captures and no speedtest
@@ -4723,6 +4871,49 @@ static inline void prodigyDeferOptionalMachineHardwareBenchmarks(MachineHardware
 {
   hardware.benchmarksComplete = false;
   hardware.benchmarkFailure.assign("optional hardware benchmarks deferred from boot path"_ctv);
+}
+
+static inline bool prodigyGpuRenderNodeExists(const String& busAddress)
+{
+  String path = {};
+  path.snprintf<"/dev/dri/by-path/pci-{}-render"_ctv>(busAddress);
+  return ::access(path.c_str(), F_OK) == 0;
+}
+
+// Keeps the display adapters a container could be given: it is bound to the
+// render node of the adapter's bus address, which a server's management chip
+// does not have. An NVIDIA GPU also needs the driver that nvidia-smi comes
+// with, so only nvidia-smi reports those.
+static inline void prodigyParseLspciGpuInventory(const String& output, const std::function<bool(const String&)>& renderNodeExists, Vector<MachineGpuHardwareProfile>& gpus)
+{
+  uint64_t start = 0;
+  while (start < output.size())
+  {
+    uint64_t end = start;
+    while (end < output.size() && output[end] != '\n')
+    {
+      end += 1;
+    }
+
+    if (end > start)
+    {
+      const String line = output.substr(start, end - start, Copy::yes);
+      if (prodigyStringContains(line, "VGA compatible controller") || prodigyStringContains(line, "3D controller"))
+      {
+        ProdigyPciDescription descriptor = {};
+        prodigyParseLspciMachineReadableLine(line, descriptor);
+        if (descriptor.busAddress.size() > 0 && prodigyStringContains(descriptor.vendor, "NVIDIA") == false && renderNodeExists(descriptor.busAddress))
+        {
+          MachineGpuHardwareProfile& gpu = gpus.emplace_back();
+          gpu.vendor.assign(descriptor.vendor);
+          gpu.model.assign(descriptor.model);
+          gpu.busAddress.assign(descriptor.busAddress);
+        }
+      }
+    }
+
+    start = end + 1;
+  }
 }
 
 static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>& gpus, const ProdigyMachineHardwareCollectorOptions& options = {})
@@ -4780,7 +4971,7 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
             gpu.vendor.assign("nvidia"_ctv);
             gpu.busAddress.assign(fields[0]);
             gpu.model.assign(fields[1]);
-            gpu.memoryMB = fields[2].as<uint32_t>();
+            (void)prodigyParseUnsignedDecimalText(fields[2], gpu.memoryMB); // "[N/A]" on a card without its own memory
           }
         }
       }
@@ -4797,6 +4988,16 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
   if (prodigyRunRecordedLocalCommand("nvidia-smi"_ctv, "inventory"_ctv, command, captures, output))
   {
     parseNvidiaInventory(output);
+    if (gpus.empty() == false)
+    {
+      // CUDA needs /dev/nvidia-uvm. nvidia-smi does not create it, the first
+      // CUDA program on the machine does, and one in a container cannot.
+      command.clear();
+      prodigyAppendCommandPrefix(command, 10);
+      prodigyAppendMachineHardwareShellSingleQuoted(command, "test -e /dev/nvidia-uvm || nvidia-modprobe --unified-memory --create-nvidia-device-file=0"_ctv);
+      output.clear();
+      (void)prodigyRunRecordedLocalCommand("nvidia-modprobe"_ctv, "unified-memory"_ctv, command, captures, output);
+    }
     for (MachineGpuHardwareProfile& gpu : gpus)
     {
       gpu.captures = captures;
@@ -4806,33 +5007,15 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
 
   command.clear();
   prodigyAppendCommandPrefix(command, 4);
-  prodigyAppendMachineHardwareShellSingleQuoted(command, "if command -v lspci >/dev/null 2>&1; then lspci; else exit 127; fi"_ctv);
+  prodigyAppendMachineHardwareShellSingleQuoted(command, "if command -v lspci >/dev/null 2>&1; then lspci -D -mm; else exit 127; fi"_ctv);
   output.clear();
   captures.clear();
   if (prodigyRunRecordedLocalCommand("lspci"_ctv, "inventory"_ctv, command, captures, output))
   {
-    uint64_t start = 0;
-    while (start < output.size())
+    prodigyParseLspciGpuInventory(output, prodigyGpuRenderNodeExists, gpus);
+    for (MachineGpuHardwareProfile& gpu : gpus)
     {
-      uint64_t end = start;
-      while (end < output.size() && output[end] != '\n')
-      {
-        end += 1;
-      }
-
-      if (end > start)
-      {
-        String line = output.substr(start, end - start, Copy::yes);
-        prodigyTrimString(line);
-        if (prodigyStringContains(line, "VGA compatible controller") || prodigyStringContains(line, "3D controller"))
-        {
-          MachineGpuHardwareProfile& gpu = gpus.emplace_back();
-          gpu.model.assign(line);
-          gpu.captures = captures;
-        }
-      }
-
-      start = end + 1;
+      gpu.captures = captures;
     }
   }
 }

@@ -1557,7 +1557,7 @@ repair_transport()
    command -v bpftool >/dev/null && command -v nsenter >/dev/null && command -v sha256sum >/dev/null && command -v timeout >/dev/null || return 1
    # The retained provider is the namespace owner; a new provider invocation
    # must enter that exact mount namespace before resolving its netns handles.
-   { declare -f disable_owned_boundary_host_tx_checksum; cat <<'VDC_REPAIR'; } | timeout --foreground 30s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${pass_elf}" "${expected_sha}" "${runtime}" "${provider_pid}"
+   { declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary disable_owned_boundary_host_tx_checksum; cat <<'VDC_REPAIR'; } | timeout --foreground 30s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${pass_elf}" "${expected_sha}" "${runtime}" "${provider_pid}"
 set -Eeuo pipefail
 workspace="$1"; pass_elf="$2"; expected_sha="$3"; runtime="$4"; provider_pid="$5"
 [[ "$(stat -Lc %i /proc/self/ns/mnt)" == "$(stat -Lc %i "/proc/${provider_pid}/ns/mnt")" ]]
@@ -1776,8 +1776,8 @@ probe_datacenter()
    local timeout_seconds=""
    printf -v timeout_seconds '%d.%03d' "$((timeout_ms / 1000))" "$((timeout_ms % 1000))"
    nsenter -t "${provider_pid}" -m -- ip netns exec "${namespace}" timeout "${timeout_seconds}" bash -c '
-      exec 3<>"/dev/tcp/$1/$2"
-      printf "%s\n" "$3" >&3
+      exec 3<>"/dev/tcp/$1/$2" || exit 1
+      printf "%s\n" "$3" >&3 || exit 1
       [[ -n "$4" ]] || exit 0
       response=""
       IFS= read -r response <&3

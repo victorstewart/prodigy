@@ -791,139 +791,6 @@ static void testMachineBudgetOperations(Suite& suite)
   suite.expect(!Brain::machineBudgetReceiptsPreserved(state, next), "budget_later_revision_cannot_drop_receipts");
 }
 
-static void testConditionalHandoffDecisions(Suite& suite)
-{
-  using Phase = ProdigyConditionalHandoffPhase;
-  using State = StatefulWorkerTopologyUpgradePhase;
-  ProdigyStatefulServingAuthority move = {};
-  move.phase = State::relocatingMember;
-  move.applicationID = 2;
-  move.deploymentID = 17;
-  move.operationID = 53;
-  move.sourceEpoch = 7;
-  auto& reply = move.conditionalHandoff;
-  reply.phase = Phase::prepareStandby;
-  reply.operationID = reply.newRevision = move.operationID;
-  reply.deploymentID = move.deploymentID;
-  reply.sourceEpoch = move.sourceEpoch;
-  reply.predecessorUUID = 101;
-  reply.successorUUID = 102;
-  BrainReplicatedContainerRuntimeState sealed = {};
-  sealed.machineUUID = 201;
-  sealed.plan.uuid = reply.predecessorUUID;
-  sealed.plan.fragment = 1;
-  const auto source = MeshNode::addressForFragment(container_network_subnet6, 7, 201, 1);
-  const auto target = MeshNode::addressForFragment(container_network_subnet6, 7, 202, 2);
-  sealed.plan.addresses.emplace_back(source, uint8_t(128));
-  reply.predecessorAddress = prodigyConditionalPlanAddress(sealed.plan);
-  reply.successorAddress = target;
-  auto uploaded = sealed.plan;
-  suite.expect(reply.predecessorAddress == source && Brain::conditionalPlacementMatches(sealed, 201, uploaded),
-               "handoff_address_preserves_ipv6_bytes");
-  suite.expect(!Brain::conditionalPlacementMatches(sealed, 202, uploaded), "handoff_reject_other_machine");
-  ++uploaded.fragment;
-  suite.expect(!Brain::conditionalPlacementMatches(sealed, 201, uploaded), "handoff_reject_other_fragment");
-  uploaded = sealed.plan;
-  uploaded.addresses.front().network.v6[13] ^= 1;
-  suite.expect(!Brain::conditionalPlacementMatches(sealed, 201, uploaded), "handoff_reject_changed_ipv6");
-  reply.predecessorMachineUUID = 201;
-  reply.successorMachineUUID = 202;
-  reply.slot = 2;
-  reply.oldRevision = reply.standbyRevision = 41;
-  reply.response = true;
-  ProdigyConditionalHandoff command = {};
-  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_prepare_pending");
-  reply.ready = true;
-  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_requires_standby_base");
-  reply.baseProof = String("00001111222233334444555566667777"_ctv);
-  suite.expect(Brain::nextConditionalHandoff(move, command) && command.phase == Phase::fenceOld &&
-               command.recipientUUID() == reply.predecessorUUID && command.baseProof == reply.baseProof &&
-               command.predecessorAddress == source && command.successorAddress == target, "handoff_prepared_fences_original");
-  reply.phase = Phase::fenceOld;
-  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_missing_fence_proof");
-  reply.proof = String("0123456789abcdef0123456789abcdef"_ctv);
-  suite.expect(prodigyConditionalHandoffMatches(command, reply), "handoff_originates_proof");
-  suite.expect(Brain::nextConditionalHandoff(move, command) && command.phase == Phase::verifyReplacement &&
-               command.recipientUUID() == reply.successorUUID && command.proof == reply.proof, "handoff_verify_same_fence");
-  reply.phase = Phase::verifyReplacement;
-  Brain::ConditionalHandoffSend sent{77, 100, command};
-  auto pending = reply;
-  pending.ready = false;
-  suite.expect(prodigyConditionalHandoffMatches(command, pending) &&
-               !sent.accepts(77, reply.successorUUID, pending) && sent.command == command &&
-               sent.sentAtMs == 100 && !sent.resumeOperation, "handoff_pending_keeps_verification_open");
-  suite.expect(!sent.accepts(78, reply.successorUUID, reply) && !sent.accepts(77, reply.predecessorUUID, reply),
-               "handoff_late_reply_requires_original_stream_and_recipient");
-  suite.expect(sent.accepts(77, reply.successorUUID, reply), "handoff_asynchronous_manifest_success_without_resend");
-  move.revision = 67;
-  sent = {};
-  sent.resumeOperation = move.operationID;
-  sent.resumeRevision = move.revision;
-  suite.expect(sent.resumes(move) && !sent.accepts(77, reply.successorUUID, reply), "handoff_decision_consumes_one_reply");
-  ++move.revision;
-  suite.expect(!sent.resumes(move), "handoff_cannot_resume_stale_revision");
-  --move.revision;
-  ++move.operationID;
-  suite.expect(!sent.resumes(move), "handoff_cannot_resume_stale_operation");
-  --move.operationID;
-  auto changed = reply;
-  changed.baseProof = reply.proof;
-  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_base");
-  changed = reply;
-  ++changed.predecessorAddress;
-  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_source_address");
-  changed = reply;
-  ++changed.successorAddress;
-  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_standby_address");
-  changed = reply;
-  changed.proof = String("fedcba9876543210fedcba9876543210"_ctv);
-  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_fence");
-  changed = reply;
-  ++changed.successorUUID;
-  suite.expect(!prodigyConditionalHandoffMatches(command, changed), "handoff_reject_other_standby");
-  suite.expect(prodigyConditionalHandoffMatches(command, reply) && !Brain::nextConditionalHandoff(move, command),
-               "handoff_verified_waits_for_cutover");
-  move.phase = State::retiringMember;
-  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_retiring_cannot_activate");
-  ProdigyContainerRetirementJournal journal = {};
-  ProdigyContainerRetirementIntent intent = {};
-  intent.applicationID = move.applicationID;
-  intent.deploymentID = move.deploymentID;
-  intent.topologyOperationID = move.operationID;
-  intent.sourceEpoch = move.sourceEpoch;
-  intent.targetEpoch = move.sourceEpoch + 1;
-  intent.machineUUID = reply.predecessorMachineUUID;
-  intent.containerUUID = reply.predecessorUUID;
-  journal.intents.push_back(intent);
-  suite.expect(!Brain::conditionalRetirementWitness(journal, move), "handoff_requires_physical_receipt");
-  journal.intents.front().killAcked = true;
-  ++journal.intents.front().topologyOperationID;
-  suite.expect(!Brain::conditionalRetirementWitness(journal, move), "handoff_reject_other_retirement");
-  journal.intents.front().topologyOperationID = move.operationID;
-  move.phase = State::none;
-  suite.expect(Brain::conditionalRetirementWitness(journal, move) && Brain::nextConditionalHandoff(move, command) &&
-               command.phase == Phase::activateReplacement && command.recipientUUID() == reply.successorUUID &&
-               command.proof == reply.proof && command.baseProof == reply.baseProof &&
-               command.predecessorAddress == source && command.successorAddress == target,
-               "handoff_steady_activates_verified_member");
-  ++move.operationID;
-  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_reject_stale_grant");
-  --move.operationID;
-  reply.phase = Phase::activateReplacement;
-  suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
-  reply.phase = Phase::reopenOld;
-  reply.ready = false;
-  reply.proof.clear();
-  suite.expect(sent.resumes(move) && Brain::nextConditionalHandoff(move, command) && command.phase == Phase::reopenOld &&
-               !command.response && command.recipientUUID() == reply.predecessorUUID && command.baseProof == reply.baseProof,
-               "handoff_abort_reopens_the_original");
-  move.phase = State::relocatingMember;
-  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_reopening_follows_the_committed_abort");
-  move.phase = State::none;
-  reply.ready = true;
-  suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_reopening_terminal");
-}
-
 static void testPersistedApplicationIDFrontier(Suite& suite)
 {
   ProdigyPersistentMasterAuthorityPackage package = {};
@@ -1078,6 +945,15 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
   suite.expect(voters(modern, current).empty(), "application_id_prior_approval_cannot_confirm_new_snapshot");
   second = current;
   suite.expect(voters(modern, current).empty(), "application_id_majority_cannot_replace_last_digest");
+  auto majority = [&](const String& digest) {
+    return Brain::applicationIDVoters(topology, 1, 3, modern, digest, [&](const ClusterMachine& member, const String& required) {
+      return member.uuid == 2 ? second.equals(required) : third.equals(required);
+    }, true);
+  };
+  suite.expect(majority(current) == approved, "application_id_majority_confirms_the_configured_voters");
+  second = prior;
+  suite.expect(majority(current).empty(), "application_id_one_vote_of_three_is_no_majority");
+  second = current;
   third = current;
   suite.expect(voters(modern, current) == approved, "application_id_all_new_digests_confirm_same_membership");
   std::swap(topology.machines[0].uuid, topology.machines[1].uuid);
@@ -1115,12 +991,11 @@ static bool applicationIDMappingConverges(unsigned voters)
   if (!leader.captureApplicationIDFrontier(initial) || initial.cursor > UINT16_MAX - 3) return false;
   const uint16_t firstID = initial.cursor + 1;
   const uint16_t secondID = firstID + 1;
-  auto configure = [voters, firstID](EffectProbeBrain& brain) {
+  auto configure = [voters](EffectProbeBrain& brain) {
     brain.nBrains = voters;
     brain.authorityCommitTimeoutMs = 100;
     brain.hasCompletedInitialMasterElection = true;
     brain.brainConfig.clusterUUID = 0xB001;
-    brain.conditionalSlotApplications.insert(firstID);
   };
   configure(leader);
   ClusterTopology topology = {};
@@ -1162,7 +1037,7 @@ static bool applicationIDMappingConverges(unsigned voters)
   const String first("firstApp"_ctv), second("secondApp"_ctv);
   ++state.generation;
   if (!leader.reserveApplicationIDMapping(first, firstID) || !confirm(secondID, 1)) return false;
-  // Keep the first assignment through v46 and then v47 inside v12.
+  // Keep the first assignment through v46 with a version reservation inside v12.
   ++state.generation;
   DeltaMachineBudget request = {};
   request.schema.assign("small"_ctv);
@@ -1176,7 +1051,6 @@ static bool applicationIDMappingConverges(unsigned voters)
   reservation.highWaterVersionID = 1;
   reservation.artifactSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
   reservation.planSHA256.assign(reservation.artifactSHA256);
-  reservation.conditionalGenesisEligible = true;
   if (!leader.reserveApplicationIDMapping(second, leader.takeNextReservableApplicationID()) || !confirm(secondID + 1, 2)) return false;
   ++state.generation;
   if (!leader.reserveApplicationIDMapping(first, firstID) || !confirm(secondID + 1, 2)) return false;
@@ -1330,7 +1204,6 @@ static int runBoundedAuthorityEffects()
   auto *saved = thisNeuron;
   thisNeuron = &neuron;
   testMachineBudgetOperations(suite);
-  testConditionalHandoffDecisions(suite);
   testPersistedApplicationIDFrontier(suite);
   testApplicationIDUnionPreflight(suite);
   testAuthorityEnrollmentRounds(suite);

@@ -29,6 +29,18 @@ public:
     return false;
   }
 
+  // A follower that registered on the source again is commanded again. What
+  // that incarnation proved is not evidence for its successor; the staged
+  // bundle and the issued transition stand.
+  void withdrawSuccessor(uint128_t brainUUID)
+  {
+    std::erase_if(receipts, [&](const ProdigyUpgradeRolloutReceipt& receipt) {
+      return receipt.brainUUID == brainUUID &&
+             receipt.kind >= uint8_t(ProdigyUpgradeRolloutReceiptKind::registration) &&
+             receipt.kind <= uint8_t(ProdigyUpgradeRolloutReceiptKind::followerReady);
+    });
+  }
+
   // Returns true only when a new receipt was appended. A post-transition fact
   // is accepted only after that member's authenticated successor registration
   // and readiness only after all of its constituent receipts, so a receipt

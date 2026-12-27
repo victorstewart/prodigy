@@ -146,7 +146,7 @@ public:
   // built: after normalising repeated and trailing slashes, the path has no
   // "." or ".." component, lies strictly beneath the containers, app or
   // system root, and is none of the shared parents (a root itself, or
-  // storage, .storage-handoffs or .storage-provenance below /containers).
+  // storage or one of the .storage-* record directories below /containers).
   // Refuses and logs otherwise.
   static bool removable(const String& path, const char *purpose)
   {
@@ -162,7 +162,8 @@ public:
               (strictlyBeneath(normalized, containersRoot) || strictlyBeneath(normalized, appRoot) ||
                strictlyBeneath(normalized, systemRoot));
       for (const std::string& parent : {appRoot, systemRoot, containersRoot + "/storage",
-                                        containersRoot + "/.storage-handoffs", containersRoot + "/.storage-provenance"})
+                                        containersRoot + "/.storage-handoffs", containersRoot + "/.storage-provenance",
+                                        containersRoot + "/.storage-teardowns"})
       {
         valid = valid && normalized != parent;
       }

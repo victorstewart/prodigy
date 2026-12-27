@@ -1109,7 +1109,9 @@ private:
     return lowerPattern == lowerAction;
   }
 
-  static bool azureActionArrayMatches(simdjson::dom::element array, const char *action)
+  // Takes the lookup itself: Azure may leave either list out of a permission,
+  // and an absent list matches nothing.
+  static bool azureActionArrayMatches(simdjson::simdjson_result<simdjson::dom::element> array, const char *action)
   {
     if (array.is_array() == false)
     {
@@ -1205,6 +1207,25 @@ private:
     return parseAzureProviderScope(runtimeEnvironment.providerScope, subscriptionID, resourceGroup, location, &failure);
   }
 
+  // Every cluster of this resource group shares these resources with the others
+  // and with what the operator keeps there. A PUT sets the whole resource: it
+  // resets tags and added rules, and removes or fails on added subnets. So it
+  // only creates one that is not there. response holds the resource.
+  ProdigyHostTask<bool> createSharedResource(CoroutineStack *coro, const String& url, const String& body, String& response, String& failure)
+  {
+    long httpCode = 0;
+    if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure, &httpCode))
+    {
+      co_return true;
+    }
+    if (httpCode != 404)
+    {
+      co_return false;
+    }
+    response.clear();
+    co_return co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure);
+  }
+
   ProdigyHostTask<bool> ensureResourceGroup(CoroutineStack *coro, String& failure)
   {
     failure.clear();
@@ -1222,7 +1243,7 @@ private:
     body.snprintf<"{\"location\":\"{}\"}"_ctv>(location);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
@@ -1582,593 +1603,6 @@ private:
     co_return true;
   }
 
-  bool resolvePublicIPPrefixResourceID(const String& providerPool, String& prefixID, String& failure)
-  {
-    prefixID.clear();
-    failure.clear();
-    if (providerPool.size() == 0)
-    {
-      return true;
-    }
-
-    const String directPrefix = "/subscriptions/"_ctv;
-    if (azureHasPrefix(providerPool, directPrefix))
-    {
-      prefixID.assign(providerPool);
-      return true;
-    }
-
-    if (ensureScope(failure) == false)
-    {
-      return false;
-    }
-
-    prefixID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/publicIPPrefixes/{}"_ctv>(
-        subscriptionID,
-        resourceGroup,
-        providerPool);
-    return true;
-  }
-
-  static bool parseAzureIPConfigurationID(const String& ipConfigurationID, String& nicID, String& ipConfigName)
-  {
-    nicID.clear();
-    ipConfigName.clear();
-
-    const String marker = "/ipConfigurations/"_ctv;
-    int64_t markerOffset = -1;
-    for (uint64_t index = 0; index + marker.size() <= ipConfigurationID.size(); ++index)
-    {
-      if (memcmp(ipConfigurationID.data() + index, marker.data(), marker.size()) == 0)
-      {
-        markerOffset = int64_t(index);
-        break;
-      }
-    }
-
-    if (markerOffset < 0)
-    {
-      return false;
-    }
-
-    nicID.assign(ipConfigurationID.substr(0, uint64_t(markerOffset), Copy::yes));
-    uint64_t nameStart = uint64_t(markerOffset) + marker.size();
-    if (nameStart >= ipConfigurationID.size())
-    {
-      return false;
-    }
-
-    ipConfigName.assign(ipConfigurationID.substr(nameStart, ipConfigurationID.size() - nameStart, Copy::yes));
-    return nicID.size() > 0 && ipConfigName.size() > 0;
-  }
-
-  static void appendAzureJSONStringField(String& body, const char *key, const String& value)
-  {
-    prodigyAppendEscapedJSONStringLiteral(body, String(key));
-    body.append(":"_ctv);
-    prodigyAppendEscapedJSONStringLiteral(body, value);
-  }
-
-  ProdigyHostTask<bool> fetchPublicIPAddressByConcreteAddress(CoroutineStack *coro,
-                                                              const String& requestedAddress,
-                                                              String& publicIPID,
-                                                              String& ipConfigurationID,
-                                                              String& concreteAddress,
-                                                              String& failure)
-  {
-    publicIPID.clear();
-    ipConfigurationID.clear();
-    concreteAddress.clear();
-    if (ensureScope(failure) == false)
-    {
-      co_return false;
-    }
-
-    String url = {};
-    url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/publicIPAddresses?api-version=2024-05-01"_ctv>(
-        subscriptionID,
-        resourceGroup);
-
-    String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure) == false)
-    {
-      co_return false;
-    }
-
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (azureParseJSONDocument(response, parser, doc, &failure, "azure public ip list json parse failed"_ctv) == false)
-    {
-      co_return false;
-    }
-
-    if (auto values = doc["value"]; values.is_array())
-    {
-      for (auto publicIP : values.get_array())
-      {
-        std::string_view address = {};
-        if (publicIP["properties"]["ipAddress"].get(address) || address != std::string_view(reinterpret_cast<const char *>(requestedAddress.data()), size_t(requestedAddress.size())))
-        {
-          continue;
-        }
-
-        std::string_view id = {};
-        if (publicIP["id"].get(id))
-        {
-          failure.assign("azure public ip missing id"_ctv);
-          co_return false;
-        }
-
-        publicIPID.assign(id);
-        concreteAddress.assign(address);
-        std::string_view ipConfigIDView = {};
-        if (!publicIP["properties"]["ipConfiguration"]["id"].get(ipConfigIDView))
-        {
-          ipConfigurationID.assign(ipConfigIDView);
-        }
-        co_return true;
-      }
-    }
-
-    failure.snprintf<"azure public ip {} not found"_ctv>(requestedAddress);
-    co_return false;
-  }
-
-  ProdigyHostTask<bool> fetchMachinePrimaryNICAndConfig(CoroutineStack *coro,
-                                                        const String& machineCloudID,
-                                                        String& nicID,
-                                                        String& ipConfigName,
-                                                        String& failure)
-  {
-    nicID.clear();
-    ipConfigName.clear();
-    if (ensureScope(failure) == false)
-    {
-      co_return false;
-    }
-
-    if (machineCloudID.size() == 0)
-    {
-      failure.assign("azure machine cloudID required"_ctv);
-      co_return false;
-    }
-
-    String vmURL = {};
-    vmURL.snprintf<"https://management.azure.com{}?api-version=2025-04-01"_ctv>(machineCloudID);
-    String vmResponse = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::get, vmURL, nullptr, vmResponse, failure) == false)
-    {
-      co_return false;
-    }
-
-    simdjson::dom::parser vmParser;
-    simdjson::dom::element vm;
-    if (azureParseJSONDocument(vmResponse, vmParser, vm, &failure, "azure vm json parse failed"_ctv) == false)
-    {
-      co_return false;
-    }
-
-    bool foundPrimaryNic = false;
-    if (auto nics = vm["properties"]["networkProfile"]["networkInterfaces"]; nics.is_array())
-    {
-      for (auto nic : nics.get_array())
-      {
-        std::string_view candidateID = {};
-        if (nic["id"].get(candidateID))
-        {
-          continue;
-        }
-
-        bool primary = false;
-        (void)nic["properties"]["primary"].get(primary);
-        if (primary || foundPrimaryNic == false)
-        {
-          nicID.assign(candidateID);
-          foundPrimaryNic = primary;
-          if (primary)
-          {
-            break;
-          }
-        }
-      }
-    }
-
-    if (nicID.size() == 0)
-    {
-      failure.assign("azure vm missing network interface id"_ctv);
-      co_return false;
-    }
-
-    String nicURL = {};
-    nicURL.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(nicID);
-    String nicResponse = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::get, nicURL, nullptr, nicResponse, failure) == false)
-    {
-      co_return false;
-    }
-
-    simdjson::dom::parser nicParser;
-    simdjson::dom::element nic;
-    if (azureParseJSONDocument(nicResponse, nicParser, nic, &failure, "azure nic json parse failed"_ctv) == false)
-    {
-      co_return false;
-    }
-
-    if (auto ipConfigs = nic["properties"]["ipConfigurations"]; ipConfigs.is_array())
-    {
-      for (auto ipConfig : ipConfigs.get_array())
-      {
-        std::string_view name = {};
-        if (ipConfig["name"].get(name))
-        {
-          continue;
-        }
-
-        bool primary = false;
-        (void)ipConfig["properties"]["primary"].get(primary);
-        if (primary || ipConfigName.size() == 0)
-        {
-          ipConfigName.assign(name);
-          if (primary)
-          {
-            break;
-          }
-        }
-      }
-    }
-
-    if (ipConfigName.size() == 0)
-    {
-      failure.assign("azure nic missing ipConfiguration name"_ctv);
-      co_return false;
-    }
-
-    co_return true;
-  }
-
-  ProdigyHostTask<bool> patchNICPublicIPAddress(CoroutineStack *coro,
-                                                const String& nicID,
-                                                const String& targetIPConfigName,
-                                                const String *newPublicIPID,
-                                                String& failure)
-  {
-    failure.clear();
-    if (nicID.size() == 0 || targetIPConfigName.size() == 0)
-    {
-      failure.assign("azure nic patch requires nicID and ipConfiguration name"_ctv);
-      co_return false;
-    }
-
-    String nicURL = {};
-    nicURL.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(nicID);
-    String nicResponse = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::get, nicURL, nullptr, nicResponse, failure) == false)
-    {
-      co_return false;
-    }
-
-    simdjson::dom::parser parser;
-    simdjson::dom::element nic;
-    if (azureParseJSONDocument(nicResponse, parser, nic, &failure, "azure nic json parse failed"_ctv) == false)
-    {
-      co_return false;
-    }
-
-    String body = {};
-    body.append("{\"properties\":{\"ipConfigurations\":["_ctv);
-
-    bool firstConfig = true;
-    bool matchedTarget = false;
-    if (auto ipConfigs = nic["properties"]["ipConfigurations"]; ipConfigs.is_array())
-    {
-      for (auto ipConfig : ipConfigs.get_array())
-      {
-        std::string_view name = {};
-        if (ipConfig["name"].get(name))
-        {
-          continue;
-        }
-
-        String nameText = {};
-        nameText.assign(name);
-        String currentPublicIPID = {};
-        std::string_view currentPublicIDView = {};
-        if (!ipConfig["properties"]["publicIPAddress"]["id"].get(currentPublicIDView))
-        {
-          currentPublicIPID.assign(currentPublicIDView);
-        }
-
-        String effectivePublicIPID = currentPublicIPID;
-        if (nameText == targetIPConfigName)
-        {
-          matchedTarget = true;
-          effectivePublicIPID.clear();
-          if (newPublicIPID != nullptr)
-          {
-            effectivePublicIPID.assign(*newPublicIPID);
-          }
-        }
-
-        if (firstConfig == false)
-        {
-          body.append(","_ctv);
-        }
-        firstConfig = false;
-
-        body.append("{\"name\":"_ctv);
-        prodigyAppendEscapedJSONStringLiteral(body, nameText);
-        body.append(",\"properties\":{"_ctv);
-
-        bool firstProp = true;
-        auto appendComma = [&]() {
-          if (firstProp == false)
-          {
-            body.append(","_ctv);
-          }
-          firstProp = false;
-        };
-
-        std::string_view subnetIDView = {};
-        if (ipConfig["properties"]["subnet"]["id"].get(subnetIDView) == false)
-        {
-          appendComma();
-          body.append("\"subnet\":{\"id\":"_ctv);
-          String subnetIDText = {};
-          subnetIDText.assign(subnetIDView);
-          prodigyAppendEscapedJSONStringLiteral(body, subnetIDText);
-          body.append("}"_ctv);
-        }
-
-        std::string_view privateIPAddress = {};
-        if (!ipConfig["properties"]["privateIPAddress"].get(privateIPAddress))
-        {
-          appendComma();
-          body.append("\"privateIPAddress\":"_ctv);
-          String privateIPAddressText = {};
-          privateIPAddressText.assign(privateIPAddress);
-          prodigyAppendEscapedJSONStringLiteral(body, privateIPAddressText);
-        }
-
-        std::string_view allocationMethod = {};
-        if (!ipConfig["properties"]["privateIPAllocationMethod"].get(allocationMethod))
-        {
-          appendComma();
-          body.append("\"privateIPAllocationMethod\":"_ctv);
-          String allocationMethodText = {};
-          allocationMethodText.assign(allocationMethod);
-          prodigyAppendEscapedJSONStringLiteral(body, allocationMethodText);
-        }
-
-        std::string_view ipVersion = {};
-        if (!ipConfig["properties"]["privateIPAddressVersion"].get(ipVersion))
-        {
-          appendComma();
-          body.append("\"privateIPAddressVersion\":"_ctv);
-          String ipVersionText = {};
-          ipVersionText.assign(ipVersion);
-          prodigyAppendEscapedJSONStringLiteral(body, ipVersionText);
-        }
-
-        bool primary = false;
-        if (!ipConfig["properties"]["primary"].get(primary))
-        {
-          appendComma();
-          body.append("\"primary\":"_ctv);
-          if (primary)
-          {
-            body.append("true"_ctv);
-          }
-          else
-          {
-            body.append("false"_ctv);
-          }
-        }
-
-        if (effectivePublicIPID.size() > 0)
-        {
-          appendComma();
-          body.append("\"publicIPAddress\":{\"id\":"_ctv);
-          prodigyAppendEscapedJSONStringLiteral(body, effectivePublicIPID);
-          body.append("}"_ctv);
-        }
-
-        body.append("}}"_ctv);
-      }
-    }
-
-    if (matchedTarget == false)
-    {
-      failure.assign("azure target ipConfiguration missing"_ctv);
-      co_return false;
-    }
-
-    body.append("]"_ctv);
-
-    bool enableAcceleratedNetworking = false;
-    if (!nic["properties"]["enableAcceleratedNetworking"].get(enableAcceleratedNetworking))
-    {
-      body.append(",\"enableAcceleratedNetworking\":"_ctv);
-      if (enableAcceleratedNetworking)
-      {
-        body.append("true"_ctv);
-      }
-      else
-      {
-        body.append("false"_ctv);
-      }
-    }
-
-    bool enableIPForwarding = false;
-    if (!nic["properties"]["enableIPForwarding"].get(enableIPForwarding))
-    {
-      body.append(",\"enableIPForwarding\":"_ctv);
-      if (enableIPForwarding)
-      {
-        body.append("true"_ctv);
-      }
-      else
-      {
-        body.append("false"_ctv);
-      }
-    }
-
-    std::string_view networkSecurityGroupID = {};
-    if (!nic["properties"]["networkSecurityGroup"]["id"].get(networkSecurityGroupID))
-    {
-      body.append(",\"networkSecurityGroup\":{\"id\":"_ctv);
-      String networkSecurityGroupText = {};
-      networkSecurityGroupText.assign(networkSecurityGroupID);
-      prodigyAppendEscapedJSONStringLiteral(body, networkSecurityGroupText);
-      body.append("}"_ctv);
-    }
-
-    body.append("}}"_ctv);
-
-    String patchResponse = {};
-    co_return co_await sendARM(coro, MultiCurlClient::Method::patch, nicURL, &body, patchResponse, failure);
-  }
-
-  ProdigyHostTask<bool> waitForPublicIPAddressState(CoroutineStack *coro,
-                                                    const String& publicIPID,
-                                                    const String& expectedIPConfigurationID,
-                                                    bool expectAttached,
-                                                    String *resolvedAddress,
-                                                    String& failure)
-  {
-    failure.clear();
-    if (resolvedAddress)
-    {
-      resolvedAddress->clear();
-    }
-
-    if (publicIPID.size() == 0)
-    {
-      failure.assign("azure public ip id required"_ctv);
-      co_return false;
-    }
-
-    for (uint32_t attempt = 0; attempt < 60; ++attempt)
-    {
-      String url = {};
-      url.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(publicIPID);
-
-      String response = {};
-      if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure) == false)
-      {
-        co_return false;
-      }
-
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc;
-      if (azureParseJSONDocument(response, parser, doc, &failure, "azure public ip json parse failed"_ctv) == false)
-      {
-        co_return false;
-      }
-
-      std::string_view address = {};
-      if (!doc["properties"]["ipAddress"].get(address) && resolvedAddress != nullptr)
-      {
-        resolvedAddress->assign(address);
-      }
-
-      std::string_view provisioningState = {};
-      (void)doc["properties"]["provisioningState"].get(provisioningState);
-
-      String currentIPConfigurationID = {};
-      std::string_view ipConfigurationIDView = {};
-      if (!doc["properties"]["ipConfiguration"]["id"].get(ipConfigurationIDView))
-      {
-        currentIPConfigurationID.assign(ipConfigurationIDView);
-      }
-
-      bool attached = currentIPConfigurationID.size() > 0;
-      bool matches = (currentIPConfigurationID == expectedIPConfigurationID);
-      bool ready = (provisioningState.size() == 0 || provisioningState == "Succeeded");
-      if (expectAttached)
-      {
-        if (ready && attached && matches && resolvedAddress != nullptr && resolvedAddress->size() > 0)
-        {
-          co_return true;
-        }
-        if (ready && attached && matches && resolvedAddress == nullptr)
-        {
-          co_return true;
-        }
-      }
-      else if (ready && attached == false)
-      {
-        co_return true;
-      }
-
-      AzureHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
-      if (co_await transport.wait(coro) == false)
-      {
-        failure.assign("azure public ip wait canceled"_ctv);
-        co_return false;
-      }
-    }
-
-    if (expectAttached)
-    {
-      failure.assign("timed out waiting for azure public ip attachment"_ctv);
-    }
-    else
-    {
-      failure.assign("timed out waiting for azure public ip detachment"_ctv);
-    }
-    co_return false;
-  }
-
-  ProdigyHostTask<bool> createPublicIPAddress(CoroutineStack *coro,
-                                              const String& providerPool,
-                                              String& publicIPID,
-                                              String& concreteAddress,
-                                              String& failure)
-  {
-    publicIPID.clear();
-    concreteAddress.clear();
-    if (ensureScope(failure) == false)
-    {
-      co_return false;
-    }
-
-    String prefixID = {};
-    if (resolvePublicIPPrefixResourceID(providerPool, prefixID, failure) == false)
-    {
-      co_return false;
-    }
-
-    String publicIPName = {};
-    publicIPName.snprintf<"ntg-pip-{itoa}"_ctv>(uint64_t(Random::generateNumberWithNBits<24, uint32_t>()));
-    publicIPID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/publicIPAddresses/{}"_ctv>(
-        subscriptionID,
-        resourceGroup,
-        publicIPName);
-
-    String url = {};
-    url.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(publicIPID);
-
-    String body = {};
-    body.append("{\"location\":"_ctv);
-    prodigyAppendEscapedJSONStringLiteral(body, location);
-    body.append(",\"sku\":{\"name\":\"Standard\"},\"properties\":{\"publicIPAddressVersion\":\"IPv4\",\"publicIPAllocationMethod\":\"Static\""_ctv);
-    if (prefixID.size() > 0)
-    {
-      body.append(",\"publicIPPrefix\":{\"id\":"_ctv);
-      prodigyAppendEscapedJSONStringLiteral(body, prefixID);
-      body.append("}"_ctv);
-    }
-    body.append("}}"_ctv);
-
-    String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
-    {
-      co_return false;
-    }
-
-    co_return co_await waitForPublicIPAddressState(coro, publicIPID, String(), false, &concreteAddress, failure);
-  }
-
   ProdigyHostTask<bool> waitForNetworkSecurityGroupState(CoroutineStack *coro, const String& id, String& failure)
   {
     failure.clear();
@@ -2233,107 +1667,30 @@ private:
       co_return false;
     }
 
-    networkSecurityGroupID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkSecurityGroups/prodigy-nsg"_ctv>(
+    String id = {};
+    id.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkSecurityGroups/prodigy-nsg"_ctv>(
         subscriptionID,
         resourceGroup);
 
     String url = {};
-    url.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(networkSecurityGroupID);
+    url.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(id);
 
     String body = {};
     body.snprintf<
         "{\"location\":\"{}\",\"properties\":{\"securityRules\":[{\"name\":\"allow-ssh-inbound\",\"properties\":{\"protocol\":\"Tcp\",\"sourcePortRange\":\"*\",\"destinationPortRange\":\"22\",\"sourceAddressPrefix\":\"*\",\"destinationAddressPrefix\":\"*\",\"access\":\"Allow\",\"priority\":1000,\"direction\":\"Inbound\"}}]}}"_ctv>(location);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
 
-    co_return co_await waitForNetworkSecurityGroupState(coro, networkSecurityGroupID, failure);
-  }
-
-  ProdigyHostTask<bool> detachPublicIPAddressAssociation(CoroutineStack *coro,
-                                                         const String& ipConfigurationID,
-                                                         String& failure)
-  {
-    failure.clear();
-    if (ipConfigurationID.size() == 0)
-    {
-      co_return true;
-    }
-
-    String nicID = {};
-    String ipConfigName = {};
-    if (parseAzureIPConfigurationID(ipConfigurationID, nicID, ipConfigName) == false)
-    {
-      failure.assign("azure ipConfiguration id parse failed"_ctv);
-      co_return false;
-    }
-
-    co_return co_await patchNICPublicIPAddress(coro, nicID, ipConfigName, nullptr, failure);
-  }
-
-  ProdigyHostTask<bool> deletePublicIPAddressResource(CoroutineStack *coro,
-                                                      const String& publicIPID,
-                                                      String& failure)
-  {
-    failure.clear();
-    if (publicIPID.size() == 0)
-    {
-      co_return true;
-    }
-
-    String url = {};
-    url.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(publicIPID);
-    String response = {};
-    long httpCode = 0;
-    if (co_await sendARMRaw(coro, MultiCurlClient::Method::delete_, url, nullptr, response, &httpCode, failure) == false)
+    if (co_await waitForNetworkSecurityGroupState(coro, id, failure) == false)
     {
       co_return false;
     }
-
-    if (httpCode == 404)
-    {
-      failure.clear();
-      co_return true;
-    }
-
-    if (httpCode < 200 || httpCode >= 300)
-    {
-      if (parseAzureErrorMessage(response, failure) == false)
-      {
-        failure.assign("azure public ip delete failed"_ctv);
-      }
-      co_return false;
-    }
-
-    for (uint32_t attempt = 0; attempt < 60; ++attempt)
-    {
-      String getResponse = {};
-      long getCode = 0;
-      String transportFailure = {};
-      if (co_await sendARMRaw(coro, MultiCurlClient::Method::get, url, nullptr, getResponse, &getCode, transportFailure) == false)
-      {
-        co_return false;
-      }
-
-      if (getCode == 404)
-      {
-        failure.clear();
-        co_return true;
-      }
-
-      AzureHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
-      if (co_await transport.wait(coro) == false)
-      {
-        failure.assign("azure public ip delete wait canceled"_ctv);
-        co_return false;
-      }
-    }
-
-    failure.assign("timed out waiting for azure public ip delete"_ctv);
-    co_return false;
+    networkSecurityGroupID.assign(id);
+    co_return true;
   }
 
   ProdigyHostTask<bool> ensureSubnet(CoroutineStack *coro, String& failure)
@@ -2350,7 +1707,8 @@ private:
 
     const String vnetName = "prodigy-vnet"_ctv;
     const String subnetName = "prodigy-subnet"_ctv;
-    subnetID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/virtualNetworks/{}/subnets/{}"_ctv>(subscriptionID, resourceGroup, vnetName, subnetName);
+    String id = {};
+    id.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/virtualNetworks/{}/subnets/{}"_ctv>(subscriptionID, resourceGroup, vnetName, subnetName);
 
     String url = {};
     url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/virtualNetworks/{}?api-version=2024-05-01"_ctv>(subscriptionID, resourceGroup, vnetName);
@@ -2360,7 +1718,7 @@ private:
         "{\"location\":\"{}\",\"properties\":{\"addressSpace\":{\"addressPrefixes\":[\"10.250.0.0/16\"]},\"subnets\":[{\"name\":\"{}\",\"properties\":{\"addressPrefix\":\"10.250.0.0/20\"}}]}}"_ctv>(location, subnetName);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
@@ -2384,7 +1742,20 @@ private:
       (void)vnet["properties"]["provisioningState"].get(provisioningState);
       if (provisioningState == "Succeeded")
       {
-        co_return true;
+        if (simdjson::dom::array subnets = {}; vnet["properties"]["subnets"].get(subnets) == simdjson::SUCCESS)
+        {
+          for (auto subnet : subnets)
+          {
+            std::string_view name = {};
+            if (!subnet["name"].get(name) && subnetName.equals(String(name)))
+            {
+              subnetID.assign(id);
+              co_return true;
+            }
+          }
+        }
+        failure.snprintf<"azure virtual network '{}' has no subnet '{}'; add it or remove the network"_ctv>(vnetName, subnetName);
+        co_return false;
       }
 
       if (provisioningState == "Failed")
@@ -2522,15 +1893,31 @@ private:
     co_return privateAddress.size() > 0;
   }
 
+  // ARM compares IDs case-insensitively and may return the resource group in
+  // another case, as the VM list does. The machine identity is the ID's exact
+  // text, so every reply takes the case of the configured scope.
+  String scopedVMID(std::string_view resourceID) const
+  {
+    String cloudID = {};
+    cloudID.assign(resourceID);
+    String prefix = {};
+    prefix.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/"_ctv>(subscriptionID, resourceGroup);
+    if (cloudID.size() > prefix.size() && azureHasPrefix(azureVMKey(cloudID), azureVMKey(prefix)))
+    {
+      std::memcpy(cloudID.data(), prefix.data(), size_t(prefix.size()));
+    }
+    return cloudID;
+  }
+
   ProdigyHostTask<Machine *> buildMachineFromVM(CoroutineStack *coro, simdjson::dom::element vm)
   {
     Machine *machine = new Machine();
     std::string_view resourceID;
     (void)vm["id"].get(resourceID);
-    machine->cloudID.assign(resourceID);
-    for (char c : resourceID)
+    machine->cloudID = scopedVMID(resourceID);
+    for (uint64_t index = 0; index < machine->cloudID.size(); ++index)
     {
-      machine->uuid = (machine->uuid * 131) + uint8_t(c);
+      machine->uuid = (machine->uuid * 131) + uint8_t(machine->cloudID[index]);
     }
 
     std::string_view vmSize;
@@ -3089,7 +2476,7 @@ public:
     body.snprintf<"{\"location\":\"{}\"}"_ctv>(location);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
@@ -3497,6 +2884,8 @@ public:
 
       String vmName = {};
       String providerMachineType = {};
+      // The create went out and ARM did not refuse it.
+      bool mayExist = false;
     };
 
     Vector<PendingMachineProvisioning> pendingMachines = {};
@@ -3519,22 +2908,22 @@ public:
       {
         if (pending.adopted) adoptedVMNames.insert(pending.vmName);
       }
+      Vector<String> abandonedVMs = {};
       for (const PendingCreateSubmission& submission : createRequests)
       {
-        if (submission.vmName.size() > 0 && adoptedVMNames.contains(submission.vmName) == false)
+        if (submission.mayExist && adoptedVMNames.contains(submission.vmName) == false)
         {
-          String url = {};
-          url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup, submission.vmName);
-          String vmID = {};
-          vmID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}"_ctv>(subscriptionID, resourceGroup, submission.vmName);
-          selfDeletedVMs.insert(azureVMKey(vmID));
-          String response = {};
-          String destroyFailure = {};
-          (void)co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, destroyFailure);
+          abandonedVMs.emplace_back().snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}"_ctv>(subscriptionID, resourceGroup, submission.vmName);
         }
       }
       createRequests.clear();
       pendingMachines.clear();
+      String destroyFailure = {};
+      if (co_await destroyMachinesInline(coro, std::move(abandonedVMs), true, destroyFailure) == false)
+      {
+        error.append("; azure VM may still exist: "_ctv);
+        error.append(destroyFailure);
+      }
       co_return true;
     };
 
@@ -3568,12 +2957,14 @@ public:
     {
       String providerMachineType = config.providerMachineType;
       String vmNameFragment = {};
-      azureBuildSafeVMNameFragment(config.slug, 47, vmNameFragment);
+      azureBuildSafeVMNameFragment(config.slug, 35, vmNameFragment);
 
+      // A rollback deletes by name after an unclear answer, so no other VM of
+      // the resource group may ever carry this name. 63 characters at most.
       String vmName = {};
       vmName.snprintf<"ntg-az-{}-{itoa}"_ctv>(
           vmNameFragment,
-          uint64_t(Random::generateNumberWithNBits<24, uint32_t>()));
+          Random::generateNumberWithNBits<64, uint64_t>());
       MachineProvisioningProgress& progress = provisioningProgress.upsert(config.slug, providerMachineType, vmName, String());
       progress.status.assign("launch-submitted"_ctv);
       progress.ready = false;
@@ -3624,7 +3015,7 @@ public:
       }
       body.append(",\"networkProfile\":{\"networkApiVersion\":\"2024-05-01\",\"networkInterfaceConfigurations\":[{\"name\":\"prodigy-nic\",\"properties\":{\"deleteOption\":\"Delete\",\"primary\":true,\"ipConfigurations\":[{\"name\":\"prodigy-ipconfig\",\"properties\":{\"subnet\":{\"id\":"_ctv);
       prodigyAppendEscapedJSONStringLiteral(body, subnetID);
-      body.append("},\"publicIPAddressConfiguration\":{\"name\":\"prodigy-pip\",\"properties\":{\"deleteOption\":\"Delete\",\"publicIPAllocationMethod\":\"Static\"}}}}],\"networkSecurityGroup\":{\"id\":"_ctv);
+      body.append("},\"publicIPAddressConfiguration\":{\"name\":\"prodigy-pip\",\"sku\":{\"name\":\"Standard\"},\"properties\":{\"deleteOption\":\"Delete\",\"publicIPAllocationMethod\":\"Static\"}}}}],\"networkSecurityGroup\":{\"id\":"_ctv);
       prodigyAppendEscapedJSONStringLiteral(body, networkSecurityGroupID);
       body.append("}}}]}"_ctv);
       if (lifetime == MachineLifetime::spot)
@@ -3639,6 +3030,8 @@ public:
       AzureHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
       MultiCurlClient::Request request = transport.request(MultiCurlClient::Method::put, url, "management.azure.com"_ctv, &body);
       buildAuthHeaders(request);
+      // This PUT updates a VM that exists. Refuse (412) instead of taking one over.
+      request.headers.push_back({"If-None-Match"_ctv, "*"_ctv});
       requests.push_back(std::move(request));
     }
 
@@ -3648,6 +3041,7 @@ public:
       Vector<uint32_t> indices;
       while (waveStart < requests.size() && wave.size() < AzureHttpTransport::maximumRequestsPerWave)
       {
+        createRequests[waveStart].mayExist = true;
         indices.push_back(waveStart);
         wave.push_back(std::move(requests[waveStart++]));
       }
@@ -3667,6 +3061,14 @@ public:
       {
         error.assign("azure create request completion mismatch"_ctv);
         break;
+      }
+      for (uint32_t resultIndex = 0; resultIndex < results.size(); ++resultIndex)
+      {
+        const long statusCode = results[resultIndex].statusCode;
+        if (statusCode >= 300 && azureIsTransientDestroyFailure(statusCode) == false)
+        {
+          createRequests[indices[resultIndex]].mayExist = false;
+        }
       }
       for (uint32_t resultIndex = 0; resultIndex < results.size(); ++resultIndex)
       {
@@ -3745,8 +3147,9 @@ private:
   // through nextLink; acting on the first page alone would hide machines from
   // inventory and from cluster destroy. Any failed, unparsable, cyclic or
   // off-origin page fails the whole read.
-  ProdigyHostTask<bool> listResourceGroupVMPages(CoroutineStack *coro, Vector<String>& pages, String& failure)
+  ProdigyHostTask<bool> listResourceGroupVMPages(CoroutineStack *coro, Vector<String>& pages, String& failure, bool *transient = nullptr)
   {
+    if (transient) *transient = false;
     pages.clear();
     String url = {};
     url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup);
@@ -3759,14 +3162,22 @@ private:
         co_return false;
       }
       String response = {};
-      if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure) == false)
+      long httpCode = 0;
+      if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure, &httpCode) == false)
       {
+        if (transient) *transient = azureIsTransientDestroyFailure(httpCode);
         co_return false;
       }
       simdjson::dom::parser parser;
       simdjson::dom::element doc;
       if (azureParseVMListDocument(response, parser, doc, &failure) == false)
       {
+        co_return false;
+      }
+      // Without its rows a page proves nothing, and never that no VM is left.
+      if (!doc["value"].is_array())
+      {
+        failure.assign("azure vm list has no value array"_ctv);
         co_return false;
       }
       auto nextField = doc["nextLink"];
@@ -4009,8 +3420,7 @@ public:
       {
         std::string_view appTag, priority, state, id;
         if (vm["id"].get(id) || id.empty()) co_return;
-        String cloudID = {};
-        cloudID.assign(id);
+        String cloudID = scopedVMID(id);
         if (!missing.empty()) missing.erase(azureVMKey(cloudID));
         if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false ||
             vm["properties"]["priority"].get(priority) || priority != "Spot")
@@ -4067,8 +3477,17 @@ public:
   // still fail. Submit every delete first, then confirm each VM reads 404.
   void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure) override
   {
-    failure.reset();
     const bool roster = cloudIDs.size() > 1;
+    (void)co_await destroyMachinesInline(coro, std::move(cloudIDs), roster, failure);
+  }
+
+private:
+
+  // True once every VM is confirmed gone. With roster set, failure names each
+  // VM that is not.
+  ProdigyHostTask<bool> destroyMachinesInline(CoroutineStack *coro, Vector<String> cloudIDs, bool roster, String& failure)
+  {
+    failure.reset();
     const MultiCurlClient::TimePoint deadline = std::min(providerServices.operationDeadline,
                                                          MultiCurlClient::Clock::now() + azureDestroyTimeout);
     AzureHttpTransport transport(providerServices.http, providerServices.delay, deadline);
@@ -4113,7 +3532,7 @@ public:
         if (httpCode != 404) noteMachineDestroyFailure(failure, id, machineFailure, roster);
         deleting.erase(deleting.begin() + index);
       }
-      if (cloudIDs.empty() && deleting.empty()) co_return;
+      if (cloudIDs.empty() && deleting.empty()) co_return failure.empty();
 
       String waitFailure = {};
       if (MultiCurlClient::Clock::now() + std::chrono::microseconds(azureDestroyPollUs) >= deadline)
@@ -4130,16 +3549,15 @@ public:
       }
       for (const String& id : cloudIDs) noteMachineDestroyFailure(failure, id, waitFailure, roster);
       for (const String& id : deleting) noteMachineDestroyFailure(failure, id, waitFailure, roster);
-      co_return;
+      co_return false;
     }
   }
-
-private:
 
   // One poll interval, and the longest a destroy waits when the host sets no
   // shorter operation deadline.
   constexpr static uint64_t azureDestroyPollUs = 2'000'000;
   constexpr static std::chrono::minutes azureDestroyTimeout{10};
+  constexpr static uint32_t azureSweepListTransientRetries = 4;
 
   // A failure a later attempt can outlive: no HTTP reply, throttling, a server
   // error, or a conflict with an operation (such as an earlier delete) that is
@@ -4212,11 +3630,12 @@ private:
     }
 
     Vector<String> cloudIDs = {};
+    bool transient = false;
     auto collectCloudIDs = [&](String& failure) -> ProdigyHostTask<bool> {
       cloudIDs.clear();
 
       Vector<String> pages = {};
-      if (co_await listResourceGroupVMPages(coro, pages, failure) == false)
+      if (co_await listResourceGroupVMPages(coro, pages, failure, &transient) == false)
       {
         co_return false;
       }
@@ -4260,9 +3679,10 @@ private:
       co_return true;
     };
 
-    if (co_await collectCloudIDs(error) == false)
+    AzureHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
+    for (uint32_t retry = 0; co_await collectCloudIDs(error) == false; ++retry)
     {
-      co_return false;
+      if (!transient || retry == azureSweepListTransientRetries || !co_await transport.wait(coro, azureDestroyPollUs << retry)) co_return false;
     }
 
     if (cloudIDs.size() == 0)
@@ -4272,31 +3692,39 @@ private:
 
     destroyed = uint32_t(cloudIDs.size());
 
+    // One machine that ARM will not delete, such as a locked one, must not
+    // keep the rest running. It is reported once they are gone.
+    String refusals = {};
     for (const String& cloudID : cloudIDs)
     {
       String url = {};
       url.snprintf<"https://management.azure.com{}?api-version=2025-04-01"_ctv>(cloudID);
       String response = {};
-      if (co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, error) == false)
-      {
-        co_return false;
-      }
+      String machineFailure = {};
+      long httpCode = 0;
+      if (co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, machineFailure, &httpCode) || httpCode == 404) continue;
+      noteMachineDestroyFailure(refusals, cloudID, machineFailure, true);
+      skipCloudIDs.insert(azureVMKey(cloudID));
+      --destroyed;
     }
 
     for (uint32_t attempt = 0; attempt < 60; ++attempt)
     {
-      if (co_await collectCloudIDs(error) == false)
+      // The deletes are accepted. One failed poll must not end the wait for
+      // them, and only a complete listing can.
+      const bool listed = co_await collectCloudIDs(error);
+      if (!listed && !transient)
       {
         co_return false;
       }
 
-      if (cloudIDs.size() == 0)
+      if (listed && cloudIDs.size() == 0)
       {
-        co_return true;
+        error.assign(refusals);
+        co_return refusals.empty();
       }
 
-      AzureHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
-      if (co_await transport.wait(coro, 2 * 1000 * 1000) == false)
+      if (co_await transport.wait(coro, azureDestroyPollUs) == false)
       {
         error.assign("azure cluster destroy wait canceled"_ctv);
         co_return false;
@@ -4304,6 +3732,11 @@ private:
     }
 
     error.assign("timed out waiting for azure cluster machines to terminate"_ctv);
+    if (!refusals.empty())
+    {
+      error.append("; "_ctv);
+      error.append(refusals);
+    }
     co_return false;
   }
 

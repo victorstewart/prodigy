@@ -12,6 +12,7 @@
 #include <cstring>
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <sys/wait.h>
 
 class TestSuite {
@@ -627,6 +628,125 @@ static void assignFixtureBootstrapSSHKeyPackage(MothershipProdigyCluster& cluste
 // writes the record back.  The write-back must never recreate a cluster that
 // was removed meanwhile, nor overwrite a different cluster that took its name,
 // and the per-cluster mutation lock must make a second command wait.
+// Serves one store as the daemon does, and loses the connection right after the
+// daemon has carried out a write: that write and every further request of the
+// same section fail, although the record is stored.
+class LosingBackend final : public MothershipStoreBackend {
+private:
+
+  std::unique_ptr<MothershipInlineTidesDB> db;
+  bool lost = false;
+
+  bool open(const MothershipStoreIdentity& store, String *failure)
+  {
+    if (lost)
+    {
+      if (failure) failure->assign("Mothership daemon connection lost"_ctv);
+      return false;
+    }
+    if (db == nullptr)
+    {
+      String path = {};
+      path.assign(store.path.data(), store.path.size());
+      db = std::make_unique<MothershipInlineTidesDB>(path, TidesDB::Durability(store.durability), store.families,
+                                                     MothershipInlineTidesDB::Role::owner);
+    }
+    return true;
+  }
+
+public:
+
+  uint32_t loseAfterWrites = 0;
+  bool loseAfterClusterRemoval = false;
+  bool staysLost = false;
+
+  bool attach(const MothershipStoreIdentity& store, String *failure) override { return open(store, failure); }
+  bool repair(const MothershipStoreIdentity&, bool, MothershipInlineTidesDBReport&, String *) override { return false; }
+  bool read(const MothershipStoreIdentity& store, const String& family, const String& key, String& value, String *failure) override
+  {
+    return open(store, failure) && db->read(family, key, value, failure);
+  }
+  bool write(const MothershipStoreIdentity& store, const String& family, const String& key, const String& value, String *failure) override
+  {
+    if (open(store, failure) == false || db->write(family, key, value, failure) == false) return false;
+    if (loseAfterWrites == 0 || --loseAfterWrites > 0) return true;
+    lost = true;
+    return open(store, failure);
+  }
+  bool remove(const MothershipStoreIdentity& store, const String& family, const String& key, String *failure) override
+  {
+    if (open(store, failure) == false || db->remove(family, key, failure) == false) return false;
+    if (loseAfterClusterRemoval && family == "clusters"_ctv)
+    {
+      loseAfterClusterRemoval = false;
+      lost = true;
+    }
+    return true;
+  }
+  bool listValues(const MothershipStoreIdentity& store, const String& family, Vector<String>& values, String *failure) override
+  {
+    return open(store, failure) && db->listValues(family, values, failure);
+  }
+  bool beginSection(String *) override { return true; }
+  void endSection(void) override { lost = lost && staysLost; }
+};
+
+static void testClusterCreationSurvivesLostStoreAnswer(TestSuite& suite, const String& directory, MothershipProdigyCluster cluster)
+{
+  LosingBackend backend = {};
+  MothershipInlineTidesDBStore::backend() = &backend;
+  {
+    String path = {}, failure = {};
+    path.snprintf<"{}/lost-answer"_ctv>(directory);
+    MothershipClusterRegistry registry(path);
+    MothershipProdigyCluster stored = {}, read = {};
+    String uuid = {};
+    bool mayBeStored = true;
+    for (uint32_t lostWrite : {1u, 2u})
+    {
+      cluster.name.snprintf<"lost-answer-{itoa}"_ctv>(lostWrite);
+      backend.loseAfterWrites = lostWrite;
+      const bool created = registry.createCluster(cluster, &stored, &failure, nullptr, &mayBeStored);
+      uuid.assignItoh(stored.clusterUUID);
+      suite.expect(created && mayBeStored == false && stored.clusterUUID != 0 &&
+                       registry.getClusterByIdentity(uuid, read, &failure) && read.name.equals(cluster.name) &&
+                       registry.removeCluster(cluster.name, &failure),
+                   lostWrite == 1 ? "create_cluster_finishes_a_record_whose_answer_was_lost" : "create_cluster_finishes_an_index_entry_whose_answer_was_lost");
+    }
+
+    // Nothing answers any more: the caller learns that it must not undo.
+    backend.loseAfterWrites = 1;
+    backend.staysLost = true;
+    suite.expect(registry.createCluster(cluster, &stored, &failure, nullptr, &mayBeStored) == false && mayBeStored &&
+                     failure.equals("Mothership daemon connection lost"_ctv),
+                 "create_cluster_tells_when_the_record_may_be_stored");
+    backend.staysLost = false;
+    { MothershipStoreSection section; }
+    suite.expect(registry.createCluster(cluster, &stored, &failure, nullptr, &mayBeStored) == false && mayBeStored == false &&
+                     failure.equals("cluster already exists"_ctv),
+                 "create_cluster_refusal_is_certain");
+
+    // A removal that ends between its two rows leaves the UUID of the removed
+    // cluster, which must never lead to a later cluster of the same name.
+    cluster.name = "reused-name"_ctv;
+    MothershipProdigyCluster removed = {}, successor = {};
+    const bool created = registry.createCluster(cluster, &removed, &failure);
+    backend.loseAfterClusterRemoval = true;
+    const bool interrupted = registry.removeCluster(cluster.name, &failure) == false;
+    { MothershipStoreSection section; }
+    const bool recreated = registry.createCluster(cluster, &successor, &failure);
+    String removedUUID = {}, successorUUID = {};
+    removedUUID.assignItoh(removed.clusterUUID);
+    successorUUID.assignItoh(successor.clusterUUID);
+    suite.expect(created && interrupted && recreated && removed.clusterUUID != successor.clusterUUID &&
+                     registry.getClusterByIdentity(removedUUID, read, &failure) == false && failure.equals("record not found"_ctv),
+                 "uuid_of_a_removed_cluster_never_names_its_successor");
+    suite.expect(registry.getClusterByIdentity(successorUUID, read, &failure) && read.clusterUUID == successor.clusterUUID,
+                 "uuid_of_the_successor_still_names_it");
+  }
+  MothershipInlineTidesDBStore::backend() = nullptr;
+}
+
 static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& directory)
 {
   String path = {};
@@ -654,6 +774,22 @@ static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& d
   if (!created) basics_log("detail scoped_mutation_create: %s\n", failure.c_str());
   suite.expect(created && stored.clusterUUID != 0, "scoped_mutation_cluster_created");
   if (!created) return;
+
+  // Observations finish in any order; the older topology does not win.
+  {
+    MothershipProdigyCluster observed = stored, kept = {};
+    observed.topology.version = 5;
+    const bool newer = registry.persistClusterObservation(observed, true, &kept, &failure) && kept.topology.version == 5;
+    observed.topology.version = 4;
+    observed.lastRefreshMs = 77;
+    suite.expect(newer && registry.persistClusterObservation(observed, true, &kept, &failure) &&
+                     kept.topology.version == 5 && kept.lastRefreshMs == 77,
+                 "observation_never_puts_back_an_older_topology");
+    observed.topology.version = 6;
+    suite.expect(registry.persistClusterObservation(observed, true, &kept, &failure) && kept.topology.version == 6,
+                 "observation_applies_a_newer_topology");
+  }
+  testClusterCreationSurvivesLostStoreAnswer(suite, directory, local);
 
   // Two commands read the same record; each persists only what it changed.
   MothershipProdigyCluster first = stored;
@@ -770,6 +906,82 @@ static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& d
                      registry.removeClusterMutationLockFile(stored.clusterUUID, &failure),
                  "removed_cluster_mutation_lock_file_is_deleted");
   }
+}
+
+// Mothership can stop while it removes a record. What it kept in 1Password for
+// that record must not stay behind, whichever command comes next.
+static void testSecretStoreInterruptedRemoval(TestSuite& suite, const std::string& directory)
+{
+  std::map<std::string, std::string> items; // by ID, one tag "prodigy/<key>" each
+  uint32_t created = 0;
+  const auto op = [&](const std::vector<std::string>& arguments, const std::string& input, std::string& output, std::string&) {
+    const std::string verb = arguments[1] + " " + arguments[2];
+    if (verb == "vault list") output = "[{\"id\":\"v1\",\"name\":\"Prodigy\"}]";
+    else if (verb == "item create")
+    {
+      const std::string id = "i" + std::to_string(++created);
+      output = items[id] = "{\"id\":\"" + id + "\",\"version\":1," + input.substr(1);
+    }
+    else if (verb == "item get") output = items.at(arguments[3]);
+    else if (verb == "item delete") items.erase(arguments[3]);
+    else if (verb == "item list")
+    {
+      output = "[";
+      for (const auto& [id, item] : items) output += (output.size() > 1 ? "," : "") + item;
+      output += "]";
+    }
+    else return false;
+    return true;
+  };
+  std::filesystem::create_directories(directory);
+  const std::string state = directory + "/secret_store.json";
+  MothershipSecretRecord record = {};
+  record.key = "credential/first";
+  record.title = "first";
+  record.digest = "digest";
+  record.bytes = "bytes";
+  std::vector<MothershipSecretStore::Outcome> outcomes;
+  std::string failure;
+  bool createdVault = false, kept = false;
+  {
+    MothershipSecretStore store(state, op);
+    suite.expect(store.configure("Prodigy", "", createdVault, failure) && store.push({record}, {}, outcomes, failure) && items.size() == 1, "secret_store_fixture_holds_the_item");
+  }
+  for (const bool recordRemoved : {false, true})
+  {
+    const std::string check = recordRemoved ? "secret_store_stopped_after_the_record_was_removed_" : "secret_store_stopped_before_the_record_was_removed_";
+    try
+    {
+      MothershipSecretStore store(state, op);
+      if (store.open(failure)) (void)store.remove(record.key, []() -> bool { throw 1; }, kept, failure);
+      suite.expect(false, (check + "fixture_stops").c_str());
+    }
+    catch (int) {}
+    MothershipSecretStore store(state, op);
+    const std::vector<MothershipSecretRecord> records = recordRemoved ? std::vector<MothershipSecretRecord> {} : std::vector {record};
+    suite.expect(store.open(failure) && store.push(records, {}, outcomes, failure) && items.size() == records.size(), (check + "leaves_what_the_registry_holds").c_str());
+  }
+  // A record that could not be removed keeps its item.
+  {
+    MothershipSecretStore store(state, op);
+    suite.expect(store.open(failure) && store.push({record}, {}, outcomes, failure) && items.size() == 1, "secret_store_fixture_holds_the_item_again");
+    const std::string item = items.begin()->first;
+    suite.expect(!store.remove(record.key, [] { return false; }, kept, failure) && store.push({record}, {}, outcomes, failure) && items.size() == 1 && items.contains(item),
+                 "secret_store_refused_removal_keeps_the_item");
+    suite.expect(store.remove(record.key, [] { return true; }, kept, failure) && !kept && items.empty(), "secret_store_removal_deletes_the_item");
+    // The answer to a removal that was carried out can be lost.
+    suite.expect(store.push({record}, {}, outcomes, failure) && items.size() == 1 &&
+                     !store.remove(record.key, [] { return false; }, kept, failure) && store.push({}, {}, outcomes, failure) && items.empty(),
+                 "secret_store_unconfirmed_removal_deletes_the_item_of_a_record_that_is_gone");
+  }
+  // Another Mothership's item is none of this one's business.
+  {
+    MothershipSecretStore other(directory + "/other.json", op);
+    suite.expect(other.configure("Prodigy", "", createdVault, failure) && other.push({record}, {}, outcomes, failure) && items.size() == 1, "secret_store_fixture_holds_anothers_item");
+  }
+  MothershipSecretStore store(state, op);
+  bool removed = false;
+  suite.expect(store.open(failure) && store.remove(record.key, [&] { return removed = true; }, kept, failure) && removed && kept && items.size() == 1, "secret_store_removal_keeps_anothers_item");
 }
 
 int main(void)
@@ -1528,6 +1740,7 @@ int main(void)
       suite.expect(!copy.restoreClusterRecord(parsed, &copyFailure), "restore_refuses_a_used_datacenter_tag");
       bytes.resize(bytes.size() / 2);
       suite.expect(!MothershipClusterRegistry::parseClusterRecord(bytes, parsed, &copyFailure), "restore_refuses_a_damaged_record");
+      testSecretStoreInterruptedRemoval(suite, std::string(dbPath.c_str()) + "/secret-store");
     }
     if (!createRemoteCreated)
     {
@@ -2842,6 +3055,26 @@ int main(void)
                      committed.removalCommitted && committed.removalCloudIDs == removalIDs &&
                      !registry.upsertCluster(loadedRemoteAdopted, nullptr, &failure),
                  "frozen_removal_survives_registry_roundtrip_and_rejects_stale_writers");
+
+    // Only a removal that names addresses uses the newer record.
+    String plainRemoval = {}, addressRemoval = {};
+    MothershipClusterRegistry::serializeClusterRecord(committed, plainRemoval);
+    DistributableExternalSubnet& elastic = committed.removalElasticPrefixes.emplace_back();
+    elastic.name = "edge"_ctv;
+    elastic.kind = RoutablePrefixKind::elastic;
+    elastic.providerAllocationID = "edge-address"_ctv;
+    elastic.providerAssociationID = "edge-association"_ctv;
+    elastic.releaseOnRemove = true;
+    MothershipClusterRegistry::serializeClusterRecord(committed, addressRemoval);
+    MothershipProdigyCluster plainRead = {}, addressRead = {};
+    suite.expect(MothershipClusterRegistry::parseClusterRecord(plainRemoval, plainRead, &failure) && plainRead.removalCommitted &&
+                     plainRead.removalElasticPrefixes.empty() && plainRemoval.data()[35] == '1' && addressRemoval.data()[35] == '2' &&
+                     MothershipClusterRegistry::parseClusterRecord(addressRemoval, addressRead, &failure) && addressRead.removalCommitted &&
+                     addressRead.removalCloudIDs == removalIDs && addressRead.removalElasticPrefixes.size() == 1 &&
+                     addressRead.removalElasticPrefixes[0].providerAllocationID.equals("edge-address"_ctv) &&
+                     addressRead.removalElasticPrefixes[0].providerAssociationID.equals("edge-association"_ctv) &&
+                     addressRead.removalElasticPrefixes[0].releaseOnRemove,
+                 "committed_removal_keeps_its_elastic_addresses");
 
     bool removeRemoteAdopted = registry.removeCluster("adopted-gcp"_ctv, &failure);
     if (!removeRemoteAdopted)

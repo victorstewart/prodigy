@@ -29,7 +29,8 @@ enum class NeuronTimeoutFlags : uint64_t {
   healthDeadline,
   recoveryProgressRelay,
   brainControlHandshakeDeadline,
-  unpinnedStateUploadMemberRetry
+  unpinnedStateUploadMemberRetry,
+  reconnectContainerControl
 };
 
 // Cloud BGP cannot be configured until the kernel has installed a usable
@@ -48,6 +49,28 @@ static inline bool prodigyBGPIPv6ReadinessRetryEligible(
   return providerReady && config.enabled == false &&
          configurationRetry == NeuronBGPConfigurationRetry::waitForPublicIPv6 &&
          attempts < prodigyBGPIPv6ReadinessRetryMaximumAttempts;
+}
+
+// A Neuron that could not begin an OS update says so in a
+// NeuronTopic::hardwareFailure report with this prefix: no command ran and the
+// machine is as it was. A Brain older than the prefix takes it for a hardware
+// failure, as it did before.
+constexpr static char prodigyOSUpdateNotStartedPrefix[] = "OS update not started: ";
+
+static inline void prodigyOSUpdateNotStartedReport(const String& reason, String& report)
+{
+  report.assign(prodigyOSUpdateNotStartedPrefix);
+  report.append(reason);
+}
+
+// Leaves the reason alone in reason when the report is one.
+static inline bool prodigyOSUpdateNotStarted(const String& report, String& reason)
+{
+  constexpr uint64_t prefixBytes = sizeof(prodigyOSUpdateNotStartedPrefix) - 1;
+  if (report.size() < prefixBytes || memcmp(report.data(), prodigyOSUpdateNotStartedPrefix, prefixBytes) != 0) return false;
+  reason.clear();
+  reason.append(report.data() + prefixBytes, report.size() - prefixBytes);
+  return true;
 }
 
 static inline uint32_t prodigyBGPIPv6ReadinessRetryDelayMs(uint32_t attempts)
@@ -69,8 +92,10 @@ class NeuronBase {
 public:
 
   uint128_t uuid;
-  uint32_t lcoreCount;
-  uint16_t lcores[256]; // 0 = available, else count of consequentialy taken cores
+  uint32_t lcoreCount = 0;
+  // Retained containers book their cores here before the first launch reads
+  // the machine's CPU set, so the table starts empty.
+  uint16_t lcores[256] = {}; // 0 = available, else count of consequentialy taken cores
   // Topology and placement helpers
   uint16_t lcoreNode[256]; // NUMA node id per lcore
   uint16_t lcoreSibling[256]; // SMT sibling lcore id (or self if unknown)
@@ -87,7 +112,12 @@ public:
   // Keep that UUID retired for the current Brain-control generation so the
   // stale frame cannot publish an owner after Brain removes its canonical view.
   constexpr static uint32_t maximumTerminalContainerLaunchUUIDs = 4096;
-  bytell_hash_set<uint128_t> terminalContainerLaunchUUIDs;
+  struct TerminalContainerLaunch {
+    uint64_t generation = 0; // the control generation that last retired it
+    uint64_t order = 0;
+  };
+  bytell_hash_map<uint128_t, TerminalContainerLaunch> terminalContainerLaunchUUIDs;
+  uint64_t terminalContainerLaunchOrder = 0;
   uint64_t containerLaunchControlGeneration = 1;
 
   bytell_hash_map<uint128_t, Container *> quarantinedContainerNetworks;
@@ -126,6 +156,9 @@ public:
   struct StartingContainerProcess {
     uint128_t uuid = 0;
     String name;
+    // Its start gave up and killed it. The kernel can take a while to finish
+    // the kill, and until the reaper has it nothing else accounts for it.
+    bool abandoned = false;
   };
   bytell_hash_map<pid_t, StartingContainerProcess> startingContainerProcesses;
 
@@ -137,9 +170,29 @@ public:
     startingContainerProcesses.insert_or_assign(pid, std::move(process));
   }
 
+  // The start ended. An abandoned child stays recorded until it is reaped.
   void forgetStartingContainerProcess(pid_t pid)
   {
-    startingContainerProcesses.erase(pid);
+    auto starting = startingContainerProcesses.find(pid);
+    if (starting != startingContainerProcesses.end() && starting->second.abandoned == false)
+    {
+      startingContainerProcesses.erase(starting);
+    }
+  }
+
+  void abandonStartingContainerProcess(pid_t pid)
+  {
+    auto starting = startingContainerProcesses.find(pid);
+    if (starting != startingContainerProcesses.end()) starting->second.abandoned = true;
+  }
+
+  void reapedStartingContainerProcess(pid_t pid)
+  {
+    auto starting = startingContainerProcesses.find(pid);
+    if (starting != startingContainerProcesses.end() && starting->second.abandoned)
+    {
+      startingContainerProcesses.erase(starting);
+    }
   }
 
   bytell_hash_set<uint128_t> statefulCrashed; // waiting on word from the brain what to do with the data
@@ -273,15 +326,38 @@ public:
     {
       return false;
     }
-    if (terminalContainerLaunchUUIDs.contains(uuid))
-    {
-      return true;
-    }
-    if (terminalContainerLaunchUUIDs.size() >= maximumTerminalContainerLaunchUUIDs)
+    if (terminalContainerLaunchUUIDs.contains(uuid) == false &&
+        terminalContainerLaunchUUIDs.size() >= maximumTerminalContainerLaunchUUIDs &&
+        forgetOldestSupersededContainerLaunch() == false)
     {
       return false;
     }
-    terminalContainerLaunchUUIDs.insert(uuid);
+    TerminalContainerLaunch launch = {};
+    launch.generation = containerLaunchControlGeneration;
+    launch.order = ++terminalContainerLaunchOrder;
+    terminalContainerLaunchUUIDs.insert_or_assign(uuid, launch);
+    return true;
+  }
+
+  // Makes room in a full fence. A decision of the current control generation
+  // still guards against frames queued on its stream and is never dropped; an
+  // earlier generation's stream is gone, so once this Neuron owns nothing
+  // under that UUID its entry has done its work.
+  bool forgetOldestSupersededContainerLaunch(void)
+  {
+    uint128_t oldest = 0;
+    uint64_t oldestOrder = 0;
+    for (const auto& [uuid, launch] : terminalContainerLaunchUUIDs)
+    {
+      if (launch.generation == containerLaunchControlGeneration || containerCgroupOwned(uuid)) continue;
+      if (oldest == 0 || launch.order < oldestOrder)
+      {
+        oldest = uuid;
+        oldestOrder = launch.order;
+      }
+    }
+    if (oldest == 0) return false;
+    terminalContainerLaunchUUIDs.erase(oldest);
     return true;
   }
 
@@ -303,6 +379,10 @@ public:
     (void)containerUUID;
     (void)service;
     (void)advertisement;
+  }
+
+  virtual void ensureMetricsTickQueued(void)
+  {
   }
 
   virtual void reportContainerLaunched(uint128_t containerUUID, uint64_t operationID = 0)
@@ -366,6 +446,13 @@ public:
   {
     (void)containerUUID;
     (void)unpublished;
+  }
+  // The cold restart found another storage grant than its plan asks for and
+  // starts on that one.
+  virtual void coldRestartHoldsStorageGrant(uint128_t containerUUID, uint32_t storageMB)
+  {
+    (void)containerUUID;
+    (void)storageMB;
   }
   virtual void replayFramesBehindRestart(uint128_t containerUUID)
   {
@@ -502,6 +589,7 @@ public:
 
 
   virtual uint32_t readyPrivateOverlayInterfaceIndex() const { return 0; }
+  virtual uint32_t readyPrivateOverlayMTU() const { return 0; }
 
   virtual const SwitchboardOverlayRoutingConfig *overlayRoutingConfigForContainerNetworking(void) const
   {
@@ -562,10 +650,16 @@ public:
 
   // A base-only Neuron implementation cannot prove that its live containers
   // have no control operations.  Block bundle exec until it has none.
-  virtual bool quiesceContainerControlSocketsForBundleExec(void)
+  virtual bool quiesceContainerControlSocketsForBundleExec(bool successorAdopts)
   {
+    (void)successorAdopts;
     return containers.empty();
   }
+
+  // After quiescence for a successor that adopts them: names the sealed
+  // carrier in the environment and returns the descriptors the final exec
+  // must keep open, or none.
+  virtual void exposeContainerControlsForBundleExec(Vector<int>& descriptors) { descriptors.clear(); }
 
   // A Brain machine's process execs from Brain::transitionToNewBundle with
   // Brain's own prepared install. When this machine's Neuron holds a current

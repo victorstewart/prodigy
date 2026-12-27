@@ -159,7 +159,9 @@ private:
   enum class MutationState : uint8_t
   {
     rejected,
-    accepted
+    accepted,
+    // No answer: it may have been accepted.
+    unknown
   };
 
   enum class MutationStep : uint8_t
@@ -253,6 +255,15 @@ private:
             GcpComputeTransaction::startsWith(pool, "https://compute.googleapis.com/compute/"_ctv)) &&
            GcpComputeTransaction::find(pool, uint8_t('?')) == GcpComputeTransaction::notFound &&
            GcpComputeTransaction::find(pool, uint8_t('#')) == GcpComputeTransaction::notFound;
+  }
+
+  // Compute Engine documents address labels as set only through setLabels, so a
+  // created address may come back without the label of its create request. Its
+  // name holds the 128-bit nonce of this transaction and prepare saw that name
+  // unused, which already proves whose it is. Another label is a refusal.
+  static bool ownershipMarkerAccepted(const Address& address, const String& marker)
+  {
+    return address.ownershipMarker.empty() || address.ownershipMarker == marker;
   }
 
   static bool parseUser(String uri, User& user)
@@ -672,24 +683,7 @@ private:
     constexpr uint128_t multiplier = (uint128_t(0x9e3779b97f4a7c15ULL) << 64) |
                                      uint128_t(0xf39cc0605cedc835ULL);
     uint128_t value = requestNonce ^ (uint128_t(uint8_t(step)) * multiplier);
-    if (value == 0)
-    {
-      value = 1;
-    }
-    value = (value & ~(uint128_t(0xf) << 76)) | (uint128_t(4) << 76);
-    value = (value & ~(uint128_t(0xc) << 60)) | (uint128_t(8) << 60);
-    constexpr static char hex[] = "0123456789abcdef";
-    char rendered[36];
-    uint32_t output = 0;
-    for (int32_t nibble = 31; nibble >= 0; --nibble)
-    {
-      if (output == 8 || output == 13 || output == 18 || output == 23)
-      {
-        rendered[output++] = '-';
-      }
-      rendered[output++] = hex[uint8_t((value >> (nibble * 4)) & 0xf)];
-    }
-    outputID.assign(rendered, sizeof(rendered));
+    GcpComputeTransaction::buildRequestID(value, outputID);
   }
 
   String addressBaseUrl(const String *name = nullptr) const
@@ -777,7 +771,7 @@ private:
     if (complete == false)
     {
       failure.assign("gcp elastic mutation transport outcome ambiguous"_ctv);
-      state = MutationState::accepted;
+      state = MutationState::unknown;
       co_return;
     }
     if (successful(result) == false)
@@ -789,7 +783,7 @@ private:
         co_return;
       }
       GcpComputeTransaction::assignRequestFailure(result, "gcp elastic mutation"_ctv, failure);
-      state = GcpComputeTransaction::mutationMayBeAccepted(result) ? MutationState::accepted :
+      state = GcpComputeTransaction::mutationMayBeAccepted(result) ? MutationState::unknown :
                                                                     MutationState::rejected;
       co_return;
     }
@@ -818,9 +812,9 @@ private:
       state = MutationState::accepted;
       failure.clear();
     }
-    else if (operationState == GcpComputeTransaction::OperationState::failed)
+    else if (operationState != GcpComputeTransaction::OperationState::failed)
     {
-      state = MutationState::accepted;
+      state = MutationState::unknown;
     }
   }
 
@@ -1173,21 +1167,49 @@ private:
     body.append('}');
     MutationState state = MutationState::rejected;
     String mutationFailure;
-    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          mutate(coro,
-                 forward,
-                 forward.request(MultiCurlClient::Method::post, std::move(url), &body),
-                 String(),
-                 state,
-                 mutationFailure);
-        }))
+    // Without an answer the address may still appear after the undo found
+    // none, and stay allocated. The same request ID returns the operation of
+    // an insert that arrived, which tells when it has settled.
+    for (uint32_t attempt = 0; attempt < 3; ++attempt)
     {
-      co_await coro->suspendAtIndex(suspendIndex);
+      if (attempt != 0)
+      {
+        bool waited = false;
+        if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+              forward.wait(coro, waited);
+            }))
+        {
+          co_await coro->suspendAtIndex(suspendIndex);
+        }
+        if (waited == false)
+        {
+          break;
+        }
+      }
+      String attemptUrl;
+      attemptUrl.assign(url);
+      state = MutationState::rejected;
+      mutationFailure.clear();
+      if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+            mutate(coro,
+                   forward,
+                   forward.request(MultiCurlClient::Method::post, std::move(attemptUrl), &body),
+                   String(),
+                   state,
+                   mutationFailure);
+          }))
+      {
+        co_await coro->suspendAtIndex(suspendIndex);
+      }
+      mayExist = mayExist || state != MutationState::rejected;
+      if (state != MutationState::unknown)
+      {
+        break;
+      }
     }
-    mayExist = state != MutationState::rejected;
     Address observed;
     bool exists = false;
-    if (state != MutationState::rejected)
+    if (mayExist)
     {
       if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
             fetchAddress(coro, forward, address.name, observed, exists, failure);
@@ -1200,7 +1222,8 @@ private:
     {
       if (observed.networkTier != "PREMIUM"_ctv ||
           (providerPool.empty() == false && observed.ipCollection != providerPool) ||
-          (ownershipMarker.empty() == false && observed.ownershipMarker != ownershipMarker))
+          (ownershipMarker.empty() == false &&
+           ownershipMarkerAccepted(observed, ownershipMarker) == false))
       {
         failure.assign("gcp allocated address tier or ipCollection differs from request"_ctv);
         address = std::move(observed);
@@ -1574,7 +1597,11 @@ public:
       {
         if (failure.empty())
         {
-          failure.assign("gcp target prior address is not exactly restorable"_ctv);
+          // Inventory records a VM's external address as its SSH address: the
+          // Brains restart Prodigy there and Mothership reaches a Brain
+          // through it. An ephemeral one would be gone for good.
+          failure.snprintf<"gcp VM {} is reached by SSH at its ephemeral external address {}, which an elastic address would replace for good; use a VM without an external address"_ctv>(
+              plan.targetName, targetPrior.address);
         }
         co_return;
       }
@@ -1698,7 +1725,7 @@ public:
       desiredExists = allocated;
     }
     if (desiredExists == false || desired.name != plan.desiredName ||
-        (plan.createAllocation && desired.ownershipMarker != plan.ownershipMarker) ||
+        (plan.createAllocation && ownershipMarkerAccepted(desired, plan.ownershipMarker) == false) ||
         (plan.createAllocation == false && desired.cloudID != plan.desiredAllocationID) ||
         (plan.desiredAddress.empty() == false && desired.address != plan.desiredAddress) ||
         desired.networkTier != plan.desiredTier || desired.ipCollection != plan.desiredPool)
@@ -1911,7 +1938,7 @@ public:
       co_await coro->suspendAtIndex(suspendIndex);
     }
     if (failure.empty() == false ||
-        (desiredExists && ((plan.createAllocation && desired.ownershipMarker != plan.ownershipMarker) ||
+        (desiredExists && ((plan.createAllocation && ownershipMarkerAccepted(desired, plan.ownershipMarker) == false) ||
                            (plan.createAllocation == false && desired.cloudID != plan.desiredAllocationID) ||
                            (plan.desiredAddress.empty() == false && desired.address != plan.desiredAddress) ||
                            desired.networkTier != plan.desiredTier ||
@@ -2031,12 +2058,8 @@ public:
       {
         co_await coro->suspendAtIndex(suspendIndex);
       }
-      if (failure.empty() == false || sourceExists == false)
+      if (failure.empty() == false)
       {
-        if (failure.empty())
-        {
-          failure.assign("gcp elastic compensation source instance disappeared"_ctv);
-        }
         co_return;
       }
       if (sourceCurrent.present() &&
@@ -2046,7 +2069,9 @@ public:
         failure.assign("gcp elastic compensation source changed"_ctv);
         co_return;
       }
-      if (sourceCurrent.present() == false)
+      // A source instance that no longer exists has nothing to restore. The
+      // address stays reserved and unattached.
+      if (sourceExists && sourceCurrent.present() == false)
       {
         AccessConfig sourcePrior;
         sourcePrior.nic.assign(plan.sourceNic);

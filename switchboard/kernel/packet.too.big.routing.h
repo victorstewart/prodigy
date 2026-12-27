@@ -37,7 +37,7 @@ __attribute__((noinline)) static int switchboardPTBOwner(struct flow_key *sent, 
   *slotOut = meta->slot;
   // An authenticated GRE header carries the original selection. The
   // recipient still verifies the exposure and live reverse-flow owner.
-  if (!target->hasID) switchboardConnectionTableLookup(target, &inbound);
+  if (!target->hasID) switchboardConnectionTableLookup(target, &inbound, meta->slot);
   if (!target->hasID)
   {
     struct container_id *candidate = switchboardRingCandidate(&inbound, meta->slot, ipv6);

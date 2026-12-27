@@ -227,6 +227,34 @@ int main()
                          retained.st_dev == publishedDevice && retained.st_ino == publishedInode,
                      "artifact_io_stale_cleanup_never_removes_published_temporary_inode");
 
+        // Another file already has the name: what an abandoned deploy left.
+        // Only a publisher that was told nothing uses it may replace it.
+        constexpr uint64_t leftoverDeploymentID = 0xA71F2ULL;
+        const String leftoverPath = ContainerStore::pathForContainerImage(leftoverDeploymentID);
+        Filesystem::openWriteAtClose(-1, leftoverPath, "another build"_ctv);
+        auto storedBytes = [&] {
+          String stored = {};
+          Filesystem::openReadAtClose(-1, leftoverPath, stored);
+          return stored.size();
+        };
+        String rebuiltStage = storeRoot.path;
+        rebuiltStage.append("/.artifact-io-rebuilt.stage"_ctv);
+        ContainerStore::PreparedAppArtifact rebuilt = {};
+        String refusal = {};
+        suite.expect(ContainerStore::prepareAppArtifactAtPath(rebuilt, leftoverDeploymentID, rebuiltStage, blob, artifactDigest, blob.size(), &fixtureFailure) &&
+                         ContainerStore::publishPreparedAppArtifact(rebuilt, &refusal) == false && refusal.size() > 0 &&
+                         rebuilt.published == false && storedBytes() == "another build"_ctv.size(),
+                     "artifact_io_never_replaces_another_image_unasked");
+        rebuilt.replacesStored = true;
+        refusal.clear();
+        struct stat stage = {};
+        suite.expect(ContainerStore::publishPreparedAppArtifact(rebuilt, &refusal) && refusal.size() == 0 &&
+                         rebuilt.published && rebuilt.reusedExisting == false && storedBytes() == blob.size() &&
+                         ::stat(rebuiltStage.c_str(), &stage) != 0 && ContainerStore::adoptPreparedAppArtifact(rebuilt),
+                     "artifact_io_replaces_an_image_no_deployment_uses");
+        ContainerStore::discardPreparedAppArtifact(rebuilt);
+        suite.expect(storedBytes() == blob.size(), "artifact_io_stage_cleanup_keeps_the_replacing_image");
+
         // Admission reads the store filesystem's real free space. A refused
         // payload is reported with its size; nothing waits for space.
         ContainerStore::PreparedAppArtifact blocked = {};

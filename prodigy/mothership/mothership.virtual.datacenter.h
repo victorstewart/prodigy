@@ -726,7 +726,7 @@ static inline bool mothershipProvisionVirtualDatacenterSeed(
   {
     String installRoot = {};
     installRoot.snprintf<"{}/machines/{itoa}/root/prodigy"_ctv>(cluster.test.workspaceRoot, uint64_t(index + 1));
-    if (prodigyInstallBundleToRoot(bundlePath, installRoot, failure) == false)
+    if (prodigyInstallBundleToRoot(bundlePath, installRoot, failure, true) == false)
     {
       return false;
     }

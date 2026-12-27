@@ -293,6 +293,24 @@ inline std::string remoteRecoveryCgroupUnpopulatedPredicate(const std::string& s
          ")\" = 0";
 }
 
+// Proves on one member that an operation never reached its fence: the source
+// is not frozen, no recovery command still runs, and neither a fence nor a
+// later effect exists, complete or partial. The fence is durable before its
+// drop-in, so this holds across a restart of the source or of its machine.
+inline std::string remoteRecoveryUnfencedSourceGuard(const std::string& operationRoot,const std::string& serviceCgroup,
+                                                     const std::string& dropinDirectory = "/etc/systemd/system/prodigy.service.d") {
+  pathCheck(operationRoot); pathCheck(dropinDirectory);
+  const auto effectLock=operationRoot+"/remote-recovery-effect.lock";
+  std::string guard="test \"$(awk '$1 == \"frozen\" { print $2 }' "+quote(serviceCgroup+"/cgroup.events")+")\" = 0; "
+      "test ! -L "+quote(effectLock)+"; if test -e "+quote(effectLock)+"; then flock -n "+quote(effectLock)+" true; fi; ";
+  for(const auto name:{"writers-fenced","remote-recovery-fenced","remote-recovery-frozen","remote-recovery-quiesced",
+                        "remote-recovery-installed","remote-recovery-activation-ready","remote-recovery-started","stopped-proof.bin"}) {
+    const auto path=operationRoot+"/"+name;
+    guard+="test ! -e "+quote(path)+"; test ! -L "+quote(path)+"; test ! -e "+quote(path+".new")+"; test ! -L "+quote(path+".new")+"; ";
+  }
+  return guard+"if grep -rqsF -- "+quote(operationRoot+"/writers-fenced")+" "+quote(dropinDirectory)+"; then exit 1; fi; ";
+}
+
 inline std::string remoteRecoveryFreezeCgroupCommand(const std::string& serviceCgroup) {
   const auto script="test -w "+quote(serviceCgroup+"/cgroup.freeze")+"; printf 1 > "+quote(serviceCgroup+"/cgroup.freeze")+
          "; for i in $(seq 1 100); do "+remoteRecoveryCgroupFrozenPredicate(serviceCgroup)+" && break; sleep 0.05; done; "+
@@ -351,7 +369,28 @@ public:
     require(prodigyConnectBlockingSSHSession(ssh.address,ssh.port,ssh.hostPublicKeyOpenSSH,ssh.user,ssh.privateKeyPath,package,session,fd,&failure), "migration SSH upload connection failed");
     bool okay=prodigyUploadLocalFileToSSHSession(session,fd,text(from),text(to),0600,&failure,600000); prodigyCloseBlockingSSHSession(session,fd); require(okay,"migration bundle upload failed");
   }
-  bool exists(const MothershipTidesDBMigrationDatabase& db,const String& p) override { return command(db.machineUUID,"test -e "+quote(str(p))); }
+  enum class PathState { absent, present, unknown };
+  PathState probe(uint128_t machine,const std::string& path,String *failure=nullptr) {
+    const auto parent=fs::path(path).parent_path().string();
+    if(!machine) {
+      std::error_code error; const auto type=fs::status(path,error).type();
+      if(type==fs::file_type::not_found && fs::is_directory(parent,error)) return PathState::absent;
+      if(type!=fs::file_type::none && type!=fs::file_type::not_found) return PathState::present;
+      if(failure) failure->assign(text(error.message())); return PathState::unknown;
+    }
+    // `test -e` answers a failed lookup like an absent path. Only a directory
+    // that can be searched proves absence.
+    String output; const bool answered=command(machine,"if test -e "+quote(path)+"; then printf present; elif test -d "+quote(parent)+
+        " && test -x "+quote(parent)+"; then printf absent; else printf unknown; fi",failure,&output);
+    if(answered && output=="present"_ctv) return PathState::present;
+    if(answered && output=="absent"_ctv) return PathState::absent;
+    return PathState::unknown;
+  }
+  bool exists(const MothershipTidesDBMigrationDatabase& db,const String& p) override {
+    String failure; const auto state=probe(db.machineUUID,str(p),&failure);
+    if(state==PathState::unknown) throw std::runtime_error("cannot tell whether "+str(p)+" exists; rerun when its machine answers: "+str(failure));
+    return state==PathState::present;
+  }
   bool copySource(const MothershipTidesDBMigrationDatabase& db,String *failure) override {
     // Do not publish a partial copy as a resumable source. Reflinks share no
     // mutable inode; neither exporter nor importer receives the original path.
@@ -587,6 +626,23 @@ public:
     }
     receipt.phase=MothershipTidesDBMigrationPhase::completed; persist(receipt,nullptr);
   }
+  // Repeatable: a database already restored has no retained copy left.
+  void restoreDatabases() {
+    for(auto& db:receipt.databases) {
+      if(exists(db,db.retainedV9Path)) {
+        String failure;
+        if(exists(db,db.livePath)) {
+          require(!exists(db,db.preparedV10Path) && validate(db,db.livePath,&failure),"rollback found unverified live data");
+          require(rename(db,db.livePath,db.preparedV10Path,&failure),"rollback could not retain prepared v10 data");
+        }
+        require(rename(db,db.retainedV9Path,db.livePath,&failure),"rollback could not restore original database");
+      }
+      // An old Brain creates an empty database where it finds none. Rollback
+      // starts no Brain until every original is proven back in place.
+      require(!exists(db,db.retainedV9Path) && exists(db,db.livePath),"rollback has not restored the original database");
+      db.swapped=false; persist(receipt,nullptr);
+    }
+  }
   void rollback() {
     initialize(); require(!receipt.activationBoundaryCrossed,"automatic rollback is forbidden after new writers may have committed");
     lockRegistry(); resolveMachines();
@@ -606,17 +662,7 @@ public:
     }
     for(auto& m:plan.machines) run(m.uuid,quiesceServiceCommand());
     receipt.phase=MothershipTidesDBMigrationPhase::rollbackRequired; persist(receipt,nullptr);
-    for(auto& db:receipt.databases) {
-      if(exists(db,db.retainedV9Path)) {
-        String failure;
-        if(exists(db,db.livePath)) {
-          require(!exists(db,db.preparedV10Path) && validate(db,db.livePath,&failure),"rollback found unverified live data");
-          require(rename(db,db.livePath,db.preparedV10Path,&failure),"rollback could not retain prepared v10 data");
-        }
-        require(rename(db,db.retainedV9Path,db.livePath,&failure),"rollback could not restore original database");
-      }
-      db.swapped=false; persist(receipt,nullptr);
-    }
+    restoreDatabases();
     for(auto& m:plan.machines) {
       const auto& serviceRoot=serviceRuntimeRoot();
       const auto retained=serviceRoot+".tidesdb9-"+plan.planSHA.substr(0,16);

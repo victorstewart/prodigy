@@ -30,10 +30,16 @@ function fixtureParameters(): sdk.ContainerParameters
 class Dispatch extends sdk.DefaultDispatch
 {
    onCredentialsRefresh: ((hub: sdk.NeuronHub) => void) | null = null
+   onPairingHandover: ((retiring: sdk.U128, replacement: sdk.U128, deadlineMs: number) => void) | null = null
 
    override credentialsRefresh(hub: sdk.NeuronHub, _delta: sdk.CredentialDelta): void
    {
       this.onCredentialsRefresh?.(hub)
+   }
+
+   override pairingHandover(_hub: sdk.NeuronHub, retiring: sdk.U128, replacement: sdk.U128, deadlineMs: number): void
+   {
+      this.onPairingHandover?.(retiring, replacement, deadlineMs)
    }
 }
 
@@ -120,6 +126,20 @@ async function main(): Promise<void>
          report({ sent: true })
          await new Promise((resolve) => setTimeout(resolve, 300))
          report({ alive: true })
+         return
+      }
+      case "shutdown-exit":
+      {
+         // After stop, the Neuron keeps the stream open until this process
+         // exits: returning must be enough, once what was written is sent.
+         reactor.attachNeuron(neuron)
+         report({ event: await nextNeuronEvent(reactor) })
+         const metrics = Array.from({ length: 1024 }, (_, index) => ({ key: BigInt(index), value: BigInt(index) * 3n }))
+         for (let frame = 0; frame < 128; frame += 1)
+         {
+            neuron.hub.publishStatistics(metrics)
+         }
+         report({ queued: 128 })
          return
       }
       case "closed-write":
@@ -221,6 +241,29 @@ async function main(): Promise<void>
          }
          neuron.hub.signalReady()
          neuron.hub.signalRuntimeReady()
+         neuron.hub.publishStatistic({ key: 9n, value: 10n })
+         report({ queued: true })
+         report({ event: await nextNeuronEvent(reactor) })
+         return
+      }
+      case "pairing-handover":
+      {
+         // The first notice is confirmed only after its Neuron is gone, which
+         // the next Neuron must not hear; the second one at once.
+         const handle = reactor.attachNeuron(neuron)
+         let notices = 0
+         dispatch.onPairingHandover = (retiring, replacement, deadlineMs) => {
+            notices += 1
+            report({ retiring: Buffer.from(retiring.bytes).toString("hex"), replacement: Buffer.from(replacement.bytes).toString("hex"), deadlineMs })
+            if (notices === 2) handle.confirmPairingHandover(retiring)
+         }
+         handle.declarePairingHandover()
+         const lost = path.join(process.argv[3]!, "handover-stream-lost")
+         while (!fs.existsSync(lost))
+         {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+         }
+         handle.confirmPairingHandover(new sdk.U128(Buffer.alloc(16, 1)))
          neuron.hub.publishStatistic({ key: 9n, value: 10n })
          report({ queued: true })
          report({ event: await nextNeuronEvent(reactor) })

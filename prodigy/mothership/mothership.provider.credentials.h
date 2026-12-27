@@ -576,7 +576,10 @@ public:
           String resolved;
           resolveDefaultDBPath(resolved);
           return resolved;
-        }(), TidesDB::Durability::inherit, {MothershipInlineTidesDBStore::text(credentialsColumnFamily)})
+        }(),
+           // A durable cluster record can name a credential as soon as its
+           // write is answered, so the credential must be on disk by then too.
+           TidesDB::Durability::full, {MothershipInlineTidesDBStore::text(credentialsColumnFamily)})
   {
   }
 
@@ -954,6 +957,10 @@ public:
       if (stored.mode == MothershipProviderCredentialMode::staticMaterial && stored.material.size() == 0)
       {
         stored.material = existing.material;
+      }
+      if (stored.allowPropagateOmitted && existing.allowPropagateToProdigy)
+      {
+        stored.allowPropagateToProdigy = true;
       }
       for (const auto& [key, value] : existing.metadata)
       {

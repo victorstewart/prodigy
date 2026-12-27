@@ -663,6 +663,61 @@ then
    exit 0
 fi
 
+# The Brain master is lost for good. While it stays down, the new master must
+# complete a task, bring up a stateful application, and replace its members
+# with those of the next version. A fault on one Brain of three may hold none
+# of them back. Five machines leave the replacement one more than the members
+# need. prodigy_dev_master_failure_matrix.sh runs this case.
+run_master_permanent_crash_case()
+{
+   matrix_case_selected master_permanent_crash_requires_failover || return 0
+   if [[ ! -x "${TASK_PROBE_BIN}" ]]
+   then
+      failed_cases=$((failed_cases + 1))
+      total_cases=$((total_cases + 1))
+      echo "CASE_FAIL master_permanent_crash_requires_failover (task probe binary is not executable: ${TASK_PROBE_BIN})"
+      return
+   fi
+   local prefix="${tmpdir}/master_permanent_crash"
+   write_task_plan "${prefix}.task.plan.json" "${secondary_app}"
+   build_task_blob "${prefix}.task.container.zst" "${secondary_app_id}" "$(next_version_id)"
+   write_stateful_plan "${prefix}.v1.plan.json" "${stateful_app_id}" 1 256 64 0 1 true
+   write_stateful_plan "${prefix}.v2.plan.json" "${stateful_app_id}" 1 256 64 0 1 false
+   build_blob_with_binary "${prefix}.v1.container.zst" "${stateful_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   build_blob_with_binary "${prefix}.v2.container.zst" "${stateful_app_id}" "$(next_version_id)" "${PINGPONG_ALT_BIN}"
+   run_harness_case "master_permanent_crash_requires_failover" 600 \
+      --machines=5 \
+      --fault-mode=crash \
+      --fault-targets=master \
+      --fault-start=2 \
+      --fault-duration=0 \
+      --post-fault-window=14 \
+      --expect-master-available=1 \
+      --expect-master-change-during-fault=1 \
+      --expect-master-change=1 \
+      --deploy-skip-probe=1 \
+      --deploy-report-attempts=900 \
+      --after-fault-task-plan-json="${prefix}.task.plan.json" \
+      --after-fault-task-container-zstd="${prefix}.task.container.zst" \
+      --after-fault-stateful-plan-json="${prefix}.v1.plan.json" \
+      --after-fault-stateful-container-zstd="${prefix}.v1.container.zst" \
+      --after-fault-stateful-update-plan-json="${prefix}.v2.plan.json" \
+      --after-fault-stateful-update-container-zstd="${prefix}.v2.container.zst"
+}
+
+if [[ "${ONLY_CASE}" == master_permanent_crash_requires_failover ]]
+then
+   run_master_permanent_crash_case
+   rg '^(FAULT_|TASK_REPORT|APPLICATION_|AFTER_FAULT_|CASE_)' "${tmpdir}/master_permanent_crash_requires_failover.harness.log" || true
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
 # Single holder: the same three-member store with writerMode localSingleWriter.
 # Prodigy pairs the relay (another application) with one member, chosen at
 # random; the first holder's workload exits once (fault injection from the

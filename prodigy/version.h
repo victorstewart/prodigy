@@ -9,22 +9,36 @@
 // wip/multi-cluster-federation line numbered its binaries up to 129; when it
 // resumes, renumber its binary version and gates above main's.
 // Version 71 is reserved for exact operation IDs on opt-in cohort starts.
-// Version 72 adds conditional handoff topics and retained serving proof.
+// Version 72 added the retired conditional handoff.
 // Version 73 can forward a completed shard withdrawal to a restarted member.
 // Version 74 reads authority snapshots of more than 4096 container records.
-// Version 75 can give a conditional handoff up and reopen the predecessor.
-constexpr inline uint64_t ProdigyBinaryVersion = 75;
+// Version 75 could give a retired conditional handoff up.
+// Version 76 stops containers from creating Linux namespaces, and reads the
+// plan setting that allows it.
+// Version 77 lets a follower accept the end of a serving record: a finished
+// member repair, or a removed version.
+// Version 78 lets a Neuron accept the list of the containers whose wormholes
+// the master still knows, and confirm that a container can send to a peer.
+constexpr inline uint64_t ProdigyBinaryVersion = 78;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
 constexpr inline uint64_t ProdigyContainerLaunchConfirmationMinimumVersion = 70;
 constexpr inline uint64_t ProdigyInitialLaunchReceiptMinimumVersion = 71;
-constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 75;
 constexpr inline uint64_t ProdigyShardWithdrawalMinimumVersion = 73;
 constexpr inline uint64_t ProdigyLargeContainerSnapshotMinimumVersion = 74;
 // Version 72 is the first number reserved after the v45 authority snapshot,
 // which records resize adoptions. An older Brain rejects that snapshot.
 constexpr inline uint64_t ProdigyResizeAdoptionMinimumVersion = 72;
+// An older Brain or Neuron reads config.allowNestedNamespaces as a capability
+// that it does not approve, and refuses the plan or the container.
+constexpr inline uint64_t ProdigyNestedNamespacesMinimumVersion = 76;
+// An older follower refuses every revision that lacks a serving record it holds.
+constexpr inline uint64_t ProdigyServingRecordEndMinimumVersion = 77;
+// An older Neuron refuses NeuronTopic::switchboardWormholeContainers.
+constexpr inline uint64_t ProdigyWormholeContainersMinimumVersion = 78;
+// An older Neuron refuses NeuronTopic::pairingForwarding.
+constexpr inline uint64_t ProdigyPairingForwardingMinimumVersion = 78;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is
@@ -53,8 +67,11 @@ constexpr inline uint64_t ProdigyBrainUpgradeCapabilityProtocolMinimumVersion = 
 //   16777216 (1 << 24) kv retained handoff
 //   33554432 (1 << 25) kv retained handoff cancellation
 //   67108864 (1 << 26) single-holder seed bootstrap (Prodigy-owned single-writer reseed)
+//   1 << 33            conditional writer slots
+//   1 << 35            conditional handoff
 constexpr inline uint64_t ProdigyRetiredBrainCapabilityBits =
     uint64_t(8) | uint64_t(16) | uint64_t(32) | uint64_t(64) | uint64_t(128) | uint64_t(256) |
     uint64_t(512) | uint64_t(1024) | uint64_t(8192) | uint64_t(16384) | uint64_t(32768) |
     uint64_t(65536) | uint64_t(131072) | uint64_t(262144) | uint64_t(524288) | uint64_t(1048576) |
-    (uint64_t(1) << 23) | (uint64_t(1) << 24) | (uint64_t(1) << 25) | (uint64_t(1) << 26);
+    (uint64_t(1) << 23) | (uint64_t(1) << 24) | (uint64_t(1) << 25) | (uint64_t(1) << 26) |
+    (uint64_t(1) << 33) | (uint64_t(1) << 35);

@@ -15,6 +15,7 @@
 #include <services/filesystem.h>
 #include <services/random.h>
 #include <simdjson.h>
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
@@ -39,6 +40,8 @@ constexpr static inline uint32_t vultrManagedVPCDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrManagedVPCDeleteRetryMs = 2'000u;
 constexpr static inline uint32_t vultrMachineDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrMachineDeleteRetryMs = 2'000u;
+// Destroys of one machine that wait for Vultr to detach its boot block.
+constexpr static inline uint32_t vultrBootBlockDetachMaxDestroys = 3u;
 
 // Vultr tags are a flat shared namespace.  This is the exact membership shape
 // written by this provider: the `0x` plus 2..32 lowercase hexadecimal digits
@@ -284,6 +287,22 @@ static inline bool vultrInferArchitectureFromText(std::string_view text, Machine
   }
 
   return false;
+}
+
+// Bare metal plans name a CPU model and no vendor. An unknown model keeps its
+// own name as the vendor, so that the refusal shows it.
+static inline void vultrVendorFromCPUModel(std::string_view model, String& vendor)
+{
+  std::string lower(model);
+  for (char& ch : lower) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+  const auto names = [&](std::initializer_list<std::string_view> families) {
+    return std::any_of(families.begin(), families.end(), [&](std::string_view family) { return lower.find(family) != lower.npos; });
+  };
+  if (names({"epyc", "ryzen", "threadripper", "amd"})) vendor.assign("amd"_ctv);
+  else if (names({"ampere", "altra", "grace", "gh200"})) vendor.assign("arm64"_ctv);
+  else if (names({"xeon", "intel", "platinum", "gold", "silver", "bronze"}) || lower.starts_with("e-2") || lower.starts_with("e3-") ||
+           lower.starts_with("e5-") || lower.starts_with("e7-")) vendor.assign("intel"_ctv);
+  else vendor.assign(model);
 }
 
 static inline simdjson::dom::array vultrGetMachineArray(simdjson::dom::element doc, MachineConfig::MachineKind kind)
@@ -815,6 +834,22 @@ static inline bool vultrBlockMatchesMachineLabel(simdjson::dom::element block, s
   return false;
 }
 
+// The boot block of some machine provisioned for this cluster: its label
+// begins with the machine's (vultrBuildProvisioningMachineIdentity).
+static inline bool vultrBlockIsClusterBootBlock(simdjson::dom::element block, const String& clusterUUID)
+{
+  std::string_view label = {};
+  if (clusterUUID.empty() || block["label"].get(label))
+  {
+    return false;
+  }
+
+  String prefix = {};
+  prefix.snprintf<"ntg-vultr-{}-"_ctv>(clusterUUID);
+  return label.starts_with(std::string_view(reinterpret_cast<const char *>(prefix.data()), size_t(prefix.size()))) &&
+         label.find("-boot", size_t(prefix.size())) != label.npos;
+}
+
 static inline uint32_t vultrDefaultBlockStorageMB(void)
 {
   return 50u * 1024u;
@@ -837,6 +872,8 @@ static inline bool vultrListFailureIsTransient(const MultiCurlClient::Result& re
 }
 
 constexpr static inline uint32_t vultrBrainListTransientRetries = 5;
+constexpr static inline uint32_t vultrVPCLookupTransientRetries = 3;
+constexpr static inline uint32_t vultrSweepListTransientRetries = 5;
 constexpr static inline uint64_t vultrListRetryBaseMs = 1'000;
 
 // Only a successfully decoded, explicitly empty cursor ends a listing.
@@ -874,14 +911,17 @@ static inline bool vultrAppendURLEncodedQueryValue(String& output, const String&
   return true;
 }
 
-static inline bool vultrBuildPlansLookupURL(const String& cursor, String& url, String *error = nullptr)
+static inline bool vultrBuildPlansLookupURL(const String& cursor, String& url, String *error = nullptr,
+                                            MachineConfig::MachineKind kind = MachineConfig::MachineKind::vm)
 {
   if (error)
   {
     error->clear();
   }
 
-  url.assign("https://api.vultr.com/v2/plans?per_page=100"_ctv);
+  // Each kind of machine has its own catalog; neither lists the other's plans.
+  if (kind == MachineConfig::MachineKind::bareMetal) url.assign("https://api.vultr.com/v2/plans-metal?per_page=100"_ctv);
+  else url.assign("https://api.vultr.com/v2/plans?per_page=100"_ctv);
   if (cursor.size() == 0)
   {
     return true;
@@ -899,7 +939,8 @@ static inline bool vultrExtractPlanMetadata(
     String& cpuVendor,
     bool& found,
     String& nextCursor,
-    String *error = nullptr)
+    String *error = nullptr,
+    MachineConfig::MachineKind kind = MachineConfig::MachineKind::vm)
 {
   storageType.clear();
   planType.clear();
@@ -912,7 +953,7 @@ static inline bool vultrExtractPlanMetadata(
   }
 
   simdjson::dom::array plans = {};
-  if (doc["plans"].get(plans) != simdjson::SUCCESS)
+  if (doc[kind == MachineConfig::MachineKind::bareMetal ? "plans_metal" : "plans"].get(plans) != simdjson::SUCCESS)
   {
     if (error)
     {
@@ -954,6 +995,10 @@ static inline bool vultrExtractPlanMetadata(
     if (plan["cpu_vendor"].get(extractedCpuVendor) == simdjson::SUCCESS && extractedCpuVendor.size() > 0)
     {
       cpuVendor.assign(extractedCpuVendor);
+    }
+    else if (std::string_view model = {}; plan["cpu_model"].get(model) == simdjson::SUCCESS && model.size() > 0)
+    {
+      vultrVendorFromCPUModel(model, cpuVendor);
     }
 
     break;
@@ -1019,9 +1064,15 @@ private:
   String bgpMD5;
   uint32_t customerASN {0};
 
-  void reportBGPUnhealthy(const char *reason)
+  enum class BGPAccount : uint8_t { unread, unreachable, unusable, ready };
+  BGPAccount bgpAccount = BGPAccount::unread;
+
+  // A failed read is repeated once a minute for as long as it fails.
+  bool bgpAccountChanged(BGPAccount now)
   {
-    std::fprintf(stderr, "%s\n", reason);
+    const bool changed = bgpAccount != now;
+    bgpAccount = now;
+    return changed;
   }
 
   VultrHttpTransport transport(void) const
@@ -1043,9 +1094,9 @@ private:
                              VultrHttpTransport::getTimeout));
     if (VultrHttpTransport::succeeded(response) == false)
     {
-      reportBGPUnhealthy("vultr: BGP account transport request failed");
-      std::fprintf(stderr, "vultr: BGP account transport status=%u httpStatus=%u\n",
-                   unsigned(response.status), unsigned(response.statusCode));
+      if (bgpAccountChanged(BGPAccount::unreachable))
+        std::fprintf(stderr, "vultr: BGP account request failed status=%u httpStatus=%u\n",
+                     unsigned(response.status), unsigned(response.statusCode));
       co_return false;
     }
 
@@ -1053,7 +1104,8 @@ private:
     simdjson::dom::element doc;
     if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
     {
-      reportBGPUnhealthy("vultr: BGP account response parse failed");
+      if (bgpAccountChanged(BGPAccount::unreachable))
+        std::fprintf(stderr, "vultr: BGP account response parse failed\n");
       co_return false;
     }
     // The docs example shows {"enabled":true, "asn":20473, "pasword":"..."}
@@ -1069,13 +1121,15 @@ private:
     }
     if (!enabled || pw.size() == 0 || asnVal == 0 || asnVal > UINT32_MAX)
     {
-      std::fprintf(stderr, "vultr: BGP account response unusable enabled=%d passwordPresent=%d asnPresent=%d\n",
-                   int(enabled), int(pw.size() > 0), int(asnVal > 0 && asnVal <= UINT32_MAX));
+      if (bgpAccountChanged(BGPAccount::unusable))
+        std::fprintf(stderr, "vultr: BGP account response unusable enabled=%d passwordPresent=%d asnPresent=%d\n",
+                     int(enabled), int(pw.size() > 0), int(asnVal > 0 && asnVal <= UINT32_MAX));
       co_return false;
     }
     bgpMD5.assign(pw);
     customerASN = (uint32_t)asnVal;
-    std::fprintf(stderr, "vultr: BGP account refresh ready customerASN=%u\n", unsigned(customerASN));
+    if (bgpAccountChanged(BGPAccount::ready))
+      std::fprintf(stderr, "vultr: BGP account refresh ready customerASN=%u\n", unsigned(customerASN));
     co_return true;
   }
 
@@ -1112,10 +1166,7 @@ public:
       metro = runtimeEnvironment.providerScope;
     }
     isBrain = false; // Neuron IaaS side does not assert brain role
-    if (co_await fetchBGPAccount(coro) == false)
-    {
-      reportBGPUnhealthy("vultr: /v2/account/bgp disabled or fetch failed");
-    }
+    (void)co_await fetchBGPAccount(coro);
   }
 
   NeuronBGPConfigurationRetry gatherBGPConfig(
@@ -1160,6 +1211,14 @@ private:
   String bootstrapSSHPublicKey;
   Vault::SSHKeyPackage bootstrapSSHHostKeyPackage;
   String recoveryExpectedSeedID;
+  // Each VM whose destroy has not finished, by cloud ID. Vultr forgets the
+  // label with the VM, and its boot block is found only by it.
+  struct DestroyingVM {
+    String label;
+    // Destroys that ended with nothing left but a block still attached.
+    uint32_t attachedDestroys = 0;
+  };
+  bytell_hash_map<String, DestroyingVM> destroyingVMs;
   // Helpers
   static uint128_t hash_uuid(std::string_view s)
   {
@@ -1282,6 +1341,7 @@ private:
 
   ProdigyHostTask<bool> lookupPlanMetadata(CoroutineStack *coro,
                                            const String& planID,
+                                           MachineConfig::MachineKind kind,
                                            String& storageType,
                                            String& planType,
                                            String& cpuVendor,
@@ -1303,7 +1363,7 @@ private:
     for (uint32_t page = 0; page < 16; ++page)
     {
       String url = {};
-      if (vultrBuildPlansLookupURL(cursor, url, &error) == false)
+      if (vultrBuildPlansLookupURL(cursor, url, &error, kind) == false)
       {
         co_return false;
       }
@@ -1331,7 +1391,7 @@ private:
 
       bool found = false;
       String nextCursor = {};
-      if (vultrExtractPlanMetadata(doc, planID, storageType, planType, cpuVendor, found, nextCursor, &error) == false)
+      if (vultrExtractPlanMetadata(doc, planID, storageType, planType, cpuVendor, found, nextCursor, &error, kind) == false)
       {
         co_return false;
       }
@@ -1949,8 +2009,8 @@ private:
     body.append("}"_ctv);
 
     const String createURL = "https://api.vultr.com/v2/vpcs"_ctv;
-    MultiCurlClient::Result createResult = co_await client.send(
-        coro, client.request(MultiCurlClient::Method::post, createURL, &body));
+    // A second VPC with this description makes every later lookup ambiguous.
+    MultiCurlClient::Result createResult = co_await client.send(coro, client.createRequest(createURL, body));
     if (VultrHttpTransport::succeeded(createResult) == false)
     {
       error.snprintf<"vultr vpc create failed http={itoa} body={}"_ctv>(uint32_t(createResult.statusCode), createResult.body);
@@ -2040,7 +2100,8 @@ private:
                                              const String& id,
                                              MachineConfig::MachineKind kind,
                                              String& privateAddress,
-                                             String& error)
+                                             String& error,
+                                             bool *unreadable = nullptr)
   {
     privateAddress.clear();
     error.clear();
@@ -2065,6 +2126,7 @@ private:
     VultrHttpTransport client = transport();
     MultiCurlClient::Result result = {};
     bool fetched = false;
+    bool transient = false;
     for (String& url : urls)
     {
       result = co_await client.send(
@@ -2075,8 +2137,10 @@ private:
         fetched = true;
         break;
       }
+      transient = transient || vultrListFailureIsTransient(result);
     }
 
+    if (unreadable != nullptr) *unreadable = fetched == false && transient;
     if (fetched == false)
     {
       error.assign("vultr machine vpc lookup failed"_ctv);
@@ -2087,6 +2151,7 @@ private:
     simdjson::dom::element doc = {};
     if (parser.parse(result.body.c_str(), result.body.size()).get(doc))
     {
+      if (unreadable != nullptr) *unreadable = true;
       error.assign("vultr machine vpc lookup parse failed"_ctv);
       co_return false;
     }
@@ -2096,7 +2161,8 @@ private:
 
   ProdigyHostTask<bool> populateMachineAttachedVPCIPv4(CoroutineStack *coro,
                                                        MachineConfig::MachineKind kind,
-                                                       Machine& machine)
+                                                       Machine& machine,
+                                                       bool *unreadable = nullptr)
   {
     if (vultrMachineKindUsesManagedVPC(kind) == false || machine.cloudID.size() == 0)
     {
@@ -2106,7 +2172,7 @@ private:
     String privateAddress = {};
     String failure = {};
     if (co_await fetchAttachedVPCIPv4(coro, machine.cloudID, kind,
-                                      privateAddress, failure) == false ||
+                                      privateAddress, failure, unreadable) == false ||
         privateAddress.size() == 0)
     {
       co_return false;
@@ -2121,6 +2187,34 @@ private:
     }
     prodigyConfigureMachineNeuronEndpoint(machine, thisNeuron);
     co_return true;
+  }
+
+  // The private address of a machine in an inventory. A bare-metal row does not
+  // carry it, and until the lookup answers, the public address stands in for it.
+  // Returns false when the answer could not be read and no private address is
+  // known: published, the stand-in would replace the address the cluster uses.
+  ProdigyHostTask<bool> readInventoryVPCIPv4(CoroutineStack *coro,
+                                             MachineConfig::MachineKind kind,
+                                             Machine& machine)
+  {
+    VultrHttpTransport client = transport();
+    for (uint32_t retry = 0;; ++retry)
+    {
+      bool unreadable = false;
+      if (co_await populateMachineAttachedVPCIPv4(coro, kind, machine, &unreadable) || unreadable == false)
+      {
+        co_return true;
+      }
+      if (machine.privateAddress.empty() == false && machine.privateAddress.equals(machine.publicAddress) == false)
+      {
+        co_return true;
+      }
+      if (retry >= vultrVPCLookupTransientRetries ||
+          co_await client.wait(coro, std::chrono::milliseconds(vultrListRetryBaseMs << retry)) == false)
+      {
+        co_return false;
+      }
+    }
   }
 
 protected:
@@ -2510,7 +2604,7 @@ private:
     String storageType = {};
     String planType = {};
     String cpuVendor = {};
-    if (co_await lookupPlanMetadata(coro, config.providerMachineType,
+    if (co_await lookupPlanMetadata(coro, config.providerMachineType, config.kind,
                                     storageType, planType, cpuVendor, error) == false)
     {
       co_return false;
@@ -2555,14 +2649,21 @@ private:
     }
   };
 
+  // With `clusterUUID`, also the blocks an earlier cleanup left behind: their
+  // machines are gone, so no label in `machineLabels` leads to them.
+  // `onlyAttachedLeft` tells a failure where every request succeeded and
+  // Vultr still reports each block left as attached: it cannot be deleted.
   ProdigyHostTask<bool> destroyBootBlocksForMachineLabels(CoroutineStack *coro,
                                                           const Vector<String>& machineLabels,
                                                           String& error,
-                                                          ClusterSweepExclusions *skipped = nullptr)
+                                                          ClusterSweepExclusions *skipped = nullptr,
+                                                          const String& clusterUUID = {},
+                                                          bool *onlyAttachedLeft = nullptr)
   {
     error.clear();
+    if (onlyAttachedLeft) *onlyAttachedLeft = false;
 
-    if (machineLabels.empty())
+    if (machineLabels.empty() && clusterUUID.empty())
     {
       co_return true;
     }
@@ -2570,7 +2671,8 @@ private:
     // Accumulates across every page: a boot block on a later page must still
     // be deleted, and an attached one anywhere must still be waited for.
     Vector<String> deletableBlockIDs = {};
-    bool hasAttachedBlocks = false;
+    Vector<String> leftoverBlockIDs = {};
+    String attachedBlocks = {};
     auto collectMatchingBlocks = [&](simdjson::dom::element doc) -> bool {
       simdjson::dom::array blocks = {};
       if (doc["blocks"].get(blocks) != simdjson::SUCCESS)
@@ -2592,48 +2694,56 @@ private:
           }
         }
 
-        if (matched == false)
+        if (matched == false && vultrBlockIsClusterBootBlock(block, clusterUUID) == false)
         {
           continue;
         }
 
-        std::string_view attachedInstance = {};
+        std::string_view attachedInstance = {}, blockID = {};
+        (void)block["id"].get(blockID);
         if (!block["attached_to_instance"].get(attachedInstance) && attachedInstance.size() > 0)
         {
           if (skipped && skipped->observe(attachedInstance)) continue;
-          hasAttachedBlocks = true;
+          if (attachedBlocks.empty() == false) attachedBlocks.append(", "_ctv);
+          attachedBlocks.snprintf_add<"{} (attached to {})"_ctv>(String(blockID), String(attachedInstance));
           continue;
         }
 
-        std::string_view blockID = {};
-        if (!block["id"].get(blockID) && blockID.size() > 0)
+        if (blockID.size() > 0)
         {
-          deletableBlockIDs.push_back(String(blockID));
+          (matched ? deletableBlockIDs : leftoverBlockIDs).push_back(String(blockID));
         }
       }
 
       return true;
     };
 
+    // The machines are already gone, so once this gives up a later destroy no
+    // longer sees their labels. A failed request costs one attempt, not the
+    // whole cleanup.
     VultrHttpTransport client = transport();
     for (uint32_t attempt = 0; attempt < 30; ++attempt)
     {
       deletableBlockIDs.clear();
-      hasAttachedBlocks = false;
-      if (co_await visitListPages(coro, "blocks"_ctv, "vultr block list failed"_ctv,
-                                  "vultr block list parse failed"_ctv, collectMatchingBlocks, error) == false)
-      {
-        co_return false;
-      }
+      leftoverBlockIDs.clear();
+      attachedBlocks.clear();
+      error.reset();
+      bool requestsSucceeded = co_await visitListPages(coro, "blocks"_ctv, "vultr block list failed"_ctv,
+                                                       "vultr block list parse failed"_ctv, collectMatchingBlocks, error);
       Vector<String> blockIDs = std::move(deletableBlockIDs);
       deletableBlockIDs = {};
+      // Beside a skipped machine an unattached block may be its own.
+      if (skipped == nullptr || skipped->seen == false)
+      {
+        blockIDs.insert(blockIDs.end(), leftoverBlockIDs.begin(), leftoverBlockIDs.end());
+      }
 
-      if (hasAttachedBlocks == false && blockIDs.empty())
+      if (requestsSucceeded && attachedBlocks.empty() && blockIDs.empty())
       {
         co_return true;
       }
+      if (onlyAttachedLeft) *onlyAttachedLeft = requestsSucceeded && blockIDs.empty();
 
-      bool deletedAny = false;
       for (const String& blockID : blockIDs)
       {
         String url = {};
@@ -2643,22 +2753,29 @@ private:
         if (VultrHttpTransport::succeeded(response) == false)
         {
           error.assign("vultr delete boot block failed"_ctv);
-          co_return false;
+          requestsSucceeded = false;
         }
-
-        deletedAny = true;
       }
 
-      if (deletedAny == false || hasAttachedBlocks)
+      if (requestsSucceeded == false || attachedBlocks.empty() == false)
       {
         if (co_await client.wait(coro, std::chrono::seconds(2)) == false)
         {
+          if (onlyAttachedLeft) *onlyAttachedLeft = false;
+          if (error.empty())
+          {
+            error.assign("vultr boot block cleanup interrupted"_ctv);
+          }
           co_return false;
         }
       }
     }
 
-    error.assign("timed out waiting for vultr boot blocks to delete"_ctv);
+    if (error.empty())
+    {
+      if (attachedBlocks.empty()) error.assign("timed out waiting for vultr boot blocks to delete"_ctv);
+      else error.snprintf<"timed out waiting for vultr to detach boot blocks; detach or delete them at vultr if this repeats: {}"_ctv>(attachedBlocks);
+    }
     co_return false;
   }
 
@@ -2722,7 +2839,7 @@ public:
     String storageType = {};
     String planType = {};
     String cpuVendor = {};
-    if (co_await lookupPlanMetadata(coro, config.providerMachineType,
+    if (co_await lookupPlanMetadata(coro, config.providerMachineType, config.kind,
                                     storageType, planType, cpuVendor, error) == false)
     {
       co_return;
@@ -3169,7 +3286,10 @@ public:
       if (config.kind == MachineConfig::MachineKind::vm && labels.empty() == false)
       {
         String cleanupFailure;
-        (void)(co_await destroyBootBlocksForMachineLabels(coro, labels, cleanupFailure));
+        if (co_await destroyBootBlocksForMachineLabels(coro, labels, cleanupFailure) == false)
+        {
+          basics_log("vultr create rollback left a boot block until the cluster is removed: %s\n", cleanupFailure.c_str());
+        }
       }
       // Every request is accounted for: rejected outright, adopted by the
       // caller (which journaled it when it was reported ready), or created
@@ -3297,8 +3417,7 @@ private:
           if (region.empty() || plan.empty()) co_return;
           if (!metro.empty() && !String(region).equals(metro)) continue;
           std::unique_ptr<Machine> machine(buildMachineFromVultr(row, kind));
-          if (!machine) co_return;
-          (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+          if (!machine || !co_await readInventoryVPCIPv4(coro, kind, *machine)) co_return;
           if (!prodigyMachineProvisioningReady(*machine))
           {
             String detailResponse;
@@ -3314,8 +3433,7 @@ private:
                   detail["plan"].get(detailPlan) || detailPlan != plan || !hasTag(detail, "prodigy") ||
                   !carriesClusterMembership(detail)) co_return;
               machine.reset(buildMachineFromVultr(detail, kind));
-              if (!machine) co_return;
-              (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+              if (!machine || !co_await readInventoryVPCIPv4(coro, kind, *machine)) co_return;
             }
           }
           staged.push_back(std::move(machine));
@@ -3375,9 +3493,10 @@ public:
         failure = std::move(listFailure);
         co_return;
       }
-      for (Machine *machine : candidates)
+      for (uint32_t index = 0; index < candidates.size(); ++index)
       {
-        (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+        Machine *machine = candidates[index];
+        bool addressRead = co_await readInventoryVPCIPv4(coro, kind, *machine);
         if (machine->uuid == selfUUID)
         {
           foundSelf = true;
@@ -3387,7 +3506,8 @@ public:
 
         IPAddress peerAddress = {};
         String peerAddressText = {};
-        if (prodigyResolveMachinePeerAddress(*machine, peerAddress, &peerAddressText) == false)
+        if (addressRead &&
+            prodigyResolveMachinePeerAddress(*machine, peerAddress, &peerAddressText) == false)
         {
           String detailResponse;
           if (co_await fetchMachineDetail(coro, machine->cloudID, kind, detailResponse))
@@ -3403,7 +3523,7 @@ public:
                 machine = buildMachineFromVultr(detail, kind);
                 if (machine)
                 {
-                  (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+                  addressRead = co_await readInventoryVPCIPv4(coro, kind, *machine);
                   (void)prodigyResolveMachinePeerAddress(*machine, peerAddress, &peerAddressText);
                 }
               }
@@ -3411,6 +3531,13 @@ public:
           }
         }
 
+        if (addressRead == false)
+        {
+          delete machine;
+          while (++index < candidates.size()) delete candidates[index];
+          failure.assign("vultr brain vpc address lookup failed"_ctv);
+          co_return;
+        }
         if (machine == nullptr)
         {
           continue;
@@ -3519,7 +3646,6 @@ public:
       failure.assign("vultr auth failed"_ctv);
       co_return;
     }
-    Vector<String> vmLabels = {};
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
       String detailResponse;
@@ -3560,7 +3686,7 @@ public:
           co_return;
         }
       }
-      if (!label.empty()) vmLabels.push_back(std::move(label));
+      if (!label.empty()) destroyingVMs[cloudID].label = std::move(label);
       String url;
       url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
       MultiCurlClient::Result response = co_await client.send(
@@ -3595,10 +3721,23 @@ public:
         failure.assign("timed out waiting for vultr machine deletion"_ctv);
         co_return;
       }
-      if (!vmLabels.empty()) {
-        if (!(co_await destroyBootBlocksForMachineLabels(coro, vmLabels, failure))) co_return;
-        vmLabels.clear();
+    }
+    if (auto destroying = destroyingVMs.find(cloudID); destroying != destroyingVMs.end())
+    {
+      Vector<String> vmLabels = {};
+      vmLabels.push_back(destroying->second.label);
+      bool onlyAttachedLeft = false;
+      if (!(co_await destroyBootBlocksForMachineLabels(coro, vmLabels, failure, nullptr, {}, &onlyAttachedLeft)))
+      {
+        // The machine is proven gone. A block that never detaches must not
+        // keep its removal open for ever; cluster removal still finds it.
+        destroying = destroyingVMs.find(cloudID);
+        if (!onlyAttachedLeft || destroying == destroyingVMs.end() ||
+            ++destroying->second.attachedDestroys < vultrBootBlockDetachMaxDestroys) co_return;
+        basics_log("vultr machine removal left a boot block until the cluster is removed cloudID=%s: %s\n", String(cloudID).c_str(), failure.c_str());
+        failure.clear();
       }
+      destroyingVMs.erase(cloudID);
     }
     co_return;
   }
@@ -3649,7 +3788,8 @@ private:
       return true;
     };
     co_return co_await visitListPages(coro, String(resourcePath(kind)), "vultr list machines failed"_ctv,
-                                      "vultr machine list json parse failed"_ctv, collect, error);
+                                      "vultr machine list json parse failed"_ctv, collect, error,
+                                      vultrSweepListTransientRetries);
   }
 
   ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro,
@@ -3739,8 +3879,8 @@ private:
       }
     }
 
-    if (vmLabels.empty() == false &&
-        co_await destroyBootBlocksForMachineLabels(coro, vmLabels, error, &skipped) == false)
+    if (co_await destroyBootBlocksForMachineLabels(coro, vmLabels, error, &skipped,
+                                                   skipped.seen ? String {} : clusterUUID) == false)
     {
       co_return false;
     }
@@ -3802,7 +3942,8 @@ private:
         return true;
       };
       if (!co_await visitListPages(coro, "vpcs"_ctv, "vultr managed vpc cleanup list failed"_ctv,
-                                   "vultr managed vpc cleanup list parse failed"_ctv, collectVPC, error))
+                                   "vultr managed vpc cleanup list parse failed"_ctv, collectVPC, error,
+                                   vultrSweepListTransientRetries))
         co_return false;
       if (matches == 0) co_return true;
       String deleteURL = {};

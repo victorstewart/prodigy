@@ -5,6 +5,7 @@
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/single.holder.wire.h>
+#include <prodigy/pairing.handover.wire.h>
 #include <prodigy/stateful.shard.groups.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
@@ -18,6 +19,8 @@ constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 namespace ProdigyIngressValidation {
 constexpr static uint32_t maxMetricPairsPerFrame = 1024;
 constexpr static uint32_t maxContainerMessagePayloadBytes = 1U << 20;
+// The Neuron words the reason itself; it carries no text of the container.
+constexpr static uint32_t prodigyContainerControlAbsenceReasonMaxBytes = 256;
 // No container topic's payload exceeds maxContainerMessagePayloadBytes; the
 // header and alignment padding add far less than a page. Neuron refuses a
 // larger declared container frame before buffering it.
@@ -257,6 +260,14 @@ static bool extractResolveMachinePurchaseRequest(uint8_t *cursor, uint8_t *termi
          BitseryEngine::deserializeSafe(bytes, request) && prodigyResolveMachinePurchaseRequestValid(request);
 }
 
+static bool extractConfirmMachineGoneRequest(uint8_t *cursor, uint8_t *terminal, ConfirmMachineGone& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= ConfirmMachineGone::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyConfirmMachineGoneRequestValid(request);
+}
+
 // A request carries only its identity and an empty report. Read the identity
 // and compare the rest with the one valid encoding: decoding the report first
 // would let a few bytes name a container size that exhausts memory.
@@ -313,6 +324,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         ResolveMachinePurchase request = {};
         return extractResolveMachinePurchaseRequest(cursor, terminal, request);
       }
+    case MothershipTopic::confirmMachineGone:
+      {
+        ConfirmMachineGone request = {};
+        return extractConfirmMachineGoneRequest(cursor, terminal, request);
+      }
     case MothershipTopic::freezeProvisioning:
       {
         FreezeProvisioning request = {};
@@ -323,6 +339,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::deviceAccess:
       return consumeVariableBounded(cursor, terminal, OperatorDeviceAccess::maximumRequestBytes) && cursor == terminal;
     case MothershipTopic::monitorCluster:
+    case MothershipTopic::resumeOSUpdates:
       return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::panel:
       return consumeVariableBounded(cursor, terminal, OperatorPanelExchange::maximumRequestBytes) && cursor == terminal;
@@ -553,6 +570,8 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         return (cursor == terminal);
       }
     case BrainTopic::replicateContainerRuntimeState:
+    case BrainTopic::retainContainerRuntimeStates:
+    case BrainTopic::replicateIssuedOSUpdates:
       {
         if (consumeVariable(cursor, terminal) == false)
         {
@@ -679,13 +698,14 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         String digest;
         // 0 requests a frontier, 1 answers with one, 2 abstains: the
         // responder's authority storage cannot vouch for a durable revision.
+        // 3 is a frontier whose responder lacks a plan or image it names.
         // An abstention still names the generation the responder holds in
         // memory, or 0 when it holds none, so a successor opens a later term.
-        if (!extractFixed(cursor, terminal, response) || response > 2 ||
+        if (!extractFixed(cursor, terminal, response) || response > 3 ||
             !extractFixed(cursor, terminal, nonce) || nonce == 0 ||
             !extractFixed(cursor, terminal, generation) ||
             !extractVariableStringView(cursor, terminal, digest) || cursor != terminal) return false;
-        return response == 1 ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
+        return response == 1 || response == 3 ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
                                (response == 2 || generation == 0) && digest.empty();
       }
     case BrainTopic::peerHeartbeat:
@@ -967,8 +987,9 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved78:
     // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
+    // Retired conditional handoff.
+    case NeuronTopic::reserved92:
       return false;
-    case NeuronTopic::conditionalHandoff:
     case NeuronTopic::statefulStoreSourceCut:
       {
         uint128_t containerUUID = 0;
@@ -1117,6 +1138,21 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
             consumeVariableBounded(cursor, terminal, ProdigyApplicationMetric::maximumBytes) && cursor == terminal;
       }
+    case NeuronTopic::pairingForwarding:
+      {
+        // containerUUID(16) peerAddress(16)
+        uint128_t containerUUID = 0, address = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, address) &&
+            address != 0 && cursor == terminal;
+      }
+    case NeuronTopic::pairingHandover:
+      {
+        // containerUUID(16) retiring(16) confirmed(1)
+        uint128_t containerUUID = 0, retiring = 0;
+        uint8_t confirmed = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, retiring) &&
+            retiring != 0 && extractFixed(cursor, terminal, confirmed) && confirmed <= 1 && cursor == terminal;
+      }
     case NeuronTopic::panel:
       {
         // containerUUID(16) requestID(8) answer{4}
@@ -1130,6 +1166,13 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         uint128_t containerUUID = 0;
         ProdigyCredentialFailure failure = {};
         return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
+      }
+    case NeuronTopic::containerControlAbsent:
+      {
+        // containerUUID(16) reason{4}
+        uint128_t containerUUID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+            consumeVariableBounded(cursor, terminal, prodigyContainerControlAbsenceReasonMaxBytes) && cursor == terminal;
       }
     case NeuronTopic::pairingActivationRefused:
       {
@@ -1430,8 +1473,9 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved78:
     // Retired kv retained handoff member control.
     case NeuronTopic::reserved80:
+    // Retired conditional handoff.
+    case NeuronTopic::reserved92:
       return false;
-    case NeuronTopic::conditionalHandoff:
     case NeuronTopic::statefulStoreSourceCut:
       {
         uint128_t containerUUID = 0;
@@ -1711,6 +1755,10 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         }
         return consumeVariable(cursor, terminal) && cursor == terminal;
       }
+    case NeuronTopic::switchboardWormholeContainers:
+      {
+        return consumeVariable(cursor, terminal) && cursor == terminal;
+      }
     case NeuronTopic::closeSwitchboardWormholesToContainer:
       {
         uint32_t containerID = 0;
@@ -1770,6 +1818,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::machineHardwareInventoryFailure:
     case NeuronTopic::containerCredentialFailing:
+    case NeuronTopic::containerControlAbsent:
     case NeuronTopic::machineLoad:
       {
         return (cursor == terminal);
@@ -1780,6 +1829,21 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         uint64_t requestID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
             requestID != 0 && cursor == terminal;
+      }
+    case NeuronTopic::pairingForwarding:
+      {
+        // containerUUID(16) peerAddress(16)
+        uint128_t containerUUID = 0, address = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, address) &&
+            address != 0 && cursor == terminal;
+      }
+    case NeuronTopic::pairingHandover:
+      {
+        // containerUUID(16) then the notice, relayed unchanged.
+        uint128_t containerUUID = 0;
+        ProdigyPairingHandover notice = {};
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+            prodigyDecodePairingHandover(cursor, uint64_t(terminal - cursor), notice);
       }
     case NeuronTopic::panel:
       {
@@ -1826,6 +1890,10 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         return args == terminal || (terminal - args > 8 &&
             ProdigyWire::deserializeApplicationMetrics(args + 8, uint64_t(terminal - args) - 8, metrics));
       }
+    case ContainerTopic::pairingHandover:
+      // Empty: the container takes part. Otherwise the retiring secret.
+      return args == terminal || (terminal - args == ProdigyPairingHandover::confirmationBytes &&
+          prodigyReadPairingHandoverField<uint128_t>(args) != 0);
     case ContainerTopic::panel:
       {
         // requestID(8) then the answer.
@@ -1859,11 +1927,12 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved33:
     // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
+    // Retired conditional handoff.
+    case ContainerTopic::reserved41:
     // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
-    case ContainerTopic::conditionalHandoff:
     case ContainerTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
@@ -1953,11 +2022,12 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved33:
     // Retired single-application graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
+    // Retired conditional handoff.
+    case ContainerTopic::reserved41:
     // Retired local topology handoff. The name stays until the last store stops
     // naming it; every payload is rejected.
     case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
-    case ContainerTopic::conditionalHandoff:
     case ContainerTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
@@ -1991,6 +2061,11 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::applicationMetrics:
       return terminal - args == 8;
+    case ContainerTopic::pairingHandover:
+      {
+        ProdigyPairingHandover notice = {};
+        return prodigyDecodePairingHandover(args, uint64_t(terminal - args), notice);
+      }
     case ContainerTopic::panel:
       {
         ProdigyPanelRequest request;

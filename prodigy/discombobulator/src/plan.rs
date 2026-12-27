@@ -1,7 +1,5 @@
 use anyhow::{bail, Context, Result};
-use metalor::parser::{
-    interpolate_braced_variables, parse_exec_array, significant_lines, valid_identifier,
-};
+use metalor::parser::{parse_exec_array, significant_lines, valid_identifier};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -283,8 +281,29 @@ pub fn resolve_build_spec(
     })
 }
 
+// Metalor's own interpolation copies the literal text byte by byte, which
+// garbles every non-ASCII character.
 fn interpolate(value: &str, build_args: &BTreeMap<String, String>) -> Result<String> {
-    interpolate_braced_variables(value, build_args, "ARG")
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        output.push_str(&rest[..start]);
+        let reference = &rest[start + 2..];
+        let end = reference
+            .find('}')
+            .context("unterminated ${NAME} expansion")?;
+        let name = &reference[..end];
+        if valid_identifier(name) == false && build_args.contains_key(name) == false {
+            bail!("invalid ARG reference {name}");
+        }
+        let replacement = build_args
+            .get(name)
+            .with_context(|| format!("undefined ARG {name}"))?;
+        output.push_str(replacement);
+        rest = &reference[end + 1..];
+    }
+    output.push_str(rest);
+    Ok(output)
 }
 
 enum ParsedInstruction {

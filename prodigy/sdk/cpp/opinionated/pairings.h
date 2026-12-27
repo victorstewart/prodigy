@@ -109,7 +109,8 @@ public:
   }
 
   // The active subscription pairings to one peer service, e.g.
-  // ("DNS", ServiceRole::clients, NoShardGroup) for the resolver.
+  // ("DNS", ServiceRole::clients, NoShardGroup) for the resolver. A retiring
+  // pairing is left out: new work goes to its replacement.
   std::vector<SubscriptionPairing> subscriptionsTo(
       std::string_view peerApplicationName,
       ServiceRole role,
@@ -118,8 +119,7 @@ public:
     std::vector<SubscriptionPairing> matches;
     for (const auto& [key, pairing] : subscriptions_)
     {
-      (void)key;
-      if (pairing.peerIs(peerApplicationName, role) && pairing.serviceShardGroup == serviceShardGroup)
+      if (pairing.peerIs(peerApplicationName, role) && pairing.serviceShardGroup == serviceShardGroup && isRetiring(key) == false)
       {
         matches.push_back(pairing);
       }
@@ -192,7 +192,32 @@ public:
       return std::nullopt;
     }
 
+    std::erase_if(handovers_, [&](const auto& handover) {
+      return handover.first == key || handover.second == key;
+    });
     return ActivationAction::deactivateSubscriber(key);
+  }
+
+  // Records a Dispatch::pairingHandover notice. Returns false, and records
+  // nothing, if the book does not hold both subscriptions.
+  bool applyPairingHandover(const U128& retiring, const U128& replacement)
+  {
+    const PairingKey retiringKey {.secret = retiring};
+    const PairingKey replacementKey {.secret = replacement};
+    if (subscriptions_.contains(retiringKey) == false || subscriptions_.contains(replacementKey) == false)
+    {
+      return false;
+    }
+
+    handovers_.insert_or_assign(retiringKey, replacementKey);
+    return true;
+  }
+
+  // Whether new work belongs on another pairing: true from the handover notice
+  // until either side is revoked.
+  bool isRetiring(const PairingKey& key) const
+  {
+    return handovers_.contains(key);
   }
 
 private:
@@ -231,5 +256,7 @@ private:
 
   std::map<PairingKey, AdvertisementPairing> advertisements_;
   std::map<PairingKey, SubscriptionPairing> subscriptions_;
+  // Retiring subscription -> its replacement, while the book holds both.
+  std::map<PairingKey, PairingKey> handovers_;
 };
 } // namespace ProdigySDK::Opinionated

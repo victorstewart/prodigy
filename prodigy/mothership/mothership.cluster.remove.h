@@ -6,6 +6,28 @@
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/persistent.state.h>
 
+// A machine that is no longer in its cluster but could not be wiped, and why.
+class MothershipUnwipedMachine {
+public:
+  MothershipProdigyClusterMachine machine = {};
+  String failure = {};
+};
+
+// A connection that fails never proves that a machine is gone, so the operator
+// either makes it reachable or states that it will not return.
+static inline void mothershipDescribeUnwipedMachines(const Vector<MothershipUnwipedMachine>& unwiped, const String& clusterName, String& failure)
+{
+  failure.assign("not wiped, so these machines still hold the cluster's keys and state:"_ctv);
+  for (const MothershipUnwipedMachine& entry : unwiped)
+  {
+    String uuid = {};
+    if (entry.machine.uuid != 0) uuid.assignItoh(entry.machine.uuid);
+    else uuid.assign("unknown"_ctv);
+    failure.snprintf_add<" {} machineUUID={} ({});"_ctv>(entry.machine.ssh.address, uuid, entry.failure);
+  }
+  failure.snprintf_add<" repeat the command once they answer. For a machine that will never return, run confirmMachineGone {} [machineUUID] first"_ctv>(clusterName);
+}
+
 class MothershipClusterRemoveSummary {
 public:
 
@@ -13,6 +35,8 @@ public:
   bool stoppedLocalMachine = false;
   uint32_t removedDNSRecords = 0;
   uint32_t wipedAdoptedMachines = 0;
+  // Adopted machines of a local cluster that could not be wiped.
+  Vector<MothershipUnwipedMachine> unwipedAdoptedMachines = {};
   uint32_t clearedAdoptedProviderTags = 0;
   uint32_t destroyedCreatedCloudMachines = 0;
   // A freeze never changes machine schema budgets.
@@ -42,6 +66,13 @@ public:
   // Registry-created machines the frozen report does not name. They may be
   // long gone or reassigned, so removal leaves them alone and names them.
   Vector<String> unreportedCreatedCloudIDs = {};
+  // Elastic addresses the cluster registered but did not allocate. They stay
+  // reserved at the provider.
+  Vector<DistributableExternalSubnet> keptElasticPrefixes = {};
+  uint32_t releasedElasticPrefixes = 0;
+  // Why the registered elastic addresses are unknown (only with
+  // brainsUnreachable).
+  String elasticPrefixFailure = {};
 };
 
 class MothershipClusterRemoveHooks {
@@ -68,6 +99,10 @@ public:
   // Answers the topology the cluster's Brain holds now, which can include
   // machines bought after the registry's snapshot.  Changes nothing.
   virtual bool readLiveClusterTopology(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String *failure = nullptr) = 0;
+  // Answers every routable prefix the cluster registered. Changes nothing.
+  virtual bool readRoutableSubnets(const MothershipProdigyCluster& cluster, Vector<DistributableExternalSubnet>& subnets, String *failure = nullptr) = 0;
+  // Deletes one address the cluster allocated. Succeeds if it is gone.
+  virtual bool releaseElasticPrefix(const MothershipProdigyCluster& cluster, const DistributableExternalSubnet& prefix, String *failure = nullptr) = 0;
 };
 
 // `sync -f` is the portable syncfs front end. Every supplied path is a
@@ -386,6 +421,8 @@ if [ -n "$loop" ]; then
   for source in $sources; do
     case "$source" in "$loop"|"$loop"\[*) echo 'refusing loop still mounted outside /containers' >&2; exit 1;; esac;
   done;
+  # Later steps of this same shell find backups and drop-ins by pattern.
+  set +f;
   losetup -d "$loop" || { echo 'failed to detach owned /containers loop' >&2; exit 1; };
   query_owned_loop;
   [ -z "$loop" ] || { echo 'owned /containers loop remained attached' >&2; exit 1; };
@@ -508,8 +545,8 @@ for dropin in "$dropin_directory"/99-tidesdb-migration-????????????????.conf; do
     */migration/guest/writers-fenced) ;;
     /var/lib/prodigy/mothership-local-authority-runtime/*/writers-fenced)
       operation=${fence#/var/lib/prodigy/mothership-local-authority-runtime/}; operation=${operation%/writers-fenced};
-      case "$operation" in 0x*) operation=${operation#0x};; *) echo 'refusing non-migration drop-in' >&2; exit 1;; esac;
-      test "${#operation}" = 32 || { echo 'refusing non-migration drop-in' >&2; exit 1; };
+      case "$operation" in 0x?*) operation=${operation#0x};; *) echo 'refusing non-migration drop-in' >&2; exit 1;; esac;
+      test "${#operation}" -le 32 || { echo 'refusing non-migration drop-in' >&2; exit 1; };
       case "$operation" in *[!0123456789abcdef]*) echo 'refusing non-migration drop-in' >&2; exit 1;; esac;;
     *) echo 'refusing non-migration drop-in' >&2; exit 1;;
   esac;
@@ -524,7 +561,8 @@ if test "$removed_migration_dropin" = 1; then sync -f "$dropin_directory"; syste
 // A remote runtime-recovery fence lives outside /var/lib/prodigy in a
 // systemd drop-in.  Preserve the operation directory before the ordinary
 // uninstall removes its state, and remove only a drop-in whose contents bind
-// to that directory's immutable request.  This is intentionally narrower
+// to that directory's immutable request.  Operation names are written without
+// leading zeros, so they can be shorter than 32 digits.  This is intentionally narrower
 // than the migration cleanup above: an unrelated prodigy.service.d policy is
 // never a cluster-removal artifact.
 static inline void mothershipAppendRemoteRuntimeRecoveryCleanupCommand(uint128_t clusterUUID, String& command)
@@ -547,7 +585,8 @@ if test -e "$recovery_root"; then
     test -e "$operation_root" || test ! -L "$operation_root" || { echo 'refusing runtime recovery operation symlink' >&2; exit 1; };
     test -e "$operation_root" || continue;
     operation=${operation_root##*/}; operation_hex=${operation#0x};
-    case "$operation" in 0x????????????????????????????????) ;; *) echo 'invalid runtime recovery operation name' >&2; exit 1;; esac;
+    case "$operation" in 0x?*) ;; *) echo 'invalid runtime recovery operation name' >&2; exit 1;; esac;
+    test "${#operation_hex}" -le 32 || { echo 'invalid runtime recovery operation name' >&2; exit 1; };
     case "$operation_hex" in *[!0123456789abcdef]*) echo 'invalid runtime recovery operation name' >&2; exit 1;; esac;
     test -d "$operation_root" && test ! -L "$operation_root" && test -O "$operation_root" && test "$(stat -c '%a' "$operation_root")" = 700 || { echo 'unsafe runtime recovery operation root' >&2; exit 1; };
     destination="$retained_recovery_root/$operation";
@@ -734,6 +773,31 @@ static inline bool mothershipValidateClusterRemovalPaths(const MothershipProdigy
   return true;
 }
 
+// Appends a find that selects what Brains and workers staged beside this
+// install root for an update: real directories with exactly the name an
+// installer gives them, owned by the caller and not a mount. The caller adds
+// the action: with -exec in it, find prints nothing by itself.
+static inline void mothershipAppendInstallStageSearch(const String& installRoot, String& command)
+{
+  String parent = {}, pattern = {};
+  prodigyDirname(installRoot, parent);
+  uint64_t leaf = installRoot.size();
+  while (leaf > 0 && installRoot[leaf - 1] != '/') --leaf;
+  for (; leaf < installRoot.size(); ++leaf)
+  {
+    const char c = installRoot[leaf];
+    if (c == '*' || c == '?' || c == '[' || c == '\\') pattern.append('\\');
+    pattern.append(c);
+  }
+  pattern.append(".incoming."_ctv);
+  for (uint32_t index = 0; index < 6; ++index) pattern.append("[A-Za-z0-9]"_ctv);
+  command.append("LC_ALL=C find "_ctv);
+  prodigyAppendShellSingleQuoted(command, parent);
+  command.append(" -mindepth 1 -maxdepth 1 -type d -uid \"$(id -u)\" -name "_ctv);
+  prodigyAppendShellSingleQuoted(command, pattern);
+  command.append(" ! -exec mountpoint -q {} \\;"_ctv);
+}
+
 static inline bool mothershipBuildRemoteProdigyUninstallCommand(const MothershipProdigyCluster& cluster, String& command, String *failure = nullptr)
 {
   command.clear();
@@ -785,7 +849,10 @@ static inline bool mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   prodigyAppendShellSingleQuoted(command, remoteUnitTempPath);
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, remoteBundleTempPath);
-  command.append(" /root/prodigy.bundle.new.tar.zst"_ctv);
+  command.append(" /root/prodigy.bundle.new.tar.zst "_ctv);
+  String installLockPath = {};
+  prodigyInstallRootLockPath(remoteProdigyPath, installLockPath);
+  prodigyAppendShellSingleQuoted(command, installLockPath);
   if (controlSocketPath.size() > 0)
   {
     // A control record is connection metadata, not ownership of an arbitrary
@@ -802,6 +869,9 @@ static inline bool mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, installPaths.installRootPrevious);
+  command.append("; "_ctv);
+  mothershipAppendInstallStageSearch(remoteProdigyPath, command);
+  command.append(" -exec rm -rf -- {} +"_ctv);
   Vector<String> durableParents = {"/run"_ctv, "/var/lib"_ctv, "/var/log"_ctv, "/etc/systemd/system"_ctv, "/root"_ctv};
   if (remoteRootParent.size() > 0) durableParents.push_back(remoteRootParent);
   if (controlSocketPath.size() > 0)
@@ -864,6 +934,10 @@ done;
     command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, remoteBundleTempPath);
     command.append(" /root/prodigy.bundle.new.tar.zst "_ctv);
+    String installLockPath = {};
+    prodigyInstallRootLockPath(remoteProdigyPath, installLockPath);
+    prodigyAppendShellSingleQuoted(command, installLockPath);
+    command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, installPaths.installRoot);
     command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
@@ -872,6 +946,10 @@ done;
     command.append(R"SH(; do
   test ! -e "$removed_path" && test ! -L "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
 done;
+removed_path=$()SH"_ctv);
+    mothershipAppendInstallStageSearch(remoteProdigyPath, command);
+    command.append(R"SH( -print);
+test -z "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
 systemctl daemon-reload;
 load=$(systemctl show --property=LoadState --value prodigy) || { echo 'failed to query removed prodigy service' >&2; exit 1; };
 [ "$load" = not-found ] || { echo 'prodigy service unit remains installed' >&2; exit 1; };
@@ -1386,6 +1464,24 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
         return abortRemoval();
       }
     }
+    // Only the Brains know which addresses the cluster registered.
+    if (remote && cluster.provider != MothershipClusterProvider::unknown && !summary.removedWithoutBrains)
+    {
+      Vector<DistributableExternalSubnet> subnets = {};
+      String readFailure = {};
+      if (hooks.readRoutableSubnets(cluster, subnets, &readFailure))
+      {
+        cluster.removalElasticPrefixes.clear();
+        for (const DistributableExternalSubnet& subnet : subnets)
+          if (subnet.kind == RoutablePrefixKind::elastic) cluster.removalElasticPrefixes.push_back(subnet);
+      }
+      else if (brainsUnreachable) summary.elasticPrefixFailure = readFailure;
+      else
+      {
+        error.snprintf<"cannot read which elastic addresses the cluster registered, and they would stay allocated: {}"_ctv>(readFailure);
+        return abortRemoval();
+      }
+    }
     summary.dnsTeardownCompleted = completedDNSClusterUUID != nullptr ||
                                    hooks.removeDNSBindings(cluster, summary.removedDNSRecords, &error);
     if (!summary.dnsTeardownCompleted)
@@ -1420,6 +1516,29 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     }
   }
   else summary.dnsTeardownCompleted = true;
+
+  for (const DistributableExternalSubnet& prefix : cluster.removalElasticPrefixes)
+    if (!prefix.releaseOnRemove) summary.keptElasticPrefixes.push_back(prefix);
+  // Last, once no machine uses them. Releasing one twice is harmless, so a
+  // retry repeats them all.
+  auto releaseElasticPrefixes = [&]() -> bool {
+    for (const DistributableExternalSubnet& prefix : cluster.removalElasticPrefixes)
+    {
+      if (!prefix.releaseOnRemove) continue;
+      String releaseFailure = {};
+      if (!hooks.releaseElasticPrefix(cluster, prefix, &releaseFailure))
+      {
+        if (failure)
+        {
+          failure->snprintf<"elastic address {} ({}) is still allocated at the provider, retry removeCluster: {}"_ctv>(
+              prefix.name, prefix.providerAllocationID, releaseFailure);
+        }
+        return false;
+      }
+      summary.releasedElasticPrefixes += 1;
+    }
+    return true;
+  };
 
   if (cluster.deploymentMode == MothershipClusterDeploymentMode::test)
   {
@@ -1472,8 +1591,19 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   Vector<String> releasedCloudIDs;
   for (const MothershipProdigyClusterMachine& machine : adoptedMachines)
   {
-    if (hooks.stopAndWipeAdoptedMachine(cluster, machine, failure) == false)
+    String wipeFailure = {};
+    if (hooks.stopAndWipeAdoptedMachine(cluster, machine, &wipeFailure) == false)
     {
+      // A local cluster may have lost its Brain by now. One dead machine must
+      // not keep the others from being wiped.
+      if (cluster.deploymentMode == MothershipClusterDeploymentMode::local)
+      {
+        MothershipUnwipedMachine& unwiped = summary.unwipedAdoptedMachines.emplace_back();
+        unwiped.machine = machine;
+        unwiped.failure = wipeFailure;
+        continue;
+      }
+      if (failure) *failure = wipeFailure;
       return false;
     }
 
@@ -1497,7 +1627,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
 
   if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
   {
-    return true;
+    if (summary.unwipedAdoptedMachines.empty()) return true;
+    if (failure) mothershipDescribeUnwipedMachines(summary.unwipedAdoptedMachines, cluster.name, *failure);
+    return false;
   }
 
   Vector<ClusterMachine> createdCloudMachines = {};
@@ -1530,8 +1662,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   {
     // Exact IDs only. An adopted machine may still carry the cluster tag.
     summary.sweepUnavailable = true;
-    if (createdCloudMachines.empty()) return true;
-    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, {}, summary.destroyedCreatedCloudMachines, failure);
+    if (!createdCloudMachines.empty() &&
+        !hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, {}, summary.destroyedCreatedCloudMachines, failure)) return false;
+    return releaseElasticPrefixes();
   }
 
   // A cluster whose adopted machines, if any, had their tags cleared above
@@ -1572,7 +1705,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     if (emptySweeps == emptySweepsToConverge)
     {
       summary.convergedBySweep = true;
-      return true;
+      return releaseElasticPrefixes();
     }
   }
 

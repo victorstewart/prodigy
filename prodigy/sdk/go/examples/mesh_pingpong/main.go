@@ -262,8 +262,9 @@ func servePingPong(listener *net.TCPListener, sink neuronhub.ReactorSink[meshEve
 			}
 
 			go func(conn *net.TCPConn) {
+				// One broken subscriber does not end the advertiser.
 				if err := handlePing(conn); err != nil {
-					sink.EmitError(err)
+					fmt.Fprintln(os.Stderr, "mesh subscriber failed:", err)
 				}
 			}(conn)
 		}

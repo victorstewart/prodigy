@@ -563,6 +563,12 @@ struct FakeBPFKernel {
         firstEntryEquals(entry->second, fragment);
   }
 
+  size_t innerMapsCreated(void)
+  {
+    std::lock_guard lock(mutex);
+    return createdInner.size();
+  }
+
   bool allCreatedInnerClosed(void)
   {
     std::lock_guard lock(mutex);
@@ -1097,6 +1103,9 @@ public:
   {
     board.wormholeRevisionByContainer.insert_or_assign(containerID, "admitted"_ctv);
   }
+
+  static bool ringRetryPending(const Switchboard& board) { return board.ringRetryWake != nullptr; }
+  static void retryFailedRings(Switchboard& board) { board.retryFailedRings(); }
 
   static bool revisionsEmpty(const Switchboard& board) { return board.wormholeRevisionByContainer.empty(); }
 
@@ -1813,12 +1822,14 @@ static void runOwnerFailuresRetry(TestSuite& suite, PublicationFailure failure)
                  "switchboard_ring_owner_delayed_failure_waits_until_quic_wake_finishes");
     fakeKernel.release();
   }
+  // A failed map write can have reached some programs, so nothing counts as
+  // applied. A ring that was never prepared reached none.
   const bool failedAsExpected = ring.runUntil([&] { return failedReceipt; }) && !failedValue &&
-                                SwitchboardRingTestAccess::revisionsEmpty(board);
+                                SwitchboardRingTestAccess::revisionsEmpty(board) == (failure != PublicationFailure::Inner);
   const bool noOuterPublication = fakeKernel.noPublication();
   suite.expect(failedAsExpected &&
                    (failure == PublicationFailure::Inner ? noOuterPublication : !noOuterPublication),
-               failure == PublicationFailure::Inner ? "switchboard_ring_owner_inner_failure_reports_false_and_clears_revision" :
+               failure == PublicationFailure::Inner ? "switchboard_ring_owner_inner_failure_reports_false_and_keeps_revision" :
                failure == PublicationFailure::Outer ? "switchboard_ring_owner_outer_failure_reports_false_and_clears_revision" :
                                                     "switchboard_ring_owner_metadata_failure_reports_false_and_clears_revision");
   fakeKernel.failInner = false;
@@ -1836,6 +1847,55 @@ static void runOwnerFailuresRetry(TestSuite& suite, PublicationFailure failure)
                                                     "switchboard_ring_owner_metadata_failure_retry_publishes");
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
                "switchboard_ring_owner_quiesces_preparation_before_ring_shutdown");
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+}
+
+// The kernel can refuse a ring that a closing container made necessary. The
+// portal keeps its earlier ring, and the Switchboard asks again by itself.
+static void runFailedRingKeepsThePortalServing(TestSuite& suite)
+{
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  auto *portal = SwitchboardRingTestAccess::addPortal(board, 0x01020304u);
+  const portal_definition definition = portal->generatePortalDefinition();
+  const auto served = [&] {
+    portal_meta meta = {};
+    return bpf_map_lookup_elem(routerPortalMapFD, &definition, &meta) == 0 &&
+           bpf_map_lookup_elem(ingressPortalMapFD, &definition, &meta) == 0;
+  };
+  const auto settle = [&] {
+    bool receipt = false, value = false;
+    board.whenRingsReady(123, [&](bool ready) { receipt = true; value = ready; });
+    return std::pair(ring.runUntil([&] { return receipt; }), value);
+  };
+  fakeKernel.reset();
+  const bool first = SwitchboardRingTestAccess::generate(board, portal) && settle() == std::pair(true, true) && served() &&
+                     !SwitchboardRingTestAccess::ringRetryPending(board);
+  fakeKernel.clearPublications();
+  fakeKernel.failInner = true;
+  SwitchboardRingTestAccess::seedRevision(board, 123);
+  SwitchboardRingTestAccess::replaceEndpoint(board, portal, 0x05060708u);
+  const bool refused = SwitchboardRingTestAccess::generate(board, portal) && settle() == std::pair(true, false);
+  // Asking again before the timer prepares the ring again, and fails again.
+  const size_t attempts = fakeKernel.innerMapsCreated();
+  suite.expect(settle() == std::pair(true, false) && fakeKernel.innerMapsCreated() == attempts + 1,
+               "switchboard_ring_failure_is_retried_at_once_by_a_new_request");
+  suite.expect(first && refused && served() && fakeKernel.noPublication() &&
+                   SwitchboardRingTestAccess::ringRetryPending(board),
+               "switchboard_ring_failure_keeps_the_portal_on_its_earlier_ring");
+  fakeKernel.failInner = false;
+  SwitchboardRingTestAccess::retryFailedRings(board);
+  const bool retried = settle() == std::pair(true, true) && served();
+  const auto published = fakeKernel.published();
+  suite.expect(retried && published.size() == 2 && FakeBPFKernel::firstEntryEquals(published[0], 0x05) &&
+                   FakeBPFKernel::firstEntryEquals(published[1], 0x05) && !SwitchboardRingTestAccess::revisionsEmpty(board),
+               "switchboard_ring_failure_is_retried_without_a_new_request");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }) &&
+                   !SwitchboardRingTestAccess::ringRetryPending(board),
+               "switchboard_ring_failure_retry_drains_before_teardown");
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
 
@@ -1950,15 +2010,106 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   conflicting.owner_generation = 77;
   (void)bpf_map_update_elem(routerEgress4MapFD, &key, &conflicting, BPF_ANY);
   SwitchboardRingTestAccess::forgetAdoptedState(board);
-  bool rejected = false, rejectedValue = true;
-  board.whenRingsReady(9803, [&](bool ready) { rejected = true; rejectedValue = ready; });
+  bool rejected = false, rejectedValue = true, unrelated = false, unrelatedValue = false;
+  board.whenRingsReady(second, [&](bool ready) { rejected = true; rejectedValue = ready; });
+  board.whenRingsReady(9803, [&](bool ready) { unrelated = true; unrelatedValue = ready; });
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
   SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-  suite.expect(ring.runUntil([&] { return rejected; }, 1500) && !rejectedValue,
+  suite.expect(ring.runUntil([&] { return rejected && unrelated; }, 1500) && !rejectedValue &&
+                   fakeKernel.routingValueEquals(routerEgress4MapFD, key, conflicting) &&
+                   fakeKernel.routingValueEquals(ingressEgress4MapFD, key, cold),
                "switchboard_ipv4_shared_owner_conflicting_retained_maps_fail_closed");
+  suite.expect(unrelatedValue, "switchboard_ipv4_shared_owner_conflict_fails_only_its_own_portal");
   SwitchboardRingTestAccess::removeReplica(board, portal, second);
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
                "switchboard_ipv4_shared_owner_group_removal_quiesces");
+  SwitchboardRingTestAccess::useSecondEgressProgram(board, nullptr);
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+}
+
+// A successor that moves a listener to another external port shares the
+// predecessor's address, container port and transport, and so its one owner
+// row. Brain refuses that overlap; a router that meets it anyway keeps the
+// published owner, fails only the endpoint it cannot route, and hands the row
+// over once the predecessor is gone.
+static void runIPv4ExternalPortChange(TestSuite& suite)
+{
+  Wormhole live = {};
+  live.externalAddress = IPAddress("198.18.0.163", false);
+  live.externalPort = 443;
+  live.containerPort = 8443;
+  live.layer4 = IPPROTO_TCP;
+  const Vector<Wormhole> served = {live};
+  Wormhole moved = live;
+  suite.expect(wormholeExternalPortConflict(served, moved) == nullptr,
+               "wormhole_unchanged_external_port_has_no_conflict");
+  moved.externalPort = 8443;
+  suite.expect(wormholeExternalPortConflict(served, moved) == &served[0],
+               "wormhole_moved_ipv4_external_port_conflicts_with_live_version");
+  Wormhole separate = moved;
+  separate.containerPort = 9443;
+  Wormhole otherTransport = moved;
+  otherTransport.layer4 = IPPROTO_UDP;
+  Wormhole otherAddress = moved;
+  otherAddress.externalAddress = IPAddress("198.18.0.164", false);
+  suite.expect(wormholeExternalPortConflict(served, separate) == nullptr &&
+                   wormholeExternalPortConflict(served, otherTransport) == nullptr &&
+                   wormholeExternalPortConflict(served, otherAddress) == nullptr,
+               "wormhole_moved_external_port_with_its_own_endpoint_has_no_conflict");
+  Wormhole live6 = live, moved6 = moved;
+  live6.externalAddress = moved6.externalAddress = IPAddress("2001:db8::163", true);
+  const Vector<Wormhole> served6 = {live6};
+  suite.expect(wormholeExternalPortConflict(served6, moved6) == nullptr,
+               "wormhole_moved_ipv6_external_port_has_no_conflict");
+
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  fakeKernel.reset();
+  SwitchboardRingTestAccess::useSecondEgressProgram(board, &router);
+  constexpr uint32_t predecessor = 0x030000a3u, successor = 0x040000a3u, unrelated = 9821;
+  const uint16_t port = uint16_t(8000 + (predecessor & 0xff));
+  std::map<uint32_t, bool> receipts = {};
+  auto settle = [&](const std::vector<uint32_t>& owners) {
+    receipts.clear();
+    for (uint32_t owner : owners)
+      board.whenRingsReady(owner, [&receipts, owner](bool ready) { receipts.insert_or_assign(owner, ready); });
+    SwitchboardRingTestAccess::syncPeerRuntime(board, router);
+    SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
+    return ring.runUntil([&] { return receipts.size() == owners.size(); }, 1500);
+  };
+  auto publishedOwner = [&](const switchboard_wormhole_egress4_key& key,
+                            const switchboard_wormhole_egress_binding& binding) {
+    return fakeKernel.routingValueEquals(routerEgress4MapFD, key, binding) &&
+           fakeKernel.routingValueEquals(ingressEgress4MapFD, key, binding);
+  };
+  const IPAddress address("198.18.0.163", false);
+  auto *oldPortal = SwitchboardRingTestAccess::addPortal(board, predecessor, 443);
+  SwitchboardRingTestAccess::setPortalAddress(board, oldPortal, address);
+  switchboard_wormhole_egress4_key key = {};
+  switchboard_wormhole_egress_binding oldOwner = {}, newOwner = {};
+  suite.expect(SwitchboardRingTestAccess::egress4Key(board, address, port, IPPROTO_TCP, key) &&
+                   switchboardBuildWormholeEgressBinding(address, 443, IPPROTO_TCP, 1, oldOwner) &&
+                   switchboardBuildWormholeEgressBinding(address, 8443, IPPROTO_TCP, 1, newOwner) &&
+                   SwitchboardRingTestAccess::generate(board, oldPortal) && settle({predecessor}) &&
+                   receipts[predecessor] && publishedOwner(key, oldOwner),
+               "switchboard_ipv4_port_change_publishes_predecessor");
+  auto *newPortal = SwitchboardRingTestAccess::addPortal(board, successor, 8443);
+  newPortal->slot = 10;
+  SwitchboardRingTestAccess::setPortalAddress(board, newPortal, address);
+  suite.expect(SwitchboardRingTestAccess::generate(board, newPortal) &&
+                   settle({predecessor, successor, unrelated}) && receipts[predecessor] && receipts[unrelated],
+               "switchboard_ipv4_port_change_leaves_other_routing_ready");
+  suite.expect(receipts[successor] == false && publishedOwner(key, oldOwner),
+               "switchboard_ipv4_port_change_fails_only_the_successor");
+  SwitchboardRingTestAccess::removeReplica(board, oldPortal, predecessor);
+  suite.expect(settle({successor, unrelated}) && receipts[successor] && receipts[unrelated] &&
+                   publishedOwner(key, newOwner),
+               "switchboard_ipv4_port_change_hands_the_row_over_after_the_predecessor");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_ipv4_port_change_drains_before_teardown");
   SwitchboardRingTestAccess::useSecondEgressProgram(board, nullptr);
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
@@ -2954,12 +3105,130 @@ static void runTCPInventoryReplayOwnerReproduction(TestSuite& suite)
   suite.expect(board.openWormholes(containerID, desired, previousOwner) ==
                    SwitchboardWormholeOperationStatus::rejected,
       "tcp_inventory_restart_rejects_replay_by_the_superseded_process");
+
+  // A change that leaves the tuple with the same process keeps its owner, or
+  // every established flow would lose its endpoint.
+  switchboard_wormhole_egress_binding changedState = {};
+  auto rotated = desired;
+  rotated.wormholes[0].userCapacity.minimum += 7;
+  suite.expect(board.openWormholes(containerID, rotated, restartedOwner) ==
+                   SwitchboardWormholeOperationStatus::applied &&
+               settle() && read(changedState) && changedState.owner_generation == restarted.owner_generation,
+      "tcp_inventory_changed_state_of_the_same_process_keeps_the_generation");
+  auto refused = desired;
+  refused.wormholes.push_back(listener);
+  refused.wormholes[1].externalAddress = IPAddress("2001:db8:ffff::44", true);
+  refused.wormholes[1].containerPort = 9443;
+  suite.expect(board.openWormholes(containerID, refused, restartedOwner) ==
+                   SwitchboardWormholeOperationStatus::rejected &&
+               settle() && read(changedState) && changedState.owner_generation == restarted.owner_generation,
+      "tcp_inventory_rolled_back_change_keeps_the_generation");
+  SwitchboardLocalWormholeOwner unprovenOwner = {};
+  unprovenOwner.incarnation = restartedOwner.incarnation;
+  suite.expect(board.openWormholes(containerID, desired, unprovenOwner) ==
+                   SwitchboardWormholeOperationStatus::applied &&
+               settle() && read(changedState) && changedState.owner_generation == restarted.owner_generation,
+      "tcp_inventory_same_process_without_a_proven_control_stream_keeps_the_generation");
+  ++unprovenOwner.incarnation;
+  suite.expect(board.openWormholes(containerID, rotated, unprovenOwner) ==
+                   SwitchboardWormholeOperationStatus::applied &&
+               settle() && read(changedState) && changedState.owner_generation != restarted.owner_generation,
+      "tcp_inventory_new_process_with_changed_state_gets_a_new_generation");
+  auto moved = rotated;
+  moved.wormholes[0].externalPort++;
+  const uint64_t beforeMove = changedState.owner_generation;
+  suite.expect(board.openWormholes(containerID, moved, unprovenOwner) ==
+                   SwitchboardWormholeOperationStatus::applied &&
+               settle() && read(changedState) && changedState.owner_generation != beforeMove,
+      "tcp_inventory_changed_public_tuple_gets_a_new_generation");
   dprintf(STDERR_FILENO, "TCP_INVENTORY_REPLAY_OWNERS initial=%llu duplicate=%llu warm=%llu reset=%llu\n",
       (unsigned long long)initial.owner_generation, (unsigned long long)duplicate.owner_generation,
       (unsigned long long)retained.owner_generation, (unsigned long long)replayed.owner_generation);
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
       "tcp_inventory_replay_completes_fake_ring_tasks");
   container.pidfd = -1;
+  neuron.finish(router, ingress);
+}
+
+// Moving a portal to another slot withdraws its definition until every map
+// holds its rows under the new one, so opening or closing one portal must not
+// move another.
+static void runPortalSlotsStayWithTheirPortals(TestSuite& suite)
+{
+  TestRing ring = {};
+  fakeKernel.reset();
+  BPFProgram router = {}, ingress = {};
+  PortalReplayNeuron neuron;
+  Switchboard& board = neuron.prepare(0x2469, 3, router, ingress);
+  board.setHostEgressRouter(&ingress);
+  Vector<IPPrefix> prefixes = {};
+  prefixes.push_back(IPPrefix("2001:db8::44", true, 128));
+  board.setHostedIngressPrefixes(prefixes);
+  const auto shape = [](uint16_t externalPort, uint32_t slot = 0) {
+    SwitchboardPortal portal = {};
+    portal.address = IPAddress("2001:db8::44", true);
+    portal.port = externalPort;
+    portal.proto = IPPROTO_TCP;
+    portal.slot = slot;
+    return portal;
+  };
+  // The slot from which both programs serve a portal, or MAX_PORTALS.
+  const auto slotOf = [&](uint16_t externalPort) -> uint32_t {
+    const portal_definition definition = shape(externalPort).generatePortalDefinition();
+    portal_meta atRouter = {}, atIngress = {};
+    return bpf_map_lookup_elem(routerPortalMapFD, &definition, &atRouter) == 0 &&
+                   bpf_map_lookup_elem(ingressPortalMapFD, &definition, &atIngress) == 0 && atRouter.slot == atIngress.slot
+               ? atRouter.slot : MAX_PORTALS;
+  };
+  const auto open = [&](uint32_t containerID, uint16_t externalPort) {
+    Wormhole listener = {};
+    listener.externalAddress = IPAddress("2001:db8::44", true);
+    listener.externalPort = externalPort;
+    listener.containerPort = 8443;
+    listener.layer4 = IPPROTO_TCP;
+    SwitchboardWormholeDesiredState desired = {};
+    desired.wormholes.push_back(listener);
+    return board.openWormholes(containerID, desired) == SwitchboardWormholeOperationStatus::applied;
+  };
+  const auto settle = [&](uint32_t containerID) {
+    bool receipt = false, result = false;
+    board.whenRingsReady(containerID, [&](bool ready) { receipt = true; result = ready; });
+    return ring.runUntil([&] { return receipt; }) && result;
+  };
+
+  // A predecessor serves two portals. The master reopens one of them first.
+  constexpr uint32_t first = 0x02010204u, second = 0x02010205u, third = 0x02010206u, waiting = 0x02010207u;
+  constexpr uint32_t firstSlot = 7, waitingSlot = MAX_PORTALS - 1;
+  bool seeded = true;
+  for (const auto& [containerID, externalPort, slot] : {std::tuple{first, uint16_t(4602), firstSlot},
+                                                        std::tuple{waiting, uint16_t(4609), waitingSlot}})
+  {
+    const SwitchboardPortal portal = shape(externalPort, slot);
+    switchboard_wormhole_target_key target = {};
+    seeded = seeded && SwitchboardRingTestAccess::targetKey(board, &portal, containerID, target);
+    for (int fd : {routerPortalMapFD, ingressPortalMapFD})
+      fakeKernel.seedRouting(fd, portal.generatePortalDefinition(), portal_meta{.flags = 0, .slot = slot});
+    for (int fd : {routerTargetMapFD, ingressTargetMapFD}) fakeKernel.seedRouting(fd, target, __u16(htons(8443)));
+  }
+  suite.expect(seeded && open(first, 4602) && open(second, 4603) && settle(second) && fakeKernel.routingDeletes == 0,
+               "switchboard_portal_slots_replay_withdraws_nothing");
+  const uint32_t secondSlot = slotOf(4603);
+  suite.expect(slotOf(4602) == firstSlot && slotOf(4609) == waitingSlot && secondSlot < MAX_PORTALS &&
+                   secondSlot != firstSlot && secondSlot != waitingSlot,
+               "switchboard_portal_slots_replay_keeps_the_predecessors_slots");
+
+  suite.expect(open(third, 4601) && settle(third) && fakeKernel.routingDeletes == 0 && slotOf(4601) < MAX_PORTALS &&
+                   slotOf(4602) == firstSlot && slotOf(4603) == secondSlot && slotOf(4609) == waitingSlot,
+               "switchboard_portal_slots_new_portal_moves_no_other");
+  const uint32_t thirdSlot = slotOf(4601);
+  board.closeWormholesToContainer(first);
+  suite.expect(settle(second) && slotOf(4601) == thirdSlot && slotOf(4603) == secondSlot,
+               "switchboard_portal_slots_closed_portal_moves_no_other");
+  suite.expect(open(first, 4602) && settle(first) && slotOf(4602) == firstSlot && slotOf(4601) == thirdSlot &&
+                   slotOf(4603) == secondSlot,
+               "switchboard_portal_slots_reopened_portal_gets_its_slot_back");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_portal_slots_drain_before_teardown");
   neuron.finish(router, ingress);
 }
 
@@ -3159,6 +3428,43 @@ static void runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(TestSuite& suite)
                "switchboard_inherited_adoption_drains_before_teardown");
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 
+  // A container that ended while this process was away is neither reopened nor
+  // closed. The master's set after its replay decides: a row of a container
+  // that it still names stays, and any other goes.
+  {
+    Switchboard replayed(eth);
+    SwitchboardRingTestAccess::installPrograms(replayed, router, ingress);
+    fakeKernel.reset();
+    suite.expect(inherited(served, 4601, 9, servedPortal, servedTarget) &&
+                     inherited(departed, 4602, 10, departedPortal, departedTarget),
+                 "switchboard_inherited_replay_rows_seeded");
+    auto pass = [&](uint64_t receiptID) {
+      bool receipt = false, value = false;
+      replayed.whenRingsReady(receiptID, [&](bool ready) { receipt = true; value = ready; });
+      SwitchboardRingTestAccess::syncPeerRuntime(replayed, router);
+      return ring.runUntil([&] { return receipt; }) && value;
+    };
+    auto *kept = SwitchboardRingTestAccess::addPortal(replayed, served, 4601);
+    kept->slot = 9;
+    suite.expect(SwitchboardRingTestAccess::generate(replayed, kept), "switchboard_inherited_replay_set_admits_ring");
+    SwitchboardRingTestAccess::accountContainer(replayed, served);
+    replayed.noteMasterWormholeContainers({served, departed});
+    suite.expect(pass(620) && pass(621) && SwitchboardRingTestAccess::adoptingInheritedRuntime(replayed) &&
+                     fakeKernel.routingContains(routerPortalMapFD, departedPortal) &&
+                     fakeKernel.routingContains(routerTargetMapFD, departedTarget),
+                 "switchboard_inherited_rows_of_a_container_the_master_names_stay");
+    replayed.noteMasterWormholeContainers({served});
+    suite.expect(pass(622) && pass(623) && !SwitchboardRingTestAccess::adoptingInheritedRuntime(replayed) &&
+                     fakeKernel.routingContains(routerPortalMapFD, servedPortal) &&
+                     fakeKernel.routingContains(routerTargetMapFD, servedTarget) &&
+                     !fakeKernel.routingContains(routerPortalMapFD, departedPortal) &&
+                     !fakeKernel.routingContains(routerTargetMapFD, departedTarget),
+                 "switchboard_inherited_rows_of_a_container_unknown_to_the_master_are_withdrawn");
+    suite.expect(ring.runUntil([&] { return replayed.quiesceRingPreparationForExec(); }),
+                 "switchboard_inherited_replay_set_drains_before_teardown");
+    SwitchboardRingTestAccess::detachFakePrograms(replayed, router, ingress);
+  }
+
   // While adoption lasts, an inherited definition whose slot another desired
   // portal now owns is still withdrawn before that slot's ring is replaced.
   Switchboard collided(eth);
@@ -3223,8 +3529,10 @@ int main()
   runOwnerFailuresRetry(suite, PublicationFailure::Inner);
   runOwnerFailuresRetry(suite, PublicationFailure::Outer);
   runOwnerFailuresRetry(suite, PublicationFailure::Metadata);
+  runFailedRingKeepsThePortalServing(suite);
   runNonQuicBalancerOptionalEgressMaps(suite);
   runIPv4SharedOwnerPublication(suite);
+  runIPv4ExternalPortChange(suite);
   runUDPRetirementPublication(suite);
   runIPv6EgressBindingPublication(suite);
   runLocalIngressAdmissionFollowsNeuronVerdict(suite);
@@ -3240,6 +3548,7 @@ int main()
   runNonQuicRoutingCancellation(suite);
   runNonQuicPortalRetirementBeforeRingReassignment(suite);
   runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(suite);
+  runPortalSlotsStayWithTheirPortals(suite);
   runQuicCidResetCancelsPending(suite);
   runQuicCidEmptyAdoptedMap(suite);
   runQuicCidTwoProgramCoalescing(suite);

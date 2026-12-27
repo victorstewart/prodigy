@@ -122,7 +122,6 @@ private:
   std::unique_ptr<BrainIaaS> providerDelegate;
   uint128_t clusterUUID = 0;
   uint64_t inventoryGeneration = 0;
-  bool inventoryRefreshDeclined = false;
 
   void advanceInventoryGeneration()
   {
@@ -149,8 +148,22 @@ private:
     return providerDelegate ? providerDelegate.get() : static_cast<const BrainIaaS *>(&bootstrapDelegate);
   }
 
-  void applyRuntimeEnvironment(void)
+  // A retirement or an elastic address saga must finish in the account that
+  // holds its machine or address. A fence therefore pins the provider and its
+  // scope, but not the credential: a rotated one may be the only one that can
+  // still finish the work.
+  bool fencedAccountChange(const ProdigyRuntimeEnvironmentConfig& requested) const
   {
+    return providerDelegate && (elasticAddressReleaseFenceActive || providerReconfigurationFenceActive) &&
+           (requested.kind != runtimeEnvironment.kind ||
+            requested.providerScope.equals(runtimeEnvironment.providerScope) == false);
+  }
+
+  void applyRuntimeEnvironment(bool sameAccount = false)
+  {
+    // What was bought or listed through the previous provider stays valid when
+    // the replacement acts in the same account.
+    const uint64_t keptGeneration = sameAccount && providerDelegate ? inventoryGeneration : 0;
     inventoryGeneration = 0;
     // A Brain without a cluster identity can discover bootstrap peers,
     // but must never open an account-wide cloud inventory.
@@ -162,22 +175,23 @@ private:
       // A replacement provider must keep acting only on this cluster.
       providerDelegate->configureClusterIdentity(clusterUUID);
     }
-    advanceInventoryGeneration();
+    if (keptGeneration && providerDelegate) inventoryGeneration = keptGeneration;
+    else advanceInventoryGeneration();
     providerReconfigurationPending = false;
+    pendingRuntimeEnvironment = {};
   }
 
   void applyPendingRuntimeEnvironment(BrainIaaS *completedDelegate)
   {
     if (completedDelegate != nullptr && providerReconfigurationPending &&
         activeDelegatedOperations == 0 &&
-        elasticAddressOperationBatchActive == false && elasticAddressReleaseFenceActive == false &&
-        providerReconfigurationFenceActive == false &&
+        elasticAddressOperationBatchActive == false && fencedAccountChange(pendingRuntimeEnvironment) == false &&
         completedDelegate == providerDelegate.get() &&
         completedDelegate->hasActiveControlOperations() == false)
     {
+      const bool sameAccount = prodigyRuntimeEnvironmentsShareAccount(pendingRuntimeEnvironment, runtimeEnvironment);
       prodigyOwnRuntimeEnvironmentConfig(pendingRuntimeEnvironment, runtimeEnvironment);
-      pendingRuntimeEnvironment = {};
-      applyRuntimeEnvironment();
+      applyRuntimeEnvironment(sameAccount);
       persistBootState();
     }
   }
@@ -324,7 +338,13 @@ public:
 
   MachineInventoryBinding machineInventoryBinding() const override
   {
-    if (providerDelegate && (providerReconfigurationPending || inventoryRefreshDeclined)) return {};
+    if (providerDelegate && providerReconfigurationPending)
+    {
+      // Nothing new starts with the outgoing credential. Work in flight keeps
+      // its binding unless its account changes.
+      if (prodigyRuntimeEnvironmentsShareAccount(pendingRuntimeEnvironment, runtimeEnvironment)) return {inventoryGeneration, false};
+      return {};
+    }
     return {inventoryGeneration, inventoryGeneration != 0 && providerDelegate != nullptr};
   }
 
@@ -355,27 +375,34 @@ public:
 
   void configureRuntimeEnvironment(const ProdigyRuntimeEnvironmentConfig& config) override
   {
-    if (elasticAddressReleaseFenceActive || providerReconfigurationFenceActive)
-    {
-      // Releasing a fence cannot attest a configuration we never applied.
-      inventoryRefreshDeclined = true;
-      return;
-    }
-    inventoryRefreshDeclined = false;
     ProdigyRuntimeEnvironmentConfig requestedEnvironment;
     prodigyOwnRuntimeEnvironmentConfig(config, requestedEnvironment);
     prodigyStripManagedCloudBootstrapCredentials(requestedEnvironment);
     prodigyApplyInternalRuntimeEnvironmentDefaults(requestedEnvironment);
+    const bool fenced = fencedAccountChange(requestedEnvironment);
     if (providerDelegate &&
-        (activeDelegatedOperations > 0 || providerDelegate->hasActiveControlOperations() ||
+        (fenced || activeDelegatedOperations > 0 || providerDelegate->hasActiveControlOperations() ||
          elasticAddressOperationBatchActive))
     {
+      if (requestedEnvironment == runtimeEnvironment)
+      {
+        // Every cluster change sends the whole configuration again. Replacing
+        // the provider for an unchanged one would make the result of a purchase
+        // in flight look like that of another account.
+        providerReconfigurationPending = false;
+        pendingRuntimeEnvironment = {};
+        return;
+      }
+      // The newest configuration replaces one that still waits. Until it is
+      // applied the inventory binding admits nothing new, so nothing is bought.
+      if (fenced) basics_log("provider configuration waits until machine retirements and elastic address changes in the current scope finish\n");
       prodigyOwnRuntimeEnvironmentConfig(requestedEnvironment, pendingRuntimeEnvironment);
       providerReconfigurationPending = true;
       return;
     }
+    const bool sameAccount = prodigyRuntimeEnvironmentsShareAccount(requestedEnvironment, runtimeEnvironment);
     prodigyOwnRuntimeEnvironmentConfig(requestedEnvironment, runtimeEnvironment);
-    applyRuntimeEnvironment();
+    applyRuntimeEnvironment(sameAccount);
     persistBootState();
   }
 
@@ -665,6 +692,13 @@ public:
       error.assign("provider elastic address prepare coroutine required"_ctv);
       co_return;
     }
+    if (providerReconfigurationPending)
+    {
+      // A new address in the old account would hold back the replacement.
+      plan = {};
+      error.assign("a provider configuration change is pending; retry the elastic address when it is applied"_ctv);
+      co_return;
+    }
 
     BrainIaaS *delegate = activeDelegate();
     DelegatedOperation operation(*this, delegate);
@@ -811,6 +845,13 @@ private:
     return persistentLocalNodeUUID;
   }
 
+public:
+
+  void setAsyncBootStatePersistence(AsyncBootStatePersistence persistence)
+  {
+    asyncBootStatePersistence = std::move(persistence);
+  }
+
   void persistBootState(void)
   {
     persistentBootState.bootstrapConfig = bootstrapConfig;
@@ -832,13 +873,6 @@ private:
     {
       basics_log("RuntimeAwareNeuronIaaS boot-state persist failed: %s\n", failure.c_str());
     }
-  }
-
-public:
-
-  void setAsyncBootStatePersistence(AsyncBootStatePersistence persistence)
-  {
-    asyncBootStatePersistence = std::move(persistence);
   }
 
   RuntimeAwareNeuronIaaS(ProdigyPersistentStateStore *store,

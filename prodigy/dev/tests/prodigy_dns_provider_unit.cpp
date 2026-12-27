@@ -318,6 +318,81 @@ static void testVultrReadsEveryPage(TestSuite& suite)
                 "dns_provider_vultr_rejects_pagination_that_does_not_advance");
 }
 
+// A record that already has the right address but another TTL is updated in
+// place: one write, to that record, and never a delete.
+template <class Provider>
+static void testUpsertWritesChangedTTL(TestSuite& suite,
+                                       const char *providerName,
+                                       const char *liveRecord,
+                                       MultiCurlClient::Method method,
+                                       const char *writeURL,
+                                       const char *writtenTTL,
+                                       const char *update,
+                                       const char *unchanged)
+{
+   ProdigyDNSRecordBinding record = {};
+   record.provider.assign(providerName);
+   record.zone = "example.com"_ctv;
+   record.name = "api.example.com."_ctv;
+   record.type = "A"_ctv;
+   record.values.push_back("203.0.113.10"_ctv);
+   record.ttl = 60;
+   ApiCredential credential = {};
+   credential.material = "token"_ctv;
+   credential.metadata["subscriptionID"_ctv] = "sub"_ctv;
+   credential.metadata["resourceGroup"_ctv] = "group"_ctv;
+   String failure;
+
+   RecordingHTTPProvider<Provider> changed = {};
+   changed.responses.emplace_back().assign(liveRecord);
+   changed.responses.emplace_back().assign("{\"success\":true}"_ctv);
+   suite.expect(run(changed, Op::upsert, record, credential, failure) && changed.requests.size() == 2 &&
+                    changed.requests[1].method == method &&
+                    contains(changed.requests[1].url, writeURL) &&
+                    contains(changed.requests[1].body, writtenTTL),
+                update);
+
+   RecordingHTTPProvider<Provider> same = {};
+   same.responses = changed.responses;
+   record.ttl = 300;
+   suite.expect(run(same, Op::upsert, record, credential, failure) && same.requests.size() == 1, unchanged);
+}
+
+static void testUpsertTTL(TestSuite& suite)
+{
+   testUpsertWritesChangedTTL<CloudflareDNSProvider>(suite, "cloudflare",
+                                                     "{\"success\":true,\"result\":[{\"id\":\"rec-1\",\"type\":\"A\",\"name\":\"api.example.com\",\"content\":\"203.0.113.10\",\"proxied\":false,\"ttl\":300}]}",
+                                                     MultiCurlClient::Method::patch, "/dns_records/rec-1", "\"ttl\":60",
+                                                     "dns_provider_cloudflare_upsert_updates_live_ttl_in_place",
+                                                     "dns_provider_cloudflare_matching_ttl_skips_write");
+   testUpsertWritesChangedTTL<VultrDNSProvider>(suite, "vultr-dns",
+                                                "{\"records\":[{\"id\":\"rec-1\",\"type\":\"A\",\"name\":\"api\",\"data\":\"203.0.113.10\",\"priority\":0,\"ttl\":300}]}",
+                                                MultiCurlClient::Method::patch, "/records/rec-1", "{\"ttl\":60}",
+                                                "dns_provider_vultr_upsert_updates_live_ttl_in_place",
+                                                "dns_provider_vultr_matching_ttl_skips_write");
+   testUpsertWritesChangedTTL<AzureDNSProvider>(suite, "azure-dns",
+                                                "{\"properties\":{\"TTL\":300,\"ARecords\":[{\"ipv4Address\":\"203.0.113.10\"}]}}",
+                                                MultiCurlClient::Method::put, "/dnsZones/example.com/A/api?", "{\"properties\":{\"TTL\":60,\"ARecords\":[{\"ipv4Address\":\"203.0.113.10\"}]}}",
+                                                "dns_provider_azure_upsert_updates_live_ttl_in_place",
+                                                "dns_provider_azure_matching_ttl_skips_write");
+
+   // Cloudflare reports TTL 1 for a proxied record, whatever was asked.
+   ProdigyDNSRecordBinding record = {};
+   record.provider = "cloudflare"_ctv;
+   record.zone = "zone"_ctv;
+   record.name = "api.example.com"_ctv;
+   record.type = "A"_ctv;
+   record.values.push_back("203.0.113.10"_ctv);
+   record.ttl = 60;
+   ApiCredential credential = {};
+   credential.material = "token"_ctv;
+   String failure;
+   RecordingHTTPProvider<CloudflareDNSProvider> proxied = {};
+   proxied.responses.emplace_back().assign("{\"success\":true,\"result\":[{\"id\":\"rec-1\",\"type\":\"A\",\"name\":\"api.example.com\",\"content\":\"203.0.113.10\",\"proxied\":true,\"ttl\":1}]}"_ctv);
+   suite.expect(run(proxied, Op::upsert, record, credential, failure) && proxied.requests.size() == 1,
+                "dns_provider_cloudflare_proxied_ttl_is_not_rewritten");
+}
+
 int main(void)
 {
    TestSuite suite;
@@ -326,5 +401,6 @@ int main(void)
    testGcpDeletionsUseLiveTTL(suite);
    testZoneAndBearerChecks(suite);
    testVultrReadsEveryPage(suite);
+   testUpsertTTL(suite);
    return suite.failed == 0 ? 0 : 1;
 }

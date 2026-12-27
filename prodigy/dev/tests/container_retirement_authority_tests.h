@@ -972,6 +972,137 @@ static void testReplacementDrainCoversUDPOnlySource(TestSuite& suite)
                "udp_only_drain_receipt_completes_the_stop_and_leaves_no_drain_set");
 }
 
+// A master that is lost after it planned a rollout's retirements leaves them
+// to the next one, which must plan them again. A drain under way is replicated
+// and stays one.
+static void testPlannedRetirementIsPlannedAgainByTheNextMaster(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ContainerView& source = fixture.source;
+  BrainReplicatedContainerRuntimeState planned = {}, draining = {};
+  source.state = ContainerState::aboutToDestroy;
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&source, source.wormholes);
+  const bool capturedDrain = fixture.brain.captureReplicatedContainerRuntimeState(&source, draining);
+  source.replacementTCPDrain = source.destructionWaiterDeploymentID = 0;
+  fixture.brain.pendingReplacementTCPRetirements.clear();
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&source, source.wormholes);
+  suite.require(capturedDrain && fixture.brain.captureReplicatedContainerRuntimeState(&source, planned),
+                "inherited_retirement_fixture_captures_both_rows");
+
+  fixture.brain.weAreMaster = false;
+  (void)fixture.brain.applyReplicatedContainerRuntimeStateNow(draining);
+  suite.expect(source.state == ContainerState::aboutToDestroy && source.replacementTCPDrain == fixture.member.deploymentID,
+               "inherited_drain_goes_on");
+  (void)fixture.brain.applyReplicatedContainerRuntimeStateNow(planned);
+  suite.expect(source.state == ContainerState::healthy && source.replacementTCPDrain == 0,
+               "inherited_planned_retirement_is_no_longer_marked");
+  fixture.successor.state = DeploymentState::deploying;
+  fixture.successor.scheduleRemainingPreviousStatelessDestruction("promotion");
+  suite.expect(fixture.successor.toSchedule.size() == 1 && source.plannedWork != nullptr,
+               "inherited_rollout_retires_its_predecessor");
+  fixture.successor.toSchedule.clear();
+  source.plannedWork = nullptr;
+}
+
+// A new master takes over while a scale-in or a move drains a replica. The
+// replica holds no slot, so its end leaves the counts at what still runs and
+// a later loss is replaced.
+static void testInheritedDrainHoldsNoSlot(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ApplicationDeployment& deployment = fixture.retiring;
+  ContainerView& source = fixture.source;
+  ContainerView& member = fixture.member;
+  fixture.successor.containers.erase(&member);
+  fixture.successor.previous = nullptr;
+  deployment.next = nullptr;
+  deployment.state = DeploymentState::running;
+  deployment.plan.stateless.nBase = deployment.nTargetBase = 1;
+  member.deploymentID = source.deploymentID;
+  deployment.containers.insert(&member);
+  source.lifetime = member.lifetime = ApplicationLifetime::base;
+  source.replacementTCPDrain = source.destructionWaiterDeploymentID = source.deploymentID;
+  source.state = ContainerState::aboutToDestroy;
+
+  deployment.rebuildRecoveredContainerCounts();
+  suite.expect(deployment.nDeployedBase == 1 && deployment.countPerMachine[&fixture.owner] == 1,
+               "inherited_drain_holds_no_slot");
+  fixture.brain.completeReplacementTCPRetirement(&deployment, &source);
+  suite.expect(fixture.sourceDestroyed() && deployment.nDeployedBase == 1 && deployment.nHealthyBase == 1,
+               "inherited_drain_leaves_the_counts_of_the_replica_that_stays");
+  deployment.containers.erase(&member);
+}
+
+// The second replica of a new version crashes while a predecessor's replica
+// drains behind the first. The rollout fails and the predecessor serves on with that
+// replica: it is not replaced, and no later version waits for it to leave.
+static void testFailedRolloutKeepsItsDrainingReplica(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ApplicationDeployment& serving = fixture.retiring;
+  ApplicationDeployment& failing = fixture.successor;
+  ContainerView& source = fixture.source;
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&source, source.wormholes);
+  serving.plan.stateless.nBase = serving.nTargetBase = 2;
+  serving.nDeployedBase = serving.nHealthyBase = 1;
+  failing.plan.stateless.nBase = failing.nTargetBase = failing.nDeployedBase = 2;
+  failing.nHealthyBase = 1;
+  failing.state = DeploymentState::deploying;
+  source.lifetime = fixture.member.lifetime = ApplicationLifetime::base;
+  source.state = ContainerState::aboutToDestroy;
+  ContainerView *crashing = new ContainerView();
+  crashing->uuid = uint128_t(0x5B23);
+  crashing->applicationID = fixture.member.applicationID;
+  crashing->deploymentID = fixture.member.deploymentID;
+  crashing->lifetime = ApplicationLifetime::base;
+  crashing->state = ContainerState::scheduled;
+  crashing->machine = &fixture.router;
+  failing.containers.insert(crashing);
+  fixture.brain.containers.insert_or_assign(crashing->uuid, crashing);
+  failing.waitingOnContainers.insert_or_assign(crashing, ContainerState::healthy);
+  failing.waitingOnContainers.insert_or_assign(&source, ContainerState::destroyed);
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.clearQueues();
+
+  failing.containerFailed(crashing, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  suite.expect(failing.state == DeploymentState::failed && serving.state == DeploymentState::running && source.state == ContainerState::healthy &&
+                   serving.toSchedule.empty() && serving.containers.size() == 1 && serving.nDeployedBase == 1,
+               "failed_rollout_replaces_no_replica_that_drained");
+
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.confirmEveryRouter();
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.brain.driveRestoredReplacement(&source);
+  suite.expect(source.state == ContainerState::healthy && source.replacementTCPDrain == 0 && source.replacementAwaitingSuccessor == 0 &&
+                   source.destructionWaiterDeploymentID == 0 && serving.nHealthyBase == 1 &&
+                   !fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+               "failed_rollout_returns_the_draining_replica_to_service");
+  suite.expect(failing.endFailedRollout() && failing.waitingOnContainers.empty(),
+               "failed_rollout_does_not_wait_for_the_replica_it_kept");
+}
+
+// A new master finds a replica draining behind a version that has failed.
+static void testInheritedDrainOfAFailedRolloutEnds(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ApplicationDeployment& serving = fixture.retiring;
+  ContainerView& source = fixture.source;
+  serving.plan.stateless.nBase = serving.nTargetBase = 1;
+  source.lifetime = ApplicationLifetime::base;
+  source.state = ContainerState::aboutToDestroy;
+  fixture.successor.state = DeploymentState::failed;
+  serving.state = DeploymentState::running;
+  serving.rebuildRecoveredContainerCounts();
+  suite.expect(serving.nDeployedBase == 1 && serving.nHealthyBase == 1, "inherited_failed_rollout_drain_keeps_its_slot");
+  fixture.drainConfirmed();
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.confirmEveryRouter();
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.brain.driveRestoredReplacement(&source);
+  suite.expect(source.state == ContainerState::healthy && source.replacementAwaitingSuccessor == 0,
+               "inherited_failed_rollout_drain_returns_to_service");
+}
+
 // Successor lost mid-drain: the source is restored, nothing is killed, and
 // it drains again once a successor covers it.
 static void testReplacementDrainRestoresOnSuccessorLoss(TestSuite& suite)
@@ -1032,8 +1163,8 @@ static void testReplacementDrainRestoreRacingStop(TestSuite& suite)
                "restore_racing_the_stop_completes_on_the_stop_path_with_nothing_draining");
 }
 
-// A restore that a router never confirms ends at the bound on the immediate
-// stop path, and names that router.
+// Another instance serves: a restore that a router never confirms ends at the
+// bound on the immediate stop path, and names that router.
 static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
 {
   ReplacementDrainFixture fixture(IPPROTO_UDP);
@@ -1042,6 +1173,9 @@ static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
   fixture.brain.driveReplacementTCPRetirement(&fixture.source);
   fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
   fixture.clearQueues();
+  // The member is back, routed by every router that routes the source.
+  fixture.member.state = ContainerState::healthy;
+  fixture.member.wormholeRuntimePendingMachines.insert(fixture.router.fragment);
   fixture.source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
   fixture.brain.spinApplicationProgressMessages.clear();
   fixture.brain.driveReplacementTCPRetirement(&fixture.source);
@@ -1053,6 +1187,92 @@ static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
                    drainReportHas(fixture.brain.spinApplicationProgressMessages[0], std::string_view("restore unconfirmed")) &&
                    drainReportHasText(fixture.brain.spinApplicationProgressMessages[0], routerName),
                "unconfirmed_restore_stops_immediately_at_the_bound_and_names_the_router");
+}
+
+// The restored source is the last instance that serves: a router that never
+// confirms it does not end it. It leaves once another instance serves, with
+// its own process, or when its deployment is removed or replaced.
+static void testReplacementDrainKeepsTheLastServingSource(TestSuite& suite)
+{
+  enum class End { anotherServes, processGone, removed, confirmed, newerPlan };
+  for (End end : {End::anotherServes, End::processGone, End::removed, End::confirmed, End::newerPlan})
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    ContainerView& source = fixture.source;
+    auto& brain = fixture.brain;
+    fixture.drainConfirmed();
+    fixture.member.state = ContainerState::crashedRestarting;
+    brain.driveReplacementTCPRetirement(&source);
+    fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
+    fixture.clearQueues();
+    const int64_t bound = Brain::replacementDrainHardEndMs + 1;
+    source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - bound;
+    source.replacementTCPRouterRenewals.insert_or_assign(fixture.router.fragment,
+        ContainerView::ReplacementTCPRouterRenewal{fixture.router.neuron.ioGeneration, Time::msSinceBoot() - 1});
+    brain.spinApplicationProgressMessages.clear();
+    brain.renewedNeuronControlFragments.clear();
+    for (int pass = 0; pass < 3; ++pass) brain.driveReplacementTCPRetirement(&source);
+    suite.expect(!fixture.queued(NeuronTopic::killContainer) && !fixture.queued(NeuronTopic::stopDrainedReplacement) &&
+                     source.replacementRestoring && brain.spinApplicationProgressMessages.size() == 1 &&
+                     drainReportHas(brain.spinApplicationProgressMessages[0], std::string_view("serves on until another instance")),
+                 "unconfirmed_restore_keeps_the_last_serving_source_and_says_so_once");
+
+    // The router comes back on a new stream: the restore is published again.
+    fixture.router.neuron.ioGeneration += 1;
+    source.wormholeRuntimePendingMachines.clear();
+    source.wormholeRuntimeFailedMachines.clear();
+    brain.driveReplacementTCPRetirement(&source);
+    SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+    suite.expect(fixture.lastPublication(fixture.router, action) && action == SwitchboardWormholeRetirement::restore,
+                 "held_restore_is_published_again_on_a_new_stream");
+    // It refuses still: its stream is renewed, at a slower pace.
+    const size_t before = brain.renewedNeuronControlFragments.size();
+    source.replacementTCPRouterRenewals[fixture.router.fragment].atMs = Time::msSinceBoot() - Brain::replacementTCPRouterWithdrawalTimeoutMs - 1;
+    brain.driveReplacementTCPRetirement(&source);
+    const size_t early = brain.renewedNeuronControlFragments.size();
+    source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementRestoreHeldRenewalMs - 1;
+    source.replacementTCPRouterRenewals[fixture.router.fragment].atMs = Time::msSinceBoot() - Brain::replacementRestoreHeldRenewalMs - 1;
+    brain.driveReplacementTCPRetirement(&source);
+    suite.expect(early == before && brain.renewedNeuronControlFragments.size() == before + 1,
+                 "held_restore_renews_the_stream_of_a_refusing_router");
+    fixture.clearQueues();
+
+    switch (end)
+    {
+      case End::anotherServes:
+        fixture.member.state = ContainerState::healthy;
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(fixture.queued(NeuronTopic::killContainer) && source.replacementTCPDrain == 0,
+                     "held_source_stops_once_another_instance_serves");
+        break;
+      case End::processGone:
+        brain.containerRetirementInventoryByMachine[fixture.owner.uuid].authorityEpoch = brain.masterAuthorityEpoch;
+        brain.containerRetirementInventoryByMachine[fixture.owner.uuid].ioGeneration = fixture.owner.neuron.ioGeneration;
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(fixture.queued(NeuronTopic::killContainer) && source.replacementTCPDrain == 0,
+                     "held_source_ends_when_its_machine_no_longer_has_it");
+        break;
+      case End::removed:
+        fixture.retiring.next = nullptr;
+        fixture.successor.previous = nullptr;
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(fixture.queued(NeuronTopic::killContainer) && source.replacementTCPDrain == 0,
+                     "held_source_stops_when_its_deployment_is_removed");
+        break;
+      case End::confirmed:
+        fixture.receipt(fixture.router, SwitchboardWormholeOperationStatus::applied);
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(source.replacementTCPDrain == 0 && !source.replacementRestoring && !source.replacementRestoreHeld &&
+                         source.replacementAwaitingSuccessor == fixture.member.deploymentID,
+                     "held_restore_completes_when_the_last_router_confirms");
+        break;
+      case End::newerPlan:
+        fixture.member.state = ContainerState::healthy;
+        suite.expect(ApplicationDeployment::choosePlannedStopDrain(&fixture.retiring, &source) && !source.replacementRestoring,
+                     "held_source_drains_behind_a_newer_plan");
+        break;
+    }
+  }
 }
 
 // A Brain takeover mid-drain: the new master rebuilds the drain, or the
@@ -1112,6 +1332,104 @@ static void testReplacementDrainSurvivesTakeover(TestSuite& suite)
                    "takeover_mid_drain_completes_the_stop_and_leaves_no_drain_set");
     }
   }
+}
+
+// The source's machine rebooted during the drain: its Neuron has neither the
+// container nor the exit receipt, so it leaves every stop unanswered. Only an
+// inventory of this authority and stream, received after the stop, says so.
+static void testReplacementDrainEndsWhenTheMachineLostTheSource(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  Brain& brain = fixture.brain;
+  Machine& owner = fixture.owner;
+  for (ContainerView *container : {&fixture.source, &fixture.member})
+  {
+    container->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, owner.fragment, container->fragment);
+    container->addresses.emplace_back(container->meshAddress, uint8_t(128));
+    owner.upsertContainerIndexEntry(container->deploymentID, container);
+  }
+  fixture.drainConfirmed();
+  brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.require(fixture.queued(NeuronTopic::stopDrainedReplacement), "lost_source_fixture_sent_the_stop");
+  const auto drive = [&](int64_t elapsedMs) {
+    fixture.clearQueues();
+    fixture.source.replacementTCPStopSentAtMs -= elapsedMs;
+    fixture.source.replacementTCPStopUnansweredSinceMs -= elapsedMs;
+    if (auto last = brain.containerRetirementInventoryByMachine.find(owner.uuid);
+        last != brain.containerRetirementInventoryByMachine.end()) last->second.receivedAtMs -= elapsedMs;
+    brain.driveReplacementTCPRetirement(&fixture.source);
+  };
+  const auto inventory = [&](uint64_t epoch, uint64_t ioGeneration, int64_t receivedAtMs) {
+    Brain::ContainerRetirementInventory reported = {};
+    reported.authorityEpoch = epoch;
+    reported.ioGeneration = ioGeneration;
+    reported.receivedAtMs = receivedAtMs;
+    reported.present.insert(fixture.member.uuid);
+    brain.containerRetirementInventoryByMachine.insert_or_assign(owner.uuid, std::move(reported));
+  };
+  // The Neuron's own reply, with or without the source.
+  const auto deliverInventory = [&](bool withSource) {
+    String upload = {};
+    const uint32_t headerOffset = Message::appendHeader(upload, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = brain.brainConfig.datacenterFragment;
+    fragment.mpfx[0] = uint8_t(owner.fragment >> 16);
+    fragment.mpfx[1] = uint8_t(owner.fragment >> 8);
+    fragment.mpfx[2] = uint8_t(owner.fragment);
+    Message::appendAlignedBuffer<Alignment::one>(upload, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    const auto append = [&](ContainerView& container, ApplicationDeployment& deployment) {
+      String serialized = {};
+      BitseryEngine::serialize(serialized, container.generatePlan(deployment.plan));
+      Message::appendValue(upload, serialized);
+    };
+    append(fixture.member, fixture.successor);
+    if (withSource) append(fixture.source, fixture.retiring);
+    Message::finish(upload, headerOffset);
+    brain.neuronHandler(&owner.neuron, reinterpret_cast<Message *>(upload.data()));
+  };
+
+  drive(5'000);
+  suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement) && !owner.stateUploadRequestPending,
+               "unanswered_stop_is_sent_again_and_asks_for_no_inventory_yet");
+
+  const int64_t limitMs = 2 * 1000 * int64_t(prodigyStatelessStopTimeoutSeconds);
+  drive(limitMs);
+  suite.expect(!fixture.sourceDestroyed() && owner.stateUploadRequestPending &&
+                   fixture.queued(NeuronTopic::stopDrainedReplacement),
+               "stop_unanswered_for_long_asks_for_an_inventory");
+  if (fixture.sourceDestroyed()) return;
+
+  const int64_t now = Time::msSinceBoot();
+  inventory(brain.masterAuthorityEpoch, owner.neuron.ioGeneration, fixture.source.replacementTCPStopUnansweredSinceMs - 1);
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed(), "inventory_from_before_the_stop_settles_no_drain");
+  if (fixture.sourceDestroyed()) return;
+  inventory(brain.masterAuthorityEpoch + 1, owner.neuron.ioGeneration, now);
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed(), "inventory_of_another_authority_epoch_settles_no_drain");
+  if (fixture.sourceDestroyed()) return;
+  inventory(brain.masterAuthorityEpoch, owner.neuron.ioGeneration - 1, now);
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed(), "inventory_of_an_earlier_stream_settles_no_drain");
+  if (fixture.sourceDestroyed()) return;
+
+  deliverInventory(true);
+  suite.expect(!owner.stateUploadRequestPending && owner.runtimeReady, "lost_source_inventory_reply_is_accepted");
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed() && fixture.queued(NeuronTopic::stopDrainedReplacement) &&
+                   !owner.stateUploadRequestPending,
+               "source_still_on_its_machine_is_only_told_to_stop_again");
+  if (fixture.sourceDestroyed()) return;
+
+  drive(limitMs);
+  suite.expect(owner.stateUploadRequestPending, "source_that_does_not_stop_is_looked_for_again");
+  deliverInventory(false);
+  suite.expect(!fixture.sourceDestroyed(), "an_inventory_alone_ends_no_drain");
+  if (fixture.sourceDestroyed()) return;
+  drive(5'000);
+  suite.expect(fixture.sourceDestroyed() && !brain.pendingReplacementTCPRetirements.contains(fixture.sourceUUID) &&
+                   !fixture.queued(NeuronTopic::killContainer) && !fixture.retiring.containers.contains(fixture.sourceView),
+               "source_absent_from_the_inventory_after_the_stop_ends_its_drain");
 }
 
 // (d) Every planned stop drains behind a member of the same endpoints: for

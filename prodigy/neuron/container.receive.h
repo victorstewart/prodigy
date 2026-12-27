@@ -230,18 +230,31 @@ namespace ProdigyReceive
     return volume.treeid;
   }
 
-  // The marker is complete and synced before btrfs receive starts.
+  // The marker is complete and synced before btrfs receive starts. A failure
+  // names the step and its errno, which nothing afterwards can recover.
   static inline bool prepare(int store, const std::string& name, pid_t pid, uint64_t start, String *failure)
   {
+    const auto refused = [failure](const char *step)
+    {
+      const int error = errno;
+      if (failure)
+        failure->snprintf<"cannot prepare private receive directory: {} errno={itoa}({})"_ctv>(
+            String(step), error, String(strerror(error)));
+      return false;
+    };
     ProdigyBundleArtifactFD scratch, metadata, marker;
     scratch = ProdigyStorageOwnership::openEntry(store, name, true);
-    if (scratch < 0 || mkdirat(scratch, ".prodigy-private", 0700) || mkdirat(scratch, "workspace", 0700)) return false;
+    if (scratch < 0) return refused("open");
+    if (mkdirat(scratch, ".prodigy-private", 0700)) return refused("create metadata");
+    if (mkdirat(scratch, "workspace", 0700)) return refused("create workspace");
     metadata = ProdigyStorageOwnership::openEntry(scratch, ".prodigy-private", true);
-    if (metadata < 0) return false;
+    if (metadata < 0) return refused("open metadata");
     marker = openat(metadata, "create.pending", O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (marker < 0 || !writeToFileDescriptor(marker, pendingCreatePayload(pid, start), failure)) return false;
+    if (marker < 0) return refused("create marker");
+    if (!writeToFileDescriptor(marker, pendingCreatePayload(pid, start))) return refused("write marker");
     marker = -1;
-    return !syncfs(store);
+    if (syncfs(store)) return refused("syncfs");
+    return true;
   }
 
   static inline bool listDirectoryEntriesAt(int directoryFD, Vector<String>& entries, String *failureReport = nullptr)
@@ -472,7 +485,7 @@ namespace ProdigyReceive
     if (prepare(store, name, getpid(), intent.start, failure)) return true;
     // Only this creator may unwind a failed setup, after the directory
     // was actually created. Recovery must reject a still-live creator.
-    if (!finish(store, intent, failure)) return false;
-    return ProdigyStorageOwnership::fail(failure, "cannot prepare private receive directory");
+    (void)finish(store, intent, failure);
+    return false;
   }
 }

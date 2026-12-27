@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import socket
+import sys
 from enum import Enum, auto
 
 from prodigy_sdk import (
@@ -148,6 +149,8 @@ async def next_active_pairing(
          return pairing
 
 
+# Serves every subscriber for as long as the process runs: a rolling update
+# brings new ones. The future completes with the first exchange.
 async def start_advertiser_server(
    port: int,
    dispatch: MeshDispatch,
@@ -172,23 +175,14 @@ async def start_advertiser_server(
             await writer.drain()
          if not completed.done():
             completed.set_result(Role.ADVERTISER)
-      except BaseException as error:
-         if not completed.done():
-            completed.set_exception(error)
+      except Exception as error:
+         # One broken subscriber does not end the advertiser.
+         print(f"mesh subscriber failed: {error!r}", file=sys.stderr)
       finally:
          writer.close()
-         await writer.wait_closed()
 
    server = await asyncio.start_server(handle, host="::", port=port, family=socket.AF_INET6)
    return server, completed
-
-
-async def run_advertiser_server(server: asyncio.AbstractServer, completed: asyncio.Future[Role]) -> Role:
-   try:
-      return await completed
-   finally:
-      server.close()
-      await server.wait_closed()
 
 
 async def run_subscriber(pairing: SubscriptionPairing) -> Role:
@@ -237,6 +231,7 @@ async def main() -> None:
    mesh_complete = False
    mesh_started = role is Role.ADVERTISER
    ready_sent = False
+   server: asyncio.AbstractServer | None = None
 
    if role is Role.ADVERTISER:
       server, completed = await start_advertiser_server(
@@ -248,7 +243,7 @@ async def main() -> None:
       await neuron.ready()
       ready_sent = True
       reactor.source(next_active_pairing(dispatch.advertisements))
-      reactor.source(run_advertiser_server(server, completed))
+      reactor.source(completed)
    else:
       # The Brain sends no pairing until this container is runtime-ready.
       await neuron.runtime_ready()
@@ -270,6 +265,8 @@ async def main() -> None:
          # Neuron on PRODIGY_NEURON_LISTENER_FD and re-sends runtimeReady and
          # ready itself. CLOSED means the stream ended for good (no listener).
          case ReactorEvent(neuron=NeuronEvent.SHUTDOWN | NeuronEvent.CLOSED):
+            if server is not None:
+               server.close()
             return
 
       if not ready_sent and pairing_seen and mesh_complete:

@@ -1335,7 +1335,7 @@ impl<'a> View<'a, '_> {
                         self.p.button(rect(x, y, w, 50.0), "Done", 17.0, Kind::Primary, None, Action::Close);
                         return y + 50.0;
                     }
-                    Some(Raise::Asking) => {
+                    Some(Raise::Asking { .. }) => {
                         let y = y + self.p.para(x, y, w, "Changing the budget…", 26.0, Bold, ink) + 6.0;
                         return y + self.p.para(x, y, w, &format!("{machines} machines, from {now} to {next}."), 15.0, Regular, sub) + 40.0;
                     }
@@ -1413,6 +1413,13 @@ impl<'a> View<'a, '_> {
                 let text = format!("Remove {} from this {}", self.cluster_name(), self.ui.device_kind);
                 self.p.button(rect(x, y, w, 48.0), &text, 16.0, Kind::Plain, None, Action::AskLeave);
                 y + 48.0
+            }
+            Sheet::Leave if matches!(state.live.raise, Some(Raise::Asking { .. })) => {
+                let y = y + self.p.para(x, y, w, "A budget change is not finished", 26.0, Bold, ink) + 6.0;
+                let text = "Its outcome can be asked for only with this device’s key. This takes two minutes at most.";
+                let y = y + self.p.para(x, y, w, text, 15.0, Regular, sub) + 20.0;
+                self.p.button(rect(x, y, w, 50.0), "Close", 17.0, Kind::Primary, None, Action::Close);
+                y + 50.0
             }
             Sheet::Leave => {
                 let title = format!("Remove {}?", self.cluster_name());

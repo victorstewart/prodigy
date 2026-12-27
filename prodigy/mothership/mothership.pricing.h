@@ -306,6 +306,22 @@ static inline void mothershipCountryDisplayFromKey(const String& key, String& di
   {
     display.assign("New Zealand"_ctv);
   }
+  else if (key.equal("indonesia"_ctv))
+  {
+    display.assign("Indonesia"_ctv);
+  }
+  else if (key.equal("malaysia"_ctv))
+  {
+    display.assign("Malaysia"_ctv);
+  }
+  else if (key.equal("thailand"_ctv))
+  {
+    display.assign("Thailand"_ctv);
+  }
+  else if (key.equal("bahrain"_ctv))
+  {
+    display.assign("Bahrain"_ctv);
+  }
   else if (key.equal("norway"_ctv))
   {
     display.assign("Norway"_ctv);
@@ -650,16 +666,22 @@ static inline bool mothershipResolveAwsRegionCountry(const String& region, Strin
       {"eu-south-2",     "spain"             },
       {"af-south-1",     "southafrica"       },
       {"me-central-1",   "unitedarabemirates"},
+      {"me-south-1",     "bahrain"           },
       {"il-central-1",   "israel"            },
       {"ap-south-1",     "india"             },
       {"ap-south-2",     "india"             },
       {"ap-east-1",      "hongkong"          },
+      {"ap-east-2",      "taiwan"            },
       {"ap-northeast-1", "japan"             },
       {"ap-northeast-2", "southkorea"        },
       {"ap-northeast-3", "japan"             },
       {"ap-southeast-1", "singapore"         },
       {"ap-southeast-2", "australia"         },
-      {"ap-southeast-4", "australia"         }
+      {"ap-southeast-3", "indonesia"         },
+      {"ap-southeast-4", "australia"         },
+      {"ap-southeast-5", "malaysia"          },
+      {"ap-southeast-6", "newzealand"        },
+      {"ap-southeast-7", "thailand"          }
   };
 
   countryKey.clear();
@@ -1410,8 +1432,20 @@ static inline bool mothershipParseMemoryTextMB(const String& text, uint32_t& mem
     return false;
   }
 
+  // "1,952 GiB": a comma before exactly three digits only groups them.
+  auto digitAt = [&](uint64_t index) {
+    return index < text.size() && std::isdigit(static_cast<unsigned char>(text[index]));
+  };
   String ownedText = {};
-  ownedText.assign(text);
+  for (uint64_t index = 0; index < text.size(); ++index)
+  {
+    const bool groups = text[index] == ',' && index > 0 && digitAt(index - 1) && digitAt(index + 1) &&
+                        digitAt(index + 2) && digitAt(index + 3) && digitAt(index + 4) == false;
+    if (groups == false)
+    {
+      ownedText.append(text[index]);
+    }
+  }
   char *end = nullptr;
   double value = std::strtod(ownedText.c_str(), &end);
   if (end == nullptr || end == ownedText.c_str() || std::isfinite(value) == false || value <= 0.0)
@@ -1479,6 +1513,18 @@ static inline uint32_t mothershipParseNetworkPerformanceMbps(const String& perfo
     return 0;
   }
 
+  // "4x 100 Gigabit": four network cards of 100 each.
+  if (*end == 'x' || *end == 'X')
+  {
+    char *speed = end + 1;
+    const double perCard = std::strtod(speed, &end);
+    if (end == speed || std::isfinite(perCard) == false || perCard <= 0.0)
+    {
+      return 0;
+    }
+    value *= perCard;
+  }
+
   String suffix = {};
   while (end && *end != '\0' && std::isspace(unsigned(*end)))
   {
@@ -1517,6 +1563,15 @@ static inline bool mothershipJsonGetString(simdjson::dom::element object, const 
 
   value.assign(text);
   return true;
+}
+
+// For a nested lookup. Converting the result of a lookup that found nothing to
+// an element throws, so an absent parent has to be read as an absent value.
+static inline bool mothershipJsonGetString(simdjson::simdjson_result<simdjson::dom::element> object, const char *key, String& value)
+{
+  value.clear();
+  simdjson::dom::element element;
+  return object.get(element) == simdjson::SUCCESS && mothershipJsonGetString(element, key, value);
 }
 
 static inline bool mothershipJsonGetUInt32StringOrNumber(simdjson::dom::element object, const char *key, uint32_t& value)
@@ -1604,6 +1659,13 @@ static inline bool mothershipJsonMoneyMicrousd(simdjson::dom::element money, uin
   }
 
   return false;
+}
+
+static inline bool mothershipJsonMoneyMicrousd(simdjson::simdjson_result<simdjson::dom::element> money, uint64_t& microusd)
+{
+  microusd = 0;
+  simdjson::dom::element element;
+  return money.get(element) == simdjson::SUCCESS && mothershipJsonMoneyMicrousd(element, microusd);
 }
 
 static inline void mothershipOfferSelectionKey(const String& providerMachineType, MachineConfig::MachineKind kind, String& key)
@@ -1724,6 +1786,7 @@ static inline Machine mothershipBuildSyntheticMachineFromOffer(
   machine.publicAddress.clear();
   machine.privateAddress.clear();
   machine.hasInternetAccess = true;
+  machine.hardware.cpu.architecture = offer.architecture;
   machine.totalLogicalCores = offer.nLogicalCores;
   machine.totalMemoryMB = offer.nMemoryMB;
   machine.totalStorageMB = storageMB > 0 ? storageMB : offer.nStorageMBDefault;
@@ -2324,7 +2387,7 @@ static inline uint64_t mothershipOfferRepresentativeExtraStorageMicrousdPerGBHou
 
 static inline bool mothershipOfferDominates(const MothershipProviderMachineOffer& lhs, const MothershipProviderMachineOffer& rhs)
 {
-  if (lhs.provider != rhs.provider || lhs.providerScope.equals(rhs.providerScope) == false)
+  if (lhs.provider != rhs.provider || lhs.providerScope.equals(rhs.providerScope) == false || lhs.architecture != rhs.architecture)
   {
     return false;
   }
@@ -2389,6 +2452,19 @@ static inline void mothershipPruneDominatedOffers(Vector<MothershipProviderMachi
   });
 
   offers = std::move(pruned);
+}
+
+// "AWS Graviton3 Processor", "Intel Xeon Platinum 8259 (Cascade Lake)",
+// "AMD EPYC 9R14 Processor". processorArchitecture says only "64-bit".
+static inline MachineCpuArchitecture mothershipAwsOfferArchitecture(simdjson::dom::element attributes)
+{
+  String processor = {};
+  if (mothershipJsonGetString(attributes, "physicalProcessor", processor) == false || processor.empty())
+  {
+    return MachineCpuArchitecture::unknown;
+  }
+
+  return mothershipTextContains(processor, "Graviton") ? MachineCpuArchitecture::aarch64 : MachineCpuArchitecture::x86_64;
 }
 
 static inline bool mothershipExtractAwsBestUnitPriceMicrousd(
@@ -2553,8 +2629,8 @@ static ProdigyHostTask<bool> mothershipSurveyAwsGp3StorageMicrousdPerGBHour(
       continue;
     }
 
-    simdjson::dom::element attributes = entry["product"]["attributes"];
-    if (attributes.is_object() == false)
+    simdjson::dom::element attributes;
+    if (entry["product"]["attributes"].get(attributes) != simdjson::SUCCESS || attributes.is_object() == false)
     {
       continue;
     }
@@ -2620,8 +2696,8 @@ static ProdigyHostTask<bool> mothershipSurveyAwsInternetTransferMicrousdPerGB(
       continue;
     }
 
-    simdjson::dom::element attributes = entry["product"]["attributes"];
-    if (attributes.is_object() == false)
+    simdjson::dom::element attributes;
+    if (entry["product"]["attributes"].get(attributes) != simdjson::SUCCESS || attributes.is_object() == false)
     {
       continue;
     }
@@ -2843,6 +2919,51 @@ static inline bool mothershipAzureStandardSSDTierCapacityGB(const String& meterN
   return false;
 }
 
+// The "E10 LRS Disk" meter is one whole disk of that tier for a month. The
+// "Disk Mount" meters beside it are what a shared disk costs per attachment.
+static inline bool mothershipAzureStandardSSDTierPrice(simdjson::dom::element item, MothershipStoragePricingTier& tier)
+{
+  tier = {};
+
+  String productName = {};
+  if (mothershipJsonGetString(item, "productName", productName) == false || productName.equal("Standard SSD Managed Disks"_ctv) == false)
+  {
+    return false;
+  }
+
+  String meterName = {};
+  if (mothershipJsonGetString(item, "meterName", meterName) == false || mothershipTextEndsWith(meterName, " LRS Disk") == false)
+  {
+    return false;
+  }
+
+  String unitOfMeasure = {};
+  if (mothershipJsonGetString(item, "unitOfMeasure", unitOfMeasure) == false || unitOfMeasure.equal("1/Month"_ctv) == false)
+  {
+    return false;
+  }
+
+  double retailPrice = 0.0;
+  if (item["retailPrice"].get(retailPrice) != simdjson::SUCCESS)
+  {
+    return false;
+  }
+
+  uint64_t monthlyMicrousd = 0;
+  if (mothershipParseDoubleMicrousd(retailPrice, monthlyMicrousd) == false || monthlyMicrousd == 0)
+  {
+    return false;
+  }
+
+  if (mothershipAzureStandardSSDTierCapacityGB(meterName, tier.capacityGB) == false)
+  {
+    return false;
+  }
+
+  tier.hourlyMicrousd = mothershipPriceMicrousdPerGBHourFromMonthlyRate(monthlyMicrousd);
+  return true;
+}
+
 static inline ProdigyHostTask<bool> mothershipSurveyAzureStorageTiers(
     AzureHttpTransport& transport,
     CoroutineStack *coro,
@@ -2892,63 +3013,23 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureStorageTiers(
     {
       for (auto item : doc["Items"].get_array())
       {
-        String productName = {};
-        if (mothershipJsonGetString(item, "productName", productName) == false || productName.equal("Standard SSD Managed Disks"_ctv) == false)
+        MothershipStoragePricingTier offered = {};
+        if (mothershipAzureStandardSSDTierPrice(item, offered) == false)
         {
           continue;
         }
-
-        String meterName = {};
-        if (mothershipJsonGetString(item, "meterName", meterName) == false)
-        {
-          continue;
-        }
-
-        String upperMeter = {};
-        upperMeter.assign(meterName);
-        mothershipUppercaseInPlace(upperMeter);
-        if (mothershipTextContains(upperMeter, "LRS DISK MOUNT") == false)
-        {
-          continue;
-        }
-
-        String unitOfMeasure = {};
-        if (mothershipJsonGetString(item, "unitOfMeasure", unitOfMeasure) == false || unitOfMeasure.equal("1/Month"_ctv) == false)
-        {
-          continue;
-        }
-
-        double retailPrice = 0.0;
-        if (item["retailPrice"].get(retailPrice) != simdjson::SUCCESS)
-        {
-          continue;
-        }
-
-        uint64_t monthlyMicrousd = 0;
-        if (mothershipParseDoubleMicrousd(retailPrice, monthlyMicrousd) == false || monthlyMicrousd == 0)
-        {
-          continue;
-        }
-
-        uint32_t capacityGB = 0;
-        if (mothershipAzureStandardSSDTierCapacityGB(meterName, capacityGB) == false || capacityGB == 0)
-        {
-          continue;
-        }
-
-        uint64_t hourlyMicrousd = mothershipPriceMicrousdPerGBHourFromMonthlyRate(monthlyMicrousd * uint64_t(capacityGB));
 
         bool merged = false;
         for (MothershipStoragePricingTier& tier : tiers)
         {
-          if (tier.capacityGB != capacityGB)
+          if (tier.capacityGB != offered.capacityGB)
           {
             continue;
           }
 
-          if (tier.hourlyMicrousd == 0 || hourlyMicrousd < tier.hourlyMicrousd)
+          if (tier.hourlyMicrousd == 0 || offered.hourlyMicrousd < tier.hourlyMicrousd)
           {
-            tier.hourlyMicrousd = hourlyMicrousd;
+            tier.hourlyMicrousd = offered.hourlyMicrousd;
           }
           merged = true;
           break;
@@ -2956,10 +3037,7 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureStorageTiers(
 
         if (merged == false)
         {
-          MothershipStoragePricingTier tier = {};
-          tier.capacityGB = capacityGB;
-          tier.hourlyMicrousd = hourlyMicrousd;
-          tiers.push_back(tier);
+          tiers.push_back(offered);
         }
       }
     }
@@ -3531,8 +3609,8 @@ static ProdigyHostTask<bool> mothershipSurveyAwsOffers(
         continue;
       }
 
-      simdjson::dom::element attributes = entry["product"]["attributes"];
-      if (attributes.is_object() == false)
+      simdjson::dom::element attributes;
+      if (entry["product"]["attributes"].get(attributes) != simdjson::SUCCESS || attributes.is_object() == false)
       {
         continue;
       }
@@ -3559,6 +3637,7 @@ static ProdigyHostTask<bool> mothershipSurveyAwsOffers(
       offer.providerMachineType = instanceType;
       offer.billingModel = request.billingModel;
       offer.kind = mothershipTextEndsWith(instanceType, ".metal") ? MachineConfig::MachineKind::bareMetal : MachineConfig::MachineKind::vm;
+      offer.architecture = mothershipAwsOfferArchitecture(attributes);
       offer.nLogicalCores = vcpu;
       offer.nMemoryMB = memoryMB;
       offer.nStorageMBDefault = 0;
@@ -3643,7 +3722,6 @@ static ProdigyHostTask<bool> mothershipSurveyAwsOffers(
     offers.push_back(offer);
   }
 
-  mothershipPruneDominatedOffers(offers);
   if (offers.empty())
   {
     failure.assign("aws pricing survey produced no offers"_ctv);
@@ -3677,7 +3755,8 @@ static inline void mothershipGcpMachineFamilyFromType(const String& machineType,
   }
 }
 
-static inline bool mothershipTextContainsUpper(const String& haystack, const String& needle)
+// Whole words only: "N2D AMD Instance Core" prices N2D machines, not N2.
+static inline bool mothershipTextContainsWord(const String& haystack, const String& needle)
 {
   if (needle.size() == 0 || haystack.size() < needle.size())
   {
@@ -3686,13 +3765,49 @@ static inline bool mothershipTextContainsUpper(const String& haystack, const Str
 
   for (uint64_t index = 0; index + needle.size() <= haystack.size(); ++index)
   {
-    if (memcmp(haystack.data() + index, needle.data(), needle.size()) == 0)
+    const uint64_t end = index + needle.size();
+    if (memcmp(haystack.data() + index, needle.data(), needle.size()) == 0 &&
+        (index == 0 || std::isalnum(static_cast<unsigned char>(haystack[index - 1])) == 0) &&
+        (end == haystack.size() || std::isalnum(static_cast<unsigned char>(haystack[end])) == 0))
     {
       return true;
     }
   }
 
   return false;
+}
+
+// AWS and Azure offers carry the first paid tier of a region's Internet
+// traffic. Google prices that traffic by destination too, so take where a
+// region's traffic mostly goes: its own continent, as Google names it. Seoul's
+// home country is priced apart from the rest of Asia.
+static inline const char *mothershipGcpHomeInternetDestination(const String& region)
+{
+  constexpr static struct {
+    const char *region;
+    const char *destination;
+  } mappings[] = {
+      {"us-",             " TO AMERICAS"     },
+      {"northamerica-",   " TO AMERICAS"     },
+      {"southamerica-",   " TO SOUTH AMERICA"},
+      {"europe-",         " TO EMEA"         },
+      {"me-",             " TO MIDDLE EAST"  },
+      {"africa-",         " TO AFRICA"       },
+      {"asia-northeast3", " TO SOUTH KOREA"  },
+      {"asia-",           " TO APAC"         },
+      {"australia-",      " TO AUSTRALIA"    }
+  };
+
+  for (const auto& mapping : mappings)
+  {
+    const size_t length = std::strlen(mapping.region);
+    if (region.size() >= length && std::memcmp(region.data(), mapping.region, length) == 0)
+    {
+      return mapping.destination;
+    }
+  }
+
+  return nullptr;
 }
 
 static inline bool mothershipBuildGcpOffers(
@@ -3749,6 +3864,7 @@ static inline bool mothershipBuildGcpOffers(
   uint64_t storageMicrousdPerGBHour = 0;
   uint64_t ingressMicrousdPerGB = 0;
   uint64_t egressMicrousdPerGB = 0;
+  const char *homeDestination = mothershipGcpHomeInternetDestination(region);
   for (String& billingResponse : billingResponses)
   {
     simdjson::dom::parser billingParser;
@@ -3782,17 +3898,16 @@ static inline bool mothershipBuildGcpOffers(
           continue;
         }
 
+        // Of what a survey prices, only cores and memory have a Spot price.
+        // Disks and traffic cost the On-Demand price for every machine.
         String usageType = {};
-        String expectedUsageType = {};
-        if (request.billingModel == ProviderMachineBillingModel::spot)
+        if (mothershipJsonGetString(sku["category"], "usageType", usageType) == false)
         {
-          expectedUsageType.assign("Preemptible"_ctv);
+          continue;
         }
-        else
-        {
-          expectedUsageType.assign("OnDemand"_ctv);
-        }
-        if (mothershipJsonGetString(sku["category"], "usageType", usageType) == false || usageType.equals(expectedUsageType) == false)
+        const bool onDemand = usageType.equal("OnDemand"_ctv);
+        const bool pricesMachine = request.billingModel == ProviderMachineBillingModel::spot ? usageType.equal("Preemptible"_ctv) : onDemand;
+        if (onDemand == false && pricesMachine == false)
         {
           continue;
         }
@@ -3844,14 +3959,19 @@ static inline bool mothershipBuildGcpOffers(
         uint64_t variableRateMicrousd = 0;
         (void)mothershipGcpSkuMaxNonZeroUnitPriceMicrousdPerGBHour(sku, variableRateMicrousd);
 
-        if ((mothershipTextContains(description, "BALANCED PD CAPACITY") || mothershipTextContains(description, "BALANCED PERSISTENT DISK CAPACITY") || mothershipTextContains(description, "PD BALANCED CAPACITY")) && variableRateMicrousd > 0 && (storageMicrousdPerGBHour == 0 || variableRateMicrousd < storageMicrousdPerGBHour))
+        if (onDemand && (mothershipTextContains(description, "BALANCED PD CAPACITY") || mothershipTextContains(description, "BALANCED PERSISTENT DISK CAPACITY") || mothershipTextContains(description, "PD BALANCED CAPACITY")) && variableRateMicrousd > 0 && (storageMicrousdPerGBHour == 0 || variableRateMicrousd < storageMicrousdPerGBHour))
         {
           storageMicrousdPerGBHour = variableRateMicrousd;
         }
 
-        if (mothershipTextContains(description, "NETWORK INTERNET EGRESS") && mothershipTextContains(description, "WORLDWIDE") && mothershipTextContains(description, "CHINA") == false && mothershipTextContains(description, "AUSTRALIA") == false && mothershipTextContains(description, "INTERCONNECT") == false && mothershipTextContains(description, "VPN") == false && variableRateMicrousd > egressMicrousdPerGB)
+        if (onDemand && mothershipTextContains(description, "NETWORK INTERNET DATA TRANSFER OUT FROM ") && mothershipTextContains(description, homeDestination) && variableRateMicrousd > egressMicrousdPerGB)
         {
           egressMicrousdPerGB = variableRateMicrousd;
+        }
+
+        if (pricesMachine == false)
+        {
+          continue;
         }
 
         constexpr static const char *families[] = {
@@ -3861,7 +3981,7 @@ static inline bool mothershipBuildGcpOffers(
         {
           String familyKey = {};
           familyKey.assign(family);
-          if (mothershipTextContainsUpper(description, familyKey) == false)
+          if (mothershipTextContainsWord(description, familyKey) == false)
           {
             continue;
           }
@@ -3887,6 +4007,12 @@ static inline bool mothershipBuildGcpOffers(
       }
     }
 
+  }
+
+  if (egressMicrousdPerGB == 0)
+  {
+    failure.assign("gcp pricing internet egress price missing"_ctv);
+    return false;
   }
 
   for (String& machineTypeResponse : machineTypeResponses)
@@ -3967,6 +4093,13 @@ static inline bool mothershipBuildGcpOffers(
       offer.providerMachineType = name;
       offer.billingModel = request.billingModel;
       offer.kind = MachineConfig::MachineKind::vm;
+      String architecture = {};
+      if (mothershipJsonGetString(item, "architecture", architecture))
+      {
+        offer.architecture = architecture.equal("ARM64"_ctv) ? MachineCpuArchitecture::aarch64
+                             : architecture.equal("X86_64"_ctv) ? MachineCpuArchitecture::x86_64
+                                                               : MachineCpuArchitecture::unknown;
+      }
       offer.nLogicalCores = guestCpus;
       offer.nMemoryMB = memoryMB;
       offer.nStorageMBDefault = 20u * 1024u;
@@ -3976,7 +4109,7 @@ static inline bool mothershipBuildGcpOffers(
       offer.extraStorageMicrousdPerGBHour = storageMicrousdPerGBHour;
       offer.ingressMicrousdPerGB = ingressMicrousdPerGB;
       offer.egressMicrousdPerGB = egressMicrousdPerGB;
-      if (storageMicrousdPerGBHour > 0 && egressMicrousdPerGB > 0)
+      if (storageMicrousdPerGBHour > 0)
       {
         offer.priceCompleteness = MothershipProviderOfferPriceCompleteness::computeStorageNetwork;
       }
@@ -3991,7 +4124,6 @@ static inline bool mothershipBuildGcpOffers(
     }
   }
 
-  mothershipPruneDominatedOffers(offers);
   if (offers.empty())
   {
     failure.assign("gcp pricing survey produced no offers"_ctv);
@@ -4092,6 +4224,28 @@ static inline bool mothershipSurveyGcpOffers(
     failure.assign("GCP pricing host Ring unavailable"_ctv);
   }
   return ran && completed && failure.empty();
+}
+
+static inline MachineCpuArchitecture mothershipAzureOfferArchitecture(simdjson::dom::element sku)
+{
+  if (sku["capabilities"].is_array() == false)
+  {
+    return MachineCpuArchitecture::unknown;
+  }
+
+  for (auto capability : sku["capabilities"].get_array())
+  {
+    String name = {};
+    String text = {};
+    if (mothershipJsonGetString(capability, "name", name) && name.equal("CpuArchitectureType"_ctv) && mothershipJsonGetString(capability, "value", text))
+    {
+      return text.equal("Arm64"_ctv) ? MachineCpuArchitecture::aarch64
+             : text.equal("x64"_ctv) ? MachineCpuArchitecture::x86_64
+                                     : MachineCpuArchitecture::unknown;
+    }
+  }
+
+  return MachineCpuArchitecture::unknown;
 }
 
 static inline bool mothershipAzureCapabilityUInt32(simdjson::dom::element sku, const char *capabilityName, uint32_t& value)
@@ -4282,6 +4436,7 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureOffers(
         offer.providerMachineType = name;
         offer.billingModel = request.billingModel;
         offer.kind = MachineConfig::MachineKind::vm;
+        offer.architecture = mothershipAzureOfferArchitecture(sku);
         offer.nLogicalCores = vcpus;
         offer.nMemoryMB = memoryGB * 1024u;
         offer.nStorageMBDefault = 30u * 1024u;
@@ -4438,7 +4593,6 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureOffers(
     }
   }
 
-  mothershipPruneDominatedOffers(offers);
   if (offers.empty())
   {
     failure.assign("azure pricing survey produced no offers"_ctv);
@@ -4579,7 +4733,7 @@ static inline bool mothershipEstimateClusterHourlyCost(
 
 static inline bool mothershipRecommendClusterForApplications(
     const MothershipClusterRecommendationRequest& request,
-    const Vector<MothershipProviderMachineOffer>& offers,
+    const Vector<MothershipProviderMachineOffer>& surveyedOffers,
     const MothershipProviderScopeTarget& target,
     MothershipClusterRecommendation& recommendation)
 {
@@ -4587,6 +4741,33 @@ static inline bool mothershipRecommendClusterForApplications(
   recommendation.target = target;
   recommendation.country = request.country;
   recommendation.billingModel = request.billingModel;
+
+  // Every machine of a cluster has the cluster's one CPU architecture.
+  MachineCpuArchitecture architecture = MachineCpuArchitecture::unknown;
+  for (const MothershipPlanningApplication& application : request.applications)
+  {
+    if (application.config.architecture == MachineCpuArchitecture::unknown || application.config.architecture == architecture)
+    {
+      continue;
+    }
+
+    if (architecture != MachineCpuArchitecture::unknown)
+    {
+      recommendation.failure.assign("applications require different CPU architectures, which one cluster cannot run"_ctv);
+      return false;
+    }
+    architecture = application.config.architecture;
+  }
+
+  Vector<MothershipProviderMachineOffer> offers = {};
+  for (const MothershipProviderMachineOffer& offer : surveyedOffers)
+  {
+    if (architecture == MachineCpuArchitecture::unknown || offer.architecture == architecture)
+    {
+      offers.push_back(offer);
+    }
+  }
+  mothershipPruneDominatedOffers(offers);
 
   if (offers.empty())
   {

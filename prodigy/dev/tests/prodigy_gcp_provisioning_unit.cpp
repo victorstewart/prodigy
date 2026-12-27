@@ -444,8 +444,22 @@ static void testAdmissionAlignedWaves(TestSuite& suite)
 
 static void testAmbiguousAndPreflightFailures(TestSuite& suite)
 {
+  // A lost create that never shows up is looked for a bounded number of times
+  // and stays in the report.
+  const auto neverFound = [](ScriptedHttpClient& http) {
+    for (uint32_t index = 0; index < GcpMachineProvisioningTransaction::lostCreateDeletes; ++index)
+      http.add(MultiCurlClient::Status::success, 404, {}, true);
+  };
+  const auto lookedFor = [](const ScriptedHttpClient& http) {
+    bool exact = http.requests.size() == 1 + GcpMachineProvisioningTransaction::lostCreateDeletes;
+    for (uint32_t index = 1; index < http.requests.size(); ++index)
+      exact = exact && http.requests[index].method == MultiCurlClient::Method::delete_ &&
+              contains(http.requests[index].url, "/instances/ambiguous"_ctv);
+    return exact;
+  };
   ScriptedHttpClient ambiguousHttp;
   ambiguousHttp.add(MultiCurlClient::Status::transportFailure, 0, {}, true);
+  neverFound(ambiguousHttp);
   ScriptedDelayQueue ambiguousDelay;
   CoroutineStack ambiguousStack;
   Vector<GcpMachineProvisioningTransaction::Spec> specs;
@@ -455,10 +469,37 @@ static void testAmbiguousAndPreflightFailures(TestSuite& suite)
   ambiguous.run(&ambiguousStack, "template"_ctv, specs,
                 [](uint32_t, const String&, String&) -> bool { return false; },
                 failure);
-  suite.expect(failure ==
+  suite.expect(drive(ambiguousStack, ambiguousHttp, ambiguousDelay) && failure ==
                    "gcp provisioning create transport failed; gcp provisioning cloud state may be partial for: ambiguous"_ctv &&
-                   ambiguousHttp.requests.size() == 1,
-               "gcp_provisioning_reports_ambiguous_create_without_unsafe_delete");
+                   lookedFor(ambiguousHttp),
+               "gcp_provisioning_reports_lost_create_that_never_shows_up");
+
+  // A server error can follow a create that took effect; a refusal cannot.
+  for (long statusCode : {500L, 503L, 408L, 403L})
+  {
+    ScriptedHttpClient answeredHttp;
+    answeredHttp.add(MultiCurlClient::Status::success, statusCode,
+                     R"json({"error":{"message":"answered"}})json"_ctv, true);
+    if (statusCode != 403) neverFound(answeredHttp);
+    ScriptedDelayQueue answeredDelay;
+    CoroutineStack answeredStack;
+    auto answered = transaction(answeredHttp, answeredDelay);
+    answered.run(&answeredStack, "template"_ctv, specs,
+                 [](uint32_t, const String&, String&) -> bool { return false; },
+                 failure);
+    (void)drive(answeredStack, answeredHttp, answeredDelay);
+    if (statusCode == 403)
+    {
+      suite.expect(failure == "answered"_ctv && answeredHttp.requests.size() == 1,
+                   "gcp_provisioning_names_no_machine_after_a_refused_create");
+    }
+    else
+    {
+      suite.expect(failure == "answered; gcp provisioning cloud state may be partial for: ambiguous"_ctv &&
+                       lookedFor(answeredHttp),
+                   "gcp_provisioning_looks_for_a_create_after_a_server_error");
+    }
+  }
 
   ScriptedHttpClient invalidHttp;
   ScriptedDelayQueue invalidDelay;
@@ -485,15 +526,57 @@ static void testAmbiguousAndPreflightFailures(TestSuite& suite)
 
   ScriptedHttpClient cappedHttp;
   cappedHttp.add(MultiCurlClient::Status::responseTooLarge, 0, {}, true);
+  neverFound(cappedHttp);
   ScriptedDelayQueue cappedDelay;
   CoroutineStack cappedStack;
   auto capped = transaction(cappedHttp, cappedDelay);
   capped.run(&cappedStack, "template"_ctv, specs,
              [](uint32_t, const String&, String&) -> bool { return false; },
              failure);
-  suite.expect(failure ==
+  suite.expect(drive(cappedStack, cappedHttp, cappedDelay) && failure ==
                    "gcp provisioning response exceeds 1 MiB; gcp provisioning cloud state may be partial for: ambiguous"_ctv,
                "gcp_provisioning_reports_oversize_mutation_as_partial_cloud_state");
+}
+
+// The machine of a create whose answer was lost, or named no operation, is
+// deleted by its name once it can be found. No other name is touched.
+static void testLostCreateIsDeletedByName(TestSuite& suite)
+{
+  for (bool answered : {false, true})
+  {
+    ScriptedHttpClient http;
+    if (answered) http.add(MultiCurlClient::Status::success, 200, R"json({"kind":"compute#operation"})json"_ctv, true);
+    else http.add(MultiCurlClient::Status::transportFailure, 0, {}, true);
+    http.add(MultiCurlClient::Status::success, 409, R"json({"error":{"message":"already exists"}})json"_ctv, true);
+    http.add(MultiCurlClient::Status::success, 404, {}, true);
+    http.add(MultiCurlClient::Status::success, 200, R"json({"name":"delete-0"})json"_ctv, true);
+    http.add(MultiCurlClient::Status::success, 200, R"json({"status":"DONE"})json"_ctv, true);
+    ScriptedDelayQueue delay;
+    CoroutineStack stack;
+    Vector<GcpMachineProvisioningTransaction::Spec> specs;
+    specs.push_back(spec("lost"_ctv));
+    specs.push_back(spec("foreign"_ctv));
+    String failure;
+    auto provisioning = transaction(http, delay);
+    provisioning.run(&stack, "template"_ctv, specs, [](uint32_t, const String&, String&) -> bool { return false; }, failure);
+    const bool finished = drive(stack, http, delay);
+    suite.expect(finished && http.requests.size() == 5 && delay.delays.size() == 1 && !failure.empty() &&
+                     !contains(failure, "may be partial"_ctv) &&
+                     http.requests[2].method == MultiCurlClient::Method::delete_ &&
+                     http.requests[3].method == MultiCurlClient::Method::delete_ &&
+                     contains(http.requests[2].url, "/instances/lost"_ctv) && contains(http.requests[3].url, "/instances/lost"_ctv) &&
+                     contains(http.requests[4].url, "/operations/delete-0"_ctv),
+                 answered ? "gcp_provisioning_deletes_a_create_without_an_operation_name" : "gcp_provisioning_deletes_a_lost_create_by_name");
+    // The same request sent twice must not create a machine and then collide with it.
+    String ids[2];
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      const std::string url(reinterpret_cast<const char *>(http.requests[index].url.data()), http.requests[index].url.size());
+      if (const auto at = url.find("&requestId="); at != url.npos) ids[index].assign(std::string_view(url).substr(at + 11));
+    }
+    suite.expect(ids[0].size() == 36 && ids[1].size() == 36 && !ids[0].equals(ids[1]),
+                 "gcp_provisioning_creates_carry_their_own_request_ids");
+  }
 }
 
 static void testOperationAndCleanupFailures(TestSuite& suite)
@@ -672,6 +755,7 @@ int main(void)
   testAdmissionAlignedWaves(suite);
   testCollisionCleanupOwnership(suite);
   testAmbiguousAndPreflightFailures(suite);
+  testLostCreateIsDeletedByName(suite);
   testOperationAndCleanupFailures(suite);
   testTransientObservationFailures(suite);
   testLaterWaveFailureCleansUpEarlierWaves(suite);

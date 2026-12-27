@@ -1078,6 +1078,42 @@ int main()
     }
   }
 
+  // An OS update that cannot begin has already drained the writer and closed
+  // its store. Reopening admission is enough: the store opens on its next use.
+  {
+    PersistenceRing ring;
+    ScopedPersistentRoot root;
+    ProdigyPersistentStateStore store(root.path);
+    auto io = ProdigyArtifactIO::startOwned();
+    suite.expect(io != nullptr, "async_persistence_starts_reopened_writer");
+    if (io)
+    {
+      ProdigyPersistentStateWriter writer(store, *io);
+      ring.armDeadline(asyncPersistenceHangGuardMs);
+      auto save = [&](const char *user) -> bool {
+        bool durable = false;
+        if (!writer.submitBootState(bootState(user), bootRequestBytes, [&](auto&& result) {
+              durable = result.bootStateDurable;
+              Ring::exit = true;
+            })) return false;
+        Ring::exit = false;
+        Ring::start();
+        return durable;
+      };
+      suite.expect(save("before-drain") && writer.drainForExec(), "async_persistence_reopen_fixture_drains");
+      store.close();
+      suite.expect(!save("while-drained"), "async_persistence_drained_writer_refuses");
+      writer.reopenAfterDrain();
+      ProdigyPersistentBootState loaded = {};
+      String failure = {};
+      suite.expect(save("after-reopen") && !ring.timedOut && store.loadBootState(loaded, &failure) &&
+                       loaded.bootstrapSshUser.equals("after-reopen"_ctv),
+                   "async_persistence_reopened_writer_commits_to_the_reopened_store");
+      io->stop();
+      ring.drainStoppedIO();
+    }
+  }
+
   // Existing ArtifactIO pressure is a clean admission failure: it must not
   // run the request, invoke its completion, or poison later writer admission.
   {

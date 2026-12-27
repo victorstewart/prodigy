@@ -24,6 +24,7 @@
 #include <sys/syscall.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 #include <vector>
 
@@ -39,12 +40,14 @@
 // project, and a container cannot leave it: the kernel changes a project ID
 // only for the initial user namespace.
 //
-// Files are owned on disk by the container's own IDs (0 is its root). The
-// grant is mounted at the container's storage root through an ID mapping that
-// adds the container's host ID range, so a successor with another range mounts
-// the same data without touching one file of it. Set-user-ID files written by
-// a container's root therefore belong to host root on disk: only the 0700
-// parent and the nosuid mount keep them out of reach. Keep both.
+// On disk, ID 0 is the user the container's process runs as (runAsID), and a
+// container that runs as another user than root has its root under that user's
+// number. Every other ID is the container's own. The grant is mounted at the
+// container's storage root through an ID mapping that adds its host ID range,
+// so a successor with another range or another runAsID mounts the same data
+// and owns it without touching one file. Set-user-ID files therefore belong
+// to host root on disk: only the 0700 parent and the nosuid mount keep them
+// out of reach. Keep both.
 namespace ProdigyXFSStorage {
 inline constexpr char parentName[] = ".prodigy/container-storage";
 inline constexpr std::string_view grantSuffix = ".xfs";
@@ -128,6 +131,16 @@ inline bool setInheritedProject(int directory, uint32_t project)
   return ioctl(directory, FS_IOC_FSSETXATTR, &attributes) == 0;
 }
 
+// Growth promised to a grant before its limit rises, kept on the grant itself
+// so that it survives a restart. 0 when there is none.
+inline constexpr char reservedAttribute[] = "trusted.prodigy.reserved";
+
+inline uint64_t readReserved(int grant)
+{
+  uint64_t bytes = 0;
+  return fgetxattr(grant, reservedAttribute, &bytes, sizeof(bytes)) == ssize_t(sizeof(bytes)) ? bytes : 0;
+}
+
 inline int openDirectoryAt(int parent, const char *name)
 {
   return openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -160,8 +173,8 @@ public:
   int fd() const { return directory; }
   const std::string& root() const { return path; }
 
-  // Calls visit(name, project) for each directory grant, staged and retired
-  // ones included: all of them still hold a project, and may hold blocks.
+  // Calls visit(name, project, grant) for each directory grant, staged and
+  // retired ones included: all of them hold a project, and may hold blocks.
   template <typename Visit>
   bool each(Visit&& visit, const char *&error) const
   {
@@ -192,7 +205,7 @@ public:
         ready = errno == ENOENT;
         continue;
       }
-      ready = visit(name, inheritedProject(grant));
+      ready = visit(name, inheritedProject(grant), int(grant));
     }
     closedir(stream);
     return ready || fail(error, "container storage grants cannot be read");
@@ -205,11 +218,12 @@ public:
   {
     uint64_t promised = 0;
     if (enforcesProjectQuota(directory) &&
-        !each([&](std::string_view, uint32_t project) {
+        !each([&](std::string_view, uint32_t project, int grant) {
           Usage usage;
           if (!project) return true;
           if (!readUsage(directory, project, usage)) return false;
-          if (usage.limit > usage.used) promised += usage.limit - usage.used;
+          const uint64_t held = std::max(usage.limit, readReserved(grant));
+          if (held > usage.used) promised += held - usage.used;
           return true;
         }, error)) return false;
     struct statvfs space = {};
@@ -230,7 +244,7 @@ public:
   {
     const char *ignored = nullptr;
     std::vector<std::string> stale;
-    (void)each([&](std::string_view name, uint32_t) {
+    (void)each([&](std::string_view name, uint32_t, int) {
       if (name.starts_with(stagingPrefix) || name.starts_with(retiredPrefix)) stale.emplace_back(name);
       return true;
     }, ignored);
@@ -253,7 +267,7 @@ public:
   bool freeProject(uint32_t& project, const char *&error) const
   {
     uint32_t highest = firstProject - 1;
-    if (!each([&](std::string_view, uint32_t used) {
+    if (!each([&](std::string_view, uint32_t used, int) {
           if (used > highest) highest = used;
           return true;
         }, error)) return false;
@@ -327,18 +341,33 @@ inline bool destroy(const std::string& grantPath, const char *&error)
   return true;
 }
 
-// Sets the grant's limit, or proves that it is exactly `bytes`. A larger
-// limit must fit beside the other grants. `data` is any directory of the grant.
-inline bool enforceLimit(int data, uint64_t bytes, bool apply)
+// Sets the grant's limit, or proves that it is exactly `bytes`. Reserve a
+// larger one first. A limit that reaches the reservation, or a shrink, ends it.
+inline bool enforceLimit(int grant, uint64_t bytes, bool apply)
 {
-  const uint32_t project = inheritedProject(data);
+  const uint32_t project = inheritedProject(grant);
   Usage usage;
-  if (!bytes || project < firstProject || !enforcesProjectQuota(data)) return false;
-  if (apply && !writeLimit(data, project, bytes)) return false;
-  return readUsage(data, project, usage) && usage.limit == bytes;
+  if (!bytes || project < firstProject || !enforcesProjectQuota(grant) || !readUsage(grant, project, usage)) return false;
+  if (apply)
+  {
+    const uint64_t before = usage.limit, reserved = readReserved(grant);
+    if (!writeLimit(grant, project, bytes)) return false;
+    if (reserved && (bytes >= reserved || bytes < before) && fremovexattr(grant, reservedAttribute) != 0) return false;
+  }
+  return readUsage(grant, project, usage) && usage.limit == bytes;
 }
 
-inline bool growthFits(const std::string& grantPath, uint64_t bytes, const char *&error)
+// The limit of a mounted grant's directory, or 0.
+inline uint64_t readLimit(int grant)
+{
+  const uint32_t project = inheritedProject(grant);
+  Usage usage;
+  return project >= firstProject && enforcesProjectQuota(grant) && readUsage(grant, project, usage) ? usage.limit : 0;
+}
+
+// Holds the space for a larger limit without raising it: the successor of a
+// running container may need it only much later. Repeating it is free.
+inline bool reserveGrowth(const std::string& grantPath, uint64_t bytes, const char *&error)
 {
   Grants grants;
   Usage usage;
@@ -347,21 +376,44 @@ inline bool growthFits(const std::string& grantPath, uint64_t bytes, const char 
   grant = openDirectoryAt(grants.fd(), nameOf(grantPath).c_str());
   const uint32_t project = grant < 0 ? 0 : inheritedProject(grant);
   if (!project || !readUsage(grants.fd(), project, usage)) return fail(error, "XFS container storage has no project quota");
-  const uint64_t held = std::max(usage.limit, usage.used);
-  return bytes <= held || grants.fits(bytes - held, error);
+  const uint64_t held = std::max({usage.limit, usage.used, readReserved(grant)});
+  if (bytes <= held) return true;
+  if (!grants.fits(bytes - held, error)) return false;
+  return (fsetxattr(grant, reservedAttribute, &bytes, sizeof(bytes), 0) == 0 && fsync(grant) == 0) ||
+         fail(error, "container storage growth cannot be recorded");
 }
 
-// A user namespace whose ID 0 is `hostID`, for an idmapped mount. The child
-// that carries it only sleeps: after a raw clone of a threaded process
-// nothing else is safe.
-inline int openMappingNamespace(uint32_t hostID)
+// The IDs on disk against the host's, one extent per line. ID 0 on disk is
+// the user the container runs as, and trades places with its root.
+inline std::string idMapping(uint32_t hostID, uint16_t runAsID)
+{
+  std::string mapping;
+  auto extent = [&](uint32_t disk, uint32_t container, uint32_t count) {
+    if (count) mapping += std::to_string(disk) + " " + std::to_string(hostID + container) + " " + std::to_string(count) + "\n";
+  };
+  constexpr uint32_t ids = 65'535;
+  if (!runAsID) extent(0, 0, ids);
+  else
+  {
+    extent(0, runAsID, 1);
+    extent(1, 1, runAsID - 1u);
+    extent(runAsID, 0, 1);
+    extent(runAsID + 1u, runAsID + 1u, ids - runAsID - 1u);
+  }
+  return mapping;
+}
+
+// A user namespace with that mapping, for an idmapped mount. The child that
+// carries it only sleeps: after a raw clone of a threaded process nothing
+// else is safe.
+inline int openMappingNamespace(uint32_t hostID, uint16_t runAsID)
 {
   const pid_t child = pid_t(syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, nullptr, nullptr, nullptr, nullptr));
   if (child == 0)
     for (;;) syscall(SYS_ppoll, nullptr, 0, nullptr, nullptr, 0);
   if (child < 0) return -1;
   const std::string process = "/proc/" + std::to_string(child);
-  const std::string mapping = "0 " + std::to_string(hostID) + " 65535\n";
+  const std::string mapping = idMapping(hostID, runAsID);
   bool ready = true;
   for (const char *file : {"/uid_map", "/gid_map"})
   {
@@ -378,12 +430,14 @@ inline int openMappingNamespace(uint32_t hostID)
   return fd;
 }
 
-// Mounts the grant at `target` as if hostID owned what its own root owns.
-inline bool mountGrant(const std::string& grantPath, const std::string& target, uint32_t hostID, const char *&error)
+// Mounts the grant at `target` for a container whose IDs start at hostID and
+// whose process runs as runAsID.
+inline bool mountGrant(const std::string& grantPath, const std::string& target, uint32_t hostID, uint16_t runAsID,
+                       const char *&error)
 {
-  if (!hostID) return fail(error, "XFS container storage refuses an identity ID mapping");
+  if (!hostID || runAsID == UINT16_MAX) return fail(error, "XFS container storage refuses an identity ID mapping");
   ProdigyBundleArtifactFD space, tree;
-  space = openMappingNamespace(hostID);
+  space = openMappingNamespace(hostID, runAsID);
   if (space < 0) return fail(error, "could not create the container storage ID mapping");
   tree = int(syscall(SYS_open_tree, AT_FDCWD, grantPath.c_str(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_SYMLINK_NOFOLLOW));
   struct mount_attr attributes = {};
