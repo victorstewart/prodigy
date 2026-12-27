@@ -61,6 +61,12 @@ contract before publication. It repeats the authority/source check after
 asynchronous artifact proof. Legacy `updateProdigy` is rejected as an admission
 bypass; admitted success and failure replies use `updateProdigyAdmitted`.
 
+Update the kernel of every machine before the upgrade. A release refuses to start
+on a kernel it does not support, and a machine that installed it does not return
+to the old release by itself. `planUpgrade` and `updateProdigy` read `uname -r` on
+every member over SSH, and refuse the upgrade when one runs an unsupported kernel
+or does not answer. [Runtime](../runtime.md) lists the supported kernels.
+
 The generated contract also declares the newest cluster state layout that the
 release reads (`masterAuthorityStateVersion`). A cluster refuses a target that
 declares less than its state needs, before it publishes the bundle. Two things

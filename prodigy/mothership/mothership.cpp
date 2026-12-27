@@ -24,6 +24,7 @@
 #include <simdjson.h>
 #include <signal.h>
 #include <string_view>
+#include <sys/utsname.h>
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -70,6 +71,7 @@
 #include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
+#include <prodigy/kernel.version.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
 #include <prodigy/mothership/mothership.test.internet.h>
 #include <prodigy/mothership/mothership.deployment.selector.h>
@@ -2424,6 +2426,16 @@ static void mothershipHydrateTopologyRemoteCandidateSSH(const MothershipProdigyC
   {
     candidate.ssh.hostPublicKeyOpenSSH = cluster.bootstrapSshHostKeyPackage.publicKeyOpenSSH;
   }
+}
+
+static bool mothershipUpgradeKernelSupported(const String& machine, std::string_view release, String& failure)
+{
+  while (!release.empty() && (release.back() == '\n' || release.back() == '\r')) release.remove_suffix(1);
+  if (prodigyKernelReleaseSupported(release)) return true;
+  String found = {};
+  found.assign(release.data(), release.size());
+  failure.snprintf<"machine {} runs kernel {}, but this Prodigy requires " PRODIGY_SUPPORTED_KERNELS "; update its kernel first"_ctv>(machine, found);
+  return false;
 }
 
 static void printManagedCluster(const MothershipProdigyCluster& cluster)
@@ -12240,6 +12252,69 @@ private:
     return true;
   }
 
+  // A machine whose kernel the target refuses would install it, fail to start
+  // it, and never return to the old release. No release reports its kernel to
+  // Mothership, so ask every member before anything is dispatched. A member
+  // that does not answer stops the upgrade as well.
+  bool requireSupportedUpgradeKernels(const MothershipProdigyCluster *cluster, String& failure)
+  {
+    failure.clear();
+    struct utsname local = {};
+    if (::uname(&local) != 0)
+    {
+      failure.assign("failed to read this machine's Linux kernel version"_ctv);
+      return false;
+    }
+    // The machines of a test cluster, and a local one that no registry names,
+    // run on this machine's kernel.
+    if (cluster == nullptr || cluster->deploymentMode == MothershipClusterDeploymentMode::test)
+    {
+      return mothershipUpgradeKernelSupported("this machine"_ctv, local.release, failure);
+    }
+
+    ClusterTopology topology = {};
+    if (!readLiveClusterTopology(*cluster, topology, failure)) return false;
+    if (topology.machines.empty())
+    {
+      failure.assign("cluster returned no machines to check for a supported kernel"_ctv);
+      return false;
+    }
+
+    Vector<ClusterMachinePeerAddress> localCandidates = {};
+    prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, localCandidates);
+    ClusterMachine probe = {};
+    prodigyAssignClusterMachineAddressesFromPeerCandidates(probe.addresses, localCandidates);
+
+    for (const ClusterMachine& member : topology.machines)
+    {
+      String name = {}, release = {};
+      name.assignItoh(member.uuid);
+      if (!localCandidates.empty() && member.sameIdentityAs(probe))
+      {
+        release.assign(local.release);
+      }
+      else
+      {
+        MothershipProdigyClusterMachine machine = {};
+        mothershipPopulateRemoveMachineFromTopology(member, machine);
+        mothershipHydrateTopologyRemoteCandidateSSH(*cluster, machine);
+        LIBSSH2_SESSION *session = nullptr;
+        int fd = -1;
+        String sshFailure = {};
+        const bool read = mothershipConnectSSHSession(machine, session, fd, &sshFailure, &cluster->bootstrapSshKeyPackage, &cluster->bootstrapSshPrivateKeyPath) &&
+                          mothershipRunSSHCommandCaptureOutput(session, fd, "uname -r"_ctv, release, &sshFailure);
+        mothershipCloseSSHSession(session, fd);
+        if (!read)
+        {
+          failure.snprintf<"cannot read the kernel version of machine {} at {}: {}"_ctv>(name, machine.ssh.address, sshFailure);
+          return false;
+        }
+      }
+      if (!mothershipUpgradeKernelSupported(name, std::string_view(reinterpret_cast<const char *>(release.data()), release.size()), failure)) return false;
+    }
+    return true;
+  }
+
   static constexpr int64_t masterHandoffWaitMs = 60'000;
 
   bool requestAddMachines(const AddMachines& request, AddMachines& response, String& failure)
@@ -14407,6 +14482,7 @@ private:
          !sourceBundle.contract.supportsRuntimeBPFHandoff(bpfDelta.kind) ||
          !targetBundle.contract.supportsRuntimeBPFHandoff(bpfDelta.kind)))
       failure.assign("runtime BPF handoff requires compatible receivers in an admitted private runtime"_ctv);
+    if (failure.empty()) (void)requireSupportedUpgradeKernels(hasUpgradeCluster ? &upgradeCluster : nullptr, failure);
     MothershipUpgradePlan plan = mothershipPlanUpgrade(targetBundle.contract, input);
     if (!failure.empty())
     {
@@ -32107,6 +32183,11 @@ LOCAL_RUNTIME
     if (!validateFreshRuntimeUpgradeAdmission(approvedBundle, admission, targetArchitecture,
           hasUpgradeCluster ? &upgradeCluster : nullptr, observationRequest,
           acceptActiveWorkloadInterruption, report, input, failure))
+    {
+      basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    if (!requireSupportedUpgradeKernels(hasUpgradeCluster ? &upgradeCluster : nullptr, failure))
     {
       basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
       exit(EXIT_FAILURE);

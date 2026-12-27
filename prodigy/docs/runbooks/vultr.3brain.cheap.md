@@ -7,7 +7,7 @@ Validated region: `ewr`
 Validated image: `os:2284`
 Validated auth mode: static Vultr API key in a local ignored environment file
 
-The image was validated before Prodigy required Linux 7.0 and a Btrfs `/containers`. `os:2284` is Ubuntu 24.04, with an older kernel and an ext4 root, so it no longer works. For cloud servers, use a snapshot of a prepared server. For bare metal, see [Bare metal](#bare-metal).
+The image was validated before Prodigy required [a recent kernel](../build.md) and a Btrfs `/containers`. `os:2284` is Ubuntu 24.04, with an older kernel and an ext4 root, so it no longer works. For cloud servers, use a snapshot of a prepared server. For bare metal, see [Bare metal](#bare-metal).
 
 Keep early test runs short. Instances, VPCs, block storage, snapshots, and IP addresses can continue to bill depending on provider behavior.
 
@@ -124,7 +124,7 @@ Not yet validated on a rented server. Use the same file with this machine schema
 
 `deployable` is the most that one new server of this type offers its containers: its cores and memory after Prodigy's own share (2 cores and 4 GiB), the space of `/containers`, and the space of the data mount. The values above are estimates for 12 threads, 32 GB, and two disks of 960 GB. If any schema of the cluster has no `deployable`, the cluster replaces lost Brains but buys no machine for a workload.
 
-`os:2760` is Ubuntu 26.04 LTS, which ships Linux 7.0. Its root is ext4. Prodigy joins the space that the system does not need on all disks into one volume for `/containers` and `/mnt/prodigy-data`, which takes one more restart on the first start; see [Vultr bare metal](../iaas-adapters.md#vultr-bare-metal).
+`os:2760` is Ubuntu 26.04 LTS, which ships Linux 7.0. Prodigy [no longer supports that kernel](../build.md), so installation stops after the server is bought and billed. Do not create the cluster from this image until it ships a supported kernel; no other image has been validated for bare metal. Its root is ext4. Prodigy joins the space that the system does not need on all disks into one volume for `/containers` and `/mnt/prodigy-data`, which takes one more restart on the first start; see [Vultr bare metal](../iaas-adapters.md#vultr-bare-metal).
 
 Allow up to an hour for each group of servers, and 20 minutes more for each server that has to restart to join the private network. The first server is created alone, and the others together after it. If creation fails, look for the server IDs that the error names, and check that the servers are gone. `removeCluster` finds servers by their cluster tag, also when the error names none. Bare metal costs far more per hour than the cloud shape above.
 
