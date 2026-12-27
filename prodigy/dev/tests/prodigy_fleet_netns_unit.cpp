@@ -538,6 +538,17 @@ void offload(const char *space, const char *device, bool on)
   shell(std::string("ip netns exec ") + space + " ethtool -K " + device + " tx" + state + " tso" + state + " gso" + state + " >/dev/null 2>&1");
 }
 
+// On some kernels, such as 7.1, a veth device never delivers what its peer sends
+// with XDP_TX unless it runs an XDP program itself, even with GRO on.
+void takeXDPFrames(const char *device)
+{
+  const bpf_insn pass[] = {{.code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = XDP_PASS}, {.code = BPF_JMP | BPF_EXIT}};
+  const int program = bpf_prog_load(BPF_PROG_TYPE_XDP, "peer_pass", "GPL", pass, std::size(pass), nullptr);
+  // The link stays for as long as this process runs.
+  if (program < 0 || bpf_link_create(program, int(if_nametoindex(device)), BPF_XDP, nullptr) < 0) broken("peer XDP program");
+  ::close(program);
+}
+
 void buildNetwork(void)
 {
   for (const char *space : {"net", "a", "b", "c"})
@@ -556,9 +567,9 @@ void buildNetwork(void)
     ip("net", "link add " + port + " type veth peer name eth0 netns " + machine);
     const bool lan = machine[0] != 'a';
     ip("net", "link set " + port + (lan ? " mtu 3000 master br0 up" : " mtu 1500 up"));
-    // veth runs XDP in its driver up to this size, if its peer has GRO on.
-    if (lan) shell("ip netns exec net ethtool -K " + port + " gro on >/dev/null 2>&1");
+    // veth runs XDP in its driver up to this size.
     ip(machine, std::string("link set eth0 mtu ") + (lan ? "3000" : "1500") + " up");
+    if (lan) in("net", [&] { takeXDPFrames(port.c_str()); });
   }
   ip("net", "-6 addr add 2001:db8:a::ff/64 dev wa nodad");
   ip("a", "-6 addr add 2001:db8:a::10/64 dev eth0 nodad");
