@@ -186,7 +186,7 @@ public:
       const size_t has = known == peer.end() ? 0 : known->second;
       if (has >= records.size()) continue;
       count += records.size() - has;
-      oldestMs = std::max(oldestMs, now > records[has].writtenMs ? now - records[has].writtenMs : 0);
+      oldestMs = std::max<uint64_t>({oldestMs, now > records[has].writtenMs ? now - records[has].writtenMs : 0, 1});
     }
   }
 

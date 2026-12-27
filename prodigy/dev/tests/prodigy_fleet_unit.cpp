@@ -314,7 +314,7 @@ static void containers(void)
 
   ProdigyCousinProgress progress = {2, 1, ProdigyCousinStreamState::streaming, 4096, 250}, back = {};
   expect(prodigyEncodeCousinProgress(progress, body) && body.size() == 20 && prodigyDecodeCousinProgress(body.data(), body.size(), back) &&
-         back.bytesBehind == 4096 && back.oldestWaitingMs == 250 && !back.caughtUp(), "cousin_progress_round_trips");
+         back.bytesBehind == 4096 && back.oldestWaitingMs == 250, "cousin_progress_round_trips");
   progress.toTag = 2;
   expect(!prodigyEncodeCousinProgress(progress, body), "a_stream_has_two_clusters");
 }

@@ -115,7 +115,7 @@ int main(void)
     expect(exitCode == 0 && has(output, "cluster=two tag=2 state=joining"), "a_cluster_can_be_held_back", output);
     output = run("fleetStatus");
     expect(exitCode == 0 && has(output, "clusters=2 applications=2") && has(output, "slice=2602:fac0:2::/48 state=joining removing=0 pathMTU=1450") &&
-               has(output, "bytesBehind=4096 oldestWaitingMs=15"), "status_shows_clusters_and_streams", output);
+               has(output, "bytesBehind=4096 oldestWaitingMs=90000"), "status_shows_clusters_and_streams", output);
 
     output = run("reserveApplicationID two '{\"applicationName\":\"Gamma\"}'");
     expect(exitCode == 0, "an_application_is_reserved", output);

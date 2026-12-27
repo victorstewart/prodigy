@@ -507,6 +507,12 @@ static void removing(const std::string& root)
   expect(!MothershipFleet::drained(cluster, own, others, reason), "an_unreported_stream_is_not_taken_for_an_empty_one");
   own.progress.push_back(stream(3, 1, 0));
   expect(MothershipFleet::drained(cluster, own, others, reason), "a_reported_and_empty_stream_is_done");
+  own.progress[0].bytesBehind = 160;
+  expect(!MothershipFleet::drained(cluster, own, others, reason), "a_backlog_of_unknown_age_is_not_done");
+  own.progress[0].oldestWaitingMs = MothershipFleet::drainedWaitMs + 1;
+  expect(!MothershipFleet::drained(cluster, own, others, reason), "nor_is_an_old_one");
+  own.progress[0].oldestWaitingMs = 3'000;
+  expect(MothershipFleet::drained(cluster, own, others, reason), "writes_that_the_others_go_on_taking_hold_up_nothing");
   own.progress[0].state = ProdigyCousinStreamState::behind;
   expect(!MothershipFleet::drained(cluster, own, others, reason), "a_stream_past_its_history_is_not_done");
   others[0].answered = false;
@@ -514,6 +520,16 @@ static void removing(const std::string& root)
   own.peers.push_back({.tag = 1, .linkUp = true});
   expect(!MothershipFleet::drained(cluster, own, others, reason), "one_that_only_the_leaving_cluster_reaches_counts");
   expect(quiet.fleet->serve(103, quiet.failure) && !quiet.record().members[2].removing && quiet.world->clusters[103].advertises, "serving_takes_a_removal_back");
+
+  // Clients of the other clusters write all the time, and once a second some
+  // of it is on its way.
+  Scenario busy(root, "busy");
+  expect(busy.three(), "clients_go_on_writing");
+  FakeCluster& leaver = busy.world->clusters[103];
+  leaver.streams = {stream(3, 1, 160), stream(3, 2, 40)};
+  for (ProdigyFleetReplicationProgress& progress : leaver.streams) progress.oldestWaitingMs = 900;
+  expect(busy.fleet->remove(103, false, false, busy.failure) && busy.fleet->awaitRemoval(103, 120'000, removal, reason, busy.failure) &&
+             removal == MothershipFleetRemoval::finished, "a_cluster_leaves_while_clients_write_in_the_others");
 
   // Interrupted: any later command goes on.
   expect(quiet.fleet->remove(103, false, false, quiet.failure), "a_removal_starts_again");

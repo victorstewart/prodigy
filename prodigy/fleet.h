@@ -452,7 +452,16 @@ struct ProdigyFleetReplicationProgress {
   uint8_t toTag = 0;
   ProdigyCousinStreamState state = ProdigyCousinStreamState::waiting;
   uint64_t bytesBehind = 0;
-  uint64_t oldestWaitingMs = 0; // the age of the oldest write not yet confirmed there
+  uint64_t oldestWaitingMs = 0; // the other cluster confirmed all that the sender held so long ago
+
+  // Whether cluster `toTag` had, at this report, every write that the sender
+  // held `agoMs` before. Something is always on its way while clients write
+  // anywhere, so nothing may wait for a report without a backlog. A backlog
+  // of unknown age says nothing.
+  bool confirmedUntil(uint64_t agoMs) const
+  {
+    return state == ProdigyCousinStreamState::streaming && (bytesBehind == 0 || (oldestWaitingMs != 0 && oldestWaitingMs <= agoMs));
+  }
 };
 
 template <typename S>
