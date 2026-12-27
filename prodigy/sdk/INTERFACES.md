@@ -457,7 +457,7 @@ A fleet is several independent Prodigy clusters that run the same applications. 
 What a store does with it:
 
 - exchange writes with its cousins, the members of the same shard group, in every cluster that `replicates`
-- keep the writes that such a cluster has not confirmed, whether it is reachable or not, up to `historyPercent`; past that, the cluster needs a fresh copy
+- keep the writes that such a cluster has not confirmed, whether it is reachable or not, up to `historyPercent`; past that, the cluster needs a fresh copy. A store that cannot merge such a copy may keep more, as long as its own writes always have room
 - drop them once that cluster is retired
 - never wait for another cluster before answering a client
 

@@ -281,9 +281,10 @@ public:
   static constexpr int64_t settleMs = 15'000;
   static constexpr int64_t unhealthyGraceMs = 5'000;
   // A serving cluster pauses only once it is this far behind, and starts or
-  // resumes only below the lower mark.
+  // resumes only below the lower mark. A store confirms every few seconds, so
+  // the oldest write it waits for is up to 10 seconds old when all is well.
   static constexpr uint64_t behindMs = 60'000;
-  static constexpr uint64_t caughtUpMs = 5'000;
+  static constexpr uint64_t caughtUpMs = 15'000;
   // Each withdrawal within an hour doubles the time a cluster must stay ready
   // before it returns, so that a cluster in trouble does not keep moving
   // clients. It never delays a cluster when nobody else serves.

@@ -24,7 +24,7 @@ Add a `fleet` section to the deployment plan:
 
 `replicate` is for stateful applications. Each shard group then connects to the shard groups with the same number in the other clusters, and they copy each other's writes. Without it, each cluster has data of its own.
 
-`historyPercent` is how much of its storage a store may use to keep writes for a cluster that is away, from 1 to 75. The default is 25.
+`historyPercent` is how much of its storage a store uses to keep writes for a cluster that is away, from 1 to 75. The default is 25. Past it, that cluster takes a fresh copy when it returns. A store that cannot merge a copy into its own data, because it keeps sums, may keep more history for some clusters. Such a store says so in its own documentation.
 
 A wormhole with `fleetAddress` leads each client to any one of the clusters, so the application must run in `"every"` cluster.
 
