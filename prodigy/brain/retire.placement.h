@@ -118,6 +118,29 @@ static inline RetirePlacement calculateRetirePlacement(
   // use. Backtrack on the heap so a large deployment cannot exhaust the stack.
   // A second, relaxed pass supplies a concrete budget remedy, never approval.
   size_t attempts = 100000;
+  // A member with no individual fit on any current host forces at least
+  // one rental. Even the cheapest machine sets a valid lower bound.
+  Score lower = {};
+  if (!types.empty())
+  {
+    for (const auto& member : members)
+    {
+      bool found = false;
+      for (const auto& host : hosts)
+      {
+        if (!attempts) { result.inconclusive = true; return result; }
+        --attempts;
+        if (fits(host, member, false)) { found = true; break; }
+      }
+      if (found) continue;
+      uint64_t minimum = priced ? UINT64_MAX : 1;
+      if (priced)
+        for (const auto& type : types)
+          if (type.remaining) minimum = std::min(minimum, *type.price);
+      lower = {minimum, 1};
+      break;
+    }
+  }
   for (bool relaxed : {false, true})
   {
     size_t depth = 0;
@@ -136,7 +159,7 @@ static inline RetirePlacement calculateRetirePlacement(
         }
         best = step.score;
         result.rentals = counts;
-        if (!step.score.second) break;
+        if (step.score == lower) break;
       }
       if (depth < members.size() && (!best || step.score < *best) && step.next < hosts.size() + types.size())
       {

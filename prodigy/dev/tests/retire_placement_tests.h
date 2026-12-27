@@ -62,6 +62,26 @@ static void testRetirePlacement(TestSuite& suite)
                "retire_counts_existing_placements_without_modifying_them");
   app.countPerMachine.clear();
 
+  // Many interchangeable placements precede one member that requires
+  // a larger host. A single rental already proves the optimum.
+  {
+    Machine a, b, c;
+    for (auto *host : {&a, &b, &c})
+    {
+      host->nLogicalCores_available = 32;
+      host->memoryMB_available = 8192;
+      host->storageMB_available = 32768;
+      seedPlacementInventory(*host, 16384, 16384);
+    }
+    app.nTargetBase = 12;
+    std::vector<RetireMember> crowd(12, {&app, app.plan.config, 0});
+    crowd.back().config.memoryMB = 9216;
+    large.memoryMB_available = 16384;
+    plan = calculateRetirePlacement(crowd, {&a, &b, &c}, {{&large, 1, 16}});
+    suite.expect(plan.possible && plan.price == 16 && plan.rentals[0] == 1,
+                 "retire_proves_one_unavoidable_rental_without_enumerating_equivalent_hosts");
+  }
+
   // Independent oracle: buy every allowed fleet and enumerate every assignment
   // to that fixed fleet. Only memory, CPU and budget can bind in these cases.
   std::mt19937 random(730);
