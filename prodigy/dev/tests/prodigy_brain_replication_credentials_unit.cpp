@@ -24271,6 +24271,57 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     thisBrain = savedBrain;
   };
 
+  // A fourth Brain invalidates the entire order, even the worker ordered first.
+  for (bool resume : {false, true})
+  {
+    ResumableAddMachinesBrain candidate;
+    AutoProvisionBrainIaaS provider;
+    ApplicationDeployment deployment;
+    prepareFresh(candidate, provider, deployment);
+    auto& state = candidate.masterAuthorityRuntimeState;
+    auto pending = operation;
+    for (uint128_t uuid : {0x9911, 0x9912})
+    {
+      ClusterMachine ready = {};
+      ready.uuid = uuid;
+      ready.isBrain = true;
+      pending.request.readyMachines.push_back(ready);
+      pending.plannedTopology.machines.push_back(ready);
+    }
+    auto order = intent;
+    order.instructions.back().isBrain = true;
+    const auto reason = "adding brain machines requires final brain count to be odd and >= 3 (got 4)"_ctv;
+    if (!resume)
+    {
+      Brain::ManagedAddMachinesWork work;
+      work.createdMachines = order.instructions;
+      work.requiredBrainCount = candidate.brainConfig.requiredBrainCount;
+      AddMachines response = {};
+      candidate.addMachines(nullptr, pending.request, work, &response);
+      suite.expect(!response.success && response.failure.equals(reason) &&
+                       !provider.spinCalls && !provider.purchasePermits &&
+                       state.nextPendingAddMachinesOperationID == operation.operationID &&
+                       state.pendingAddMachinesOperations.empty() && state.pendingAddMachinesProvisioningIntents.empty(),
+                   "addmachines_rejects_fourth_brain_before_journaling_or_buying");
+    }
+    else
+    {
+      state.nextPendingAddMachinesOperationID = operation.operationID + 1;
+      state.pendingAddMachinesOperations.push_back(pending);
+      state.pendingAddMachinesProvisioningIntents.push_back(order);
+      candidate.commitMasterAuthorityStateChangeAsync({});
+      candidate.pendingProvisioningAcknowledgements[operation.operationID] =
+          {state.generation, candidate.masterAuthorityEpoch, provider.inventoryBinding};
+      candidate.resumePendingAddMachinesOperation(operation.operationID);
+      const auto *held = candidate.findPendingAddMachinesOperation(operation.operationID);
+      const auto *kept = candidate.findPendingAddMachinesProvisioningIntent(operation.operationID);
+      suite.expect(!provider.spinCalls && !provider.purchasePermits && held && held->lastFailure.equals(reason) &&
+                       kept && *kept == order,
+                   "resume_pending_addmachines_rejects_fourth_brain_before_any_purchase");
+    }
+    releaseFresh(candidate);
+  }
+
   enum class Receipt { ambiguous, duplicateUUID, duplicateCloudID, staleConfig, staleIntent, wrongTopology };
   for (Receipt receipt : {Receipt::ambiguous, Receipt::duplicateUUID, Receipt::duplicateCloudID,
                           Receipt::staleConfig, Receipt::staleIntent, Receipt::wrongTopology})
@@ -24471,10 +24522,32 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     // One of them was retired, and the provider still bills for it.
     ResumableAddMachinesBrain::RetiredMachineIdentity leaving = {};
     leaving.id = 1;
-    leaving.machine = grown.authoritativeTopology.machines[2];
+    auto retired = prodigyBuildMachineSnapshotFromClusterMachine(grown.authoritativeTopology.machines[2]);
+    retired.currentImageURI = "image://worker"_ctv;
+    auto expected = state.machineSchemas.front();
+    expected.vmImageURI = retired.currentImageURI;
+    const auto snapshot = grown.retiredMachineIdentity(retired);
+    suite.expect(grown.managedMachineSchemaMatchesClusterMachine(snapshot, expected),
+                 "retired_vm_preserves_the_managed_machine_type_and_image");
+    // An older journal held only the cloud ID until a complete alias arrived.
+    leaving.machine.source = snapshot.source;
+    leaving.machine.backing = snapshot.backing;
+    leaving.machine.hasCloud = true;
+    leaving.machine.cloud.cloudID = snapshot.cloud.cloudID;
     leaving.destroyRequired = true;
     grown.retiredMachineIdentities.insert_or_assign(leaving.id, leaving);
     grown.authoritativeTopology.machines.pop_back();
+    uint64_t used = 0, reserved = 0;
+    auto& record = grown.retiredMachineIdentities[leaving.id];
+    suite.expect(grown.managedMachineSchemaUsage(grown.authoritativeTopology, state.machineSchemas.front(), used, reserved) &&
+                     used == 1, "legacy_retirement_without_a_schema_is_uncharged");
+    suite.expect(grown.mergeRetiredMachineIdentity(record, snapshot) &&
+                     grown.managedMachineSchemaMatchesClusterMachine(record.machine, expected),
+                 "retirement_merge_recovers_the_managed_machine_type_and_image");
+    record.destroyHeldForData = true;
+    suite.expect(says(grow(4, workerConfig.slug), "last copy") && nothingOrdered(1),
+                 "grow_machines_explains_a_retirement_held_for_data");
+    grown.retiredMachineIdentities[leaving.id].destroyHeldForData = false;
     suite.expect(says(grow(3, workerConfig.slug), "2 more machines are needed, but the budget of 3 leaves room for 1") &&
                      says(grow(3, workerConfig.slug), "Retired machines that the provider has not deleted yet use 1 of it") && nothingOrdered(1),
                  "grow_machines_counts_a_retired_machine_until_it_is_deleted");

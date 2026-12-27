@@ -10307,6 +10307,29 @@ public:
         havePeerAddress ? &peerAddress : nullptr, havePeerAddress ? &peerAddressText : nullptr);
   }
 
+  static bool validateAddMachinesBrainCount(const ClusterTopology& topology, bool addingBrains,
+                                            uint32_t required, String& failure,
+                                            const Vector<CreateMachinesInstruction>& instructions = {},
+                                            size_t confirmed = 0)
+  {
+    uint64_t count = clusterTopologyBrainCount(topology);
+    for (const auto& instruction : instructions)
+    {
+      if (!instruction.isBrain) continue;
+      addingBrains = true;
+      count += instruction.count;
+      // Receipts from the current instruction already appear in the plan.
+      if (&instruction == &instructions.front()) count -= confirmed;
+    }
+    if (count > UINT32_MAX)
+      failure.assign("final brain count exceeds supported range"_ctv);
+    else if (count < required)
+      failure.snprintf<"final brain count {itoa} is below requiredBrainCount {itoa}"_ctv>(count, required);
+    else if (addingBrains && !clusterTopologyBrainCountSatisfiesQuorum(uint32_t(count)))
+      failure.snprintf<"adding brain machines requires final brain count to be odd and >= 3 (got {itoa})"_ctv>(count);
+    return failure.empty();
+  }
+
   void resumePendingAddMachinesOperationAsync(uint64_t operationID,
                                               PersistenceCompletion completion = {})
   {
@@ -10494,6 +10517,22 @@ public:
           iaas->supportsDurableProvisioningRetryIdentity() == false)
       {
         failure.assign("durable addMachines provisioning instruction is no longer supported"_ctv);
+        (void)co_await persistFailure(failure);
+        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+        finish(false);
+        co_return;
+      }
+
+      ClusterTopology projected = {};
+      const auto addsBrain = [](const auto& machines) {
+        return std::any_of(machines.begin(), machines.end(), [](const auto& machine) { return machine.isBrain; });
+      };
+      if (!mergePendingAddMachinesTopology(*persistedOperation, projected, failure) ||
+          !validateAddMachinesBrainCount(projected, addsBrain(persistedOperation->request.readyMachines) ||
+                                         addsBrain(persistedOperation->machinesToBootstrap),
+                                         brainConfig.requiredBrainCount, failure, recordedIntent->instructions,
+                                         recordedIntent->confirmedCloudIDs.size()))
+      {
         (void)co_await persistFailure(failure);
         if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
         finish(false);
@@ -36019,6 +36058,10 @@ public:
       identity.hasCloud = true;
       identity.backing = ClusterMachineBacking::cloud;
       identity.cloud.cloudID = candidate.cloudID;
+      identity.cloud.schema = candidate.slug;
+      identity.kind = candidate.bareMetal ? MachineConfig::MachineKind::bareMetal : MachineConfig::MachineKind::vm;
+      identity.cloud.providerMachineType = candidate.type;
+      if (!candidate.bareMetal) identity.vmImageURI = candidate.currentImageURI;
     }
     identity.ssh.address = candidate.sshAddress;
     identity.ssh.port = candidate.sshPort;
@@ -36106,7 +36149,16 @@ public:
     // Created is always recorded explicitly. Provider inventory snapshots carry
     // the adopted default, so one of those cannot undo it.
     if (candidateIdentity.source == ClusterMachineSource::created) identity.source = candidateIdentity.source;
-    identity.lifetime = candidateIdentity.lifetime;
+    // Keep the complete billing identity when a sparse inventory alias arrives.
+    if (identity.cloud.schema.empty() || (candidateIdentity.source == ClusterMachineSource::created &&
+                                         !candidateIdentity.cloud.schema.empty()))
+    {
+      identity.lifetime = candidateIdentity.lifetime;
+      identity.cloud.schema = candidateIdentity.cloud.schema;
+      identity.kind = candidateIdentity.kind;
+      identity.cloud.providerMachineType = candidateIdentity.cloud.providerMachineType;
+      identity.vmImageURI = candidateIdentity.vmImageURI;
+    }
     identity.isBrain = identity.isBrain || candidateIdentity.isBrain;
     if (identity.uuid == 0)
     {
@@ -37727,6 +37779,7 @@ public:
     }
     machine->topologySource = uint8_t(clusterMachine.source);
     machine->bareMetal = clusterMachine.kind == MachineConfig::MachineKind::bareMetal;
+    if (!machine->bareMetal && !clusterMachine.vmImageURI.empty()) machine->currentImageURI = clusterMachine.vmImageURI;
     machine->sshAddress = clusterMachine.ssh.address;
     machine->sshPort = clusterMachine.ssh.port > 0 ? clusterMachine.ssh.port : 22;
     machine->sshUser = clusterMachine.ssh.user;
@@ -42450,9 +42503,14 @@ public:
     // A retired machine is still paid for until the provider deletes it, so it
     // holds budget, but the cluster no longer owns it.
     uint64_t leaving = 0;
+    bool heldForData = false;
     for (const auto& [id, retired] : retiredMachineIdentities)
-      leaving += !retired.authoritySettled && retired.destroyRequired && !retired.destroySucceeded &&
-                 retired.machine.cloud.schema.equals(schema->schema);
+    {
+      if (retired.authoritySettled || !retired.destroyRequired || retired.destroySucceeded ||
+          !retired.machine.cloud.schema.equals(schema->schema)) continue;
+      ++leaving;
+      heldForData |= retired.destroyHeldForData && !retired.dataGivenUp;
+    }
     // An adopted machine is the cluster's too, but not bought from the budget.
     uint64_t adopted = 0;
     for (const auto& machine : topology.machines)
@@ -42481,6 +42539,7 @@ public:
       failure.snprintf<"{itoa} more machines are needed, but the budget of {itoa} leaves room for {itoa}; raise it with deltaMachineBudget"_ctv>(
           missing, schema->budget, uint32_t(schema->budget - used));
       if (leaving) failure.snprintf_add<". Retired machines that the provider has not deleted yet use {itoa} of it"_ctv>(leaving);
+      if (heldForData) failure.append(". A retired machine still uses budget because it may hold the last copy of a database shard"_ctv);
       return false;
     }
     if (provisioningFrozen())
@@ -61973,6 +62032,11 @@ public:
         }
       }
 
+      if (response.failure.empty() && !managedWork.createdMachines.empty() &&
+          !validateAddMachinesBrainCount(targetTopology, addedBrainCount > 0, managedWork.requiredBrainCount,
+                                         response.failure, managedWork.createdMachines))
+        goto addmachines_finalize;
+
       if (response.failure.size() == 0)
       {
         for (uint32_t instructionIndex = 0;
@@ -62338,21 +62402,9 @@ public:
 
       if (response.failure.size() == 0 && readOnlyTopologyRequest == false)
       {
-        uint32_t finalBrainCount = clusterTopologyBrainCount(targetTopology);
-        if (managedWork.requiredBrainCount > 0 && finalBrainCount < managedWork.requiredBrainCount)
-        {
-          response.failure.snprintf<"final brain count {itoa} is below requiredBrainCount {itoa}"_ctv>(finalBrainCount, managedWork.requiredBrainCount);
-        }
-
-        if (response.failure.size() > 0)
-        {
+        if (!validateAddMachinesBrainCount(targetTopology, addedBrainCount > 0, managedWork.requiredBrainCount,
+                                           response.failure))
           goto addmachines_finalize;
-        }
-
-        if (addedBrainCount > 0 && clusterTopologyBrainCountSatisfiesQuorum(finalBrainCount) == false)
-        {
-          response.failure.snprintf<"adding brain machines requires final brain count to be odd and >= 3 (got {itoa})"_ctv>(finalBrainCount);
-        }
       }
 
       if (readOnlyTopologyRequest == false)
