@@ -11,6 +11,7 @@
 #include <networking/includes.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/test_selector.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <bpf/libbpf.h>
 #include <ebpf/common/structs.h>
@@ -787,6 +788,7 @@ int main(void)
     std::fprintf(stderr, "FAIL: no isolated namespace\n");
     return EXIT_FAILURE;
   }
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   std::fprintf(stderr, "network namespace %s, apart from %s\n", after, before);
   run();
   return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
