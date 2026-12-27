@@ -1,6 +1,7 @@
 #include <string_view>
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/remote.bootstrap.h>
+#include <prodigy/iaas/bare.metal.user.data.h>
 #include <prodigy/brain.reachability.h>
 #include <prodigy/command.capture.h>
 #include <prodigy/mothership/mothership.ssh.h>
@@ -1486,6 +1487,14 @@ int main(void)
   String nonRootBootstrapUserData = {};
   prodigyBuildBootstrapSSHUserData("ubuntu"_ctv, bootstrapPublicKey, bootstrapHostKeyPackage, nonRootBootstrapUserData);
   suite.expect(stringContains(nonRootBootstrapUserData, "BOOTSTRAP_USER='ubuntu'"), "bootstrap_user_data_uses_configured_user");
+  String bareMetalUserData = {};
+  prodigyBuildBareMetalUserData(bootstrapUserData, bareMetalUserData);
+  if (const char *path = getenv("PRODIGY_TEST_WRITE_USER_DATA")) Filesystem::openWriteAtClose(-1, String(path), bareMetalUserData);
+  suite.expect(stringContains(bareMetalUserData, bootstrapUserData.c_str()) &&
+                   stringContains(bareMetalUserData, "\nContent-Type: text/cloud-boothook\n\n#!/bin/sh\nstate=/var/lib/prodigy-system-disk\n") &&
+                   stringContains(bareMetalUserData, "\nContent-Type: text/x-shellscript\n\n#!/bin/sh\nset -eu\nBOOTSTRAP_USER='root'\n") &&
+                   stringContains(bareMetalUserData, "growpart: {mode: 'off'}\nresize_rootfs: false\n--=prodigy=\n"),
+               "bare_metal_user_data_shrinks_the_system_before_it_can_grow");
   suite.expect(stringContains(nonRootBootstrapUserData, "ensure_user \"$BOOTSTRAP_USER\""), "bootstrap_user_data_creates_missing_non_root_user");
   suite.expect(stringContains(nonRootBootstrapUserData, "/etc/sudoers.d/99-prodigy-bootstrap") == false, "bootstrap_user_data_omits_non_root_sudo");
 
@@ -2390,7 +2399,7 @@ int main(void)
                          (vultr && created && bareMetal
                               ? disk != std::string::npos && address < root && root < disk && disk < payload && payload < containers
                               : disk == std::string::npos && address == std::string::npos),
-                     vultr && created && bareMetal ? "plan_prepares_the_second_disk_of_a_bought_vultr_bare_metal_server_first"
+                     vultr && created && bareMetal ? "plan_prepares_the_disks_of_a_bought_vultr_bare_metal_server_first"
                                                    : "plan_never_formats_a_disk_of_any_other_server");
       }
 

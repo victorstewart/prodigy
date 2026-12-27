@@ -26,6 +26,9 @@ public:
   uint64_t sizeMB = 0;
 };
 
+// The data volume that the installer lays over a bare metal server's disks.
+constexpr static auto prodigyDataVolumeMountPath = "/mnt/prodigy-data"_ctv;
+
 static inline bool prodigyContainerStorageMountPathIsReserved(const String& mountPath)
 {
   if (mountPath.size() == 0 || mountPath.equal("/"_ctv) || mountPath.equal("/boot"_ctv) ||

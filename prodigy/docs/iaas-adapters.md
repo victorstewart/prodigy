@@ -119,16 +119,20 @@ A bare metal server is installed from its firmware up, and Prodigy treats it as 
 - Prodigy does not reimage a bare metal server for an OS update. The update must run on the server itself.
 - The drives belong to the server and wear out. Vultr promises neither new drives nor a replacement for worn ones, and doesn't tell their model beforehand. See [Disk wear](run-clusters/inspect-and-update.md#disk-wear).
 
-The two disks are kept separate. Prodigy asks Vultr for `mdisk_mode: none`, so the operating system keeps the first disk. On a server that Prodigy created, installation splits the largest empty disk of at least 64 GiB into two partitions:
+On a server that Prodigy created, all the disk space that the system does not need becomes one LVM volume group, `prodigy`. Every empty disk of at least 32 GiB joins it, and so does the rest of the system's disk. Together they need at least 64 GiB. The group holds two volumes:
 
-| Partition | File system | Mounted at | Size |
+| Volume | File system | Mounted at | Size |
 |---|---|---|---|
-| `prodigy-data` | XFS | `/mnt/prodigy-data` | the rest, for container storage |
-| `prodigy-containers` | Btrfs | `/containers` | a tenth of the disk, 32 to 128 GiB, for container images |
+| `data` | XFS | `/mnt/prodigy-data` | the rest, for container storage |
+| `containers` | Btrfs | `/containers` | a tenth, 32 to 128 GiB, for container images |
 
-A mirror would leave the stock ext4 root on all the space, with no Btrfs file system for `/containers` and no separate mount for databases. A replicated database already has copies on other machines. The cost is that the failure of either disk takes the whole server out of service. Give a database at least three copies.
+- `data` is striped across all of its disks in units of 256 KiB, so databases get the size and the speed of all disks together. Disks of different sizes work too: their extra space continues in narrower stripes.
+- With NVMe disks and slower SSDs in one server, `data` uses only the NVMe disks, and images go to the slower ones. A rotating disk is used only when there is nothing else.
+- Prodigy asks Vultr for `mdisk_mode: none`. The system then fills the first disk, and ext4 cannot shrink while it is in use. So on the first start, before SSH answers, the server restarts once and shrinks its system to 48 GiB on the way (`prodigy/iaas/bare.metal.user.data.h`). It skips this when the system is not alone at the end of an ext4 disk of at least 112 GiB, holds 24 GiB or more, or sits on a slower disk than the databases. Whatever fails leaves the system as it was. The result is in `/var/lib/prodigy-system-disk`, and installation then joins the other disks only.
+- Installation never uses a disk that has partitions, a file system, or a mount, and it stops with a message when it finds less than 64 GiB. A server whose `/containers` is already on Btrfs keeps its layout.
+- There is no mirror. The failure of any disk takes the whole server out of service, and the more disks a server has, the likelier that is. A replicated database has copies on other machines: give it at least three. The hardware inventory still lists each physical disk by itself.
 
-Installation never formats a disk that has partitions, a file system, or a mount, and it stops with a message when no empty disk is left. A server whose `/containers` is already on Btrfs keeps its layout. Both mounts are tied to `prodigy.service`: if the disk is missing, the server still boots, but Prodigy does not start.
+Prodigy handles a failed disk in two ways. When a disk is missing at boot, the volumes do not start. The server boots, but Prodigy does not, so the server is replaced like a lost one. When storage fails while the server runs, its Neuron notices it within about 30 seconds: it checks `/containers` and each data mount every 10 seconds, and reports three I/O errors in a row, or a file system that became read-only. Slow, hanging, or full storage never counts. The master then retires the server, but only while every database shard group on it, and the Brains, keep a healthy majority without it, and only one server at a time. Until then the server stays, and `mothership listIssues` names the failure and what it waits for. A master whose own storage fails first hands its role to another Brain, and a cluster with one Brain never retires that machine.
 
 Prodigy never formats a disk of an adopted server. Prepare `/containers` and the data mount there yourself; see [Container storage](runtime.md#container-storage).
 

@@ -3,6 +3,7 @@
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/iaas/vultr/vultr.http.h>
 #include <services/debug.h>
+#include <prodigy/iaas/bare.metal.user.data.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/base.h>
 #include <prodigy/cluster.machine.helpers.h>
@@ -2783,9 +2784,9 @@ private:
 
     if (config.kind == MachineConfig::MachineKind::bareMetal)
     {
-      // Ask for separate disks: the system takes one, and Prodigy prepares the
-      // other for containers and databases when it installs itself. A mirror
-      // would leave neither a Btrfs /containers nor a data disk.
+      // Ask for separate disks: the system takes one, and Prodigy joins the
+      // space that the system leaves on all of them into one volume. A mirror
+      // of the system's disk would halve that space and double every write.
       body.append(",\"mdisk_mode\":\"none\""_ctv);
       co_return true;
     }
@@ -3118,6 +3119,11 @@ public:
     if (bootstrapSSHPublicKey.size() > 0)
     {
       prodigyBuildBootstrapSSHUserData(bootstrapSSHUser, bootstrapSSHPublicKey, bootstrapSSHHostKeyPackage, userData);
+      if (config.kind == MachineConfig::MachineKind::bareMetal)
+      {
+        String script = std::move(userData);
+        prodigyBuildBareMetalUserData(script, userData);
+      }
       String encodedUserData = {};
       Base64::encodePadded(userData.data(), userData.size(), encodedUserData);
       userData = std::move(encodedUserData);

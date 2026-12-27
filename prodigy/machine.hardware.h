@@ -2158,6 +2158,8 @@ static inline void prodigyBuildDiskInventoryLsblkCommand(String& command)
 // then an md array, LVM volume, or dm-crypt mapping. lsblk repeats a shared
 // holder under each member, so follow every parent of every row with a
 // mount and give each disk underneath the first mount found in lsblk order.
+// The data volume comes before every other mount of the disks that it shares
+// with the system or with /containers: container storage goes on it.
 static inline void prodigyAssignDiskMountPathsFromLsblkRows(const Vector<ProdigyLsblkRow>& rows, Vector<MachineDiskHardwareProfile>& disks)
 {
   for (const ProdigyLsblkRow& mounted : rows)
@@ -2187,7 +2189,7 @@ static inline void prodigyAssignDiskMountPathsFromLsblkRows(const Vector<Prodigy
 
       for (MachineDiskHardwareProfile& disk : disks)
       {
-        if (disk.name.equals(name) && disk.mountPath.size() == 0)
+        if (disk.name.equals(name) && (disk.mountPath.size() == 0 || mounted.mountPath.equal(prodigyDataVolumeMountPath)))
         {
           disk.mountPath.assign(mounted.mountPath);
         }

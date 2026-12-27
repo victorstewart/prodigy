@@ -2210,6 +2210,28 @@ int main(int argc, char *argv[])
   }
 
   {
+    // A bare metal server: one volume group over the space behind the system
+    // and the whole second disk.
+    const String volumes =
+        "{\"name\":\"prodigy-containers\",\"type\":\"lvm\",\"mountpoints\":[\"/containers\"]},"
+        "{\"name\":\"prodigy-data\",\"type\":\"lvm\",\"mountpoints\":[\"/mnt/prodigy-data\"]}"_ctv;
+    String lsblk = {};
+    lsblk.snprintf<
+        "{\"blockdevices\":[{\"name\":\"sda\",\"type\":\"disk\",\"size\":960197124096,\"serial\":\"A\",\"mountpoints\":[],\"children\":["
+        "{\"name\":\"sda1\",\"type\":\"part\",\"mountpoints\":[\"/\"]},{\"name\":\"sda2\",\"type\":\"part\",\"mountpoints\":[],\"children\":[{}]}]},"
+        "{\"name\":\"sdb\",\"type\":\"disk\",\"size\":960197124096,\"serial\":\"B\",\"mountpoints\":[],\"children\":[{}]}]}"_ctv>(volumes, volumes);
+    Vector<ProdigyLsblkRow> rows = {};
+    Vector<MachineDiskHardwareProfile> disks = {};
+    suite.expect(prodigyParseLsblkJSON(lsblk, rows), "one_volume_lsblk_parses");
+    prodigyBuildDisksFromLsblkRows(rows, disks);
+    Vector<String> storageMounts = {};
+    prodigyCollectUniqueContainerStorageMountPaths(disks, storageMounts);
+    suite.expect(disks.size() == 2 && disks[0].serial == "A"_ctv && disks[1].serial == "B"_ctv &&
+                     storageMounts.size() == 1 && storageMounts[0] == prodigyDataVolumeMountPath,
+                 "one_volume_offers_container_storage_and_keeps_each_physical_disk");
+  }
+
+  {
     // wizard's real lsblk and df: four SN8100 boot disks hold md127 (/boot)
     // and md126 RAID5 xfs (/, 5713079 MB), four SN7100 4 TB disks are ZFS
     // members with no imported pool, and the BMC exposes an empty 0-byte
