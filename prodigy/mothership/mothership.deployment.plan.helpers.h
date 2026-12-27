@@ -1696,6 +1696,17 @@ static inline bool mothershipParseWormholeQuicCidKeyRotationHours(
   return true;
 }
 
+// Only a QUIC wormhole has keys to rotate. Every other keeps the plan bytes it
+// always had, so that its unchanged plan stays the same release.
+static inline bool mothershipResolveWormholeQuicCidKeyRotationHours(Wormhole& wormhole, bool hoursWereSet)
+{
+  if (wormhole.isQuic && hoursWereSet == false)
+  {
+    wormhole.quicCidKeyState.rotationHours = Wormhole::QuicCidKeyState::defaultRotationHours;
+  }
+  return wormhole.isQuic || hoursWereSet == false;
+}
+
 static inline bool mothershipParseWormholeTlsResumptionConfig(
     const simdjson::dom::element& value,
     TlsResumptionWormholeConfig& config,

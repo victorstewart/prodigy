@@ -22859,6 +22859,57 @@ LOCAL_RUNTIME
     exit(EXIT_FAILURE);
   }
 
+  static bool parseMachineGrowth(int argc, const char *const argv[], GrowMachines& request)
+  {
+    request = {};
+    if (argc != 3 || !argv[1] || !argv[2] || argv[2][0] < '1' || argv[2][0] > '9') return false;
+    const size_t length = std::strlen(argv[1]);
+    if (!length || length > GrowMachines::schemaLimit) return false;
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long count = std::strtoull(argv[2], &end, 10);
+    if (errno || !end || *end || count > UINT32_MAX) return false;
+    request.schema.assign(argv[1]);
+    request.count = uint32_t(count);
+    return true;
+  }
+
+  void runGrowMachines(int argc, char *argv[])
+  {
+    String failure = {};
+    GrowMachines request = {}, response = {};
+    MothershipProdigyCluster cluster = {};
+    if (!parseMachineGrowth(argc, argv, request))
+    {
+      basics_log("ex: growMachines [name|clusterUUID] [schema] [how many machines of it the cluster should own]\n");
+      exit(EXIT_FAILURE);
+    }
+    if (loadRemoteClusterMutationTarget("growMachines", argv[0], cluster, failure) &&
+        cluster.clusterUUID && socket.configureCluster(cluster, &failure))
+    {
+      request.clusterUUID = cluster.clusterUUID;
+      if (requestTopicRoundTrip(MothershipTopic::growMachines, request, response, failure) &&
+          prodigyGrowMachinesResponseValid(request, response))
+      {
+        if (response.success && response.ordered)
+        {
+          basics_log("growMachines success=1 schema=%s owned=%u ordered=%u budget=%u operation=%llu; follow it with listMachinePurchases and clusterReport\n",
+                     argv[1], response.owned, response.ordered, response.budget, (unsigned long long)response.operationID);
+          return;
+        }
+        if (response.success)
+        {
+          basics_log("growMachines success=1 schema=%s owned=%u ordered=0 budget=%u\n", argv[1], response.owned, response.budget);
+          return;
+        }
+        failure = response.failure;
+      }
+      else if (failure.empty()) failure.assign("invalid growMachines response"_ctv);
+    }
+    basics_log("growMachines success=0 failure=%s\n", failure.c_str());
+    exit(EXIT_FAILURE);
+  }
+
   void runDeltaMachineBudget(int argc, char *argv[])
   {
     if (argc < 2)
@@ -25451,7 +25502,7 @@ LOCAL_RUNTIME
             deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
           }
-          if (quicCidKeyRotationHoursWasSet && wormhole.isQuic == false)
+          if (mothershipResolveWormholeQuicCidKeyRotationHours(wormhole, quicCidKeyRotationHoursWasSet) == false)
           {
             basics_log("wormhole.quicCidKeyRotationHours requires wormhole.isQuic\n");
             deploymentFailure.assign("deployment request rejected"_ctv);
@@ -34648,6 +34699,11 @@ public:
     return parseMachineGone(argc, argv, request);
   }
 
+  static bool unitTestParseMachineGrowth(int argc, const char *const argv[], GrowMachines& request)
+  {
+    return parseMachineGrowth(argc, argv, request);
+  }
+
   // Stand in for Brain's reserveApplicationID and reserveDeploymentVersionID
   // answers during plan preparation.
   std::function<bool(ApplicationIDReserveRequest&, ApplicationIDReserveResponse&)> unitTestReserveApplicationID;
@@ -34842,6 +34898,7 @@ public:
         {"faultTestClusterMemberStorage",   &Mothership::runFaultTestClusterMemberStorage },
         {"fleetBudgets",                    &Mothership::runFleetBudgets                   },
         {"fleetStatus",                     &Mothership::runFleetStatus                    },
+        {"growMachines",                    &Mothership::runGrowMachines                   },
         {"inspectLocalVMBoundaries",        &Mothership::runInspectLocalVMBoundaries       },
         {"inspectUpgradeBundle",            &Mothership::runInspectUpgradeBundle           },
         {"launchLocalVM",                   &Mothership::runLaunchLocalVM                  },
@@ -34998,7 +35055,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, fleetBudgets, withdrawFleetApplication, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, growMachines, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, fleetBudgets, withdrawFleetApplication, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -35168,6 +35225,8 @@ int main(int argc, char *argv[])
     message.append("\tremote clusters only. Supply schema and signed delta to update an existing budget and reconcile. Reductions below zero are rejected.\n");
     message.append("\tOn enabled clusters, add operationID (canonical lowercase UUID) to identify one change. Omit it for legacy behavior.\n");
     message.append("\tReuse the ID only with the original schema and delta. replayed=1 reports the original budget, not the current cap.\n");
+    message.append("growMachines [name|clusterUUID] [schema] [count]\n");
+    message.append("\tremote clusters only; rents machines of one managed type until the cluster owns that many, within the type's budget. The count is the total, not a change.\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");
     message.append("\tremote clusters only; removes one machine schema budget row by schema and reconciles any excess created machines away\n");
     message.append("removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--brains-unreachable|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
