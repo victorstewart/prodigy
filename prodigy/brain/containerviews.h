@@ -877,7 +877,8 @@ public:
   // only planned serves on until its drain.
   bool takesNewConnections(void) const
   {
-    return servesPeers() && serviceState() == ContainerState::healthy && replacementTCPDrain == 0 && !switchboardAdmissionWithheld;
+    return servesPeers() && serviceState() == ContainerState::healthy &&
+           (replacementTCPDrain == 0 || replacementRestoring) && !switchboardAdmissionWithheld;
   }
 
   // One entry for each wormhole, in the same order.

@@ -69944,10 +69944,18 @@ static void testIngressWeightsFollowTheLoads(TestSuite& suite)
   f.sibling.wormholeRuntimeFailureSuppressedReady = false;
 
   f.replica.replacementTCPDrain = 7'102;
+  f.replica.clientHandover.phase = ContainerView::ClientHandover::Phase::runs;
   suite.expect(run(2'000, 400, 400) == 1 && f.table.size() == 1 && f.factor(f.replica) == 0,
                "ingress_weights_draining_copy_gets_no_new_connections_at_once");
+  // The restore reaches some routers before the last acknowledgement clears the drain.
+  f.replica.replacementRestoring = true;
+  suite.expect(run(2'000, 400, 400) == 1 && f.factor(f.replica) == ProdigyIngressFactor::neutral,
+               "ingress_weights_restored_copy_returns_at_once");
+  f.replica.replacementRestoring = false;
   f.replica.replacementTCPDrain = 0;
-  suite.expect(run(2'000, 400, 400) == 1 && f.factor(f.replica) > 0, "ingress_weights_restored_copy_returns_at_once");
+  f.replica.forgetReplacementProgress();
+  suite.expect(run(2'000, 400, 400) == 0 && f.factor(f.replica) == ProdigyIngressFactor::neutral,
+               "ingress_weights_restored_copy_keeps_its_share_after_the_last_ack");
   f.replica.state = ContainerState::destroying;
   suite.expect(run(1'000, 400, 400) == 1 && f.factor(f.replica) == 0, "ingress_weights_stopping_copy_gets_no_new_connections");
   // Its container ID can go to another container now.
