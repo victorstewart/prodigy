@@ -4,7 +4,7 @@ Transport-neutral TypeScript SDK for the Prodigy neuron/container control protoc
 
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `8`
+- Wire protocol version: `9`
 
 The package does not impose a runtime framework. Consumers keep stream ownership and can integrate the decoder and frame builders into their own event loop, worker, or socket abstraction.
 
@@ -15,6 +15,8 @@ Both pairing callbacks carry one `Pairing` record: `activate`, `role` (`ServiceR
 The eight-byte Aegis pairing hash uses only the 16 secret bytes. Live pairings use version 2 and reject version 1. Startup parameters (`PRDPAR04`) expose the container's own `applicationName`, `ownRoles`, `shardGroup`, `shardGroups` and `ownServices`. `singleHolderState(role, shardGroup)` reads the latest single-holder notice.
 
 An application can take part in [pairing handovers](../INTERFACES.md#pairing-handover), which let Prodigy move it to another advertiser without cutting off requests in flight. Call `declarePairingHandover()` once on the hub or on the `AsyncNeuronHandle`. When `pairingHandover(hub, retiring, replacement, deadlineMs)` arrives, send new work on the replacement, finish what is in flight on the retiring pairing, close that connection, then call `confirmPairingHandover(retiring)`. This is optional.
+
+An application whose plan has a `fleet` section learns the clusters it runs in from the [fleet notice](../INTERFACES.md#fleet-clusters). `fleetClusters(hub, notice)` on the dispatch reports every change, and `fleetClusters()` on the hub or on the `AsyncNeuronHandle` returns the latest one, or `null` before the first. A store reports how far each stream to or from another cluster has got with `reportCousinProgress(progress)`. Nothing is sent until the connection has carried a notice.
 
 The mesh pingpong example uses the neuron socket as one reactor source and pairings as the trigger for the application’s own IPv6 server/client work:
 

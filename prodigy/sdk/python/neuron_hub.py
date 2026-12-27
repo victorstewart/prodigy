@@ -23,7 +23,7 @@ from pyaegis import Aegis128L
 
 SDK_VERSION = "2.0.0"
 WIRE_SERIES = "WIRE_V3"
-WIRE_PROTOCOL_VERSION = 8
+WIRE_PROTOCOL_VERSION = 9
 AEGIS_ALIGNMENT = 16
 AEGIS_HEADER_BYTES = 24
 AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -474,6 +474,10 @@ class ContainerTopic(IntEnum):
    # Move from one subscription pairing to another: the container declares that
    # it handles the notice, the Neuron sends it, the container confirms.
    PAIRING_HANDOVER = 45
+   # Neuron -> container only: the clusters of the fleet, whole each time.
+   FLEET_CLUSTERS = 46
+   # Container -> Neuron only: how far one cousin stream has got.
+   COUSIN_PROGRESS = 47
 
 
 class CredentialKind(IntEnum):
@@ -1457,6 +1461,148 @@ def decode_pairing_handover_notice(payload: bytes) -> PairingHandover:
    return PairingHandover(U128(retiring), U128(replacement), deadline_ms)
 
 
+class FleetClusterState(IntEnum):
+   """JOINING takes no traffic at the shared client addresses yet; DRAINING has
+   stopped taking it. Both still replicate."""
+
+   JOINING = 1
+   SERVING = 2
+   DRAINING = 3
+
+
+# The fleet notice: 44 + 4n bytes, little-endian, packed: version u8 (1),
+# local_tag u8, history_percent u8 (1-100), count u8, roster_generation u64
+# (never 0), retired_tags 32 bytes, then count of { tag u8, state u8,
+# reachable u8, replicates u8 } by ascending tag.
+FLEET_CLUSTERS_NOTICE_VERSION = 1
+FLEET_CLUSTERS_NOTICE_FIXED_BYTES = 44
+_FLEET_CLUSTERS_NOTICE = struct.Struct("<B B B B Q 32s")
+
+
+@dataclass(frozen=True)
+class FleetCluster:
+   """tag is the cluster's datacenter tag. reachable is what this container's
+   cluster sees of its link: a hint, never a vote. replicates says whether this
+   store's cousins there exchange writes with it."""
+
+   tag: int
+   state: FleetClusterState
+   reachable: bool
+   replicates: bool
+
+
+@dataclass(frozen=True)
+class FleetClusters:
+   """The clusters of the fleet, ascending by tag, with this container's own
+   cluster (local_tag) among them. Once that was removed from the fleet it is
+   retired and missing from clusters, and nothing replicates.
+
+   A store keeps the writes that a replicating cluster has not confirmed,
+   reachable or not, up to history_percent of its storage, and drops them once
+   that cluster is retired. It never waits for one."""
+
+   local_tag: int
+   history_percent: int
+   roster_generation: int
+   retired_tags: bytes
+   clusters: tuple[FleetCluster, ...]
+
+   def retired(self, tag: int) -> bool:
+      """Whether the cluster with this tag left the fleet for good."""
+      return 0 <= tag <= 0xFF and self.retired_tags[tag >> 3] >> (tag & 7) & 1 == 1
+
+
+def decode_fleet_clusters_notice(payload: bytes) -> FleetClusters:
+   """Strict: exactly 44 + 4n bytes, version 1, and a roster in which every
+   listed tag is nonzero, ascending and not retired. The own cluster is listed
+   without replicating, or it is retired and nothing replicates."""
+   payload = bytes(payload)
+   if len(payload) < FLEET_CLUSTERS_NOTICE_FIXED_BYTES or len(payload) != FLEET_CLUSTERS_NOTICE_FIXED_BYTES + 4 * payload[3]:
+      raise ProtocolError("fleet notice must be exactly 44 + 4n bytes")
+   version, local_tag, history_percent, _, generation, retired_tags = _FLEET_CLUSTERS_NOTICE.unpack_from(payload)
+   if version != FLEET_CLUSTERS_NOTICE_VERSION:
+      raise ProtocolError("unsupported fleet notice version")
+   entries = list(struct.iter_unpack("<B B B B", payload[FLEET_CLUSTERS_NOTICE_FIXED_BYTES:]))
+   if any(not FleetClusterState.JOINING <= state <= FleetClusterState.DRAINING or reachable > 1 or replicates > 1
+          for _, state, reachable, replicates in entries):
+      raise ProtocolError("invalid fleet cluster")
+   notice = FleetClusters(
+      local_tag=local_tag,
+      history_percent=history_percent,
+      roster_generation=generation,
+      retired_tags=retired_tags,
+      clusters=tuple(
+         FleetCluster(tag, FleetClusterState(state), reachable == 1, replicates == 1)
+         for tag, state, reachable, replicates in entries
+      ),
+   )
+   if local_tag == 0 or not 0 < history_percent <= 100 or generation == 0 or notice.retired(0):
+      raise ProtocolError("invalid fleet notice")
+   removed = notice.retired(local_tag)
+   previous = 0
+   for cluster in notice.clusters:
+      if cluster.tag <= previous or notice.retired(cluster.tag):
+         raise ProtocolError(f"fleet cluster {cluster.tag} is out of order or retired")
+      if cluster.replicates and (removed or cluster.tag == local_tag):
+         raise ProtocolError(f"fleet cluster {cluster.tag} cannot replicate")
+      previous = cluster.tag
+   if not removed and all(cluster.tag != local_tag for cluster in notice.clusters):
+      raise ProtocolError("fleet notice does not list its own cluster")
+   return notice
+
+
+class CousinStreamState(IntEnum):
+   """WAITING: no cousin of that cluster is connected. COPYING: taking or
+   giving a full copy. STREAMING: following writes. BEHIND: past its history,
+   so the cousin must take a fresh copy."""
+
+   WAITING = 1
+   COPYING = 2
+   STREAMING = 3
+   BEHIND = 4
+
+
+# version u8 (1), from_tag u8, to_tag u8, state u8, bytes_behind u64,
+# oldest_waiting_ms u64.
+COUSIN_PROGRESS_VERSION = 1
+COUSIN_PROGRESS_BYTES = 20
+_COUSIN_PROGRESS = struct.Struct("<B B B B Q Q")
+
+
+@dataclass(frozen=True)
+class CousinProgress:
+   """How far one stream of this container's shard group has got.
+
+   Exactly one of the two tags is this container's own cluster. Only the
+   sending side knows the two amounts; a receiving store leaves them 0.
+   """
+
+   from_tag: int
+   to_tag: int
+   state: CousinStreamState
+   bytes_behind: int = 0
+   oldest_waiting_ms: int = 0
+
+
+def build_cousin_progress_payload(progress: CousinProgress) -> bytes:
+   if not 0 < progress.from_tag <= 0xFF or not 0 < progress.to_tag <= 0xFF or progress.from_tag == progress.to_tag:
+      raise ValueError("cousin progress needs two different nonzero tags")
+   if not (0 <= progress.bytes_behind < 1 << 64 and 0 <= progress.oldest_waiting_ms < 1 << 64):
+      raise ValueError("cousin progress amounts must be unsigned 64-bit")
+   return _COUSIN_PROGRESS.pack(
+      COUSIN_PROGRESS_VERSION,
+      progress.from_tag,
+      progress.to_tag,
+      CousinStreamState(progress.state),
+      progress.bytes_behind,
+      progress.oldest_waiting_ms,
+   )
+
+
+def build_cousin_progress_frame(progress: CousinProgress) -> bytes:
+   return build_message_frame(ContainerTopic.COUSIN_PROGRESS, build_cousin_progress_payload(progress))
+
+
 def encode_single_holder_notice(notice: SingleHolderNotice) -> bytes:
    return _SINGLE_HOLDER_NOTICE.pack(
       SINGLE_HOLDER_NOTICE_VERSION,
@@ -1614,6 +1760,12 @@ class NeuronHubDispatch(abc.ABC):
       not hold; a notice may be repeated."""
       del hub, retiring, replacement, deadline_ms
 
+   def fleet_clusters(self, hub: "NeuronHub", notice: FleetClusters) -> None:
+      """The clusters of the fleet, whole each time; only a container whose
+      plan has a fleet section hears it, on every Neuron connection and on
+      every change. NeuronHub.fleet_clusters() already returns this notice."""
+      del hub, notice
+
 
 class DefaultDispatch(NeuronHubDispatch):
    def begin_shutdown(self, hub: "NeuronHub") -> None:
@@ -1656,6 +1808,8 @@ class NeuronHub:
       self._credential_failures: list[tuple[tuple[int, str, int], bytes]] = []
       # Latched by declare_pairing_handover and sent once per Neuron connection.
       self._pairing_handover_declared = False
+      # The latest fleet notice; it outlives a lost connection.
+      self._fleet_clusters: FleetClusters | None = None
       self._forget_neuron_capabilities()
       # Set by an event-loop owner of a non-blocking transport: every encoded
       # frame goes to it, in call order, instead of a blocking write.
@@ -1855,6 +2009,8 @@ class NeuronHub:
       self._neuron_accepts_credential_failures = False
       self._neuron_accepts_pairing_handover = False
       self._pairing_handover_declaration_sent = False
+      # Whether this connection carried a fleet notice.
+      self._fleet_clusters_received = False
 
    def _neuron_capabilities_frames(self) -> list[MessageFrame]:
       """The ping that asks this connection's Neuron what it accepts, once."""
@@ -1924,6 +2080,20 @@ class NeuronHub:
       payload = build_pairing_handover_confirm_payload(retiring)
       if self._pairing_handover_declaration_sent:
          self._send(ContainerTopic.PAIRING_HANDOVER, payload)
+
+   def fleet_clusters(self) -> FleetClusters | None:
+      """The latest fleet notice, or None before the first one. It outlives a
+      lost Neuron connection."""
+      return self._fleet_clusters
+
+   def report_cousin_progress(self, progress: CousinProgress) -> None:
+      """Tell Prodigy how far one cousin stream of this container's shard group
+      has got: at most once a second for each stream while it changes, and
+      every 30 seconds while it does not. Sends nothing before this connection
+      has carried a fleet notice, so report again after the next one."""
+      payload = build_cousin_progress_payload(progress)
+      if self._fleet_clusters_received:
+         self._send(ContainerTopic.COUSIN_PROGRESS, payload)
 
    def _forget_redelivered_credential_failures(self, delta: CredentialDelta) -> None:
       """A credential delivered again may fail again."""
@@ -2113,6 +2283,10 @@ class NeuronHub:
       elif topic == ContainerTopic.PAIRING_HANDOVER:
          handover = decode_pairing_handover_notice(payload)
          self.dispatch.pairing_handover(self, handover.retiring, handover.replacement, handover.deadline_ms)
+      elif topic == ContainerTopic.FLEET_CLUSTERS:
+         self._fleet_clusters = decode_fleet_clusters_notice(payload)
+         self._fleet_clusters_received = True
+         self.dispatch.fleet_clusters(self, self._fleet_clusters)
       elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS):
          pass
       elif topic in (
@@ -2264,11 +2438,14 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
    def pairing_handover(self, hub: NeuronHub, retiring: U128, replacement: U128, deadline_ms: int) -> None:
       self._inner.pairing_handover(hub, retiring, replacement, deadline_ms)
 
+   def fleet_clusters(self, hub: NeuronHub, notice: FleetClusters) -> None:
+      self._inner.fleet_clusters(hub, notice)
+
 
 # "ready", "runtime_ready", "declare_pairing_handover", a credential failure's
-# kind, name, generation and reason, or the secret of the retiring pairing to
-# confirm.
-_NeuronCommand = str | tuple[CredentialKind, str, int, str] | U128
+# kind, name, generation and reason, the secret of the retiring pairing to
+# confirm, or the progress of a cousin stream.
+_NeuronCommand = str | tuple[CredentialKind, str, int, str] | U128 | CousinProgress
 
 
 class AsyncioNeuron:
@@ -2339,6 +2516,8 @@ class AsyncioNeuron:
       if self._ended:
          raise BrokenPipeError(errno.EPIPE, "Neuron stream is closed and will not be re-attached")
       if self._accepting:
+         if _frame_topic(frame) == ContainerTopic.COUSIN_PROGRESS:
+            return  # It was for the connection that is gone.
          if self._held_bytes + len(frame) > MAX_HELD_FRAME_BYTES:
             raise OSError(errno.ENOBUFS, f"held Neuron frames would exceed {MAX_HELD_FRAME_BYTES} bytes")
          self._held_bytes += len(frame)
@@ -2469,6 +2648,8 @@ class AsyncioNeuron:
                   self.hub.declare_pairing_handover()
                elif isinstance(command, U128):
                   self.hub.confirm_pairing_handover(command)
+               elif isinstance(command, CousinProgress):
+                  self.hub.report_cousin_progress(command)
                elif isinstance(command, tuple):
                   try:
                      self.hub.report_credential_failing(*command)
@@ -2563,3 +2744,9 @@ class AsyncioNeuronHandle:
       # A zero secret fails here, not in the reactor.
       build_pairing_handover_confirm_payload(retiring)
       await self._commands.put(retiring)
+
+   async def report_cousin_progress(self, progress: CousinProgress) -> None:
+      """See NeuronHub.report_cousin_progress."""
+      # An invalid report fails here, not in the reactor.
+      build_cousin_progress_payload(progress)
+      await self._commands.put(progress)

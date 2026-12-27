@@ -12,7 +12,7 @@ use std::os::unix::net::UnixListener;
 
 pub const SDK_VERSION: &str = "2.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V3";
-pub const WIRE_PROTOCOL_VERSION: u32 = 8;
+pub const WIRE_PROTOCOL_VERSION: u32 = 9;
 
 const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR04";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
@@ -1201,6 +1201,194 @@ pub fn build_pairing_handover_confirm_frame(retiring: U128) -> io::Result<Vec<u8
    )
 }
 
+/// Where a cluster stands in its fleet. A joining cluster takes no traffic at
+/// the shared client addresses yet, and a draining one has stopped taking it.
+/// Both still replicate.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FleetClusterState
+{
+   Joining = 1,
+   Serving = 2,
+   Draining = 3,
+}
+
+impl FleetClusterState
+{
+   pub fn from_u8(value: u8) -> Option<Self>
+   {
+      match value
+      {
+         1 => Some(Self::Joining),
+         2 => Some(Self::Serving),
+         3 => Some(Self::Draining),
+         _ => None,
+      }
+   }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FleetCluster
+{
+   /// The cluster's datacenter tag.
+   pub tag: u8,
+   pub state: FleetClusterState,
+   /// What this container's cluster sees of its link: a hint, never a vote.
+   pub reachable: bool,
+   /// Whether this store's cousins there exchange writes with it.
+   pub replicates: bool,
+}
+
+/// The fleet notice body: 44 + 4n bytes, little-endian, packed: version u8 (1),
+/// local_tag u8, history_percent u8 (1-100), count u8, roster_generation u64
+/// (never 0), retired_tags 32 bytes, then count of { tag u8, state u8,
+/// reachable u8, replicates u8 } by ascending tag.
+pub const FLEET_CLUSTERS_NOTICE_VERSION: u8 = 1;
+pub const FLEET_CLUSTERS_NOTICE_FIXED_BYTES: usize = 44;
+
+/// The clusters of this container's fleet. A store keeps the writes that a
+/// replicating cluster has not confirmed, reachable or not, up to
+/// `history_percent` of its storage, and drops them once that cluster is
+/// retired. It never waits for one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FleetClusters
+{
+   /// This container's own cluster. Once that was removed from the fleet it is
+   /// retired and missing from `clusters`, and nothing replicates.
+   pub local_tag: u8,
+   pub history_percent: u8,
+   pub roster_generation: u64,
+   /// One bit for each tag whose cluster left for good; see `retired`.
+   pub retired_tags: [u8; 32],
+   /// Ascending by tag, with this container's own cluster among them.
+   pub clusters: Vec<FleetCluster>,
+}
+
+impl FleetClusters
+{
+   /// Whether the cluster of `tag` has left the fleet for good.
+   pub fn retired(&self, tag: u8) -> bool
+   {
+      self.retired_tags[usize::from(tag >> 3)] & (1 << (tag & 7)) != 0
+   }
+
+   /// Strict: exactly 44 + 4n bytes, version 1, and a roster in which every
+   /// listed tag is nonzero, ascending and not retired. The own cluster is
+   /// listed without replicating, or it is retired and nothing replicates.
+   pub fn decode_payload(payload: &[u8]) -> io::Result<Self>
+   {
+      if payload.len() < FLEET_CLUSTERS_NOTICE_FIXED_BYTES
+         || payload.len() != FLEET_CLUSTERS_NOTICE_FIXED_BYTES + 4 * usize::from(payload[3])
+      {
+         return Err(invalid_data("fleet notice must be exactly 44 + 4n bytes"));
+      }
+      if payload[0] != FLEET_CLUSTERS_NOTICE_VERSION
+      {
+         return Err(invalid_data("unsupported fleet notice version"));
+      }
+      let (fixed, entries) = payload.split_at(FLEET_CLUSTERS_NOTICE_FIXED_BYTES);
+      let mut notice = Self {
+         local_tag: fixed[1],
+         history_percent: fixed[2],
+         roster_generation: u64::from_le_bytes(fixed[4..12].try_into().expect("8 bytes")),
+         retired_tags: fixed[12..].try_into().expect("32 bytes"),
+         clusters: Vec::with_capacity(usize::from(fixed[3])),
+      };
+      if notice.local_tag == 0
+         || !(1..=100).contains(&notice.history_percent)
+         || notice.roster_generation == 0
+         || notice.retired(0)
+      {
+         return Err(invalid_data("invalid fleet notice"));
+      }
+
+      let removed = notice.retired(notice.local_tag);
+      let mut local_listed = false;
+      let mut previous = 0;
+      for entry in entries.chunks_exact(4)
+      {
+         let tag = entry[0];
+         let local = tag == notice.local_tag;
+         let state = FleetClusterState::from_u8(entry[1]).ok_or_else(|| invalid_data("invalid fleet cluster state"))?;
+         if tag <= previous
+            || notice.retired(tag)
+            || entry[2] > 1
+            || entry[3] > 1
+            || (entry[3] == 1 && (local || removed))
+         {
+            return Err(invalid_data("invalid fleet cluster"));
+         }
+         local_listed |= local;
+         previous = tag;
+         notice.clusters.push(FleetCluster {
+            tag,
+            state,
+            reachable: entry[2] == 1,
+            replicates: entry[3] == 1,
+         });
+      }
+      if local_listed == removed
+      {
+         return Err(invalid_data("fleet notice does not list its own cluster"));
+      }
+      Ok(notice)
+   }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CousinStreamState
+{
+   /// No cousin of that cluster is connected.
+   Waiting = 1,
+   /// Taking or giving a full copy.
+   Copying = 2,
+   /// Following writes.
+   Streaming = 3,
+   /// Past its history, so the cousin must take a fresh copy.
+   Behind = 4,
+}
+
+pub const COUSIN_PROGRESS_VERSION: u8 = 1;
+pub const COUSIN_PROGRESS_BYTES: usize = 20;
+
+/// How far one stream of this container's shard group has got. Exactly one of
+/// the two tags is this container's own cluster. Only the sending side knows
+/// the two amounts; a receiving store leaves them 0.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CousinProgress
+{
+   pub from_tag: u8,
+   pub to_tag: u8,
+   pub state: CousinStreamState,
+   pub bytes_behind: u64,
+   pub oldest_waiting_ms: u64,
+}
+
+/// version u8 (1), from_tag u8, to_tag u8, state u8, bytes_behind u64,
+/// oldest_waiting_ms u64.
+pub fn build_cousin_progress_payload(progress: &CousinProgress) -> io::Result<Vec<u8>>
+{
+   if progress.from_tag == 0 || progress.to_tag == 0 || progress.from_tag == progress.to_tag
+   {
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidInput,
+         "cousin progress needs two different nonzero tags",
+      ));
+   }
+
+   let mut payload = Vec::with_capacity(COUSIN_PROGRESS_BYTES);
+   payload.extend_from_slice(&[COUSIN_PROGRESS_VERSION, progress.from_tag, progress.to_tag, progress.state as u8]);
+   payload.extend_from_slice(&progress.bytes_behind.to_le_bytes());
+   payload.extend_from_slice(&progress.oldest_waiting_ms.to_le_bytes());
+   Ok(payload)
+}
+
+pub fn build_cousin_progress_frame(progress: &CousinProgress) -> io::Result<Vec<u8>>
+{
+   build_message_frame(ContainerTopic::CousinProgress, &build_cousin_progress_payload(progress)?)
+}
+
 // Whether the application declared pairing handover, which a new Neuron
 // connection hears again, and whether this connection carried it.
 #[derive(Default)]
@@ -1565,6 +1753,10 @@ pub enum ContainerTopic
    // the retiring secret (it no longer uses that pairing). Neuron -> container:
    // a PairingHandover.
    PairingHandover = 45,
+   // Neuron -> container only: a FleetClusters, whole each time.
+   FleetClusters = 46,
+   // Container -> Neuron only: a CousinProgress.
+   CousinProgress = 47,
 }
 
 impl ContainerTopic
@@ -1599,6 +1791,8 @@ impl ContainerTopic
          43 => Ok(Self::ApplicationMetrics),
          44 => Ok(Self::Panel),
          45 => Ok(Self::PairingHandover),
+         46 => Ok(Self::FleetClusters),
+         47 => Ok(Self::CousinProgress),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -1779,6 +1973,11 @@ pub trait Dispatch: Sized
    )
    {
    }
+
+   /// The clusters of the fleet, whole each time; only a container whose plan
+   /// has a fleet section hears it, on every Neuron connection and on every
+   /// change. `NeuronHub::fleet_clusters` already returns this notice.
+   fn fleet_clusters(&mut self, _hub: &mut NeuronHub<Self>, _notice: FleetClusters) {}
 }
 
 impl Dispatch for DefaultDispatch
@@ -1812,6 +2011,9 @@ pub struct NeuronHub<D: Dispatch>
    neuron_capabilities_asked: bool,
    credential_failures: CredentialFailures,
    pairing_handover_declaration: PairingHandoverDeclaration,
+   // The latest fleet notice, and whether this connection carried one.
+   fleet_clusters: Option<FleetClusters>,
+   fleet_clusters_received: bool,
    pub parameters: ContainerParameters,
 }
 
@@ -1841,6 +2043,8 @@ impl<D: Dispatch> NeuronHub<D> {
          neuron_capabilities_asked: false,
          credential_failures: CredentialFailures::default(),
          pairing_handover_declaration: PairingHandoverDeclaration::default(),
+         fleet_clusters: None,
+         fleet_clusters_received: false,
          parameters,
       })
    }
@@ -1871,6 +2075,8 @@ impl<D: Dispatch> NeuronHub<D> {
          neuron_capabilities_asked: false,
          credential_failures: CredentialFailures::default(),
          pairing_handover_declaration: PairingHandoverDeclaration::default(),
+         fleet_clusters: None,
+         fleet_clusters_received: false,
          parameters,
       })
    }
@@ -2003,6 +2209,7 @@ impl<D: Dispatch> NeuronHub<D> {
       self.neuron_capabilities_asked = false;
       self.credential_failures.forget_neuron();
       self.pairing_handover_declaration.forget_neuron();
+      self.fleet_clusters_received = false;
       frames.extend(self.credential_failures.take_frames(&mut self.neuron_capabilities_asked));
       frames.extend(self.pairing_handover_declaration.take_frames(&mut self.neuron_capabilities_asked));
       Ok(frames)
@@ -2400,6 +2607,42 @@ impl<D: Dispatch> NeuronHub<D> {
       Ok(())
    }
 
+   /// The latest fleet notice, or `None` before the first one. It outlives a
+   /// lost Neuron connection.
+   pub fn fleet_clusters(&self) -> Option<&FleetClusters>
+   {
+      self.fleet_clusters.as_ref()
+   }
+
+   /// Tell Prodigy how far one cousin stream of this container's shard group
+   /// has got: at most once a second for each stream while it changes, and
+   /// every 30 seconds while it does not. Sends nothing before this connection
+   /// has carried a fleet notice, so report again after the next one.
+   pub fn report_cousin_progress(&mut self, progress: &CousinProgress) -> io::Result<()>
+   {
+      let payload = build_cousin_progress_payload(progress)?;
+      if self.fleet_clusters_received
+      {
+         self.send_frame(ContainerTopic::CousinProgress, &payload)?;
+      }
+      Ok(())
+   }
+
+   /// `report_cousin_progress`, queued instead of sent: for dispatch callbacks
+   /// and transports the caller drives.
+   pub fn queue_cousin_progress(&mut self, progress: &CousinProgress) -> io::Result<()>
+   {
+      let payload = build_cousin_progress_payload(progress)?;
+      if self.fleet_clusters_received
+      {
+         self.queue_message_frame(MessageFrame {
+            topic: ContainerTopic::CousinProgress,
+            payload,
+         });
+      }
+      Ok(())
+   }
+
    /// Splits like `publish_statistics`.
    pub fn queue_statistics(&mut self, metrics: &[MetricPair])
    {
@@ -2595,6 +2838,18 @@ impl<D: Dispatch> NeuronHub<D> {
                   handover.replacement,
                   handover.deadline_ms,
                )
+            });
+         }
+         ContainerTopic::CousinProgress =>
+         {
+            return Err(invalid_data("cousinProgress goes only to the Neuron"));
+         }
+         ContainerTopic::FleetClusters => {
+            let notice = FleetClusters::decode_payload(&frame.payload)?;
+            self.fleet_clusters = Some(notice.clone());
+            self.fleet_clusters_received = true;
+            self.with_dispatch(|dispatch, hub| {
+               dispatch.fleet_clusters(hub, notice);
             });
          }
       }
@@ -3643,6 +3898,7 @@ mod tests {
             "singleHolderNotice" => SingleHolderNotice::decode_payload(&bytes).is_err(),
             "statefulMemberRetiredNotice" => decode_stateful_member_retirement_payload(&bytes).is_err(),
             "pairingHandoverNotice" => PairingHandover::decode_payload(&bytes).is_err(),
+            "fleetClustersNotice" => FleetClusters::decode_payload(&bytes).is_err(),
             other => panic!("unknown malformed decoder {other}"),
          };
          assert!(rejected, "{file} was accepted");
@@ -4090,6 +4346,135 @@ mod tests {
       assert_eq!(hub.handle_message_frame(&capable).unwrap(), vec![failing, declare]);
    }
 
+   #[derive(Default)]
+   struct FleetDispatch
+   {
+      notices: Rc<RefCell<Vec<FleetClusters>>>,
+      report: Option<CousinProgress>,
+   }
+
+   impl Dispatch for FleetDispatch
+   {
+      fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Self>) {}
+
+      fn fleet_clusters(&mut self, hub: &mut NeuronHub<Self>, notice: FleetClusters)
+      {
+         assert_eq!(hub.fleet_clusters(), Some(&notice));
+         self.notices.borrow_mut().push(notice);
+         if let Some(progress) = &self.report
+         {
+            hub.queue_cousin_progress(progress).unwrap();
+         }
+      }
+   }
+
+   // The canonical notices of fixtures/README.md.
+   fn fleet_notices() -> (FleetClusters, FleetClusters)
+   {
+      let cluster = |tag, state, reachable, replicates| FleetCluster { tag, state, reachable, replicates };
+      let mut three = FleetClusters {
+         local_tag: 23,
+         history_percent: 40,
+         roster_generation: 0x0102_0304_0506_0708,
+         retired_tags: [0; 32],
+         clusters: vec![
+            cluster(7, FleetClusterState::Draining, false, true),
+            cluster(23, FleetClusterState::Serving, true, false),
+            cluster(200, FleetClusterState::Joining, true, true),
+         ],
+      };
+      for tag in [1usize, 130, 255]
+      {
+         three.retired_tags[tag / 8] |= 1 << (tag % 8);
+      }
+      let mut removed = three.clone();
+      removed.roster_generation += 1;
+      removed.retired_tags[23 / 8] |= 1 << (23 % 8);
+      removed.clusters = vec![cluster(7, FleetClusterState::Serving, true, false)];
+      (three, removed)
+   }
+
+   // Progress is sent only once this connection has carried a fleet notice, and
+   // a malformed notice changes nothing.
+   #[test]
+   fn fleet_clusters_are_kept_and_cousin_progress_follows_a_notice()
+   {
+      let (three, removed) = fleet_notices();
+      let payload: &[u8] = include_bytes!("../fixtures/payload.fleet_clusters.three.bin");
+      assert_eq!(FleetClusters::decode_payload(payload).unwrap(), three);
+      assert_eq!(
+         FleetClusters::decode_payload(include_bytes!("../fixtures/payload.fleet_clusters.removed.bin")).unwrap(),
+         removed,
+      );
+      assert!((0..=255).all(|tag| three.retired(tag) == [1, 130, 255].contains(&tag)));
+      let progress = CousinProgress {
+         from_tag: 23,
+         to_tag: 7,
+         state: CousinStreamState::Streaming,
+         bytes_behind: 0x1112_1314_1516_1718,
+         oldest_waiting_ms: 1500,
+      };
+      assert_eq!(
+         build_cousin_progress_payload(&progress).unwrap(),
+         include_bytes!("../fixtures/payload.cousin_progress.sending.bin"),
+      );
+      let progress_frame: &[u8] = include_bytes!("../fixtures/frame.cousin_progress.sending.bin");
+      assert_eq!(build_cousin_progress_frame(&progress).unwrap(), progress_frame);
+      let progress_frame = parse_message_frame(progress_frame).unwrap();
+      let three_frame = parse_message_frame(include_bytes!("../fixtures/frame.fleet_clusters.three.bin")).unwrap();
+      let removed_frame = parse_message_frame(include_bytes!("../fixtures/frame.fleet_clusters.removed.bin")).unwrap();
+      let short = MessageFrame { topic: ContainerTopic::FleetClusters, payload: payload[..payload.len() - 1].to_vec() };
+
+      let dispatch = FleetDispatch { report: Some(progress), ..FleetDispatch::default() };
+      let notices = dispatch.notices.clone();
+      let mut hub = NeuronHub::new_borrowed_transport(canonical_container_parameters(), dispatch).unwrap();
+      assert_eq!(hub.fleet_clusters(), None);
+      hub.queue_cousin_progress(&progress).unwrap();
+      hub.report_cousin_progress(&progress).unwrap();
+      assert!(hub.handle_message_frame(&short).is_err());
+      hub.queue_cousin_progress(&progress).unwrap();
+      assert!(hub.drain_outbound().is_empty());
+      assert!(notices.borrow().is_empty());
+
+      // The callback may report at once.
+      assert_eq!(hub.handle_message_frame(&three_frame).unwrap(), vec![progress_frame.clone()]);
+      assert_eq!(hub.handle_message_frame(&removed_frame).unwrap(), vec![progress_frame.clone()]);
+      assert_eq!(*notices.borrow(), vec![three, removed.clone()]);
+      assert!(hub.handle_message_frame(&short).is_err());
+      assert_eq!(hub.fleet_clusters(), Some(&removed));
+
+      for (from_tag, to_tag) in [(0, 7), (23, 0), (23, 23)]
+      {
+         let invalid = CousinProgress { from_tag, to_tag, ..progress };
+         assert_eq!(hub.report_cousin_progress(&invalid).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+         assert!(hub.queue_cousin_progress(&invalid).is_err());
+      }
+      assert!(hub.drain_outbound().is_empty());
+      assert!(hub.handle_message_frame(&progress_frame).is_err());
+
+      // The notice outlives the connection; the right to report does not.
+      assert!(hub.reattach_frames().unwrap().is_empty());
+      assert_eq!(hub.fleet_clusters(), Some(&removed));
+      hub.queue_cousin_progress(&progress).unwrap();
+      assert!(hub.drain_outbound().is_empty());
+      assert_eq!(hub.handle_message_frame(&three_frame).unwrap(), vec![progress_frame.clone()]);
+
+      let mut quiet = NeuronHub::new_borrowed_transport(ContainerParameters::default(), DefaultDispatch).unwrap();
+      assert!(quiet.handle_message_frame(&three_frame).unwrap().is_empty());
+      assert_eq!(quiet.fleet_clusters().map(|notice| notice.local_tag), Some(23));
+
+      // `report_cousin_progress` writes to the hub's own stream.
+      let (container, mut neuron) = std::os::unix::net::UnixStream::pair().unwrap();
+      let parameters = ContainerParameters { neuron_fd: std::os::fd::IntoRawFd::into_raw_fd(container), ..ContainerParameters::default() };
+      let mut hub = NeuronHub::new(parameters, DefaultDispatch).unwrap();
+      hub.handle_message_frame(&three_frame).unwrap();
+      hub.report_cousin_progress(&progress).unwrap();
+      drop(hub);
+      let mut sent = Vec::new();
+      neuron.read_to_end(&mut sent).unwrap();
+      assert_eq!(sent, include_bytes!("../fixtures/frame.cousin_progress.sending.bin"));
+   }
+
    #[test]
    fn stateful_member_retired_fixture_decodes_and_acks()
    {
@@ -4428,7 +4813,7 @@ mod tests {
    {
       assert_eq!(SDK_VERSION, "2.0.0");
       assert_eq!(WIRE_SERIES, "WIRE_V3");
-      assert_eq!(WIRE_PROTOCOL_VERSION, 8);
+      assert_eq!(WIRE_PROTOCOL_VERSION, 9);
       let params = ContainerParameters {
          application_name: "Inventory".into(),
          shard_group: NO_SHARD_GROUP,

@@ -32,7 +32,11 @@ static inline bool declaredNetworkPairingsValid(const ContainerPlan& plan)
   uint64_t subscriptionCount = 0;
   for (const auto& [service, pairings] : plan.subscriptionPairings.map)
   {
-    bool declaredSubscription = plan.subscriptions.contains(service);
+    // The Brain pairs a store with its own shard groups in other clusters
+    // without a declaration (prodigy/brain/fleet.pairing.h).
+    const bool cousin = plan.isStateful && plan.statefulMeshRoles.cousin != 0 && MeshServices::isShard(service) &&
+                        MeshServices::convertShardToPrefix(service) == MeshServices::convertShardToPrefix(plan.statefulMeshRoles.cousin);
+    bool declaredSubscription = cousin || plan.subscriptions.contains(service);
     if (declaredSubscription == false)
     {
       for (const auto& [declaredService, subscription] : plan.subscriptions)

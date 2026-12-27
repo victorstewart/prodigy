@@ -402,6 +402,90 @@ void pairingHandoverFollowsTheConnection(void)
   (void)::close(listener.fd);
 }
 
+// Cousin progress goes out only once this connection has carried a fleet
+// notice, and never while no Neuron stream is open.
+void cousinProgressFollowsTheFleetNotice(void)
+{
+  struct Store : Dispatch {
+    int notices = 0;
+    void fleetClusters(NeuronHub&, const FleetClusters&) override
+    {
+      notices += 1;
+    }
+  } store;
+  // Two clusters: 7, which replicates, and this container's own, 23.
+  Bytes notice(52, 0);
+  notice[0] = 1;
+  notice[1] = 23;
+  notice[2] = 40;
+  notice[3] = 2;
+  notice[4] = 9;
+  const Bytes entries {7, 2, 1, 1, 23, 2, 1, 0};
+  std::copy(entries.begin(), entries.end(), notice.begin() + 44);
+  const CousinProgress progress {23, 7, CousinStreamState::streaming, 4096, 1500};
+  CousinProgress stray = progress;
+  stray.state = CousinStreamState::waiting;
+  Bytes expected;
+  (void)buildCousinProgressPayload(expected, progress);
+  const auto tellFleet = [&](int fd) {
+    Bytes frame;
+    (void)buildMessageFrame(frame, ContainerTopic::fleetClusters, notice);
+    expect(::write(fd, frame.data(), frame.size()) == static_cast<ssize_t>(frame.size()), "write a fleet notice to the hub");
+  };
+  const auto nextFrame = [](int fd) {
+    pollfd waitFor {fd, POLLIN, 0};
+    MessageFrame frame;
+    return ::poll(&waitFor, 1, 2000) == 1 && readFrame(fd, frame) ? frame : MessageFrame {ContainerTopic::none, {}};
+  };
+
+  Listener listener = makeListener("prodigy-sdk-fleet");
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  AttachedNeuron neuron(NeuronHub(&store, ContainerParameters {}), pair[0], listener.fd);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  std::vector<NeuronEvent> seen;
+  const auto awaitNotice = [&](int count) {
+    for (int round = 0; round < 10 && store.notices < count; ++round)
+    {
+      pump(reactor, seen);
+    }
+    expect(store.notices == count, "the fleet notice reaches the application");
+  };
+  expect(handle.reportCousinProgress(progress) == Result::argument, "a detached handle refuses cousin progress");
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach for the fleet notice");
+  expect(handle.reportCousinProgress(CousinProgress {23, 23}) == Result::argument, "malformed cousin progress is refused");
+  expect(handle.reportCousinProgress(stray) == Result::ok, "cousin progress before the notice is no error");
+  tellFleet(pair[1]);
+  awaitNotice(1);
+  expect(handle.reportCousinProgress(progress) == Result::ok, "report cousin progress");
+  pump(reactor, seen);
+  MessageFrame frame = nextFrame(pair[1]);
+  expect(frame.topic == ContainerTopic::cousinProgress && frame.payload == expected, "only the report after the notice is sent");
+
+  (void)::close(pair[1]);
+  for (int round = 0; round < 10 && neuron.fd >= 0; ++round)
+  {
+    pump(reactor, seen);
+  }
+  expect(neuron.fd < 0, "the lost stream is closed while waiting for the Neuron");
+  expect(handle.reportCousinProgress(stray) == Result::ok, "cousin progress without a stream is no error");
+
+  const int restarted = connectTo(listener);
+  expect(nextNeuronEvent(reactor) == NeuronEvent::reattached, "re-attach after the fleet notice");
+  expect(neuron.hub.fleetClusters().localTag == 23, "the fleet notice outlives the connection");
+  expect(handle.reportCousinProgress(stray) == Result::ok, "cousin progress before the new notice is no error");
+  tellFleet(restarted);
+  awaitNotice(2);
+  expect(handle.reportCousinProgress(progress) == Result::ok, "report cousin progress again");
+  pump(reactor, seen);
+  frame = nextFrame(restarted);
+  expect(frame.topic == ContainerTopic::cousinProgress && frame.payload == expected, "the next Neuron hears no old cousin progress");
+  (void)::close(restarted);
+  (void)::close(neuron.fd);
+  (void)::close(listener.fd);
+}
+
 void closeWithoutListener(void)
 {
   int pair[2] {};
@@ -720,6 +804,7 @@ int main(void)
   reattachAfterNeuronRestart();
   framesWhileDisconnectedFollowReplay();
   pairingHandoverFollowsTheConnection();
+  cousinProgressFollowsTheFleetNotice();
   sendAfterStopOnLostStreamFails();
   heldFramesAreBounded();
 

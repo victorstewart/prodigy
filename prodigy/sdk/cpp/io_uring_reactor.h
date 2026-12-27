@@ -441,13 +441,14 @@ private:
       // No stream yet: keep the frames for the next Neuron, as the native
       // hub does. Healthy, runtimeReady, credential failures and the pairing
       // handover declaration are latched and replayed instead; a handover
-      // confirmation was for the connection that is gone.
+      // confirmation and cousin progress were for the connection that is gone.
       // Past maxHeldFrameBytes the send fails and holds none of them.
       auto held = [](const Bytes& frame) {
         const ContainerTopic topic = Detail::frameTopic(frame);
         return frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady &&
                topic != ContainerTopic::credentialFailing && topic != ContainerTopic::applicationMetrics &&
-               topic != ContainerTopic::panel && topic != ContainerTopic::pairingHandover;
+               topic != ContainerTopic::panel && topic != ContainerTopic::pairingHandover &&
+               topic != ContainerTopic::cousinProgress;
       };
       std::size_t adding = 0;
       for (const Bytes& frame : frames)
@@ -774,6 +775,18 @@ public:
       }
 
       Result result = reactor->neurons[index]->neuron->hub.confirmPairingHandover(retiring);
+      return result == Result::ok ? reactor->drainQueuedResponses(index) : result;
+    }
+
+    // See NeuronHub::reportCousinProgress.
+    Result reportCousinProgress(const CousinProgress& progress)
+    {
+      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index]->neuron == nullptr)
+      {
+        return Result::argument;
+      }
+
+      Result result = reactor->neurons[index]->neuron->hub.reportCousinProgress(progress);
       return result == Result::ok ? reactor->drainQueuedResponses(index) : result;
     }
   };

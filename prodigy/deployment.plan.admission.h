@@ -198,9 +198,21 @@ static inline bool prodigyValidateDeploymentPlanMaximums(const DeploymentPlan& p
   return true;
 }
 
+// The clusters themselves are Mothership's to check, against the fleet.
+static inline bool prodigyValidateDeploymentPlanFleet(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  if (plan.fleet.absent()) return true;
+  if (plan.fleet.valid() == false) failure.assign("invalid plan: the fleet section names no valid choice of clusters"_ctv);
+  else if (plan.config.type == ApplicationType::task) failure.assign("invalid plan: a task runs in one cluster and cannot have a fleet section"_ctv);
+  else if (plan.fleet.replicate && plan.isStateful == false) failure.assign("invalid plan: only a stateful application replicates between clusters"_ctv);
+  return failure.empty();
+}
+
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();
+  if (prodigyValidateDeploymentPlanFleet(plan, failure) == false) return false;
   // Role prefixes are never authored: only the canonical derivation from the
   // application ID is admitted, and a stateless plan carries none.
   if (plan.isStateful ? !prodigyStatefulServicePrefixesDerived(plan.stateful, plan.config.applicationID)

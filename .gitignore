@@ -18,6 +18,7 @@
 /prodigy/crypto/noise/vendor/snow/target/
 /prodigy/discombobulator/target/
 /prodigy/sdk/python/__pycache__/
+/prodigy/sdk/python/tests/__pycache__/
 /prodigy/sdk/python/build/
 /prodigy/sdk/python/dist/
 /prodigy/sdk/python/prodigy_sdk.egg-info/

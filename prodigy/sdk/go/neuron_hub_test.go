@@ -426,6 +426,8 @@ func TestMalformedFixturesAreRejected(t *testing.T) {
 			_, err = DecodeStatefulMemberRetirementPayload(data)
 		case "pairingHandoverNotice":
 			_, err = DecodePairingHandoverNotice(data)
+		case "fleetClustersNotice":
+			_, err = DecodeFleetClustersNotice(data)
 		default:
 			t.Fatalf("unknown malformed decoder %s", entry.Decoder)
 		}
@@ -502,7 +504,7 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 }
 
 func TestCompactStartupMagic(t *testing.T) {
-	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 8 {
+	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 9 {
 		t.Fatal("unexpected startup version")
 	}
 	spec := specContainerParameters(nil)
@@ -845,6 +847,165 @@ func TestCredentialFailing(t *testing.T) {
 	}
 	if err := hub.ReportCredentialFailing(CredentialKindAPI, "one too many", 1, ""); err == nil {
 		t.Fatalf("an unbounded number of credential failures was kept")
+	}
+}
+
+type fleetClustersRecorder struct {
+	DispatchBase
+	notices []FleetClusters
+}
+
+// The hub returns a notice before its callback gets it.
+func (recorder *fleetClustersRecorder) FleetClusters(hub *NeuronHub, notice FleetClusters) {
+	if latest, known := hub.FleetClusters(); !known || !reflect.DeepEqual(latest, notice) {
+		panic("the callback ran before the notice was kept")
+	}
+	recorder.notices = append(recorder.notices, notice)
+}
+
+// fleetNotices are the canonical notices of fixtures/README.md.
+func fleetNotices() (three FleetClusters, removed FleetClusters) {
+	three = FleetClusters{
+		LocalTag:         23,
+		HistoryPercent:   40,
+		RosterGeneration: 0x0102030405060708,
+		Clusters: []FleetCluster{
+			{Tag: 7, State: FleetClusterDraining, Replicates: true},
+			{Tag: 23, State: FleetClusterServing, Reachable: true},
+			{Tag: 200, State: FleetClusterJoining, Reachable: true, Replicates: true},
+		},
+	}
+	for _, tag := range []uint8{1, 130, 255} {
+		three.RetiredTags[tag/8] |= 1 << (tag % 8)
+	}
+	removed = three
+	removed.RosterGeneration++
+	removed.RetiredTags[23/8] |= 1 << (23 % 8)
+	removed.Clusters = []FleetCluster{{Tag: 7, State: FleetClusterServing, Reachable: true}}
+	return three, removed
+}
+
+var sendingProgress = CousinProgress{
+	FromTag:         23,
+	ToTag:           7,
+	State:           CousinStreamStreaming,
+	BytesBehind:     0x1112131415161718,
+	OldestWaitingMs: 1500,
+}
+
+// Progress is sent only once this connection has carried a fleet notice, and a
+// malformed notice changes nothing.
+func TestFleetClusters(t *testing.T) {
+	if ContainerTopicFleetClusters != 46 || ContainerTopicCousinProgress != 47 {
+		t.Fatal("fleet topic numbers changed")
+	}
+	three, removed := fleetNotices()
+	payload := fixtureBytes(t, "payload.fleet_clusters.three.bin")
+	for name, expected := range map[string]FleetClusters{"three": three, "removed": removed} {
+		got, err := DecodeFleetClustersNotice(fixtureBytes(t, "payload.fleet_clusters."+name+".bin"))
+		if err != nil || !reflect.DeepEqual(got, expected) {
+			t.Fatalf("DecodeFleetClustersNotice(%s) = %#v, %v", name, got, err)
+		}
+	}
+	for tag := 0; tag < 256; tag++ {
+		if three.Retired(uint8(tag)) != (tag == 1 || tag == 130 || tag == 255) {
+			t.Fatalf("Retired(%d) = %t", tag, three.Retired(uint8(tag)))
+		}
+	}
+
+	progressFrame := fixtureBytes(t, "frame.cousin_progress.sending.bin")
+	if got, err := BuildCousinProgressPayload(sendingProgress); err != nil || !bytes.Equal(got, fixtureBytes(t, "payload.cousin_progress.sending.bin")) {
+		t.Fatalf("BuildCousinProgressPayload = %x, %v", got, err)
+	}
+	if got, err := BuildCousinProgressFrame(sendingProgress); err != nil || !bytes.Equal(got, progressFrame) {
+		t.Fatalf("BuildCousinProgressFrame = %x, %v", got, err)
+	}
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	defer syscall.Close(peer)
+	recorder := &fleetClustersRecorder{}
+	hub, err := NewNeuronHubFromParameters(recorder, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("NewNeuronHubFromParameters: %v", err)
+	}
+	defer hub.Close()
+	expectSent := func(label string, err error, expected []byte) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		received := make([]byte, 1024)
+		n, _, err := syscall.Recvfrom(peer, received, syscall.MSG_DONTWAIT)
+		if err != nil && err != syscall.EAGAIN {
+			t.Fatalf("recv: %v", err)
+		}
+		if !bytes.Equal(received[:max(n, 0)], expected) {
+			t.Fatalf("%s sent %x, want %x", label, received[:max(n, 0)], expected)
+		}
+	}
+
+	if notice, known := hub.FleetClusters(); known || notice.LocalTag != 0 {
+		t.Fatalf("a hub without a notice returned %#v", notice)
+	}
+	expectSent("progress before a notice", hub.ReportCousinProgress(sendingProgress), nil)
+	malformed := MessageFrame{Topic: ContainerTopicFleetClusters, Payload: payload[:len(payload)-1]}
+	if _, err := hub.HandleFrame(malformed); err == nil || len(recorder.notices) != 0 {
+		t.Fatalf("malformed notice: err=%v notices=%d", err, len(recorder.notices))
+	}
+	expectSent("progress after a malformed notice", hub.ReportCousinProgress(sendingProgress), nil)
+
+	for index, name := range []string{"three", "removed"} {
+		frame, err := ParseMessageFrame(fixtureBytes(t, "frame.fleet_clusters."+name+".bin"))
+		if err != nil {
+			t.Fatalf("ParseMessageFrame: %v", err)
+		}
+		if outbound, err := hub.HandleFrame(frame); err != nil || len(outbound) != 0 || len(recorder.notices) != index+1 {
+			t.Fatalf("HandleFrame(%s) = %v, %v, notices=%d", name, outbound, err, len(recorder.notices))
+		}
+		expectSent("progress after a notice", hub.ReportCousinProgress(sendingProgress), progressFrame)
+	}
+	if !reflect.DeepEqual(recorder.notices, []FleetClusters{three, removed}) {
+		t.Fatalf("notices = %#v", recorder.notices)
+	}
+	if _, err := hub.HandleFrame(malformed); err == nil {
+		t.Fatal("a malformed notice was accepted")
+	}
+	if latest, known := hub.FleetClusters(); !known || !reflect.DeepEqual(latest, removed) {
+		t.Fatalf("a malformed notice replaced the latest one: %#v", latest)
+	}
+
+	for name, change := range map[string]func(*CousinProgress){
+		"zero from":  func(progress *CousinProgress) { progress.FromTag = 0 },
+		"zero to":    func(progress *CousinProgress) { progress.ToTag = 0 },
+		"one tag":    func(progress *CousinProgress) { progress.ToTag = progress.FromTag },
+		"zero state": func(progress *CousinProgress) { progress.State = 0 },
+		"state 5":    func(progress *CousinProgress) { progress.State = 5 },
+	} {
+		progress := sendingProgress
+		change(&progress)
+		if err := hub.ReportCousinProgress(progress); err == nil {
+			t.Fatalf("progress with %s was accepted", name)
+		}
+	}
+	expectSent("invalid progress", nil, nil)
+	if _, err := hub.HandleFrame(MessageFrame{Topic: ContainerTopicCousinProgress, Payload: fixtureBytes(t, "payload.cousin_progress.sending.bin")}); err == nil {
+		t.Fatal("cousinProgress was accepted from a Neuron")
+	}
+
+	// A Dispatch without the extension still keeps the notice.
+	plain, err := NewBorrowedNeuronHubFromParameters(plainDispatch{}, ContainerParameters{})
+	if err != nil {
+		t.Fatalf("NewBorrowedNeuronHubFromParameters: %v", err)
+	}
+	if _, err := plain.HandleFrame(MessageFrame{Topic: ContainerTopicFleetClusters, Payload: payload}); err != nil {
+		t.Fatalf("HandleFrame on a plain Dispatch: %v", err)
+	}
+	if latest, known := plain.FleetClusters(); !known || !reflect.DeepEqual(latest, three) {
+		t.Fatalf("a plain Dispatch kept %#v", latest)
 	}
 }
 

@@ -6,7 +6,7 @@ mothership=$1
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/prodigy-secret-store.XXXXXX")
 failures=0
 at() { PRODIGY_MOTHERSHIP_TIDESDB_PATH=$scratch/$1 "$mothership" "${@:2}" 2>&1; }
-trap 'at a stop >/dev/null; at b stop >/dev/null; rm -rf "$scratch"' EXIT
+trap 'at a stop >/dev/null; at b stop >/dev/null; at c stop >/dev/null; rm -rf "$scratch"' EXIT
 expect() { # name, text, pattern
   if [[ $2 == *"$3"* ]]; then echo "PASS: $1"; else echo "FAIL: $1"; printf '  wanted: %s\n  got: %s\n' "$3" "$2"; failures=$((failures + 1)); fi
 }
@@ -94,6 +94,18 @@ at a removeProviderCredential again >/dev/null
 at a createProviderCredential "$(credential again AFTER)" >/dev/null
 rm "$FAKE_OP_VAULT.locked"
 expect "a_recreated_credential_is_stored_by_the_same_sync" "$(at a syncSecretStore)" "credential/again created"
+
+# The fleet: losing the key that signs its changes would freeze it for good.
+expect "a_new_fleet_is_copied_by_its_own_command" "$(at a createFleet 2602:fac0::/40; cat "$FAKE_OP_VAULT")" "Prodigy fleet"
+mkdir -p "$scratch/c"
+at c configureSecretStore Prodigy >/dev/null
+expect "another_mothership_restores_the_fleet" "$(at c restoreSecretStore)" "item=fleet/"
+fleet() { at "$1" fleetStatus | grep -o "fleetUUID=[^ ]*"; }
+expect "it_is_the_same_fleet" "$(fleet c)" "$(fleet a)"
+expect "it_can_change_the_fleet" "$(at c setFleetSharedIPv4 198.51.100.0/24)" "success=1"
+expect "the_first_mothership_takes_the_change" "$(at a restoreSecretStore; at a fleetStatus)" "198.51.100.0/24"
+at b createFleet 2602:fac0::/40 >/dev/null
+expect "a_different_fleet_is_not_replaced" "$(at b restoreSecretStore)" "already manages another fleet"
 rm "$scratch/bin/op"
 if ! command -v op >/dev/null; then
   expect "a_missing_cli_is_named" "$(at a syncSecretStore --replace credential/second)" "is not installed"

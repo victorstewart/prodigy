@@ -42,6 +42,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       BrainTopic::replicateContainerRuntimeState,
       BrainTopic::retainContainerRuntimeStates,
       BrainTopic::replicateIssuedOSUpdates,
+      BrainTopic::replicateFleetState,
+      BrainTopic::replicateFleetCatalogue,
       BrainTopic::reserved25,
       BrainTopic::replicateDeploymentCancellation,
       BrainTopic::acknowledgeDeploymentCancellation,

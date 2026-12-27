@@ -76,8 +76,9 @@ struct container_tcp_flow {
   __u64 expiresAtNs;
 };
 
-// Session authority is not an idle-flow cache: neither LRU pressure nor a TCP
-// reset may remove a still-current lease. Neuron alone owns this exact grant.
+// A grant is not an idle-flow cache: neither LRU pressure nor a TCP reset may
+// remove one. Neuron alone owns the grants. All zero but the expiry is none.
+#define CONTAINER_TCP_GRANT_STANDING 0xffffffffffffffffULL
 struct container_tcp_authorization {
   __u64 authorizationExpiresAtNs;
   __u64 authorizationHi;

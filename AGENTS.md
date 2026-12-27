@@ -31,8 +31,11 @@
   as a working Switchboard router may also originate registered prefixes owned by
   its cluster while it can forward traffic for them. Withdraw the cluster
   advertisement when that forwarding path is lost.
-- Across sites, use the same IPv6 encapsulation routine with an authorized
-  gateway in the destination site's public IPv6 slice as the outer destination.
+- Across sites, wrap the packet in IPv6 and UDP (`switchboard/common/fleet.wrap.h`)
+  with the authorized gateway in the destination site's public IPv6 slice as the
+  outer destination. UDP crosses every cloud and home router, and its ports
+  spread one site pair's traffic over receive queues; packets between machines
+  of one site keep the plain IPv6 envelope.
   Routers forward on that outer address in both cases. Mothership derives the
   slice from the registered fleet prefix and the durable datacenter tag. Inside
   the destination site, use the same machine encapsulation path when the

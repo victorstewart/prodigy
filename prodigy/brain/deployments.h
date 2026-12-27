@@ -11,6 +11,8 @@
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/brain/growth.watch.h>
+#include <prodigy/brain/fleet.growth.h>
+#include <prodigy/fleet.address.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -222,7 +224,8 @@ static inline void prodigyLogDeployHeapSnapshot(
 #define prodigyLogDeployHeapSnapshot(...) ((void)0)
 #endif
 
-static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
+// It is in service: what it runs serves, whether or not it takes more.
+static inline bool prodigyMachineServes(const Machine *machine)
 {
   if (machine == nullptr || machine->state != MachineState::healthy)
   {
@@ -239,6 +242,11 @@ static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
   }
 
   return BrainBase::neuronControlStreamActive(machine) && machine->runtimeReady;
+}
+
+static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
+{
+  return prodigyMachineServes(machine) && machine->leavingUntilMs == 0;
 }
 
 class MachineResourcesDelta {
@@ -6300,7 +6308,7 @@ public:
       if (member == down) return;
       ++live;
       if (member->state == ContainerState::healthy && member->runtimeReady && !member->recoveryHeld &&
-          !member->processLost && !statefulStoreStale(member) && prodigyMachineReadyForScheduling(member->machine)) ++serving;
+          !member->processLost && !statefulStoreStale(member) && prodigyMachineServes(member->machine)) ++serving;
     });
     if (serving * 2 <= statefulShardGroupReplicaCount)
     {
@@ -8249,7 +8257,7 @@ public:
       });
       if (live == containers.end() || (*live)->machine == nullptr ||
           (*live)->machine->uuid != desired.machineUUID || (*live)->state != ContainerState::healthy ||
-          !(*live)->runtimeReady || !prodigyMachineReadyForScheduling((*live)->machine) ||
+          !(*live)->runtimeReady || !prodigyMachineServes((*live)->machine) ||
           !thisBrain->statefulServingResourceObservationSupported((*live)->machine)) continue;
       ContainerView *container = *live;
       const uint16_t cores = uint16_t(applicationSharedCPUCoreHint(desired.plan.config));
@@ -8957,6 +8965,11 @@ public:
     for (uint32_t group = 0; group < nShardGroups; ++group)
       if (!containersByShardGroup.hasEntriesFor(group) || !shardGroupIsHealthy(group)) return false;
 
+    return selectNextStatefulShardGroupMachines(selected, shortfall);
+  }
+
+  bool selectNextStatefulShardGroupMachines(ShardPlacements& selected, bool& shortfall)
+  {
     const auto config = statefulConstructionConfigForShardGroup(nShardGroups);
     bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
     bool surge = false;
@@ -8981,6 +8994,76 @@ public:
     // Missing inventory cannot justify a competing scale action.
     shortfall = !available.blocked() && completePlacementInventory();
     return false;
+  }
+
+  // ---- shard groups added together with other clusters
+  // (prodigy/brain/fleet.growth.h)
+
+  // This store's own rules want one more group than it had then.
+  uint32_t fleetGrowthWantedFrom = 0;
+  int64_t fleetGrowthWantedUntilMs = 0; // of Time::msSinceBoot
+
+  bool wantsShardGroupWithFleet(void) const
+  {
+    return fleetGrowthWantedFrom != 0 && fleetGrowthWantedFrom == nShardGroups && Time::msSinceBoot() < fleetGrowthWantedUntilMs;
+  }
+
+  bool growsWithFleet(void) const
+  {
+    return thisBrain != nullptr && thisBrain->fleetGrowth != nullptr && plan.isStateful && !plan.stateful.neverShard &&
+           thisBrain->fleetGrowth->governs(thisBrain->currentFleet(plan));
+  }
+
+  // Asks the clusters that copy this store for one more group. It stands
+  // until a rule would have fired again and did not.
+  void wantShardGroupWithFleet(void)
+  {
+    int64_t intervalMs = 0;
+    for (const VerticalScaler& scaler : plan.verticalScalers)
+      intervalMs = std::max(intervalMs, int64_t(scaler.minEvaluationIntervalSeconds) * 1000);
+    fleetGrowthWantedFrom = nShardGroups;
+    fleetGrowthWantedUntilMs = Time::msSinceBoot() + 2 * (intervalMs + BrainBase::autoscaleIntervalMs);
+  }
+
+  // Whether the next group can be placed here now. It may be asked while the
+  // store is not ready for it. Machines that are missing are ordered.
+  FleetGrowthPlacement placeShardGroupWithFleet(void)
+  {
+    using Room = ProdigyFleetGrowthRoom;
+    using Purpose = MachineCapacityDemand::Purpose;
+    if (nShardGroups >= statefulShardGroupMaximum()) return {Room::maximum, 0};
+    if (state != DeploymentState::running || previous || next || !thisBrain->statefulServingRecoveryReady() ||
+        thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) return {};
+    ShardPlacements selected = {};
+    bool shortfall = false;
+    if (selectNextStatefulShardGroupMachines(selected, shortfall)) return {Room::fits, 0};
+    // The budget is only asked for a group that could start.
+    if (!shortfall || !statefulShardGroupGrowthReady()) return {};
+    fleetGrowthOrdered = true;
+    if (requestStatefulShortfall(plan.config)) return {Room::ordered, 0};
+    if (const auto *demand = machineCapacityDemand(ApplicationLifetime::base, Purpose::shard)) return {Room::machines, demand->shortfall()};
+    return {Room::machines, uint32_t(std::count(selected.begin(), selected.end(), nullptr))};
+  }
+
+  bool fleetGrowthOrdered = false;
+
+  // No cluster wants another group any more.
+  void forgetShardGroupWithFleet(void)
+  {
+    if (!std::exchange(fleetGrowthOrdered, false)) return;
+    clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::shard);
+  }
+
+  // Adds the next group in the ordinary way, for this store's own rules or
+  // for those of another cluster.
+  bool addShardGroupWithFleet(void)
+  {
+    if (state != DeploymentState::running || previous || next || failedVersionsHoldMembers() || !verticalResizeUnobservedMembers.empty() ||
+        thisBrain->memberRelocation(plan.config.deploymentID()) || !statefulShardGroupGrowthReady() || holdForCredentials() ||
+        !admitNextStatefulShardGroup()) return false;
+    autoscaleTrace("autoscale shardGroupAdded deploymentID=%llu shardGroups=%u fleet=1\n",
+                   (unsigned long long)plan.config.deploymentID(), unsigned(nShardGroups));
+    return true;
   }
 
   bool canFundNextStatefulShardGroup(bool& shortfall)
@@ -9066,14 +9149,15 @@ public:
            neuron.reportedBinaryVersion >= ProdigyShardWithdrawalMinimumVersion;
   }
 
-  // The Neuron on the live stream would refuse a container whose plan allows
-  // nested namespaces. One that has not reported a version counts as older.
-  static bool neuronLacksNestedNamespaces(const Machine *machine)
+  // The Neuron on the live stream is older than `version`, so it would refuse
+  // what that version brought. One that has not reported a version counts as
+  // older.
+  static bool neuronOlderThan(const Machine *machine, uint64_t version)
   {
     if (!BrainBase::neuronControlStreamActive(machine)) return false;
     const auto& neuron = machine->neuron;
     return neuron.reportedBinaryVersionIOGeneration != neuron.ioGeneration ||
-           neuron.reportedBinaryVersion < ProdigyNestedNamespacesMinimumVersion;
+           neuron.reportedBinaryVersion < version;
   }
 
   // Tell one member the deployment's current group count. Prodigy plans no
@@ -10204,6 +10288,7 @@ private:
           else
             queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
           brain->sendSingleHolderStatus(container);
+          brain->sendFleetClusters(container);
           brain->requestContainerLaunchConfirmation(container);
         });
   }
@@ -10665,6 +10750,8 @@ private:
           statefulDeferredScaleIntentPending() || !verticalResizeUnobservedMembers.empty() ||
           !thisBrain->statefulServingRecoveryReady() ||
           !thisBrain->statefulScaleTargetSettled(plan.config)) return;
+      // Another cluster may want the machines.
+      if (purpose == MachineCapacityDemand::Purpose::shard && fleetGrowthOrdered) return;
       clearMachineCapacityDemand(ApplicationLifetime::base, 0, purpose);
     };
 
@@ -11130,6 +11217,7 @@ private:
       if (fired == 0)
       {
         statefulShardGrowthHeldSinceMs = 0;
+        if (growthPressure.rules && growthPressure.below == growthPressure.rules) fleetGrowthWantedFrom = 0;
         withdrawLowDemand(MachineCapacityDemand::Purpose::resize);
         withdrawLowDemand(MachineCapacityDemand::Purpose::shard);
         if (cpuDiff >= 0) co_return;
@@ -11190,12 +11278,14 @@ private:
   // rules. A stateful horizontal rule (Mothership refuses one; an older
   // replicated plan may still carry it) and a rule without an evaluation
   // interval never act.
-  template <typename T>
-  bool scalerActs(const T& scaler) const
+  bool scalerActs(const HorizontalScaler& scaler) const
   {
-    if (scaler.minEvaluationIntervalSeconds == 0) return false;
-    if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
-    else return !statefulRuleWouldLowerMemoryOrStorage(scaler);
+    return scaler.minEvaluationIntervalSeconds != 0 && !plan.isStateful;
+  }
+
+  bool scalerActs(const VerticalScaler& scaler) const
+  {
+    return scaler.minEvaluationIntervalSeconds != 0 && !statefulRuleWouldLowerMemoryOrStorage(scaler);
   }
 
   // Plan admission refuses such a rule; one carried by an older replicated
@@ -11450,6 +11540,13 @@ private:
     if (credentialsMissing || !statefulShardGroupGrowthReady(&reason))
     {
       if (credentialsMissing) reason.assign(credentialHold);
+      holdStatefulShardGroupGrowth(reason, nowMs);
+      return;
+    }
+    if (growsWithFleet())
+    {
+      wantShardGroupWithFleet();
+      reason.assign(thisBrain->fleetGrowth->waitsFor(plan.config.applicationID));
       holdStatefulShardGroupGrowth(reason, nowMs);
       return;
     }
@@ -12519,7 +12616,7 @@ public:
       return true;
     }
 
-    return prodigyMachineReadyForScheduling(container->machine);
+    return prodigyMachineServes(container->machine);
   }
 
   void discardRecoveredStatelessContainersOnUnavailableHosts(const char *reason)
@@ -13687,7 +13784,9 @@ public:
   // owns it. Reserve every machine, gateway, and wormhole address.
   static bool registeredWhiteholeAddressReserved(const IPAddress& candidate)
   {
-    if (candidate.isNull() || thisBrain == nullptr)
+    if (candidate.isNull() || thisBrain == nullptr) return true;
+    const IPPrefix fleetReserved = thisBrain->fleetReservedSubnet();
+    if (routableAddressReserved(&fleetReserved, candidate))
     {
       return true;
     }
@@ -14489,7 +14588,8 @@ public:
       return 0;
     }
 
-    if (config.allowNestedNamespaces && neuronLacksNestedNamespaces(machine))
+    if ((config.allowNestedNamespaces && neuronOlderThan(machine, ProdigyNestedNamespacesMinimumVersion)) ||
+        (neuronOlderThan(machine, ProdigySharedWormholeTargetMinimumVersion) && wormholeTargetsShared(deployment->plan.wormholes)))
     {
       return 0;
     }
@@ -14688,7 +14788,7 @@ public:
       if (owner) return "registered-routable-prefix-owner-ambiguous";
       owner = candidate;
     }
-    if (!prodigyMachineReadyForScheduling(owner)) return "registered-routable-prefix-owner-unavailable";
+    if (!prodigyMachineServes(owner)) return "registered-routable-prefix-owner-unavailable";
     if (!thisBrain->hasSwitchboardWormholeForwardingPath(owner, backend))
       return "registered-routable-prefix-forwarding-unavailable";
     return nullptr;
@@ -15350,7 +15450,11 @@ public:
     bool paired = false;
     for (const auto& [service, pairings] : recorded.subscriptionPairings.map)
     {
-      if (!pairings.empty() && statefulPriorGroupService(container, service)) paired = true;
+      // One with another cluster says nothing about growth here.
+      const bool local = std::any_of(pairings.begin(), pairings.end(), [&](const SubscriptionPairing& pairing) {
+        return !prodigyFleetRemoteAddress(pairing.address, thisBrain->brainConfig.datacenterFragment);
+      });
+      if (local && statefulPriorGroupService(container, service)) paired = true;
     }
     if (served)
     {
@@ -16912,6 +17016,7 @@ public:
       container->runtimeReady = true;
       prodigyTraceContainerStage("brain-runtime-ready", container->deploymentID, container->uuid);
       thisBrain->sendSingleHolderStatus(container);
+      thisBrain->sendFleetClusters(container);
       container->replayRuntimeReadyPairings();
     }
 
@@ -22617,16 +22722,15 @@ public:
     return matchStatefulPlacements(hosts, groups, unused, false, machineCount, membersPerMachine) == TopologyFit::ready;
   }
 
-  void requestStatefulShortfall(const ApplicationConfig& target)
+  // True when the budget pays for what is missing.
+  bool requestStatefulShortfall(const ApplicationConfig& target)
   {
     // With one slot per existing group, three new machines suffice for
     // every possible residual. The funding owner rechecks each real width.
     for (uint32_t count = 1; count <= statefulShardGroupReplicaCount; ++count)
       if (statefulScaleCapacityFits(target, count, nShardGroups))
-      {
-        thisBrain->requestStatefulScaleCapacity(this, target, count);
-        return;
-      }
+        return thisBrain->requestStatefulScaleCapacity(this, target, count);
+    return false;
   }
 
   bool memberRelocationsFit(ContainerView *source, Machine *destination, const ApplicationConfig& target,
@@ -23533,6 +23637,9 @@ public:
     uint32_t storageMB = 0;
     uint32_t minGPUs = 0;
     uint32_t gpuMemoryGB = 0;
+    // The cluster lists its own machines and has no provider. No approval can
+    // help, only another machine. machinesNeeded is then a lower bound.
+    bool noProvider = false;
 
     bool operator==(const MachineCapacityDemand&) const = default;
     uint32_t shortfall() const { return machinesNeeded - machinesAvailable; }
@@ -23552,8 +23659,16 @@ public:
                    c == '-' || c == '_' || c == '.';
           })) label.assign(schema);
       else label.assign("(unspecified)"_ctv);
-      text.snprintf<"Machine budget exhausted. Administrator approval required. additionalMachines={itoa} deploymentID={itoa} lifetime={} schema={} needed={itoa} available={itoa}"_ctv>(
-          shortfall(), deploymentID, phase, label, machinesNeeded, machinesAvailable);
+      if (noProvider)
+      {
+        text.snprintf<"No ready machine has room, and this cluster has no provider to buy machines from. Add a machine that you own with setClusterMachines. additionalMachines>={itoa} deploymentID={itoa} lifetime={}"_ctv>(
+            machinesNeeded, deploymentID, phase);
+      }
+      else
+      {
+        text.snprintf<"Machine budget exhausted. Administrator approval required. additionalMachines={itoa} deploymentID={itoa} lifetime={} schema={} needed={itoa} available={itoa}"_ctv>(
+            shortfall(), deploymentID, phase, label, machinesNeeded, machinesAvailable);
+      }
       if (operationID) text.snprintf_add<" operationID={itoa}"_ctv>(operationID);
       if (purpose == Purpose::shard) text.append(" purpose=shard"_ctv);
       if (purpose == Purpose::resize) text.append(" purpose=resize"_ctv);
@@ -23580,7 +23695,8 @@ public:
         return message(includeResources);
 
       String text = {};
-      text.snprintf<"Machine budget refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
+      if (noProvider) text.snprintf<"Machine demand refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
+      else text.snprintf<"Machine budget refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
       return text;
     }
   };
@@ -23656,7 +23772,8 @@ public:
   // fit and exhausting that schema's budget. Neither count is a replica count.
   bool setMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID, const String& schema,
                                 uint32_t needed, uint32_t available, const ApplicationConfig& request,
-                                MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
+                                MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch,
+                                bool noProvider = false)
   {
     const size_t index = machineDemandIndex(lifetime, purpose);
     if (index == machineCapacityDemands.size() || needed <= available ||
@@ -23680,12 +23797,21 @@ public:
     nextDemand.minGPUs = request.minGPUs;
     nextDemand.gpuMemoryGB = request.gpuMemoryGB;
     nextDemand.schema.assign(schema);
+    nextDemand.noProvider = noProvider;
 
     auto& current = machineCapacityDemands[index];
     if (current == nextDemand) return false;
     current = std::move(nextDemand);
     thisBrain->pushSpinApplicationProgressToMothership(this, current.message());
     return true;
+  }
+
+  // The same demand in a cluster that has no provider: only a machine that the
+  // operator adds can meet it, so it names neither a schema nor a budget.
+  bool setOwnedMachineDemand(ApplicationLifetime lifetime, uint32_t needed, const ApplicationConfig& request,
+                             MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
+  {
+    return setMachineCapacityDemand(lifetime, 0, {}, needed, 0, request, purpose, true);
   }
 
   bool clearMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID,

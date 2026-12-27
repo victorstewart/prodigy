@@ -5,12 +5,14 @@
 #include <functional>
 #include <services/debug.h>
 
+#include <prodigy/bgp.own.addresses.h>
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/iaas/aws/aws.h>
 #include <prodigy/iaas/azure/azure.h>
 #include <prodigy/iaas/bootstrap/bootstrap.h>
 #include <prodigy/iaas/dev/dev.h>
 #include <prodigy/iaas/gcp/gcp.h>
+#include <prodigy/iaas/owned/owned.h>
 #include <prodigy/iaas/vultr/vultr.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/artifact.io.h>
@@ -46,6 +48,11 @@ static inline std::unique_ptr<BrainIaaS> prodigyCreateProviderBrainIaaS(
     case ProdigyEnvironmentKind::vultr:
       {
         provider = std::make_unique<VultrBrainIaaS>();
+        break;
+      }
+    case ProdigyEnvironmentKind::owned:
+      {
+        provider = std::make_unique<OwnedBrainIaaS>();
         break;
       }
     case ProdigyEnvironmentKind::unknown:
@@ -94,6 +101,7 @@ static inline std::unique_ptr<NeuronIaaS> prodigyCreateProviderNeuronIaaS(
         provider = std::make_unique<VultrNeuronIaaS>();
         break;
       }
+    case ProdigyEnvironmentKind::owned: // the bootstrap adapter does all of it
     case ProdigyEnvironmentKind::unknown:
     default:
       {
@@ -785,6 +793,11 @@ public:
   {
     return providerDelegate ? providerDelegate->supportsAutoProvision() : bootstrapDelegate.supportsAutoProvision();
   }
+
+  bool hasNoProvider(void) const override
+  {
+    return providerDelegate && providerDelegate->hasNoProvider();
+  }
 };
 
 class RuntimeAwareNeuronIaaS : public NeuronIaaS {
@@ -799,6 +812,7 @@ private:
   uint128_t persistentLocalNodeUUID = 0;
   BootstrapNeuronIaaS bootstrapDelegate;
   std::unique_ptr<NeuronIaaS> providerDelegate;
+  NeuronBGPConfig bgpWithOwnAddresses; // the last that had any
 
   NeuronIaaS *activeDelegate(void)
   {
@@ -939,7 +953,10 @@ public:
   {
     if (prodigyResolveRuntimeEnvironmentBGPOverride(runtimeEnvironment, private4, config))
     {
-      return NeuronBGPConfigurationRetry::none;
+      if (!prodigyBGPUsesOwnAddresses(runtimeEnvironment.bgp.config)) return NeuronBGPConfigurationRetry::none;
+      prodigyFillBGPOwnAddresses(config, bgpWithOwnAddresses, private4, prodigyAddressTowards);
+      if (config.enabled) bgpWithOwnAddresses = config;
+      return NeuronBGPConfigurationRetry::followOwnAddresses;
     }
 
     return activeDelegate()->gatherBGPConfig(config, eth, private4);
