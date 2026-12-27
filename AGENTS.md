@@ -144,11 +144,12 @@ cluster. Keep a source-contract test that rejects forbidden ownership leakage.
 On this Apple machine, all privileged Linux runtime verification must use Apple
 Containers exclusively. Do not use QEMU, TCG, OrbStack, Docker, or a fallback
 virtualization backend. Inventory Apple Containers before launch, stop stale
-duplicates, and keep at most one bounded Prodigy Linux container
-running. Containers are disposable: create one only when Linux-only or
-privileged verification needs it, through `dev-container run`, and destroy it
-when that work finishes, fails, or is interrupted. Only the immutable image, the
-pinned kernel, and the size-capped host caches under
+duplicates, and keep at most two bounded Linux containers running. While two
+run, one of them stays within 6 CPUs and 24 GiB, they share no writable folder,
+and no speed measurement counts. Containers are disposable: create one only when
+Linux-only or privileged verification needs it, through `dev-container run`, and
+destroy it when that work finishes, fails, or is interrupted. Only the immutable
+image, the pinned kernel, and the size-capped host caches under
 `~/Library/Caches/apple-linux-dev/` persist; keep evidence on host mounts under
 `.run/`, never in the container's own filesystem.
 
