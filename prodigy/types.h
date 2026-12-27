@@ -9678,6 +9678,22 @@ enum class ProdigyCredentialKind : uint8_t {
 constexpr static uint64_t ProdigyNeuronCapabilityCredentialFailing = uint64_t(1) << 0;
 constexpr static uint64_t ProdigyNeuronCapabilityApplicationMetrics = uint64_t(1) << 1;
 constexpr static uint64_t ProdigyNeuronCapabilityPairingHandover = uint64_t(1) << 2;
+constexpr static uint64_t ProdigyNeuronCapabilityClientHandover = uint64_t(1) << 3;
+
+// NeuronTopic::clientHandover and ContainerTopic::clientHandover.
+struct ProdigyClientHandover {
+  enum class State : uint8_t {
+    unsupported = 0, // the container does not take part, or cannot be asked
+    running = 1,
+    done = 2,
+    expired = 3 // the limit passed
+  };
+  // A copy must be able to empty itself: 65,536 clients at 200 a second, and
+  // two minutes for those that never come back.
+  constexpr static uint32_t limitMs = 10 * 60 * 1000;
+  constexpr static uint32_t perSecond = 200; // per copy that receives them
+  constexpr static uint32_t maximumPerSecond = 2000;
+};
 
 // One number an application reports about itself, such as today's new users
 // (ContainerTopic::applicationMetrics). Prodigy passes it on without reading
@@ -13264,6 +13280,12 @@ public:
   constexpr static const char *runtimeStatefulTopologyCutoverReadyName = "runtime.stateful.topology.cutover.ready";
   constexpr static const char *runtimeStatefulTopologyCutoverSourceEpochName = "runtime.stateful.topology.cutover.source_epoch";
   constexpr static const char *runtimeStatefulTopologyCutoverTargetEpochName = "runtime.stateful.topology.cutover.target_epoch";
+  // An application that reports its connected people is scaled by them
+  // (prodigy/user.capacity.h).
+  constexpr static const char *runtimeUsersConnectedName = "runtime.users.connected";
+  // Followed by udp or tcp, a dot and the container port: how full this copy
+  // is for that port, in thousandths (prodigy/ingress.weights.h).
+  constexpr static const char *runtimeIngressLoadPrefix = "runtime.ingress.load.";
 
   static uint64_t stableMetricHash(const uint8_t *bytes, uint64_t length)
   {
@@ -13297,6 +13319,18 @@ public:
       length += 1;
     }
     return stableMetricHash(bytes, length);
+  }
+
+  static uint64_t runtimeUsersConnectedKey(void)
+  {
+    return metricKeyForName(runtimeUsersConnectedName);
+  }
+
+  static uint64_t runtimeIngressLoadKey(bool udp, uint16_t containerPort)
+  {
+    char name[48] = {};
+    snprintf(name, sizeof(name), "%s%s.%u", runtimeIngressLoadPrefix, udp ? "udp" : "tcp", unsigned(containerPort));
+    return metricKeyForName(name);
   }
 
   static const char *nameForBuiltin(Builtin metric)
@@ -15491,6 +15525,15 @@ public:
   VerticalScalingFloor verticalFloor;
 
   Vector<DeploymentPanel> panels;
+
+  // The people one copy may hold, or zero if the plan does not say. The
+  // wormholes are doors into one process, so they are not added up.
+  uint32_t usersPerCopy(void) const
+  {
+    uint32_t most = 0;
+    for (const Wormhole& wormhole : wormholes) most = std::max(most, wormhole.userCapacity.maximum);
+    return most;
+  }
 
   // The most total copies (base plus surge) a stateless plan may scale to,
   // or zero for no maximum.

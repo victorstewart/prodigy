@@ -618,7 +618,17 @@ enum class NeuronTopic : uint16_t {
   // container can send to the peer. The Neuron repeats the frame once the
   // container's encapsulation table reaches it, and says nothing before that.
   // A question ends with the connection that carried it.
-  pairingForwarding = 100
+  pairingForwarding = 100,
+  // Brain -> Neuron: the shares of new connections that the copies behind each
+  // public port take, as one variable field (prodigy/ingress.weights.h). It
+  // replaces the former table. No reply.
+  switchboardIngressWeights = 101,
+  // Brain -> Neuron: containerUUID(16) perSecond(4) limitMs(4): have the
+  // container move its clients to other copies, or serve normally again if
+  // limitMs is 0. The Neuron's clock runs from the first request, so the Brain
+  // may repeat it. Neuron -> Brain: containerUUID(16) state(1) remaining(4),
+  // a ProdigyClientHandover::State and the clients that are left.
+  clientHandover = 102
 };
 
 enum class ContainerTopic : uint16_t {
@@ -714,7 +724,15 @@ enum class ContainerTopic : uint16_t {
   // ProdigyNeuronCapabilityPairingHandover. Neuron -> Container:
   // retiring(16) replacement(16) deadlineMs(4): move from one subscription
   // pairing to the other. Container -> Neuron: retiring(16), no longer in use.
-  pairingHandover = 45
+  pairingHandover = 45,
+  // Container -> Neuron, empty: this container can move its clients to other
+  // copies before it stops. Sent only after a pong naming
+  // ProdigyNeuronCapabilityClientHandover. Neuron -> Container: perSecond(4)
+  // remainingMs(4): close about that many idle clients a second so that they
+  // connect to another copy; the container gets no new connections meanwhile.
+  // remainingMs 0: stop closing them, the container stays. Container ->
+  // Neuron: remaining(4), the clients that are left; 0 when it is done.
+  clientHandover = 46
 };
 
 enum class PulseTopic : uint16_t {
