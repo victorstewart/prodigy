@@ -3193,7 +3193,7 @@ private:
   // an instance from while it consumes this generator. The generator reads and
   // empties it, so like deltasByMachine it must outlive the generator.
   template <typename TicketSpecializer = DefaultTicketSpecializer>
-  CoroutineGenerator<std::pair<Machine *, MachineTicket *>> gatherMachinesForScheduling(CoroutineStack *coro, bool& scheduleSurgeOnReserved, bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool allowCompaction, bool allowNewMachines, TicketSpecializer ticketSpecializer = {}, bytell_hash_set<Machine *> *freedMachines = nullptr, bool planCompactionWork = true)
+  CoroutineGenerator<std::pair<Machine *, MachineTicket *>> gatherMachinesForScheduling(CoroutineStack *coro, bool& scheduleSurgeOnReserved, bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool allowCompaction, bool allowNewMachines, TicketSpecializer ticketSpecializer = {}, bytell_hash_set<Machine *> *freedMachines = nullptr, bool planCompactionWork = true, const ApplicationConfig *rankTarget = nullptr)
   {
     struct CleanupGuard {
       MachineTicket *ticket = nullptr;
@@ -3216,7 +3216,7 @@ private:
 
     // Rank once across the initial scan, freed capacity and the surge retry.
     // Equal ranks retain shared-CPU packing or the original traversal order.
-    const ProdigyMachineTypeRanks ranks(this);
+    const ProdigyMachineTypeRanks ranks(this, rankTarget);
     const bool sharedCPUs = applicationUsesSharedCPUs(plan.config);
     auto comesBefore = [&](Machine *lhs, Machine *rhs) -> bool {
       if (ranks.before(lhs, rhs)) return true;
@@ -6757,7 +6757,7 @@ public:
     bytell_hash_set<Machine *> visited;
     bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
     bool surge = false;
-    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false);
+    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false, {}, nullptr, true, &target);
     while (available.hasValue() || available.advance())
     {
       auto [machine, ticket] = available.value();
@@ -9002,7 +9002,7 @@ public:
     const auto config = statefulConstructionConfigForShardGroup(nShardGroups);
     bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
     bool surge = false;
-    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false);
+    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false, {}, nullptr, true, &config);
     size_t count = 0;
     while (available.hasValue() || available.advance())
     {
@@ -22579,7 +22579,7 @@ public:
     }
     if (groups.empty()) return false;
     // Rank only after checking duplicate UUIDs in the original UUID order.
-    const ProdigyMachineTypeRanks ranks(this);
+    const ProdigyMachineTypeRanks ranks(this, &target);
     std::stable_sort(hosts.begin(), hosts.end(), [&](const PlacementHost& a, const PlacementHost& b) {
       return ranks.before(a.machine, b.machine);
     });
@@ -24120,11 +24120,11 @@ public:
   }
 };
 
-inline ProdigyMachineTypeRanks::ProdigyMachineTypeRanks(const ApplicationDeployment *deployment)
+inline ProdigyMachineTypeRanks::ProdigyMachineTypeRanks(const ApplicationDeployment *deployment, const ApplicationConfig *target)
 {
   if (!thisBrain || !deployment) return;
   const auto& policy = deployment->plan.machineTypes;
-  const auto& request = deployment->plan.config;
+  const auto& request = target ? *target : deployment->plan.config;
   // One representative keeps the comparison transitive when members
   // of one type report different totals. Pick it independently of iteration.
   bytell_hash_map<String, const Machine *> types;

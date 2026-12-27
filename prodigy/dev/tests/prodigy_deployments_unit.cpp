@@ -20389,11 +20389,12 @@ static void testMachineTypePlacement(TestSuite& suite, TypePlacement scenario)
     plan.config.type = ApplicationType::stateful;
     plan.stateful.writerMode = StatefulWriterMode::allMasters;
     plan.config.memoryMB = 2048;
-    plan.config.storageMB = 1792;
+    auto target = plan.config;
+    target.storageMB = 1792;
     deployment.nShardGroups = 1;
     Vector<ApplicationDeployment::StatefulPlacement> placements;
-    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, small, 1) == 1 &&
-                     deployment.selectTopologyPlacements(plan.config, {0}, placements) == ApplicationDeployment::TopologyFit::ready &&
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, small, 1, ApplicationDeployment::noResourceDelta, &target, false, false) == 1 &&
+                     deployment.selectTopologyPlacements(target, {0}, placements) == ApplicationDeployment::TopologyFit::ready &&
                      placements.size() == 1 && placements[0].machine == large,
                  "store_prefers_storage_machine_even_when_both_fit");
     return;

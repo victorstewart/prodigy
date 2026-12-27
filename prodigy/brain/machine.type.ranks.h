@@ -23,7 +23,7 @@ class ProdigyMachineTypeRanks {
   }
 
 public:
-  explicit ProdigyMachineTypeRanks(const ApplicationDeployment *deployment);
+  explicit ProdigyMachineTypeRanks(const ApplicationDeployment *deployment, const ApplicationConfig *target = nullptr);
 
   bool before(const Machine *a, const Machine *b) const
   {
