@@ -4,6 +4,7 @@
 #include <prodigy/ingress.validation.h>
 #include <prodigy/machine.leave.h>
 #include <prodigy/mothership/mothership.fleet.h>
+#include <prodigy/version.h>
 #include <services/debug.h>
 
 #include <array>
