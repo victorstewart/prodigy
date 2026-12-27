@@ -1941,12 +1941,52 @@ def test_container_cpu_range() -> None:
       raise failures[0]
 
 
+async def test_mesh_subscriber(withdraw: bool) -> None:
+   sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+   try:
+      import async_mesh_pingpong as mesh
+   finally:
+      sys.path.pop(0)
+
+   dispatch = mesh.MeshDispatch()
+   loopback = prodigy.U128(socket.inet_pton(socket.AF_INET6, "::1"))
+   first = dataclasses.replace(demo_subscription_pairing(), address=loopback,
+                               peer_application_name=mesh.ADVERTISER_APPLICATION)
+   advertiser, completed = await mesh.start_advertiser_server(0, dispatch)
+   async with advertiser:
+      second = dataclasses.replace(first, secret=first.secret if withdraw else prodigy.U128(os.urandom(16)),
+                                   port=advertiser.sockets[0].getsockname()[1])
+      dispatch._track_advertisement(second)
+      attempts = 0
+
+      async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+         nonlocal attempts
+         attempts += 1
+         dispatch._track_subscription(second)
+         if withdraw:
+            dispatch._track_subscription(dataclasses.replace(first, activate=False))
+         try:
+            await reader.read()
+         finally:
+            writer.close()
+
+      async with await asyncio.start_server(silent, "::1", 0) as stalled:
+         first = dataclasses.replace(first, port=stalled.sockets[0].getsockname()[1])
+         dispatch._track_subscription(first)
+         async with asyncio.timeout(1 if withdraw else 4):
+            assert await mesh.run_subscriber(dispatch) is mesh.Role.SUBSCRIBER
+            assert await completed is mesh.Role.ADVERTISER
+         assert attempts == 1
+
+
 def main() -> None:
    params = test_fixture_decoders()
    test_application_name_rule()
    test_container_parameters_rejections()
    test_malformed_fixtures()
    test_pairings(params)
+   asyncio.run(test_mesh_subscriber(False))
+   asyncio.run(test_mesh_subscriber(True))
    test_frame_helpers(params)
    test_single_holder(params)
    test_collection_limits()

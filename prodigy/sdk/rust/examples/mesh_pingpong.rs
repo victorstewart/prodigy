@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -18,6 +19,8 @@ use prodigy_sdk::{
    Dispatch,
    MetricPair,
    NeuronHub,
+   PairingBook,
+   PairingKey,
    ResourceDelta,
    ServiceRole,
    SubscriptionPairing,
@@ -25,7 +28,7 @@ use prodigy_sdk::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{sleep, timeout};
 
 // The advertiser's application name, as its deployment plan declares it. The
 // subscriber recognizes its pairing by this name and the `clients` role.
@@ -57,7 +60,6 @@ enum Role
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Event
 {
-   AdvertisementPairing(AdvertisementPairing),
    SubscriptionPairing(SubscriptionPairing),
    MeshComplete,
 }
@@ -101,7 +103,6 @@ impl Dispatch for MeshDispatch
             metric(STAT_ADVERTISEMENT_PAIRING, u64::from(pairing.activate)),
          ],
       );
-      let _ = self.sink.app(Event::AdvertisementPairing(pairing));
    }
 
    fn subscription_pairing(
@@ -181,26 +182,16 @@ async fn main() -> io::Result<()>
    let private6 = private6_addr(&parameters)?;
 
    let bootstrap_sink = reactor.sink();
-   for pairing in parameters.advertisement_pairings.iter().cloned()
-   {
-      let _ = bootstrap_sink.app(Event::AdvertisementPairing(pairing));
-   }
    for pairing in parameters.subscription_pairings.iter().cloned()
    {
       let _ = bootstrap_sink.app(Event::SubscriptionPairing(pairing));
    }
-
-   let mut saw_pairing = false;
-   let mut mesh_started = matches!(role, Role::Advertiser { .. });
-   let mut mesh_complete = false;
-   let mut ready_sent = false;
 
    if let Role::Advertiser { port } = role
    {
       let listener = TcpListener::bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)).await?;
       neuron.runtime_ready().await?;
       neuron.ready().await?;
-      ready_sent = true;
       reactor.once(Event::MeshComplete, run_advertiser(listener));
    }
    else
@@ -208,50 +199,19 @@ async fn main() -> io::Result<()>
       // A subscriber is ready for pairing delivery before its advertised
       // dependency becomes available. Health remains gated on the exchange.
       neuron.runtime_ready().await?;
+      if !timeout(PAIRING_TIMEOUT, run_subscriber(private6, &mut reactor)).await
+         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mesh pairing timeout"))??
+      {
+         return Ok(());
+      }
+      neuron.ready().await?;
    }
 
    while let Some(event) = reactor.next().await
    {
-      match event?
+      if let ReactorEvent::Neuron(NeuronEvent::Shutdown | NeuronEvent::Closed) = event?
       {
-         ReactorEvent::App(Event::AdvertisementPairing(pairing)) =>
-         {
-            if pairing.activate
-            {
-               saw_pairing = true;
-            }
-         }
-         ReactorEvent::App(Event::SubscriptionPairing(pairing)) =>
-         {
-            if pairing.activate
-               && pairing.role == ServiceRole::Clients
-               && pairing.peer_application_name == ADVERTISER_APPLICATION
-            {
-               saw_pairing = true;
-               if mesh_started == false
-               {
-                  mesh_started = true;
-                  reactor.once(Event::MeshComplete, run_subscriber(private6, pairing));
-               }
-            }
-         }
-         ReactorEvent::App(Event::MeshComplete) =>
-         {
-            mesh_complete = true;
-         }
-         ReactorEvent::Neuron(NeuronEvent::Shutdown | NeuronEvent::Closed) =>
-         {
-            return Ok(());
-         }
-         // A restarted Neuron connected; the reactor replayed ready and
-         // runtimeReady. Its pairing replay repeats pairings already seen.
-         ReactorEvent::Neuron(NeuronEvent::Reattached) => {}
-      }
-
-      if ready_sent == false && saw_pairing && mesh_complete
-      {
-         neuron.ready().await?;
-         ready_sent = true;
+         break;
       }
    }
 
@@ -307,33 +267,78 @@ async fn run_advertiser(listener: TcpListener) -> io::Result<()>
    }
 }
 
-async fn run_subscriber(source: Ipv6Addr, pairing: SubscriptionPairing) -> io::Result<()>
+async fn run_subscriber(source: Ipv6Addr, reactor: &mut TokioReactor<Event>) -> io::Result<bool>
 {
-   let target = SocketAddr::new(Ipv6Addr::from(pairing.address.bytes).into(), pairing.port);
-   let deadline = Instant::now() + PAIRING_TIMEOUT;
+   let mut book = PairingBook::default();
+   let mut pending = VecDeque::new();
 
    loop
    {
-      let socket = TcpSocket::new_v6()?;
-      socket.bind(SocketAddr::new(source.into(), 0))?;
-
-      let error = match timeout(Duration::from_secs(1), socket.connect(target)).await
-      {
-         Ok(Ok(stream)) =>
+      let current = pending.pop_front();
+      let peer = current.and_then(|key| book.subscriptions().get(&key).cloned());
+      let attempt = async move {
+         if let Some(pairing) = peer
          {
-            return client_pingpong(stream).await;
+            return matches!(timeout(Duration::from_secs(2), ping_peer(source, pairing)).await, Ok(Ok(())));
          }
-         Ok(Err(error)) => error,
-         Err(_) => io::Error::new(io::ErrorKind::TimedOut, "mesh connect timeout"),
+         sleep(Duration::from_millis(250)).await;
+         false
       };
+      tokio::pin!(attempt);
 
-      if Instant::now() >= deadline
+      loop
       {
-         return Err(error);
+         tokio::select! {
+            biased;
+            event = reactor.next() => match event.transpose()?
+            {
+               None | Some(ReactorEvent::Neuron(NeuronEvent::Shutdown | NeuronEvent::Closed)) =>
+                  return Ok(false),
+               Some(ReactorEvent::App(Event::SubscriptionPairing(pairing)))
+                  if pairing.role == ServiceRole::Clients && pairing.peer_application_name == ADVERTISER_APPLICATION =>
+               {
+                  let key = PairingKey::from_subscription(&pairing);
+                  let activate = pairing.activate;
+                  if book.apply_subscription_pairing(pairing).is_none()
+                  {
+                     continue;
+                  }
+                  pending.retain(|other| *other != key);
+                  if activate
+                  {
+                     pending.push_back(key);
+                  }
+                  // Dropping the future closes a revoked or replaced socket.
+                  if current == Some(key) || current.is_none()
+                  {
+                     break;
+                  }
+               }
+               _ => {}
+            },
+            success = &mut attempt =>
+            {
+               if success
+               {
+                  return Ok(true);
+               }
+               if current.is_none()
+               {
+                  pending.extend(book.subscriptions().keys().copied());
+               }
+               break;
+            }
+         }
       }
-
-      sleep(Duration::from_millis(250)).await;
    }
+}
+
+async fn ping_peer(source: Ipv6Addr, pairing: SubscriptionPairing) -> io::Result<()>
+{
+   let target = SocketAddr::new(Ipv6Addr::from(pairing.address.bytes).into(), pairing.port);
+   let socket = TcpSocket::new_v6()?;
+   socket.bind(SocketAddr::new(source.into(), 0))?;
+   client_pingpong(socket.connect(target).await?).await
 }
 
 async fn serve_pingpong(stream: TcpStream) -> io::Result<()>
@@ -418,4 +423,56 @@ fn metric(key: u64, value: u64) -> MetricPair
 fn queue_stats<D: Dispatch>(hub: &mut NeuronHub<D>, metrics: &[MetricPair])
 {
    hub.queue_statistics(metrics);
+}
+
+#[cfg(test)]
+mod tests
+{
+   use super::*;
+   use tokio::io::AsyncReadExt;
+
+   #[tokio::test]
+   async fn subscriber_moves_on_after_timeout_or_revoke() -> io::Result<()>
+   {
+      for revoke in [false, true]
+      {
+         let silent = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await?;
+         let healthy = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await?;
+         let mut first = SubscriptionPairing {
+            activate: true,
+            role: ServiceRole::Clients,
+            peer_application_name: ADVERTISER_APPLICATION.into(),
+            port: silent.local_addr()?.port(),
+            ..Default::default()
+         };
+         first.address.bytes = Ipv6Addr::LOCALHOST.octets();
+         let mut second = first.clone();
+         second.port = healthy.local_addr()?.port();
+         second.secret.bytes[0] = 1;
+
+         let mut reactor = TokioReactor::new();
+         let sink = reactor.sink();
+         sink.app(Event::SubscriptionPairing(first.clone()))?;
+         let servers = async {
+            let (mut stream, _) = silent.accept().await?;
+            let mut ping = [0; 7];
+            stream.read_exact(&mut ping).await?;
+            assert_eq!(&ping, b"ping 0\n");
+            sink.app(Event::SubscriptionPairing(second))?;
+            if revoke
+            {
+               first.activate = false;
+               sink.app(Event::SubscriptionPairing(first))?;
+               assert_eq!(timeout(Duration::from_secs(1), stream.read(&mut ping)).await??, 0);
+            }
+            serve_pingpong(healthy.accept().await?.0).await
+         };
+         timeout(Duration::from_secs(4), async {
+            let (ready, ()) = tokio::try_join!(run_subscriber(Ipv6Addr::LOCALHOST, &mut reactor), servers)?;
+            assert!(ready);
+            Ok::<_, io::Error>(())
+         }).await??;
+      }
+      Ok(())
+   }
 }

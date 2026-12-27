@@ -9,6 +9,8 @@ import socket
 import sys
 from enum import Enum, auto
 
+from pyaegis import DecryptionError
+
 from prodigy_sdk import (
    AegisSession,
    AdvertisementPairing,
@@ -30,7 +32,8 @@ from prodigy_sdk import (
 
 PING_COUNT = 3
 PING_TIMEOUT_SECONDS = 5.0
-CONNECT_TIMEOUT_SECONDS = 10.0
+CONNECT_TIMEOUT_SECONDS = 2.0
+SUBSCRIBER_TIMEOUT_SECONDS = 45.0
 STAT_PAIRINGS = 1
 STAT_ACTIVE_PAIRINGS = 2
 STAT_RESOURCE_DELTAS = 3
@@ -56,13 +59,13 @@ def subscription_key(pairing: SubscriptionPairing) -> bytes:
 
 class MeshDispatch(DefaultDispatch):
    def __init__(self) -> None:
-      self.advertisements: asyncio.Queue[AdvertisementPairing] = asyncio.Queue()
-      self.subscriptions: asyncio.Queue[SubscriptionPairing] = asyncio.Queue()
+      self.subscriptions_changed = asyncio.Event()
+      self.dial: tuple[SubscriptionPairing, asyncio.Timeout] | None = None
       self.pairing_events = 0
       self.resource_delta_events = 0
       self.credentials_refresh_events = 0
       self._active_advertisements: dict[bytes, AdvertisementPairing] = {}
-      self._active_subscriptions: dict[bytes, SubscriptionPairing] = {}
+      self.subscriptions: dict[bytes, SubscriptionPairing] = {}
       self._tls_identities: dict[str, TlsIdentity] = {}
 
    def seed(self, parameters: ContainerParameters) -> None:
@@ -76,7 +79,7 @@ class MeshDispatch(DefaultDispatch):
    def publish_stats(self, hub: NeuronHub) -> None:
       hub.publish_statistics([
          MetricPair(STAT_PAIRINGS, self.pairing_events),
-         MetricPair(STAT_ACTIVE_PAIRINGS, len(self._active_advertisements) + len(self._active_subscriptions)),
+         MetricPair(STAT_ACTIVE_PAIRINGS, len(self._active_advertisements) + len(self.subscriptions)),
          MetricPair(STAT_RESOURCE_DELTAS, self.resource_delta_events),
          MetricPair(STAT_CREDENTIAL_REFRESHES, self.credentials_refresh_events),
          MetricPair(STAT_DATACENTER_TAG, hub.parameters.datacenter_unique_tag),
@@ -122,31 +125,30 @@ class MeshDispatch(DefaultDispatch):
       self.pairing_events += 1
       if pairing.activate:
          self._active_advertisements[advertisement_key(pairing)] = pairing
-         self.advertisements.put_nowait(pairing)
       else:
          self._active_advertisements.pop(advertisement_key(pairing), None)
 
    def _track_subscription(self, pairing: SubscriptionPairing) -> None:
       self.pairing_events += 1
+      key = subscription_key(pairing)
       if pairing.activate:
-         self._active_subscriptions[subscription_key(pairing)] = pairing
-         self.subscriptions.put_nowait(pairing)
+         self.subscriptions[key] = pairing
       else:
-         self._active_subscriptions.pop(subscription_key(pairing), None)
+         current = self.subscriptions.get(key)
+         if current is None or (current.address, current.port) != (pairing.address, pairing.port):
+            return
+         del self.subscriptions[key]
+      if self.dial is not None:
+         current, timeout = self.dial
+         if self.subscriptions.get(subscription_key(current)) != current:
+            self.dial = None
+            if not timeout.expired():
+               timeout.reschedule(0)
+      self.subscriptions_changed.set()
 
 
 def is_advertiser_clients(pairing: Pairing) -> bool:
    return pairing.peer_application_name == ADVERTISER_APPLICATION and pairing.role == ServiceRole.CLIENTS
-
-
-async def next_active_pairing(
-   queue: "asyncio.Queue[Pairing]",
-   accept=lambda pairing: True,
-) -> Pairing:
-   while True:
-      pairing = await queue.get()
-      if pairing.activate and accept(pairing):
-         return pairing
 
 
 # Serves every subscriber for as long as the process runs: a rolling update
@@ -185,36 +187,46 @@ async def start_advertiser_server(
    return server, completed
 
 
-async def run_subscriber(pairing: SubscriptionPairing) -> Role:
-   loop = asyncio.get_running_loop()
-   deadline = loop.time() + CONNECT_TIMEOUT_SECONDS
+async def exchange(pairing: SubscriptionPairing) -> None:
    session = AegisSession.from_subscription(pairing)
-   last_error: BaseException | None = None
+   reader, writer = await asyncio.open_connection(str(pairing.ipv6_addr()), pairing.port, family=socket.AF_INET6)
+   try:
+      for index in range(PING_COUNT):
+         writer.write(session.encrypt(f"ping {index}\n".encode()))
+         await writer.drain()
+         plaintext, _ = session.decrypt(await read_aegis_frame(reader))
+         if plaintext != f"pong {index}\n".encode():
+            raise RuntimeError(f"unexpected pong payload {plaintext!r}")
+   finally:
+      writer.close()
 
-   while loop.time() < deadline:
-      writer: asyncio.StreamWriter | None = None
-      try:
-         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(str(pairing.ipv6_addr()), pairing.port, family=socket.AF_INET6),
-            timeout=1.0,
-         )
-         for index in range(PING_COUNT):
-            writer.write(session.encrypt(f"ping {index}\n".encode()))
-            await writer.drain()
-            frame = await asyncio.wait_for(read_aegis_frame(reader), timeout=PING_TIMEOUT_SECONDS)
-            plaintext, _ = session.decrypt(frame)
-            if plaintext != f"pong {index}\n".encode():
-               raise RuntimeError(f"unexpected pong payload {plaintext!r}")
-         return Role.SUBSCRIBER
-      except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionRefusedError, OSError, RuntimeError) as error:
-         last_error = error
-         await asyncio.sleep(0.25)
-      finally:
-         if writer is not None:
-            writer.close()
-            await writer.wait_closed()
 
-   raise RuntimeError(f"timed out connecting to [{pairing.ipv6_addr()}]:{pairing.port}") from last_error
+async def run_subscriber(dispatch: MeshDispatch) -> Role:
+   tried: set[SubscriptionPairing] = set()
+   async with asyncio.timeout(SUBSCRIBER_TIMEOUT_SECONDS):
+      while True:
+         pairing = next((p for p in dispatch.subscriptions.values()
+                         if is_advertiser_clients(p) and p not in tried), None)
+         if pairing is None:
+            dispatch.subscriptions_changed.clear()
+            try:
+               await asyncio.wait_for(dispatch.subscriptions_changed.wait(), 0.25 if tried else None)
+            except TimeoutError:
+               tried.clear()
+            continue
+
+         tried.add(pairing)
+         try:
+            # Bound the exchange too: an advertiser can accept but never reply.
+            async with asyncio.timeout(CONNECT_TIMEOUT_SECONDS) as timeout:
+               dispatch.dial = (pairing, timeout)
+               await exchange(pairing)
+               if dispatch.dial is not None:
+                  return Role.SUBSCRIBER
+         except (asyncio.IncompleteReadError, OSError, RuntimeError, DecryptionError):
+            pass
+         finally:
+            dispatch.dial = None
 
 
 async def main() -> None:
@@ -227,10 +239,6 @@ async def main() -> None:
    dispatch.publish_stats(async_neuron.hub)
    role = Role.ADVERTISER if parameters.own_services else Role.SUBSCRIBER
 
-   pairing_seen = False
-   mesh_complete = False
-   mesh_started = role is Role.ADVERTISER
-   ready_sent = False
    server: asyncio.AbstractServer | None = None
 
    if role is Role.ADVERTISER:
@@ -241,26 +249,17 @@ async def main() -> None:
       # The listener is bound: the Brain may now pair subscribers with us.
       await neuron.runtime_ready()
       await neuron.ready()
-      ready_sent = True
-      reactor.source(next_active_pairing(dispatch.advertisements))
       reactor.source(completed)
    else:
       # The Brain sends no pairing until this container is runtime-ready.
       await neuron.runtime_ready()
-      reactor.source(next_active_pairing(dispatch.subscriptions, is_advertiser_clients))
+      reactor.source(run_subscriber(dispatch))
 
    while True:
       event = await reactor.next()
       match event:
-         # Advertisement and subscription pairings share one record type; the
-         # role of this container says which queue produced it.
-         case ReactorEvent(app=Pairing() as pairing):
-            pairing_seen = True
-            if role is Role.SUBSCRIBER and not mesh_started:
-               mesh_started = True
-               reactor.source(run_subscriber(pairing))
-         case ReactorEvent(app=Role.ADVERTISER | Role.SUBSCRIBER):
-            mesh_complete = True
+         case ReactorEvent(app=Role.SUBSCRIBER):
+            await neuron.ready()
          # A Neuron restart is not CLOSED: the reactor accepts the new
          # Neuron on PRODIGY_NEURON_LISTENER_FD and re-sends runtimeReady and
          # ready itself. CLOSED means the stream ended for good (no listener).
@@ -268,10 +267,6 @@ async def main() -> None:
             if server is not None:
                server.close()
             return
-
-      if not ready_sent and pairing_seen and mesh_complete:
-         await neuron.ready()
-         ready_sent = True
 
 
 async def read_aegis_frame(reader: asyncio.StreamReader) -> bytes:

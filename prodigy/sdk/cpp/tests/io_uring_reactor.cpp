@@ -4,9 +4,14 @@
 // The io_uring reactor against real AF_UNIX streams: re-attach through the
 // Neuron listener after the stream is lost, frames after stop in one read,
 // large sends written whole and in order, and a submission queue that fills.
-// Uses only unprivileged sockets and pipes; exits 77 where io_uring is off.
+// Also runs the mesh subscriber against two loopback listeners.
+// Exits 77 where io_uring is off.
 
 #include "../io_uring_reactor.h"
+
+#define main meshMain
+#include "../examples/io_uring_mesh_pingpong.cpp"
+#undef main
 
 #include <algorithm>
 #include <atomic>
@@ -17,6 +22,7 @@
 #include <iostream>
 #include <pthread.h>
 #include <string>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
@@ -733,6 +739,101 @@ void interruptedWaitGoesOn(void)
   (void)::close(pipeFDs[1]);
 }
 
+void subscriberChangesPeer(bool revoke)
+{
+  auto listenOnLoopback = [](Pairing& pairing, std::uint8_t id) {
+    int fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_in6 local {};
+    local.sin6_family = AF_INET6;
+    local.sin6_addr = in6addr_loopback;
+    socklen_t length = sizeof(local);
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&local), length) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr *>(&local), &length) != 0 ||
+        ::listen(fd, 1) != 0)
+    {
+      std::cerr << "mesh listener setup failed: " << std::strerror(errno) << "\n";
+      std::exit(1);
+    }
+    pairing.activate = true;
+    pairing.peerApplicationName = meshAdvertiserName;
+    pairing.role = ServiceRole::clients;
+    pairing.secret.back() = id;
+    pairing.address.back() = 1;
+    pairing.port = ntohs(local.sin6_port);
+    return fd;
+  };
+  Pairing first, second;
+  const int silent = listenOnLoopback(first, 1);
+  const int live = listenOnLoopback(second, 2);
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+
+  // Empty startup parameters. Both subscriptions arrive on the Neuron stream.
+  const auto& magic = Detail::containerParametersMagic;
+  Bytes params(magic.begin(), magic.end());
+  params.resize(params.size() + 16 + 4 + 4 + 2 + 1); // uuid, resources, no isolated cgroups
+  Detail::appendU32LE(params, UINT32_MAX);
+  Detail::appendU32LE(params, pair[0]);
+  params.resize(params.size() + 8); // CPU range
+  params.insert(params.end(), {1, 'x'});
+  params.resize(params.size() + 9 + 12 + 18 + 2 + 4 + 1 + 12); // roles and groups through task attempt
+  const int startup = ::memfd_create("mesh-params", MFD_CLOEXEC);
+  expect(::write(startup, params.data(), params.size()) == static_cast<ssize_t>(params.size()), "mesh startup");
+  ::setenv("PRODIGY_PARAMS_FD", std::to_string(startup).c_str(), 1);
+  int status = -1;
+  std::thread subscriber([&] { status = meshMain(0, nullptr); });
+
+  auto announce = [&](const Pairing& pairing) {
+    Bytes payload, frame;
+    expect(encodePairingPayload(pairing, payload) == Result::ok &&
+               buildMessageFrame(frame, ContainerTopic::subscriptionPairing, payload) == Result::ok &&
+               ::write(pair[1], frame.data(), frame.size()) == static_cast<ssize_t>(frame.size()),
+           "announce mesh pairing");
+  };
+  auto acceptWithin = [](int fd, int milliseconds) {
+    pollfd waitFor {fd, POLLIN, 0};
+    return ::poll(&waitFor, 1, milliseconds) > 0 ? ::accept(fd, nullptr, nullptr) : -1;
+  };
+
+  announce(first);
+  const int stalled = acceptWithin(silent, 3000);
+  std::uint8_t line[7];
+  expect(stalled >= 0 && readExact(stalled, line, sizeof(line)), "silent peer gets first ping");
+  announce(second);
+  if (revoke)
+  {
+    first.activate = false;
+    announce(first);
+  }
+  const int connected = acceptWithin(live, revoke ? 1000 : 3500);
+  expect(connected >= 0, revoke ? "revocation cancels pending attempt" : "silent peer times out");
+  if (connected >= 0)
+  {
+    pollfd closed {stalled, POLLIN, 0};
+    expect(::poll(&closed, 1, 500) > 0 && ::recv(stalled, line, sizeof(line), MSG_DONTWAIT) == 0,
+           "the subscriber closed the silent connection");
+    for (unsigned round = 1; round <= requiredRounds; ++round)
+    {
+      expect(readExact(connected, line, sizeof(line)) && line[5] == '0' + round &&
+                 sendLine(connected, "pong", round) == Result::ok, "replacement exchanges ping and pong");
+    }
+    MessageFrame frame;
+    while (readFrame(pair[1], frame) && frame.topic != ContainerTopic::healthy)
+    {
+    }
+    expect(frame.topic == ContainerTopic::healthy, "replacement reaches ready");
+    (void)::close(connected);
+  }
+  (void)::shutdown(pair[1], SHUT_WR);
+  subscriber.join();
+  expect(status == 0, "subscriber exits cleanly");
+  ::unsetenv("PRODIGY_PARAMS_FD");
+  for (int fd : {stalled, silent, live, pair[0], pair[1]})
+  {
+    (void)::close(fd);
+  }
+}
+
 void listenerFromEnvironment(void)
 {
   int fd = 0;
@@ -797,6 +898,8 @@ int main(void)
   }
 
   listenerFromEnvironment();
+  subscriberChangesPeer(false);
+  subscriberChangesPeer(true);
   closeWithoutListener();
   fullSubmissionQueue();
   interruptedWaitGoesOn();

@@ -3,12 +3,14 @@
 
 import * as assert from "node:assert/strict"
 import { spawn, type ChildProcess } from "node:child_process"
+import { once } from "node:events"
 import * as fs from "node:fs"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { Event, MeshPingPong, PairingDispatch, servePingPong } from "../examples/mesh_pingpong.ts"
 import * as sdk from "../neuron_hub.ts"
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -1708,6 +1710,60 @@ async function testAsyncNeuron(): Promise<void>
    }
 }
 
+async function testMeshSubscriber(withdraw: boolean): Promise<void>
+{
+   const parameters = sdk.decodeContainerParameters(encodeCurrentDemoContainerParameters())
+   const reactor = new sdk.Reactor<Event>()
+   const sink = reactor.sink()
+   const dispatch = new PairingDispatch(() => sink.app(Event.PairingsChanged))
+   const hub = new sdk.NeuronHub(dispatch, parameters, 0, false, { listenerFD: null, write: () => {} })
+   const subscriber = new MeshPingPong(parameters, dispatch, sink, "::1")
+   const first = {
+      ...demoSubscriptionPairing(),
+      peerApplicationName: "TypeScriptMeshPingPongAdvertiser",
+      address: new sdk.U128(Buffer.from("00000000000000000000000000000001", "hex")),
+   }
+   const second = { ...first, secret: withdraw ? first.secret : new sdk.U128(Buffer.alloc(16, 2)) }
+   let attempts = 0
+   const stalled = net.createServer((socket) => {
+      attempts += 1
+      socket.resume()
+      dispatch.subscriptionPairing(hub, second)
+      if (withdraw)
+      {
+         dispatch.subscriptionPairing(hub, { ...first, activate: false })
+      }
+   })
+   const advertiser = net.createServer((socket) => {
+      void servePingPong(socket, sdk.AegisSession.fromAdvertisement(second))
+         .catch((error) => sink.error(error)).finally(() => socket.destroy())
+   })
+
+   const timer = setTimeout(() => sink.error(new Error("subscriber stalled")), withdraw ? 1000 : 4000)
+   try
+   {
+      stalled.listen(0, "::1")
+      advertiser.listen(0, "::1")
+      await Promise.all([once(stalled, "listening"), once(advertiser, "listening")])
+      first.port = (stalled.address() as net.AddressInfo).port
+      second.port = (advertiser.address() as net.AddressInfo).port
+      await subscriber.start()
+      dispatch.subscriptionPairing(hub, first)
+      while ((await reactor.next()).app !== Event.MeshReady)
+      {
+         subscriber.refresh()
+      }
+      assert.equal(attempts, 1)
+   }
+   finally
+   {
+      clearTimeout(timer)
+      await subscriber.close()
+      stalled.close()
+      advertiser.close()
+   }
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -1875,6 +1931,8 @@ async function main(): Promise<void>
    assert.ok(sdk.applicationNameValid("Inventory") && sdk.applicationNameValid("a9"))
    assert.ok(!sdk.applicationNameValid("9lives") && !sdk.applicationNameValid("12345"))
 
+   await testMeshSubscriber(false)
+   await testMeshSubscriber(true)
    await testAsyncNeuron()
 
    console.log("typescript prodigy-sdk tests passed")
