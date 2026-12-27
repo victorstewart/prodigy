@@ -169,3 +169,5 @@ exit=0
 ## Second reading
 
 A fresh reviewer found a refusal between ticks can restore the same healthy predecessor without a visible transition. The update has cleared before ownership returns since d4a35d8a (2026-12-08). The scan added in 2142fe61 (2026-12-27) missed that case. 1e6635ad flags restored ownership explicitly and extends the refusal test. `git diff --check 2142fe61 HEAD` exited 0, no output.
+
+A fresh review of the Linux fixes and logs matched the tested file to e5cb239b, verified the four failures against both baselines and confirmed that all assertions remain intact. The reviewer found no further issue in the fixtures or the seven reversal results.
