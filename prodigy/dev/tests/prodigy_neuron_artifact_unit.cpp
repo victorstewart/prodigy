@@ -239,7 +239,7 @@ public:
 
   bool retiredReceiptCannotAdoptEndpointsForTest(const ProdigyWorkerBundleTransitionBinding& binding)
   {
-    retiredWorkerExecEvidence.emplace();
+    retiredWorkerExecEvidence = Neuron::WorkerExecSnapshot{};
     retiredWorkerExecEvidence->binding = binding;
     ProdigyBoundWorkerSwitchboardReset proof;
     proof.binding = binding;
@@ -260,7 +260,7 @@ public:
     container.pid = 1;
     container.fd = 3;
     containers.insert_or_assign(container.plan.uuid, &container);
-    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot = Neuron::WorkerExecSnapshot{};
     inheritedWorkerExecSnapshot->binding = binding;
     ProdigyBoundWorkerSwitchboardReset proof;
     proof.binding = binding;

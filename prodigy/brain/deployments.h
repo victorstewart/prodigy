@@ -10494,6 +10494,25 @@ private:
     lastScalerStates = std::move(kept);
   }
 
+  // A stateful plan scales only through its vertical CPU, memory and storage
+  // rules. A stateful horizontal rule (Mothership refuses one; an older
+  // replicated plan may still carry it) and a rule without an evaluation
+  // interval never act.
+  template <typename T>
+  bool scalerActs(const T& scaler) const
+  {
+    if (scaler.minEvaluationIntervalSeconds == 0) return false;
+    if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
+    else return !statefulRuleWouldLowerMemoryOrStorage(scaler);
+  }
+
+  // Plan admission refuses such a rule; one carried by an older replicated
+  // plan never acts.
+  bool statefulRuleWouldLowerMemoryOrStorage(const VerticalScaler& scaler) const
+  {
+    return plan.isStateful && scaler.direction == Scaler::Direction::downscale && scaler.resource != ScalingDimension::cpu;
+  }
+
   void loadStress(int64_t queryTimeMs)
   {
     if (isDecommissioning())
@@ -11164,25 +11183,6 @@ private:
                      unsigned(plan.config.storageMB),
                      unsigned(nextStorageMB));
     }
-  }
-
-  // A stateful plan scales only through its vertical CPU, memory and storage
-  // rules. A stateful horizontal rule (Mothership refuses one; an older
-  // replicated plan may still carry it) and a rule without an evaluation
-  // interval never act.
-  template <typename T>
-  bool scalerActs(const T& scaler) const
-  {
-    if (scaler.minEvaluationIntervalSeconds == 0) return false;
-    if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
-    else return !statefulRuleWouldLowerMemoryOrStorage(scaler);
-  }
-
-  // Plan admission refuses such a rule; one carried by an older replicated
-  // plan never acts.
-  bool statefulRuleWouldLowerMemoryOrStorage(const VerticalScaler& scaler) const
-  {
-    return plan.isStateful && scaler.direction == Scaler::Direction::downscale && scaler.resource != ScalingDimension::cpu;
   }
 
   bool inertScalersReported = false;
