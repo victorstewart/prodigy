@@ -30082,6 +30082,20 @@ static void testDNSBindingTopicsReserveAddressAndApplyProvider(TestSuite& suite)
   suite.expect(brain.resolveDeploymentWormholeDNSBinding(conflictingPlan, conflictingPlan.wormholes[0], failure) == false, "wormhole_dns_binding_rejects_inline_conflict");
   suite.expect(failure.equal("wormhole DNS binding config conflicts with binding"_ctv), "wormhole_dns_binding_inline_conflict_text");
 
+  Wormhole clusterDNS = boundPlan.wormholes[0];
+  clusterDNS.dns = {};
+  clusterDNS.dns.zone = "example.com"_ctv;
+  clusterDNS.dns.name = "api.example.com."_ctv;
+  clusterDNS.dns.ttl = 60;
+  const ApiCredential clusterCredential = brain.brainConfig.dnsCredential;
+  brain.brainConfig.dnsCredential = {};
+  suite.expect(brain.resolveDeploymentWormholeDNSBinding(boundPlan, clusterDNS, failure) == false, "wormhole_dns_without_credential_needs_the_clusters");
+  brain.brainConfig.dnsCredential.name = "cluster-dns"_ctv;
+  suite.expect(brain.resolveDeploymentWormholeDNSBinding(boundPlan, clusterDNS, failure) && clusterDNS.dns.provider.equal("cloudflare"_ctv) &&
+                   clusterDNS.dns.credentialName.equal("cluster-dns"_ctv) && clusterDNS.dns.zone.equal("example.com"_ctv),
+               "wormhole_dns_without_credential_takes_the_clusters");
+  brain.brainConfig.dnsCredential = clusterCredential;
+
   mothership.wBuffer.clear();
   messageBuffer.clear();
   message = buildMothershipMessage(messageBuffer, MothershipTopic::pullDNSBindings);

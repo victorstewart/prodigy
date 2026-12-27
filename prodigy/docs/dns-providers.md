@@ -197,6 +197,11 @@ Public ACME DNS-01 credentials also need explicit containment metadata:
 - `metadata.dnsZones`: comma/space-separated DNS zones for `native-zone`
 - `metadata.dnsAccountScopeAccepted=true`: required for `native-account`
 
+A wormhole's `dns` may leave out `provider` and `credentialName`, both or
+neither. Each cluster then uses its own `dnsProvider` and
+`dnsProviderCredentialName`, so one plan fits clusters whose credentials have
+different names.
+
 The wormhole `dns.zone` remains the provider-specific zone identifier used by
 the DNS API; ACME DNS-name containment comes from `dnsRecords` or `dnsZones`.
 Use `native-account` only for provider-native credentials already constrained
@@ -206,7 +211,10 @@ marker. Missing containment metadata fails closed.
 Cloudflare:
 - `provider`: `cloudflare`
 - `material`: API token with DNS edit access to the target zone
-- Wormhole `dns.zone`: Cloudflare zone ID
+- Wormhole `dns.zone`: the zone's domain, such as `example.com`, or its ID.
+  To find a zone by its domain, the token also needs Zone Read access. Keep
+  the form a running record was made with: to Prodigy the two are different
+  zones.
 
 Route53:
 - `provider`: `route53`

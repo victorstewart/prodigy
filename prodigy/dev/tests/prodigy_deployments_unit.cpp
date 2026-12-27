@@ -23025,6 +23025,28 @@ int main(void)
     suite.expect(cloudflare.requests.size() == 2 && stringContains(cloudflare.requests[1].body, "\"content\":\"203.0.113.10\""), "dns_provider_cloudflare_create_body_targets_address");
     suite.expect(cloudflare.requests.size() == 2 && stringContains(cloudflare.requests[1].body, "\"name\":\"api.example.com\""), "dns_provider_cloudflare_create_body_omits_trailing_dot");
 
+    ProdigyDNSRecordBinding byDomain = record;
+    byDomain.zone = "Example.com."_ctv;
+    RecordingCloudflareDNSProvider cloudflareDomain = {};
+    cloudflareDomain.responses.push_back("{\"success\":true,\"result\":[{\"id\":\"023e105f4ecef8ad9ca31a8372d0c353\",\"name\":\"example.com\"}]}"_ctv);
+    cloudflareDomain.responses.push_back("{\"result\":[]}"_ctv);
+    cloudflareDomain.responses.push_back("{\"success\":true}"_ctv);
+    cloudflareDomain.responses.push_back("{\"result\":[{\"id\":\"rec-1\",\"type\":\"A\",\"name\":\"api.example.com\",\"content\":\"203.0.113.10\"}]}"_ctv);
+    cloudflareDomain.responses.push_back("{\"success\":true}"_ctv);
+    suite.expect(testDNSUpsert(cloudflareDomain, byDomain, credential, failure) && cloudflareDomain.requests.size() == 3 &&
+                     cloudflareDomain.requests[0].method.equal("GET"_ctv) && stringContains(cloudflareDomain.requests[0].url, "/zones?name=") &&
+                     stringContains(cloudflareDomain.requests[2].url, "/zones/023e105f4ecef8ad9ca31a8372d0c353/dns_records"),
+                 "dns_provider_cloudflare_finds_the_zone_of_a_domain");
+    suite.expect(testDNSRemove(cloudflareDomain, byDomain, credential, failure) && cloudflareDomain.requests.size() == 5 &&
+                     stringContains(cloudflareDomain.requests[4].url, "/zones/023e105f4ecef8ad9ca31a8372d0c353/dns_records/rec-1"),
+                 "dns_provider_cloudflare_remembers_the_zone");
+
+    RecordingCloudflareDNSProvider cloudflareNoZone = {};
+    cloudflareNoZone.responses.push_back("{\"success\":true,\"result\":[]}"_ctv);
+    suite.expect(testDNSUpsert(cloudflareNoZone, byDomain, credential, failure) == false && cloudflareNoZone.requests.size() == 1 &&
+                     failure.equal("cloudflare has no zone with the name of dns.zone that the token can read"_ctv),
+                 "dns_provider_cloudflare_names_a_zone_it_cannot_find");
+
     RecordingCloudflareDNSProvider cloudflareCreateRejected = {};
     cloudflareCreateRejected.responses.push_back("{\"result\":[]}"_ctv);
     cloudflareCreateRejected.responses.push_back("{\"success\":false}"_ctv);
@@ -30133,6 +30155,23 @@ int main(void)
     suite.expect(config.credentialName.equal("cf-prod"_ctv), "mothership_parse_wormhole_dns_credential");
     suite.expect(config.type.equal("A"_ctv), "mothership_parse_wormhole_dns_normalizes_type");
     suite.expect(config.ttl == 300, "mothership_parse_wormhole_dns_ttl");
+  }
+
+  for (const auto& [text, accepted] : {std::pair {"{\"zone\":\"example.com\",\"name\":\"api.example.com\",\"ttl\":300}", true},
+                                       std::pair {"{\"provider\":\"cloudflare\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"ttl\":300}", false},
+                                       std::pair {"{\"credentialName\":\"cf-prod\",\"zone\":\"example.com\",\"name\":\"api.example.com\",\"ttl\":300}", false},
+                                       std::pair {"{\"name\":\"api.example.com\",\"ttl\":300}", false}})
+  {
+    WormholeDNSConfig config {};
+    String json = {};
+    json.assign(text);
+    json.need(simdjson::SIMDJSON_PADDING);
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    String failure;
+    suite.expect(parser.parse(json.data(), json.size()).get(doc) == simdjson::SUCCESS &&
+                     mothershipParseWormholeDNSConfig(doc, config, &failure) == accepted,
+                 "mothership_parse_wormhole_dns_leaves_out_provider_and_credential_together");
   }
 
   {

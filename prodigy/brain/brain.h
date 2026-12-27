@@ -8093,11 +8093,27 @@ public:
     (void)reconcilePublicTlsDNS01CleanupIntents();
   }
 
+  // Fills in what the plan leaves to this cluster: the whole record of a
+  // binding, or the provider and credential the cluster has for DNS.
   bool resolveDeploymentWormholeDNSBinding(const DeploymentPlan& plan, Wormhole& wormhole, String& failure) const
   {
     failure.clear();
-    if (wormhole.hasDNSConfig == false || wormhole.dns.bindingName.size() == 0)
+    if (wormhole.hasDNSConfig == false)
     {
+      return true;
+    }
+    if (wormhole.dns.bindingName.size() == 0)
+    {
+      if (wormhole.dns.provider.size() == 0 && wormhole.dns.credentialName.size() == 0)
+      {
+        if (brainConfig.dnsProvider.size() == 0 || brainConfig.dnsCredential.name.size() == 0)
+        {
+          failure.assign("wormhole DNS names no credential and this cluster has no DNS provider"_ctv);
+          return false;
+        }
+        wormhole.dns.provider = brainConfig.dnsProvider;
+        wormhole.dns.credentialName = brainConfig.dnsCredential.name;
+      }
       return true;
     }
 
@@ -68985,7 +69001,7 @@ public:
           bool resolved = true;
           for (Wormhole& wormhole : deployment->plan.wormholes)
           {
-            if (wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0)
+            if (wormhole.hasDNSConfig)
             {
               String failure = {};
               if (resolveDeploymentWormholeDNSBinding(deployment->plan, wormhole, failure) == false)
@@ -69474,7 +69490,7 @@ public:
               return;
             }
 
-            if (wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0)
+            if (wormhole.hasDNSConfig)
             {
               String dnsBindingFailure = {};
               if (resolveDeploymentWormholeDNSBinding(deployment->plan, wormhole, dnsBindingFailure) == false)

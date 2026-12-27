@@ -1901,11 +1901,14 @@ static inline bool mothershipParseWormholeDNSConfig(
     }
   }
 
-  if (config.bindingName.size() == 0 && (config.provider.size() == 0 || config.credentialName.size() == 0 || config.zone.size() == 0 || config.name.size() == 0 || ttlSet == false))
+  // Without both, each cluster uses its own DNS provider and credential.
+  const bool clusterCredential = config.provider.size() == 0 && config.credentialName.size() == 0;
+  if (config.bindingName.size() == 0 &&
+      ((clusterCredential == false && (config.provider.size() == 0 || config.credentialName.size() == 0)) || config.zone.size() == 0 || config.name.size() == 0 || ttlSet == false))
   {
     if (failure)
     {
-      failure->assign("wormhole.dns requires bindingName or provider, credentialName, zone, name, and ttl"_ctv);
+      failure->assign("wormhole.dns requires bindingName, or zone, name, and ttl, with provider and credentialName together or neither"_ctv);
     }
     return false;
   }
