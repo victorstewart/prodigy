@@ -25250,7 +25250,9 @@ int main(void)
       info.si_status = SIGSEGV;
       info.si_pid = container.pid;
 
-      const int64_t failureTimeMs = Time::now<TimeResolution::ms>();
+      // The crash loop below fails a millisecond apart from here, and a log
+      // request leaves out a failure that is still to come.
+      const int64_t failureTimeMs = Time::now<TimeResolution::ms>() - 1'000;
       String retainedBundlePath = {};
       String failure = {};
       bool preserved = ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
