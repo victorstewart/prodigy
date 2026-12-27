@@ -15691,6 +15691,64 @@ static void testOSUpdateTakeover(TestSuite& suite)
   testOSUpdatePromotionInheritsTheUpdate(suite);
 }
 
+static void testMachineClockIssues(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  Machine a = {}, b = {}, c = {};
+  a.privateAddress = "first"_ctv;
+  b.privateAddress = "second"_ctv;
+  c.privateAddress = "third"_ctv;
+  for (Machine *machine : {&a, &b, &c})
+  {
+    machine->uuid = brain.machines.size() + 1;
+    machine->neuron.machine = machine;
+    brain.machines.insert(machine);
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    brain.neurons.insert(&machine->neuron);
+  }
+  // Even a report for a container no longer present tells us the time.
+  const auto sample = [&](Machine& machine, int64_t aheadMs) {
+    String buffer = {};
+    brain.neuronHandler(&machine.neuron, buildNeuronMessage(buffer, NeuronTopic::containerStatistics,
+        uint64_t(1), uint128_t(2), Time::now<TimeResolution::ms>() + aheadMs));
+  };
+  const auto clocks = [&]() {
+    Vector<OperatorIssueTracker::Condition> conditions = {};
+    brain.collectOperatorIssueConditions(conditions);
+    std::vector<OperatorIssueTracker::Condition> found;
+    for (const auto& condition : conditions)
+      if (condition.kind == OperatorIssue::Kind::machineHardware) found.push_back(condition);
+    return found;
+  };
+  sample(a, 0);
+  suite.expect(clocks().empty(), "clock_alone_has_no_reference");
+  sample(b, 7'200'000);
+  auto issues = clocks();
+  suite.expect(issues.size() == 1 && issues[0].subject == "Clocks"_ctv && issues[0].holdMs == 300'000 &&
+                   stringContainsText(issues[0].detail, "first"_ctv) && stringContainsText(issues[0].detail, "second"_ctv),
+               "clock_pair_names_both_machines");
+  sample(c, 0);
+  issues = clocks();
+  suite.expect(issues.size() == 1 && issues[0].subject == "second clock"_ctv && issues[0].holdMs == 300'000 &&
+                   stringContainsText(issues[0].detail, "Clock: 7200 s ahead of the other machines"_ctv),
+               "clock_ahead_of_the_median");
+  b.neuron.reset();
+  b.neuron.machine = &b;
+  sample(b, 1'000);
+  suite.expect(clocks().empty(), "clock_one_second_is_close_enough");
+  sample(b, -30'000);
+  suite.expect(clocks().empty(), "clock_one_delayed_report_does_not_count");
+  b.neuron.reset();
+  b.neuron.machine = &b;
+  sample(b, -15'000);
+  issues = clocks();
+  suite.expect(issues.size() == 1 && issues[0].subject == "second clock"_ctv &&
+                   stringContainsText(issues[0].detail, "behind the other machines"_ctv),
+               "clock_behind_the_median");
+}
+
 // A Neuron that could not begin the update ran nothing, so its machine is as
 // it was: Brain asks again and never retires it. An operator who ends OS
 // updates meanwhile gets the machine back.
@@ -71542,6 +71600,7 @@ int main(void)
         "machine-loss-remediation",
         "machine-purchase-status",
         "machine-schema-persistence",
+        "machine-clock",
         "machine-leave",
         "managed-machine-demand",
         "master-machine-loss",
@@ -71616,6 +71675,12 @@ int main(void)
   if (pinNeuronWormholeBoundaryAwayFromHost() == false)
   {
     return EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "machine-clock") == 0)
+  {
+    TestSuite suite = {};
+    testMachineClockIssues(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "machine-purchase-status") == 0)
   {
@@ -73273,6 +73338,7 @@ int main(void)
   testManagedMachineSchemaRequestRepairsMixedBrains(suite);
   testManagedMachineSchemaRequestRejectsExistingSeedWithMismatchedKind(suite);
   testManagedMachineSchemaRequestRejectsImplicitVMReplacement(suite);
+  testMachineClockIssues(suite);
   testOSUpdateSchedulerStartsFirstEligibleMachineWithoutCadenceDelay(suite);
   testOSUpdateDrains(suite);
   testMachinesLeave(suite);

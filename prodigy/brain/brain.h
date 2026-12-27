@@ -14,6 +14,7 @@
 #include <macros/time.h>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -40237,12 +40238,22 @@ public:
       return String();
     };
     const String unknownBefore = open("Disk wear"_ctv);
+    struct Clock { int64_t aheadMs; Machine *machine; };
+    std::vector<Clock> clocks;
+    const int64_t nowMs = Time::msSinceBoot();
     bool wearUnread = false;
     std::vector<std::string> unknownWear; // machines, each with the drives that do not tell theirs
     for (Machine *machine : machines)
     {
       if (machine == nullptr || machine->uuid == 0) continue;
       const String name = operatorMachineName(*machine);
+      const NeuronView& neuron = machine->neuron;
+      if (neuron.lastClockSampleMs >= 0 && nowMs - neuron.lastClockSampleMs <= 300'000)
+      {
+        const int64_t ahead = nowMs - neuron.clockMinuteStartMs < 60'000 ?
+            std::max(neuron.clockAheadMs, neuron.previousClockAheadMs) : neuron.clockAheadMs;
+        clocks.push_back({ahead, machine});
+      }
       if (machine->state == MachineState::hardwareFailure || machine->hardwareFailureReport.size() > 0)
         add(Kind::machineHardware, 0, 0, name, machine->hardwareFailureReport.size() ? machine->hardwareFailureReport : String("Hardware failure"_ctv));
       // Subjects of their own: what comes later must still open an issue.
@@ -40274,6 +40285,34 @@ public:
         String detail = {};
         detail.snprintf<"OS update not started, trying again: {}"_ctv>(machine->osUpdateRefusal);
         add(Kind::machineUnavailable, 0, 0, name, detail);
+      }
+    }
+    if (clocks.size() >= 2)
+    {
+      std::sort(clocks.begin(), clocks.end(), [](const Clock& a, const Clock& b) { return a.aheadMs < b.aheadMs; });
+      const size_t middle = clocks.size() / 2;
+      // With just a pair, compare the faster one to the slower one without assigning blame.
+      const int64_t reference = clocks.size() == 2 ? clocks.front().aheadMs :
+          std::midpoint(clocks[(clocks.size() - 1) / 2].aheadMs, clocks[middle].aheadMs);
+      for (const Clock& clock : clocks)
+      {
+        const uint64_t difference = uint64_t(std::max(reference, clock.aheadMs)) - uint64_t(std::min(reference, clock.aheadMs));
+        if (difference <= 5'000) continue;
+        const uint64_t seconds = (difference + 500) / 1000;
+        String subject = {}, detail = {};
+        if (clocks.size() == 2)
+        {
+          subject = "Clocks"_ctv;
+          detail.snprintf<"Clock: {} and {} differ by {itoa} s. Check their times and turn on time synchronisation"_ctv>(
+              operatorMachineName(*clocks.front().machine), operatorMachineName(*clock.machine), seconds);
+        }
+        else
+        {
+          subject.snprintf<"{} clock"_ctv>(operatorMachineName(*clock.machine));
+          detail.snprintf<"Clock: {itoa} s {} the other machines. Correct its time and turn on time synchronisation"_ctv>(
+              seconds, clock.aheadMs > reference ? String("ahead of"_ctv) : String("behind"_ctv));
+        }
+        add(Kind::machineHardware, 0, 5 * 60 * 1000, subject, detail);
       }
     }
     // One issue for the cluster: its machines mostly have the same drives.
@@ -73575,6 +73614,8 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
           Message::extractArg<ArgumentNature::fixed>(args, sampleTimeMs);
+          if (neuron->machine && sampleTimeMs > 0)
+            neuron->machine->neuron.observeClock(sampleTimeMs - Time::now<TimeResolution::ms>(), Time::msSinceBoot());
 
           auto containerIt = containers.find(containerUUID);
           if (containerIt == containers.end())

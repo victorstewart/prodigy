@@ -2701,6 +2701,9 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "ufw allow 313/tcp"), "plan_install_command_ufw_allows_brain_port");
   suite.expect(stringContains(singleSeedPlan.installCommand, "315/tcp") == false, "plan_install_command_does_not_open_retired_pair_control_port");
   suite.expect(stringContains(singleSeedPlan.installCommand, "ufw default allow routed"), "plan_install_command_ufw_allows_bpf_validated_container_routing");
+  suite.expect(stringContains(singleSeedPlan.installCommand,
+                              "if command -v timedatectl >/dev/null 2>&1; then timedatectl set-ntp true || true; fi && systemctl daemon-reload"),
+               "plan_install_enables_time_synchronisation_if_available");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl daemon-reload"), "plan_install_command_daemon_reload");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl enable prodigy"), "plan_install_command_enable");
   {

@@ -592,6 +592,7 @@ impl Issue {
                 format!("{machine} disks {} nearly worn out", if self.open() { "are" } else { "were" })
             }
             "machineHardware" if self.disks_failing() => format!("{} {} failing", self.subject, if self.open() { "are" } else { "were" }),
+            "machineHardware" if self.detail.starts_with("Clock: ") => format!("{} is wrong", self.subject),
             "machineHardware" if self.wear_unknown() => format!("{} can't be read on some machines", self.subject),
             "machineHardware" => format!("Hardware failed in {}", self.subject),
             "deploymentFailed" => format!("{} failed", self.subject),
@@ -728,6 +729,8 @@ mod tests {
         assert_eq!((worn.title().as_str(), worn.health()), ("10.0.0.5 disks are nearly worn out", Health::Warn));
         let failing = issue("machineHardware", "10.0.0.5 disks", "Failing: sda has 12% of its rated writes used, the drive no longer accepts writes. Replace the machine");
         assert_eq!((failing.title().as_str(), failing.health()), ("10.0.0.5 disks are failing", Health::Bad));
+        let clock = issue("machineHardware", "second clock", "Clock: 7200 s ahead of the other machines");
+        assert_eq!(clock.title(), "second clock is wrong");
         let unknown = issue("machineHardware", "Disk wear", "Unknown wear: 10.0.0.5 sda, sdb. Prodigy can't warn before these drives wear out");
         assert_eq!((unknown.title().as_str(), unknown.health()), ("Disk wear can't be read on some machines", Health::Warn));
         assert_eq!(issue("machineHardware", "10.0.0.5", "Hardware failure").health(), Health::Bad);
