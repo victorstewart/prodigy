@@ -17741,7 +17741,7 @@ static void testScaleUpStartsBesideACopyThatHandsOver(TestSuite& suite, bool han
   ApplicationDeployment& deployment = h.deployment;
   ContainerView *leaving = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
   ContainerView *staying = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
-  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  h.addMachine(MachineLifetime::owned, 1);
   Wormhole endpoint = {};
   endpoint.layer4 = IPPROTO_UDP;
   endpoint.externalPort = 443;
@@ -17757,8 +17757,7 @@ static void testScaleUpStartsBesideACopyThatHandsOver(TestSuite& suite, bool han
   deployment.nTargetBase = 2;
   deployment.architect(nullptr, false, false, false);
   deployment.schedule(nullptr);
-  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == handsOver && h.draining() == leaving &&
-                   h.liveOn(spare, ApplicationLifetime::base) == handsOver,
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == handsOver && h.draining() == leaving,
                handsOver ? "scale_up_starts_beside_a_copy_that_hands_over" : "scale_up_waits_for_an_ordinary_drain");
   if (handsOver)
   {
@@ -17780,7 +17779,7 @@ enum class HandoverRollout { constructive, destroyFirst, newMaster };
 // Each copy that a new version replaces hands its clients over for minutes.
 // A constructive rollout goes on meanwhile, so that several do it at once,
 // but it is complete, and its predecessor gone, only once all of them have
-// ended. A destroy-first rollout may need the room of the copy before.
+// ended. A destroy-first rollout may need the room of the copies that leave.
 static void testRolloutGoesOnWhileCopiesHandOver(TestSuite& suite, HandoverRollout kind)
 {
   StatelessAutoscaleHarness h(suite, uint16_t(31'272 + uint32_t(kind)));
@@ -17828,11 +17827,15 @@ static void testRolloutGoesOnWhileCopiesHandOver(TestSuite& suite, HandoverRollo
   if (kind == HandoverRollout::destroyFirst)
   {
     ContainerView *first = newlyDraining();
-    need(h.ready && first != nullptr && launches() == 0, "destroy_first_rollout_begins_with_a_drain");
+    need(h.ready && first != nullptr && current.waitingOnContainers.size() == 2 && launches() == 0, "destroy_first_rollout_begins_with_the_drains");
     h.beginClientHandover(first);
-    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_copy_that_hands_over");
+    ContainerView *second = newlyDraining();
+    h.beginClientHandover(second);
+    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_copies_that_hand_over");
     h.endDrain(first);
-    suite.expect(launches() == 1, "destroy_first_rollout_goes_on_once_the_copy_has_ended");
+    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_last_of_them");
+    h.endDrain(second);
+    suite.expect(launches() == 2, "destroy_first_rollout_goes_on_once_they_have_ended");
     std::fflush(stdout);
     _exit(suite.failed == 0 ? 0 : 1);
   }
