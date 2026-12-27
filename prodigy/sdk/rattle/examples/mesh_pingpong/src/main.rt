@@ -33,7 +33,19 @@ impl Mesh
       {
          return;
       }
-      self.peer = if pairing.activate { Some(pairing) } else { None };
+      if pairing.activate
+      {
+         self.peer = Some(pairing);
+         return;
+      }
+      // Another advertiser may go, and one that moved has its old address revoked under the same secret.
+      if let Some(held) = &self.peer
+      {
+         if held.secret == pairing.secret && held.address == pairing.address
+         {
+            self.peer = None;
+         }
+      }
    }
 }
 

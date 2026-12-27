@@ -44,6 +44,10 @@ public:
   {
     return ContainerManager::receiveCappedImageStream(payload, workspace, cap, store, failure, idleMs, overallMs);
   }
+  static bool waitBoundedChild(pid_t pid, int& status, int64_t deadlineMs)
+  {
+    return ContainerManager::waitBoundedChild(pid, status, deadlineMs);
+  }
   static void hydrateObservedStorage(Container *container)
   {
     ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
@@ -227,6 +231,20 @@ public:
     for (const String& bootstrap : bootstraps) Message::appendValue(frame, bootstrap);
     Message::finish(frame, header);
     neuronHandler(reinterpret_cast<Message*>(frame.data()));
+  }
+
+  void receiveFragment(void)
+  {
+    String frame = {};
+    uint32_t header = Message::appendHeader(frame, NeuronTopic::assignFragment);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t*>(&uploadFragment), sizeof(uploadFragment));
+    Message::finish(frame, header);
+    neuronHandler(reinterpret_cast<Message*>(frame.data()));
+  }
+  bool storageOwnersKnown(void) const
+  {
+    String failure = {};
+    return knowsStorageOwners(failure);
   }
 
   // A restarted Neuron has no fragment until its first state upload, which
@@ -1575,6 +1593,24 @@ static void testImageRelayReportsItsOwnErrno(TestSuite& suite)
   suite.expect(failsWithErrno(absent.string(), ENOENT), "a receiver that cannot start carries its own errno");
 }
 
+// The bound of a storage command counts time since boot, so that time sync on
+// a machine that just started cannot end a command that is well inside it.
+static void testStorageCommandBoundIgnoresTheWallClock(TestSuite& suite)
+{
+  const auto wait = [](useconds_t runs, int64_t boundMs) {
+    const pid_t child = ::fork();
+    if (child == 0)
+    {
+      ::usleep(runs);
+      ::_exit(0);
+    }
+    int status = 0;
+    return child > 0 && ContainerManagerStorageTestAccess::waitBoundedChild(child, status, Time::msSinceBoot() + boundMs);
+  };
+  suite.expect(wait(200'000, 30'000), "a storage command inside its bound is left to finish");
+  suite.expect(wait(20'000'000, 100) == false, "a storage command past its bound is ended");
+}
+
 // A member adopted before the hardware inventory names its storage mounts
 // cannot prove loop storage yet; the proof must wait for the inventory
 // rather than fail for good.
@@ -1780,7 +1816,8 @@ static void testInterleavedRestoreFailures(TestSuite& suite)
 
 // The Brain sends a resize once per control stream. One that arrives while a
 // retained member's network is still being restored is applied when the
-// member is published, not dropped with its pending launch.
+// member is published, not dropped with its pending launch. So is a change of
+// its lifetime.
 static void testResizeDuringRestoreIsApplied(TestSuite& suite)
 {
   createFreshTestRing();
@@ -1808,6 +1845,9 @@ static void testResizeDuringRestoreIsApplied(TestSuite& suite)
                        uint8_t(ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion), deltaID);
     const bool waited = neuron.published(uuid) == false && neuron.candidateRetained(uuid);
     neuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+    String relabel = {};
+    Message::construct(relabel, NeuronTopic::changeContainerLifetime, uuid, ApplicationLifetime::surge);
+    neuron.neuronHandler(reinterpret_cast<Message *>(relabel.data()));
     neuron.restore = true;
     const bool published = runRingUntil([&] { return neuron.published(uuid); }, 5000);
     if (suite.require(waited && published, "a member is published after its restore succeeds"))
@@ -1816,6 +1856,8 @@ static void testResizeDuringRestoreIsApplied(TestSuite& suite)
       suite.expect((resize.active && resize.current.request.deltaID == deltaID && resize.current.request.memoryMB == 512) ||
                        resize.finishedDeltaID == deltaID,
                    "a resize received during the restore reaches the published member");
+      suite.expect(neuron.containers.find(uuid)->second->plan.lifetime == ApplicationLifetime::surge,
+                   "a lifetime received during the restore reaches the published member");
     }
     neuron.forgetContainers();
     thisNeuron = previousNeuron;
@@ -2303,6 +2345,45 @@ static void testRetainedWhiteholesSweptOnceRecoverySettles(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+// A machine that is new to its master gets an address and no state upload, so
+// it knows at once who owns its storage. A process that nobody accounts for,
+// and an upload with a member to restore, take that back.
+static void testNewMachineKnowsItsStorageOwners(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "storage owner scratch created") == false) return;
+  pid_t child = ::fork();
+  if (child == 0)
+  {
+    for (;;) ::pause();
+  }
+  if (suite.require(child > 0, "storage owner process forked") == false) return;
+  const uint128_t uuid = uint128_t(0x6206'0001u);
+  int status = 0;
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = false;
+    neuron.forgetFragment();
+    suite.expect(neuron.storageOwnersKnown() == false, "a Neuron without a word from its master does not know its storage owners");
+    neuron.receiveFragment();
+    suite.expect(neuron.networkingRuns == 1 && neuron.storageOwnersKnown(), "a new machine knows its storage owners from its first address on");
+    suite.expect(neuron.recoverySettled() == false && neuron.whiteholeSweepPending(), "a first address sweeps no retained whiteholes");
+    suite.require(writeRetainedCgroup(scratch.root, uuid, child), "storage owner cgroup written");
+    suite.expect(neuron.storageOwnersKnown() == false, "a process nobody accounts for may own storage");
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrap(uuid, 1));
+    neuron.receiveUpload(bootstraps);
+    suite.expect(neuron.inventoryComplete() && neuron.storageOwnersKnown() == false, "a member to restore holds the storage owners open");
+    prodigyTestKill(child, SIGKILL);
+    (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
+    neuron.forgetContainers();
+  }
+  (void)::waitpid(child, &status, 0);
+  Ring::shutdownForExec();
+}
+
 // Adoption pins the leaf's member with a pidfd it proves by a second read.
 // A PID the leaf lists but that names no live member is never adopted.
 static void testAdoptionPinsOnlyALiveMember(TestSuite& suite)
@@ -2604,6 +2685,51 @@ static void testSpinDuringAnotherStartKeepsTheBrainStream(TestSuite& suite)
   std::filesystem::remove_all(scratch, error);
 }
 
+// The machine gets another DHCP lease, loses its lease for a while, and starts
+// before its first one.
+static void testNeuronFollowsItsPrivateAddress(TestSuite& suite)
+{
+  class LeaseNeuron final : public Neuron {
+  public:
+    Vector<uint32_t> held;
+    bool elsewhere = false;
+    uint32_t gateway = 0;
+
+    bool readInterfacePrivate4(bool& present, Vector<uint32_t>& addresses) override
+    {
+      addresses = held;
+      present = elsewhere || std::find(held.begin(), held.end(), private4.v4) != held.end();
+      return true;
+    }
+    uint32_t readPrivate4Gateway(uint32_t) override { return gateway; }
+    void checkGateway(void)
+    {
+      eth.ifidx = INT_MAX; // no such interface, so nothing is sent
+      ensureGatewayMACRefresh();
+      gatewayMACRefresh->dispatchTimeout(&gatewayMACRefresh->tick);
+    }
+    void stopCheckingGateway(void) { std::exchange(gatewayMACRefresh, nullptr)->stop(); }
+  };
+  const uint32_t first = htonl(0xc0a80014), second = htonl(0xc0a80114), firstGateway = htonl(0xc0a80001), secondGateway = htonl(0xc0a80101);
+  createFreshTestRing();
+  LeaseNeuron neuron;
+  const auto becomes = [&](std::initializer_list<uint32_t> held, uint32_t gateway, uint32_t address, uint32_t expectedGateway) {
+    neuron.held.clear();
+    for (uint32_t value : held) neuron.held.push_back(value);
+    neuron.gateway = gateway;
+    neuron.checkGateway();
+    return neuron.private4.v4 == address && neuron.gateway4.v4 == expectedGateway;
+  };
+  suite.expect(becomes({}, 0, 0, 0) && becomes({first}, firstGateway, first, firstGateway), "neuron_adopts_an_address_that_arrives_after_boot");
+  suite.expect(becomes({first, second}, firstGateway, first, firstGateway), "neuron_keeps_an_address_that_its_machine_holds");
+  suite.expect(becomes({}, 0, first, firstGateway), "neuron_keeps_its_address_while_it_has_no_lease");
+  suite.expect(becomes({second}, 0, second, firstGateway) && becomes({second}, secondGateway, second, secondGateway),
+               "neuron_follows_a_new_address_and_gateway");
+  neuron.elsewhere = true;
+  suite.expect(becomes({first}, secondGateway, second, secondGateway), "neuron_keeps_an_address_on_another_interface");
+  neuron.stopCheckingGateway();
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -2636,6 +2762,7 @@ int main()
   testFailureArtifactCopyRefusesDirectoryLink(suite);
   testStalledImageReceiverHonoursTimeBound(suite);
   testImageRelayReportsItsOwnErrno(suite);
+  testStorageCommandBoundIgnoresTheWallClock(suite);
   testAdoptedStorageProofAwaitsInventory(suite);
   testAdoptionRereadsLeafMembership(suite);
   testUnrestoredCandidateOutcomeByFailureScope(suite);
@@ -2651,7 +2778,9 @@ int main()
   testHandshakingBrainControlIsNotEvicted(suite);
   testKnownBrainSourcesKeepTheirSlots(suite);
   testOneBrainAcceptArmed(suite);
+  testNeuronFollowsItsPrivateAddress(suite);
   testRetainedWhiteholesSweptOnceRecoverySettles(suite);
+  testNewMachineKnowsItsStorageOwners(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

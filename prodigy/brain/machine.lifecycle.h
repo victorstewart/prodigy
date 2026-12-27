@@ -29,6 +29,22 @@ public:
 
   constexpr static uint32_t maximumQueuedOperations = 256;
 
+  // Consulted right before a reboot reaches the provider. A reboot can wait
+  // for minutes behind those of other machines, and its machine may have
+  // recovered, or belong to another master, by then.
+  class RebootGate
+  {
+  public:
+
+    void *context = nullptr;
+    bool (*due)(void *, uint128_t, const String&) = nullptr;
+
+    bool holds(uint128_t uuid, const String& cloudID) const
+    {
+      return due != nullptr && due(context, uuid, cloudID) == false;
+    }
+  };
+
 private:
 
   class Request
@@ -54,6 +70,7 @@ private:
 
   BrainIaaS *provider = nullptr;
   Completion completion;
+  RebootGate rebootGate;
   Lane reboots;
   Lane destroys;
 
@@ -65,6 +82,15 @@ private:
     {
       Request request = std::move(lane.requests[lane.nextRequest++]);
       String failure;
+      if (request.action == Action::hardReboot && rebootGate.holds(request.uuid, request.cloudID))
+      {
+        // Whoever changed the machine's state since owns what follows.
+        basics_log("provider hard reboot no longer due uuid=%llu cloudID=%.*s\n",
+                   (unsigned long long)request.uuid,
+                   int(request.cloudID.size()),
+                   reinterpret_cast<const char *>(request.cloudID.data()));
+        continue;
+      }
       if (request.action == Action::hardReboot)
       {
         if (uint32_t suspendIndex = coroutine.nextSuspendIndex(); coroutine.didSuspend([&](void) -> void {
@@ -112,6 +138,11 @@ public:
     completion = requestedCompletion;
   }
 
+  void configureRebootGate(RebootGate gate)
+  {
+    rebootGate = gate;
+  }
+
   bool enqueue(BrainIaaS& requestedProvider,
                Action action,
                uint128_t uuid,
@@ -123,6 +154,15 @@ public:
       return false;
     }
     Lane& lane = action == Action::hardReboot ? reboots : destroys;
+    if (action == Action::hardReboot)
+    {
+      // One that still waits serves this request as well. A second would
+      // power-cycle the machine while it boots.
+      for (uint32_t index = lane.nextRequest; index < lane.requests.size(); ++index)
+      {
+        if (lane.requests[index].uuid == uuid && lane.requests[index].cloudID.equals(cloudID)) return true;
+      }
+    }
     lane.requests.push_back({action, uuid, cloudID});
     if (lane.active == false)
     {

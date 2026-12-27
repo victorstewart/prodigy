@@ -805,6 +805,7 @@ add_executable(prodigy_mothership_file_limits_unit ${CMAKE_CURRENT_SOURCE_DIR}/t
 target_include_directories(prodigy_mothership_file_limits_unit PRIVATE "${PRODIGY_ROOT}")
 depos_link(prodigy_mothership_file_limits_unit PRIVATE tidesdb::tidesdb)
 add_dependencies(prodigy_mothership_file_limits_unit mothership)
+add_executable(prodigy_mothership_stateful_copies_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_stateful_copies_unit.cpp)
 add_executable(prodigy_mothership_cluster_report_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_cluster_report_unit.cpp)
 add_executable(prodigy_mothership_restart_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_restart_persistence_unit.cpp)
 add_executable(prodigy_retained_container_recovery_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_retained_container_recovery_unit.cpp)
@@ -858,6 +859,7 @@ add_executable(prodigy_mothership_cluster_create_unit ${CMAKE_CURRENT_SOURCE_DIR
 add_executable(prodigy_mothership_physical_fault_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_physical_fault_unit.cpp)
 add_executable(prodigy_stateful_reseed_encode EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_reseed_encode.cpp)
 add_executable(prodigy_mothership_stateful_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_stateful_registry_unit.cpp)
+add_executable(prodigy_mothership_vault_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_vault_unit.cpp)
 add_executable(prodigy_mothership_g6_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_g6_registry_unit.cpp)
 add_executable(prodigy_mothership_addmachines_progress_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_addmachines_progress_unit.cpp)
 add_executable(prodigy_mothership_unix_connect_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_unix_connect_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
@@ -979,6 +981,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_host_delay_operation_unit
    prodigy_mothership_host_runtime_unit
    prodigy_remote_bootstrap_unit
+   prodigy_mothership_stateful_copies_unit
    prodigy_local_secret_files_unit
    prodigy_remote_bootstrap_smoke
    prodigy_mothership_cluster_registry_unit
@@ -1026,6 +1029,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_physical_fault_unit
    prodigy_mothership_stateful_registry_unit
    prodigy_stateful_reseed_encode
+   prodigy_mothership_vault_unit
    prodigy_mothership_g6_registry_unit
    prodigy_mothership_addmachines_progress_unit
    prodigy_mothership_unix_connect_unit
@@ -1372,6 +1376,7 @@ target_compile_options(prodigy_mothership_cluster_remove_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_cluster_create_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_physical_fault_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_stateful_registry_unit PUBLIC -O2 -UNDEBUG)
+target_compile_options(prodigy_mothership_vault_unit PRIVATE -O2)
 target_compile_options(prodigy_mothership_g6_registry_unit PRIVATE -O2 -UNDEBUG)
 target_compile_options(prodigy_mothership_addmachines_progress_unit PUBLIC -O2)
 target_compile_options(prodigy_mothership_unix_connect_unit PUBLIC -O2)
@@ -2231,6 +2236,22 @@ if (PROJECT_ENABLE_TESTS)
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_mothership_lock_retry_unit.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh
    )
    add_test(
+      NAME prodigy_dev_master_machine_removal_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_machine_removal_unit.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh
+   )
+   set_tests_properties(prodigy_dev_master_machine_removal_unit PROPERTIES TIMEOUT 180)
+   add_test(
+      NAME prodigy_dev_public_traffic_fault_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_public_traffic_fault_unit.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh
+   )
+   set_tests_properties(prodigy_dev_public_traffic_fault_unit PROPERTIES TIMEOUT 300)
+
+   add_test(
+      NAME prodigy_dev_stateful_copies_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_stateful_copies_unit.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh
+   )
+   set_tests_properties(prodigy_dev_stateful_copies_unit PROPERTIES TIMEOUT 300)
+   add_test(
       NAME prodigy_dev_probe_other_fault_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_probe_other_fault_unit.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_netns_harness.sh
    )
@@ -2349,6 +2370,36 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke --only-case=task_run_once_fresh_machine
    )
    set_tests_properties(prodigy_dev_deployments_matrix_task_run_once PROPERTIES TIMEOUT 900)
+
+   # The master's machine leaves a live cluster: with a hand-over, refused for
+   # want of a majority, and with the outgoing master killed on the way.
+   foreach(_removal_case IN ITEMS hands_over refused_without_majority master_killed)
+      add_test(
+         NAME prodigy_dev_master_machine_removal_${_removal_case}
+         COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke --only-case=master_machine_removal_${_removal_case}
+      )
+      set_tests_properties(prodigy_dev_master_machine_removal_${_removal_case} PROPERTIES TIMEOUT 1500)
+   endforeach()
+
+   # Clients of the public endpoint keep their connections through a master
+   # change, a Neuron's reconnect, a drain that waits for a router, and a
+   # container's restart.
+   foreach(_traffic_case IN ITEMS master_crash worker_link drain_router_restart kill_during_master_change)
+      add_test(
+         NAME prodigy_dev_public_traffic_${_traffic_case}
+         COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke --only-case=public_traffic_${_traffic_case}
+      )
+      set_tests_properties(prodigy_dev_public_traffic_${_traffic_case} PROPERTIES TIMEOUT 2400)
+   endforeach()
+
+   # The data that lost stateful members leave on machines that return.
+   foreach(_copy_case IN ITEMS deleted_once_whole kept_after_majority_loss)
+      add_test(
+         NAME prodigy_dev_stateful_copy_${_copy_case}
+         COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_deployments_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_alt ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_crash --mode=smoke --only-case=stateful_copy_${_copy_case}
+      )
+      set_tests_properties(prodigy_dev_stateful_copy_${_copy_case} PROPERTIES TIMEOUT 2400)
+   endforeach()
 
    add_test(
       NAME prodigy_shared_cpu_affinity_seccomp_unit
@@ -2475,6 +2526,15 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_deployments_matrix_ci
       prodigy_dev_deployments_matrix_task_run_once
       prodigy_dev_single_holder_matrix
+      prodigy_dev_master_machine_removal_hands_over
+      prodigy_dev_master_machine_removal_refused_without_majority
+      prodigy_dev_master_machine_removal_master_killed
+      prodigy_dev_public_traffic_master_crash
+      prodigy_dev_public_traffic_worker_link
+      prodigy_dev_public_traffic_drain_router_restart
+      prodigy_dev_public_traffic_kill_during_master_change
+      prodigy_dev_stateful_copy_deleted_once_whole
+      prodigy_dev_stateful_copy_kept_after_majority_loss
    )
    set(_prodigy_optional_skip_tests)
    foreach(_prodigy_test_name IN LISTS _prodigy_optional_skip_test_candidates)
@@ -2531,6 +2591,15 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       prodigy_dev_deployments_matrix_ci
       prodigy_dev_deployments_matrix_task_run_once
       prodigy_dev_single_holder_matrix
+      prodigy_dev_master_machine_removal_hands_over
+      prodigy_dev_master_machine_removal_refused_without_majority
+      prodigy_dev_master_machine_removal_master_killed
+      prodigy_dev_public_traffic_master_crash
+      prodigy_dev_public_traffic_worker_link
+      prodigy_dev_public_traffic_drain_router_restart
+      prodigy_dev_public_traffic_kill_during_master_change
+      prodigy_dev_stateful_copy_deleted_once_whole
+      prodigy_dev_stateful_copy_kept_after_majority_loss
       prodigy_host_egress_bpf_load_smoke
    )
    set(_prodigy_runtime_harness_tests)
@@ -2832,6 +2901,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_cgroup_root_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
    )
    set_tests_properties(prodigy_virtual_datacenter_cgroup_root_unit PROPERTIES TIMEOUT 15)
+   add_test(
+      NAME prodigy_virtual_datacenter_machine_removal_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_machine_removal_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
+   )
+   set_tests_properties(prodigy_virtual_datacenter_machine_removal_unit PROPERTIES TIMEOUT 60)
    add_test(
       NAME prodigy_virtual_datacenter_run_machine_mount_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_run_machine_mount_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_test_cluster.sh
@@ -3465,9 +3539,13 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_mothership_daemon_cli_unit PROPERTIES TIMEOUT 300)
    add_test(
       NAME prodigy_mothership_secret_store_unit
-      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_secret_store_unit.sh ${CMAKE_BINARY_DIR}/mothership
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_secret_store_unit.sh ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_mothership_vault_unit
    )
-   set_tests_properties(prodigy_mothership_secret_store_unit PROPERTIES TIMEOUT 120)
+   set_tests_properties(prodigy_mothership_secret_store_unit PROPERTIES TIMEOUT 300)
+   add_test(
+      NAME prodigy_mothership_vault_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_vault_unit
+   )
 
    add_test(
       NAME prodigy_mothership_store_owner_contract
@@ -3484,6 +3562,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_file_limits_unit
    )
    set_tests_properties(prodigy_mothership_file_limits_unit PROPERTIES TIMEOUT 180)
+
+   # The extract script runs here against files: it needs GNU tar and flock.
+   add_test(
+      NAME prodigy_mothership_stateful_copies_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_mothership_stateful_copies_unit
+   )
 
    add_test(
       NAME prodigy_mothership_cluster_report_unit

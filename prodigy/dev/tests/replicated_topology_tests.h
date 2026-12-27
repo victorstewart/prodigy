@@ -161,3 +161,77 @@ static void testReplicatedTopologyBelongsToItsRevision(TestSuite& suite)
     suite.expect(send() == both, "topology_precedes_the_first_revision_on_a_new_transport");
   }
 }
+
+// A control socket binds this machine's address before it connects. When the
+// machine has lost that address, no connect follows that could report failure.
+static void testControlLinksRetryAfterAFailedSetup(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  Cluster cluster({Cluster::A, Cluster::B}, {Cluster::W});
+  auto& brain = cluster.brain;
+  const String lost = "203.0.113.9"_ctv, remote = "203.0.113.20"_ctv;
+  brain.localBrainPeerAddresses.push_back(ClusterMachinePeerAddress {lost, 24});
+  cluster.self.private4 = IPAddress("203.0.113.9", false);
+
+  BrainView& peer = *cluster.peers[Cluster::B];
+  peer.connected = false;
+  if (peer.fd >= 0 && !peer.isFixedFile) ::close(peer.fd);
+  peer.isFixedFile = false;
+  peer.fd = peer.fslot = -1;
+  peer.weConnectToIt = true;
+  peer.connectTimeoutMs = 1000;
+  peer.peerAddresses.push_back(ClusterMachinePeerAddress {remote, 24});
+  brain.attemptBrainPeerReconnectNow(&peer, true, "test");
+  suite.expect(!peer.connectAttemptPending() && brain.brainReconnectWaiters.contains(&peer), "brain_link_retries_after_a_failed_setup");
+
+  Machine *worker = brain.findMachineByUUIDForTest(Cluster::W);
+  NeuronView& neuron = worker->neuron;
+  worker->peerAddresses.push_back(ClusterMachinePeerAddress {remote, 24});
+  neuron.machine = worker;
+  neuron.connected = false;
+  neuron.isFixedFile = false;
+  neuron.fd = neuron.fslot = -1;
+  neuron.connectTimeoutMs = 1000;
+  neuron.reconnectAfterClose = true;
+  brain.neurons.insert(&neuron);
+  brain.attemptNeuronControlReconnectNow(&neuron, "test");
+  suite.expect(!neuron.connectAttemptPending() && brain.neuronReconnectWaiters.contains(&neuron), "neuron_control_retries_after_a_failed_setup");
+  brain.cancelNeuronReconnectWaiter(&neuron, "test");
+  brain.armMachineNeuronReconnect(worker, 1000);
+  suite.expect(!neuron.connectAttemptPending() && brain.neuronReconnectWaiters.contains(&neuron), "armed_neuron_control_retries_after_a_failed_setup");
+  brain.cancelNeuronReconnectWaiter(&neuron, "test");
+  brain.cancelBrainReconnectWaiter(&peer, "test");
+}
+
+// The topology still records the address that this machine had before.
+static void testMasterReachesItsOwnNeuronAtItsNewAddress(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  Cluster cluster({Cluster::A, Cluster::B});
+  auto& self = cluster.self;
+  self.private4 = IPAddress("192.168.9.20", false);
+  const Vector<ClusterMachinePeerAddress> held = {ClusterMachinePeerAddress {"192.168.9.20"_ctv, 24}, ClusterMachinePeerAddress {"192.168.9.21"_ctv, 24}};
+  const auto destination = [&](uint128_t uuid, const String& recorded) {
+    Machine machine = {};
+    machine.uuid = uuid;
+    machine.peerAddresses.push_back(ClusterMachinePeerAddress {recorded, 24});
+    prodigyConfigureMachineNeuronEndpoint(machine, &self, &held);
+    IPAddress address = {};
+    String text = {};
+    (void)prodigySockaddrToIPAddress(machine.neuron.daddr<struct sockaddr>(), address, &text);
+    machine.neuron.close();
+    return text;
+  };
+  suite.expect(destination(Cluster::A, "192.168.9.10"_ctv) == "192.168.9.20"_ctv, "own_neuron_is_dialed_at_the_present_address");
+  suite.expect(destination(Cluster::A, "192.168.9.21"_ctv) == "192.168.9.21"_ctv, "own_neuron_is_dialed_at_a_recorded_address_it_still_holds");
+  suite.expect(destination(Cluster::B, "192.168.9.10"_ctv) == "192.168.9.10"_ctv, "other_neuron_is_dialed_at_its_recorded_address");
+
+  BrainView& peer = *cluster.peers[Cluster::B];
+  BrainView named = {};
+  peer.gatewayPrivate4 = 1;
+  named.gatewayPrivate4 = 3;
+  cluster.brain.brains.insert(&named);
+  cluster.brain.noteLocalGatewayChange(1, 2);
+  cluster.brain.brains.erase(&named);
+  suite.expect(peer.gatewayPrivate4 == 2 && named.gatewayPrivate4 == 3, "shared_gateway_follows_this_machines");
+}

@@ -186,8 +186,11 @@ static inline IPAddress prodigyGetGlobalIPv4Address(const String& deviceName)
   return global4;
 }
 
-static inline bool prodigyResolvePrimaryNetworkDevice(String& deviceName)
+// `routed`, when given, tells whether the choice is final: the default route
+// or the operator named the device, not just an address on it.
+static inline bool prodigyResolvePrimaryNetworkDevice(String& deviceName, bool *routed = nullptr)
 {
+  if (routed) *routed = true;
   if (prodigyGetPrimaryNetworkDeviceOverride(deviceName))
   {
     return true;
@@ -251,6 +254,7 @@ static inline bool prodigyResolvePrimaryNetworkDevice(String& deviceName)
     }
   }
 
+  if (routed) *routed = false;
   struct ifaddrs *interfaces = nullptr;
   if (getifaddrs(&interfaces) != 0 || interfaces == nullptr)
   {
@@ -282,4 +286,71 @@ static inline bool prodigyResolvePrimaryNetworkDevice(String& deviceName)
   }
 
   return false;
+}
+
+static inline bool prodigyHasGlobalIPv6Address(void)
+{
+  struct ifaddrs *interfaces = nullptr;
+  if (getifaddrs(&interfaces) != 0) return false;
+  bool found = false;
+  for (const struct ifaddrs *ifa = interfaces; ifa != nullptr && !found; ifa = ifa->ifa_next)
+    found = ifa->ifa_addr != nullptr && ifa->ifa_addr->sa_family == AF_INET6 &&
+            (reinterpret_cast<const struct sockaddr_in6 *>(ifa->ifa_addr)->sin6_addr.s6_addr[0] & 0xe0u) == 0x20u;
+  freeifaddrs(interfaces);
+  return found;
+}
+
+struct ProdigyPrimaryNetworkProbe {
+  bool addressed = false;
+  bool routed = false;
+};
+
+enum class ProdigyPrimaryNetworkWait : uint8_t {
+  ready,
+  gaveUp,
+  stopped
+};
+
+constexpr static uint32_t prodigyPrimaryNetworkWaitForever = UINT32_MAX;
+constexpr static uint32_t prodigyPrimaryNetworkLimitedWaitSeconds = 600;
+constexpr static uint32_t prodigyPrimaryNetworkRouteWaitSeconds = 10;
+
+// A Neuron reads its device, address and gateway once, when it starts. After a
+// power cut a machine can be up before the router that gives it its address,
+// and network-online.target passes once its own wait has run out. Started then,
+// it would have no device for its containers until its next start. A machine
+// that belongs with others is no use like that, so it waits as long as it takes. One
+// that is alone, or that has only IPv6, has started without IPv4 before and may
+// never get any, so it waits only for a while; on its first start, when an
+// installer is waiting for it, not at all.
+static inline uint32_t prodigyPrimaryNetworkWaitSeconds(bool alone, bool firstStart, bool globalIPv6)
+{
+  if (alone) return firstStart ? 0 : prodigyPrimaryNetworkLimitedWaitSeconds;
+  return globalIPv6 ? prodigyPrimaryNetworkLimitedWaitSeconds : prodigyPrimaryNetworkWaitForever;
+}
+
+// `pause` lasts a second and returns false when the process has to end.
+template <typename Probe, typename Limit, typename Pause>
+static inline ProdigyPrimaryNetworkWait prodigyAwaitPrimaryNetwork(Probe&& probe, Limit&& limitSeconds, Pause&& pause)
+{
+  uint32_t waited = 0, addressedAt = 0;
+  while (true)
+  {
+    const ProdigyPrimaryNetworkProbe state = probe();
+    if (state.addressed)
+    {
+      // The address can come just before the route that names the device.
+      if (state.routed || waited == 0) return ProdigyPrimaryNetworkWait::ready;
+      if (addressedAt == 0) addressedAt = waited;
+      if (waited - addressedAt >= prodigyPrimaryNetworkRouteWaitSeconds) return ProdigyPrimaryNetworkWait::ready;
+    }
+    else
+    {
+      addressedAt = 0;
+      const uint32_t limit = limitSeconds();
+      if (limit != prodigyPrimaryNetworkWaitForever && waited >= limit) return ProdigyPrimaryNetworkWait::gaveUp;
+    }
+    if (!pause()) return ProdigyPrimaryNetworkWait::stopped;
+    waited += waited < prodigyPrimaryNetworkWaitForever - 1 ? 1 : 0;
+  }
 }

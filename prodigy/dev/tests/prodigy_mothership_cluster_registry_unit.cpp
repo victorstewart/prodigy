@@ -1876,6 +1876,23 @@ int main(void)
     storedLocalAdopted.datacenterFragment = createdCluster.datacenterFragment;
     suite.expect(equalClusters(storedLocalAdopted, createdCluster), "create_local_adopted_normalized");
 
+    // Its machines are other ones than Mothership's, so their architecture can differ.
+    MothershipProdigyCluster otherArchitecture = localAdopted, createdOther = {};
+    otherArchitecture.name = "local-other-architecture"_ctv;
+    otherArchitecture.controls[0].path = "/run/prodigy/local-other-architecture.sock"_ctv;
+    otherArchitecture.bgp = {};
+    otherArchitecture.nBrains = 1;
+    while (otherArchitecture.machines.size() > 1) otherArchitecture.machines.pop_back();
+    otherArchitecture.machines[0].ssh.address = "192.168.77.11"_ctv;
+    otherArchitecture.machines[0].addresses = {};
+    prodigyAppendUniqueClusterMachineAddress(otherArchitecture.machines[0].addresses.privateAddresses, "192.168.77.11"_ctv, 24);
+    otherArchitecture.architecture = prodigyCurrentBuildMachineArchitecture() == MachineCpuArchitecture::x86_64 ? MachineCpuArchitecture::aarch64 : MachineCpuArchitecture::x86_64;
+    const bool createOther = registry.createCluster(otherArchitecture, &createdOther, &failure);
+    if (!createOther) basics_log("detail create_local_adopted_of_another_architecture: %s\n", failure.c_str());
+    suite.expect(createOther && createdOther.architecture == otherArchitecture.architecture,
+                 "create_local_adopted_of_another_architecture");
+    suite.expect(registry.removeCluster(otherArchitecture.name, &failure), "remove_local_adopted_of_another_architecture");
+
     bool createRemoteAdopted = registry.createCluster(remoteAdopted, &createdCluster, &failure);
     if (!createRemoteAdopted)
     {
@@ -2503,7 +2520,7 @@ int main(void)
 
     bool createLocalAdoptedMissingMachines = registry.createCluster(invalidLocalAdoptedMissingMachines, nullptr, &failure);
     suite.expect(createLocalAdoptedMissingMachines == false, "create_local_adopted_missing_machines_rejected");
-    suite.expect(failure.equals("local clusters without includeLocalMachine require adopted machines"_ctv), "create_local_adopted_missing_machines_reason");
+    suite.expect(failure.equals("list the cluster's machines in machines, each with an SSH address; the machine that runs Mothership is never one of them"_ctv), "create_local_adopted_missing_machines_reason");
 
     bool createLocalAdoptedBootstrapUser = registry.createCluster(invalidLocalAdoptedBootstrapUser, nullptr, &failure);
     suite.expect(createLocalAdoptedBootstrapUser == false, "create_local_adopted_bootstrap_user_rejected");

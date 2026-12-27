@@ -116,6 +116,7 @@ run_machine()
       # the namespaces. The exec below checks both identities after entry.
       umount -l "${saved}/mnt" "${saved}/cgroup"
       rm "${saved}/mnt" "${saved}/cgroup"
+      umount -l "${saved}"
       rmdir "${saved}"
       printf '%s\n' "$$" > "${machine_cgroup}/cgroup.procs"
       enter=(nsenter --mount="/proc/self/fd/${mnt_fd}" --cgroup="/proc/self/fd/${cgroup_fd}" --net="/run/netns/${child_ns}" --)
@@ -906,6 +907,11 @@ retain_machine_namespaces()
       [[ "$machine/net" -ef "/run/netns/$child" &&
          ! "$machine/mnt" -ef /proc/self/ns/mnt && ! "$machine/cgroup" -ef /proc/self/ns/cgroup ]]
       mkdir -m 0700 "$saved"
+      # iproute2 shares /run/netns, and each running "ip netns exec" has a copy
+      # that follows it. The kernel refuses to bind a mount namespace where
+      # another one would get it too, so this directory is a private mount.
+      mount --bind "$saved" "$saved"
+      mount --make-private "$saved"
       for kind in mnt cgroup
       do
          : > "$saved/$kind"
@@ -1029,6 +1035,46 @@ fault_datacenter()
       [[ "${ready}" -eq 0 ]] || return 0
       sleep 0.1
    done
+   return 1
+}
+
+# Asks the workspace's supervisor to end one fake machine and waits for it.
+# The supervisor owns the machine's resources and would otherwise start the
+# machine again. A receipt from an earlier request answers a repeated one.
+remove_datacenter_machine()
+{
+   [[ "$#" -eq 3 && "${EUID}" -eq 0 ]] || return 2
+   local workspace="$1" index="$2" uuid="$3"
+   valid_workspace "${workspace}" || return 2
+   [[ "${index}" =~ ^[1-9][0-9]{0,2}$ && "${uuid}" =~ ^0x[0-9a-f]{1,32}$ ]] || return 2
+   local request="${workspace}/remove-machine-${index}"
+   local receipt="${workspace}/removed-machine-${index}"
+   local refusal="${workspace}/remove-machine-failure-${index}"
+   local provider_pid="" asked=0
+   for _ in $(seq 1 900)
+   do
+      if [[ -r "${receipt}" ]]
+      then
+         [[ "$(<"${receipt}")" == "${uuid}" ]] && return 0
+         echo "another machine held slot ${index}" >&2
+         return 1
+      fi
+      provider_pid="$(<"${workspace}/virtual-datacenter.pid")" || return 1
+      provider_process "${provider_pid}" "${workspace}" || { echo "the virtual datacenter is not running" >&2; return 1; }
+      if [[ "${asked}" -eq 0 ]]
+      then
+         rm -f -- "${refusal:?}" || return 1
+         printf '%s\n' "${uuid}" > "${request}.$$.tmp" || return 1
+         mv -f "${request}.$$.tmp" "${request}" || return 1
+         asked=1
+      elif [[ -r "${refusal}" ]]
+      then
+         echo "removal of machine ${index} $(<"${refusal}")" >&2
+         return 1
+      fi
+      sleep 0.1
+   done
+   echo "timed out waiting for the removal of machine ${index}" >&2
    return 1
 }
 
@@ -1379,8 +1425,9 @@ if destinations:
             'gateway' in fallback[0] and 'prefsrc' in fallback[0], 'ingress fallback route differs')
     source = ipaddress.IPv4Address(fallback[0]['prefsrc'])
     network = ipaddress.IPv4Network((source, 24), strict=False)
+    # The first machine takes the fallback until it is removed, then another one.
     require(source == network.network_address + 1 and
-            ipaddress.IPv4Address(fallback[0]['gateway']) == network.network_address + 10,
+            10 <= int(ipaddress.IPv4Address(fallback[0]['gateway'])) - int(network.network_address) <= 254,
             'ingress fallback subnet differs')
     mtu = route_mtu(fallback[0])
     require(mtu == int(expected_mtu), 'ingress fallback route MTU differs')
@@ -3600,6 +3647,11 @@ case "${1:-}" in
       fault_datacenter "$@"
       exit
       ;;
+   --remove-machine)
+      shift
+      remove_datacenter_machine "$@"
+      exit
+      ;;
    --fault-management-endpoint)
       shift
       fault_management_endpoint "$@"
@@ -3853,6 +3905,8 @@ parent_edge="vdp${interface_suffix}"
 child_names=()
 machine_pids=()
 machine_exit_held=()
+machine_removed=()
+site_gateway=1
 storage_mounts=()
 filesystem_size_bytes=$(( (machine_storage_mb * machine_count + 4096) * 1048576 ))
 host_ipv4_forward=""
@@ -4669,13 +4723,23 @@ fi
 
 publish_runtime()
 {
-   local index host_octet role public6
-{
-   printf '{"workspaceRoot":"%s","manifestPath":"%s","controlSocketPath":"%s","parentNamespace":"%s","parentPid":%s,"datacenterFragment":%s,"privateIPv4Subnet":"%s","privateIPv6Subnet":"%s","machineCount":%s,"brainCount":%s,"machineLogicalCores":%s,"machineMemoryMB":%s,"machineStorageMB":%s,"storageDeviceCount":%s,"storageDeviceMB":%s,"interContainerMTU":%s,"leaderIndex":0,"leaderNamespace":"","nodes":[' \
-      "${workspace}" "${manifest_path}" "${control_socket_path}" "${parent_ns}" "${pid}" "${datacenter_fragment}" "${private4_subnet}" "${private6_subnet}" "${machine_count}" "${brain_count}" "${machine_logical_cores}" "${machine_memory_mb}" "${machine_storage_mb}" "${storage_device_count}" "${storage_device_mb}" "${inter_container_mtu}"
+   local index host_octet role public6 separator="" machines=0 brains=0
+   # A removed machine keeps its line in the runtime file, as pid 0, so every
+   # other machine keeps its index. The manifest lists only what is left.
    for index in $(seq 1 "${machine_count}")
    do
-      [[ "${index}" -eq 1 ]] || printf ','
+      [[ "${machine_removed[$((index - 1))]:-0}" -eq 0 ]] || continue
+      machines=$((machines + 1))
+      [[ "${index}" -gt "${brain_count}" ]] || brains=$((brains + 1))
+   done
+{
+   printf '{"workspaceRoot":"%s","manifestPath":"%s","controlSocketPath":"%s","parentNamespace":"%s","parentPid":%s,"datacenterFragment":%s,"privateIPv4Subnet":"%s","privateIPv6Subnet":"%s","machineCount":%s,"brainCount":%s,"machineLogicalCores":%s,"machineMemoryMB":%s,"machineStorageMB":%s,"storageDeviceCount":%s,"storageDeviceMB":%s,"interContainerMTU":%s,"machineRemoval":1,"leaderIndex":0,"leaderNamespace":"","nodes":[' \
+      "${workspace}" "${manifest_path}" "${control_socket_path}" "${parent_ns}" "${pid}" "${datacenter_fragment}" "${private4_subnet}" "${private6_subnet}" "${machines}" "${brains}" "${machine_logical_cores}" "${machine_memory_mb}" "${machine_storage_mb}" "${storage_device_count}" "${storage_device_mb}" "${inter_container_mtu}"
+   for index in $(seq 1 "${machine_count}")
+   do
+      [[ "${machine_removed[$((index - 1))]:-0}" -eq 0 ]] || continue
+      printf '%s' "${separator}"
+      separator=','
       host_octet=$((9 + index))
       role="neuron"
       [[ "${index}" -gt "${brain_count}" ]] || role="brain"
@@ -4702,6 +4766,168 @@ recovery_hold()
    mv -f "${adopted_operation_dir}/failure.${pid}.tmp" "${adopted_operation_dir}/failure" 2>/dev/null || true
 }
 
+release_machine_mount()
+{
+   local path="$1"
+   for _ in $(seq 1 50)
+   do
+      mountpoint -q "${path}" || return 0
+      umount "${path}" >/dev/null 2>&1 || sleep 0.1
+   done
+   ! mountpoint -q "${path}"
+}
+
+# The site's shared prefixes enter the cluster through one machine. Give them
+# to another one, a Brain if there is any, before that machine goes.
+move_site_gateway_from()
+{
+   local index="$1" next=0 candidate="" address=""
+   [[ "${fake_boundary}" == "1" && "${index}" -eq "${site_gateway}" ]] || return 0
+   for candidate in $(seq 1 "${machine_count}")
+   do
+      [[ "${candidate}" -ne "${index}" && "${machine_removed[$((candidate - 1))]:-0}" -eq 0 ]] || continue
+      next="${candidate}"
+      break
+   done
+   [[ "${next}" -ne 0 ]] || return 1
+   address="$(printf '%x' "$((9 + next))")"
+   ip netns exec "${parent_ns}" ip route replace 198.18.0.0/16 via "${private4_prefix}.$((9 + next))" dev vdcbr0 src "${private4_prefix}.1" mtu "${public_ingress_mtu}" || return 1
+   ip netns exec "${parent_ns}" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via "${private6_prefix}::${address}" dev vdcbr0 || return 1
+   site_gateway="${next}"
+}
+
+machine_identity_matches()
+{
+   python3 -I - "${workspace}/transport-tls/$1.json" "$2" <<'PYIDENTITY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as record:
+    recorded = json.load(record)["uuid"]
+raise SystemExit(0 if int(recorded, 16) == int(sys.argv[2], 16) != 0 else 1)
+PYIDENTITY
+}
+
+# Ends one fake machine for good: its processes, network, disks and identity.
+# Only the slot whose own record holds the UUID is touched. The callers run
+# this inside a condition, so every step reports its own failure, and every
+# step can run again: a removal that failed half way is finished by the next
+# request.
+remove_machine()
+{
+   local index="$1" uuid="$2"
+   local child_ns="${child_names[$((index - 1))]}"
+   local machine_pid="${machine_pids[$((index - 1))]}"
+   local machine_cgroup="${cgroup_root}/machine${index}"
+   local machine_volume="${filesystem_root}/machines/${index}"
+   local host_octet=$((9 + index)) device="" extension="" path="" volumes=""
+   removal_step="identity"
+   machine_identity_matches "${index}" "${uuid}" || return 1
+   removal_step="routes"
+   move_site_gateway_from "${index}" || return 1
+   # From here on the supervisor never starts this machine again.
+   machine_removed[$((index - 1))]=1
+   removal_step="processes"
+   if provider_machine_process "${machine_pid}" "${index}"
+   then
+      kill -KILL -- "-${machine_pid}" >/dev/null 2>&1 || true
+      kill -KILL "${machine_pid}" >/dev/null 2>&1 || true
+   fi
+   if [[ -d "${machine_cgroup}" ]]
+   then
+      reset_machine_cgroup "${index}" || return 1
+      rmdir "${machine_cgroup}" || return 1
+   fi
+   [[ ! "${machine_pid}" =~ ^[1-9][0-9]*$ ]] || wait "${machine_pid}" >/dev/null 2>&1 || true
+   machine_pids[$((index - 1))]=0
+   removal_step="network"
+   for path in /run/netns/.restart-"${child_ns}"-*
+   do
+      [[ -d "${path}" ]] || continue
+      umount -l "${path}/mnt" "${path}/cgroup" >/dev/null 2>&1 || true
+      rm -f "${path:?}/mnt" "${path:?}/cgroup" || return 1
+      umount -l "${path}" >/dev/null 2>&1 || true
+      rmdir "${path}" || return 1
+   done
+   if [[ "${fake_boundary}" == "1" ]]
+   then
+      ip netns exec "${parent_ns}" ip route del "198.18.0.${host_octet}/32" >/dev/null 2>&1 || true
+      ip netns exec "${parent_ns}" ip -6 route del "2602:fac0:0:12ab:34cd::$(printf '%x' "${host_octet}")/128" >/dev/null 2>&1 || true
+   fi
+   if ip netns exec "${parent_ns}" ip link show dev "vp${index}" >/dev/null 2>&1
+   then
+      ip netns exec "${parent_ns}" ip link del "vp${index}" || return 1
+   fi
+   if [[ -e "/run/netns/${child_ns}" ]]
+   then
+      ip netns del "${child_ns}" || return 1
+   fi
+   removal_step="storage"
+   for device in $(seq 1 "${storage_device_count}")
+   do
+      release_machine_mount "${filesystem_root}/storage/${index}/${device}" || return 1
+      for extension in ext4 xfs
+      do
+         rm -f "${workspace:?}/machine${index:?}.storage${device}.${extension}" || return 1
+      done
+   done
+   path="$(machine_bpffs_path "${index}")" || return 1
+   release_machine_mount "${path}" || return 1
+   if [[ -d "${machine_volume}" ]]
+   then
+      # Containers live in subvolumes of the machine's own; the inner ones go first.
+      volumes="$(btrfs subvolume list "${filesystem_root}")" || return 1
+      volumes="$(sed 's/^.* path //' <<< "${volumes}" | LC_ALL=C sort -r)" || return 1
+      while IFS= read -r path
+      do
+         [[ "${path}" == "machines/${index}/"* ]] || continue
+         btrfs subvolume delete "${filesystem_root:?}/${path:?}" >/dev/null || return 1
+      done <<< "${volumes}"
+      btrfs subvolume delete "${machine_volume:?}" >/dev/null || return 1
+   fi
+   removal_step="workspace"
+   rm -rf -- "${workspace:?}/machines/${index:?}" || return 1
+   rm -f -- "${workspace:?}/fault-machine-${index:?}" "${workspace:?}/fault-machine-reset-${index:?}" \
+      "${workspace:?}/worker-exec-fault-${index:?}" "${workspace:?}/post-exec-digest-fault-${index:?}" || return 1
+   publish_runtime || return 1
+   removal_step="receipt"
+   printf 'MOTHERSHIP_RUNTIME_REMOVED epoch=%(%s)T machine=%s pid=%s\n' \
+      -1 "${index}" "${machine_pid}" >>"${workspace}/machine-exits.log" || true
+   # The receipt takes over from the identity record, so the UUID always names
+   # this slot in one of them.
+   printf '%s\n' "${uuid}" > "${workspace}/removed-machine-${index}.${pid}.tmp" || return 1
+   mv -f "${workspace}/removed-machine-${index}.${pid}.tmp" "${workspace}/removed-machine-${index}" || return 1
+   rm -f -- "${workspace:?}/boot/${index:?}.json" "${workspace:?}/transport-tls/${index:?}.json" || return 1
+}
+
+serve_machine_removal()
+{
+   local index="$1" uuid="" extra="" reason=""
+   local request="${workspace}/remove-machine-${index}"
+   local refusal="${workspace}/remove-machine-failure-${index}"
+   [[ -e "${request}" ]] || return 0
+   removal_step=""
+   if ! read -r uuid extra < "${request}" || [[ ! "${uuid}" =~ ^0x[0-9a-f]{1,32}$ || -n "${extra}" ]]
+   then
+      reason="invalid request"
+   elif [[ -e "${workspace}/removed-machine-${index}" ]]
+   then
+      [[ "$(<"${workspace}/removed-machine-${index}")" == "${uuid}" ]] || reason="another machine held this slot"
+   elif [[ "${index}" -eq "${recovering_machine}" ]]
+   then
+      reason="the machine is being recovered"
+   elif ! remove_machine "${index}" "${uuid}"
+   then
+      reason="failed at ${removal_step}"
+   fi
+   if [[ -n "${reason}" ]]
+   then
+      printf '%s\n' "${reason}" > "${refusal}.${pid}.tmp"
+      mv -f "${refusal}.${pid}.tmp" "${refusal}"
+   fi
+   rm -f -- "${request:?}"
+}
+
 publish_runtime
 pair_unlock_workspace "${workspace_startup_lock_fd}"
 workspace_startup_lock_fd=""
@@ -4710,6 +4936,8 @@ while true
 do
    for index in $(seq 1 "${machine_count}")
    do
+      serve_machine_removal "${index}" || true
+      [[ "${machine_removed[$((index - 1))]:-0}" -eq 0 ]] || continue
       machine_pid="${machine_pids[$((index - 1))]}"
       if [[ "${index}" -eq "${recovering_machine}" ]]
       then

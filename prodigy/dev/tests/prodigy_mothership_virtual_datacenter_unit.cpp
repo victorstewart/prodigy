@@ -4,6 +4,7 @@
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
 #include <prodigy/mothership/mothership.test.internet.h>
+#include <prodigy/mothership/mothership.test.machine.remove.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cerrno>
@@ -38,6 +39,246 @@ public:
     }
   }
 };
+
+// A cluster, its provider and the stored record, each changed only by its own
+// step. `stopAt` counts the calls of the current command: that call and every
+// later one never happens, or with `lostAnswer` happens without an answer.
+class TestMachineRemovalWorld final : public MothershipTestMachineRemovalHooks {
+public:
+
+  ClusterTopology live, stored;
+  bool ended = false, endedWhileMember = false;
+  uint32_t slotIndex = 2, removals = 0, endings = 0, stopAt = 0, calls = 0;
+  bool lostAnswer = false, refuse = false;
+
+  bool step(String& failure, bool& effect)
+  {
+    ++calls;
+    effect = stopAt == 0 || calls < stopAt || (lostAnswer && calls == stopAt);
+    if (stopAt == 0 || calls < stopAt) return true;
+    failure.assign("interrupted"_ctv);
+    return false;
+  }
+
+  bool member(uint128_t uuid) const
+  {
+    return std::any_of(live.machines.begin(), live.machines.end(), [&](const ClusterMachine& machine) { return machine.uuid == uuid; });
+  }
+
+  bool findSlot(uint128_t machineUUID, MothershipTestMachineSlot& slot, String& failure) override
+  {
+    bool effect = false;
+    if (!step(failure, effect)) return false;
+    if (machineUUID != 0xa2) { failure.assign("unknown"_ctv); return false; }
+    slot = {slotIndex, machineUUID, ended};
+    return true;
+  }
+
+  bool readTopology(ClusterTopology& topology, String& failure) override
+  {
+    bool effect = false;
+    if (!step(failure, effect)) return false;
+    topology = live;
+    return true;
+  }
+
+  bool removeMember(const ClusterMachine& machine, ClusterTopology& topology, String& failure) override
+  {
+    bool effect = false;
+    const bool answered = step(failure, effect);
+    if (effect && refuse)
+    {
+      failure.assign("only 1 of the 4 Brains that stay can take over"_ctv);
+      return false;
+    }
+    if (effect)
+    {
+      ++removals;
+      auto& machines = live.machines;
+      machines.erase(std::remove_if(machines.begin(), machines.end(), [&](const ClusterMachine& other) { return other.uuid == machine.uuid; }), machines.end());
+      ++live.version;
+    }
+    if (answered) topology = live;
+    return answered;
+  }
+
+  bool endMachine(const MothershipTestMachineSlot& slot, String& failure) override
+  {
+    bool effect = false;
+    const bool answered = step(failure, effect);
+    if (effect)
+    {
+      endedWhileMember = endedWhileMember || member(slot.uuid);
+      ended = true;
+      ++endings;
+    }
+    return answered;
+  }
+
+  bool store(const ClusterTopology& topology, String& failure) override
+  {
+    bool effect = false;
+    const bool answered = step(failure, effect);
+    if (effect) stored = topology;
+    return answered;
+  }
+};
+
+static TestMachineRemovalWorld testMachineRemovalWorld()
+{
+  TestMachineRemovalWorld world;
+  world.live.version = 7;
+  for (uint32_t index = 1; index <= 5; ++index)
+  {
+    ClusterMachine& machine = world.live.machines.emplace_back();
+    machine.uuid = 0xa0 + index;
+    machine.rackUUID = index;
+    machine.isBrain = index <= 4;
+  }
+  world.stored = world.live;
+  return world;
+}
+
+static void testTestClusterMachineRemoval(TestSuite& suite)
+{
+  auto run = [](TestMachineRemovalWorld& world, String& failure, uint128_t uuid = 0xa2) -> bool {
+    MothershipTestMachineSlot slot = {};
+    ClusterTopology topology = {};
+    failure.clear();
+    world.calls = 0;
+    return mothershipRemoveTestClusterMachine(uuid, world, slot, topology, failure);
+  };
+  auto finished = [](const TestMachineRemovalWorld& world) -> bool {
+    return !world.member(0xa2) && world.live.machines.size() == 4 && world.ended && !world.endedWhileMember &&
+        world.stored.machines.size() == 4 && clusterTopologyBrainCount(world.stored) == 3 && world.stored.version == world.live.version;
+  };
+  String failure = {};
+
+  TestMachineRemovalWorld whole = testMachineRemovalWorld();
+  suite.expect(run(whole, failure) && failure.empty() && finished(whole) && whole.removals == 1 && whole.endings == 1,
+               "test_machine_removal_removes_ends_and_stores");
+  const uint32_t steps = whole.calls;
+  suite.expect(steps == 5, "test_machine_removal_step_count");
+  suite.expect(run(whole, failure) && finished(whole) && whole.removals == 1 && whole.endings == 1,
+               "test_machine_removal_repeated_after_success_changes_nothing");
+
+  bool resumes = true, neverEarly = true, once = true;
+  for (uint32_t stopAt = 1; stopAt <= steps; ++stopAt)
+    for (const bool lostAnswer : {false, true})
+    {
+      TestMachineRemovalWorld world = testMachineRemovalWorld();
+      world.stopAt = stopAt;
+      world.lostAnswer = lostAnswer;
+      const bool interrupted = run(world, failure) == false && failure.size() > 0;
+      neverEarly = neverEarly && !world.endedWhileMember && (world.stored.machines.size() == 5 || world.ended);
+      world.stopAt = 0;
+      resumes = resumes && interrupted && run(world, failure) && finished(world);
+      once = once && world.removals == 1;
+    }
+  suite.expect(resumes, "test_machine_removal_repeat_finishes_an_interrupted_command");
+  suite.expect(neverEarly, "test_machine_removal_never_ends_a_member");
+  suite.expect(once, "test_machine_removal_asks_the_cluster_once");
+
+  TestMachineRemovalWorld refused = testMachineRemovalWorld();
+  refused.refuse = true;
+  suite.expect(!run(refused, failure) && failure.equals("only 1 of the 4 Brains that stay can take over"_ctv) &&
+                   !refused.ended && refused.live.machines.size() == 5 && refused.stored.machines.size() == 5,
+               "test_machine_removal_refusal_changes_nothing");
+  TestMachineRemovalWorld unknown = testMachineRemovalWorld();
+  suite.expect(!run(unknown, failure, 0xa9) && unknown.calls == 1 && unknown.removals == 0 && !unknown.ended,
+               "test_machine_removal_refuses_an_unknown_machine_before_sending");
+  TestMachineRemovalWorld moved = testMachineRemovalWorld();
+  moved.slotIndex = 3;
+  suite.expect(!run(moved, failure) && moved.removals == 0 && !moved.ended,
+               "test_machine_removal_refuses_a_slot_that_the_cluster_places_elsewhere");
+
+  MothershipProdigyCluster cluster = {};
+  for (const auto mode : {MothershipClusterDeploymentMode::local, MothershipClusterDeploymentMode::remote})
+  {
+    cluster.deploymentMode = mode;
+    suite.expect(!mothershipTestMachineRemovalAllowed(cluster, 0xa2, failure) &&
+                     failure.equals("removeTestClusterMachine requires deploymentMode=test"_ctv),
+                 "test_machine_removal_refuses_other_modes");
+  }
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  suite.expect(mothershipTestMachineRemovalAllowed(cluster, 0xa2, failure), "test_machine_removal_allows_test_mode");
+  cluster.test.spareMachineCount = 1;
+  suite.expect(!mothershipTestMachineRemovalAllowed(cluster, 0xa2, failure), "test_machine_removal_refuses_a_spare");
+  cluster.test.spareMachineCount = 0;
+  // The binding of a worker whose number exceeds the machines that are left.
+  cluster.datacenterFragment = 1;
+  cluster.test.enableFakeIpv4Boundary = true;
+  cluster.test.machineCount = 4;
+  cluster.test.fakePublicIngressBindings.push_back({String("198.18.0.1"_ctv), String("10.0.0.14"_ctv), 0x100, 0xa5});
+  suite.expect(mothershipTestMachineRemovalAllowed(cluster, 0xa2, failure) &&
+                   !mothershipTestMachineRemovalAllowed(cluster, 0xa5, failure),
+               "test_machine_removal_refuses_only_the_bound_ingress_machine");
+  suite.expect(mothershipTestPublicIngressBindingsValid(cluster, cluster.test.fakePublicIngressBindings),
+               "ingress_binding_survives_the_removal_of_another_machine");
+}
+
+// The slot comes from the material the provider booted each machine with.
+static void testTestClusterMachineSlots(TestSuite& suite, const MothershipProdigyCluster& owner, const ClusterTopology& topology,
+                                        const Vector<String>& identities)
+{
+  std::string temporary = prodigyTestScratchTemplate("vdc-machine-slots.XXXXXX");
+  if (::mkdtemp(temporary.data()) == nullptr) { suite.expect(false, "machine_slots_fixture"); return; }
+  std::filesystem::create_directory(temporary + "/transport-tls");
+  MothershipProdigyCluster cluster = owner;
+  cluster.test.workspaceRoot = String(temporary.c_str());
+  const String& workspace = cluster.test.workspaceRoot;
+  auto write = [&](const char *name, const String& contents) {
+    String path = {};
+    mothershipVirtualDatacenterPath(workspace, name, path);
+    return mothershipVirtualDatacenterWriteFile(path, contents, 0600, nullptr);
+  };
+  bool written = true;
+  for (uint32_t index = 1; index <= identities.size(); ++index)
+  {
+    String name = {};
+    name.snprintf<"transport-tls/{itoa}.json"_ctv>(uint64_t(index));
+    written = written && write(name.c_str(), identities[index - 1]);
+  }
+  String failure = {}, uuidText = {};
+  MothershipTestMachineSlot slot = {};
+  bool found = written;
+  for (uint32_t index = 1; index <= topology.machines.size(); ++index)
+    found = found && mothershipFindTestMachineSlot(workspace, cluster.clusterUUID, topology.machines[index - 1].uuid, slot, failure) &&
+        slot.index == index && !slot.ended;
+  suite.expect(found, "machine_slot_follows_the_boot_identity");
+  suite.expect(!mothershipFindTestMachineSlot(workspace, cluster.clusterUUID, 0xdead, slot, failure) && slot.index == 0,
+               "machine_slot_refuses_an_unknown_uuid");
+  suite.expect(!mothershipFindTestMachineSlot(workspace, cluster.clusterUUID + 1, topology.machines[1].uuid, slot, failure),
+               "machine_slot_refuses_another_clusters_identity");
+  uuidText.assignItoh(topology.machines[1].uuid);
+  uuidText.append('\n');
+  suite.expect(write("removed-machine-2", uuidText) &&
+                   mothershipFindTestMachineSlot(workspace, cluster.clusterUUID, topology.machines[1].uuid, slot, failure) &&
+                   slot.index == 2 && slot.ended,
+               "machine_slot_receipt_counts_once_beside_the_identity");
+  std::filesystem::remove(temporary + "/transport-tls/2.json");
+  suite.expect(mothershipFindTestMachineSlot(workspace, cluster.clusterUUID, topology.machines[1].uuid, slot, failure) &&
+                   slot.index == 2 && slot.ended &&
+                   mothershipFindTestMachineSlot(workspace, cluster.clusterUUID, topology.machines[2].uuid, slot, failure) &&
+                   slot.index == 3 && !slot.ended,
+               "machine_slot_receipt_replaces_the_identity");
+  suite.expect(write("transport-tls/2.json", "{"_ctv) && write("removed-machine-2", "x"_ctv) &&
+                   !mothershipFindTestMachineSlot(workspace, cluster.clusterUUID, topology.machines[2].uuid, slot, failure),
+               "machine_slot_refuses_an_unreadable_record");
+
+  cluster.test.machineCount = 2;
+  suite.expect(mothershipVirtualDatacenterMachineSlots(cluster) == 2 && write("virtual-datacenter.runtime", "101\n0\n103\n"_ctv) &&
+                   mothershipVirtualDatacenterMachineSlots(cluster) == 3,
+               "machine_numbers_outlive_a_removed_machine");
+  suite.expect(!mothershipVirtualDatacenterRemovesMachines(workspace) &&
+                   write("test-cluster-manifest.json", "{\"machineCount\":3,\"leaderIndex\":0}"_ctv) &&
+                   !mothershipVirtualDatacenterRemovesMachines(workspace) &&
+                   write("test-cluster-manifest.json", "{\"machineCount\":3,\"machineRemoval\":1,\"leaderIndex\":0}"_ctv) &&
+                   mothershipVirtualDatacenterRemovesMachines(workspace),
+               "machine_removal_needs_a_provider_that_knows_it");
+  std::error_code error = {};
+  std::filesystem::remove_all(temporary, error);
+}
 
 static void testRegisteredPublicIngressBindings(TestSuite& suite)
 {
@@ -2335,6 +2576,7 @@ int main(void)
   TestSuite suite;
   testBrainCaptureCanonicalPaths(suite);
   testRegisteredPublicIngressBindings(suite);
+  testTestClusterMachineRemoval(suite);
   testPublicIngressReceiptFencesRegistryGap(suite);
   testLegacyCheckpointUsesFencedStoreCopy(suite);
   testLegacySourceRestoreRetryEntry(suite);
@@ -2469,6 +2711,7 @@ int main(void)
     suite.expect(mothershipBuildInitialTransportCredentialProjection(cluster.clusterUUID + 1, topology, independentProjection, &failure) &&
                      CRYPTO_memcmp(projection.authority.root, independentProjection.authority.root, sizeof(projection.authority.root)) != 0,
                  "aegis_independent_clusters_have_independent_roots");
+    Vector<String> identities;
     for (const auto& machine : topology.machines)
     {
       String bootJSON, privateJSON;
@@ -2481,7 +2724,9 @@ int main(void)
                        local.transportCredentialAuthorityRoot.valid() == machine.isBrain &&
                        prodigyLocalTransportCredentialStateValid(local),
                    "aegis_boot_material_binds_machine_role_and_keeps_root_brain_only");
+      identities.push_back(privateJSON);
     }
+    testTestClusterMachineSlots(suite, cluster, topology, identities);
     ClusterTopology invalid = topology;
     invalid.machines.back().uuid = invalid.machines.front().uuid;
     suite.expect(!mothershipBuildInitialTransportCredentialProjection(cluster.clusterUUID, invalid, independentProjection, &failure) &&

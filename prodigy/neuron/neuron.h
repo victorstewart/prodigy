@@ -445,6 +445,9 @@ protected:
   // carried. Its networking is set up before any candidate is admitted, so
   // "no candidate pending" proves nothing until this is set.
   bool stateUploadPlansAdmitted = false;
+  // The master gave this process its first address instead of a state upload,
+  // so it had started no container. An earlier process can have left some data.
+  bool firstAddressAssigned = false;
   // Upload members held back (unpinned, or held for in-place recovery)
   // whose process may be live: their whitehole bindings stay wanted, so
   // the retained sweep keeps that process's keys while it removes every
@@ -467,6 +470,24 @@ protected:
   uint128_t withheldInventoryPeer = 0;
   TimeoutPacket inventoryRetryTick;
   bool inventoryRetryTickQueued = false;
+  // Public routing that serves on from an earlier control stream while the
+  // current one replays it: by container ID, how long it may still wait for
+  // the replay to claim it. A replay normally takes seconds. A new master also
+  // waits for the other machines, and calls a dead one gone only after
+  // minutes. The bound covers an inventory and a repeated acknowledgement of a
+  // route; past it, rows that nobody claims close, as a reset closes them at
+  // once. Time counts only while a control stream is up, because until then
+  // nobody can claim anything, and a second replay does not start it again.
+  static constexpr int64_t unclaimedRouteBoundMs = 90'000;
+  static constexpr int64_t unclaimedRouteTickMs = 5'000;
+  bytell_hash_map<uint32_t, int64_t> unclaimedWormholes;
+  bytell_hash_map<uint32_t, int64_t> unclaimedWhiteholes;
+  // Kept because the end of a replay named their container, although nothing
+  // opened it yet: a local one that is still starting, or a draining source.
+  // Whenever the first open comes, it still has to prove these rows.
+  bytell_hash_set<uint32_t> namedWormholes;
+  TimeoutPacket unclaimedRouteTick;
+  bool unclaimedRouteTickQueued = false;
   std::shared_ptr<PendingReceivedBundleArtifact> pendingBundleArtifact;
   bool deferredBundleTransition = false;
   String installedBundleDigest = {};
@@ -1009,7 +1030,6 @@ protected:
 
     Neuron *owner;
     SwitchboardGatewayMACQuery query;
-    TimeoutPacket tick;
     bool asked = false;
 
     void arm(uint32_t delayMs)
@@ -1021,6 +1041,8 @@ protected:
     }
 
   public:
+    TimeoutPacket tick;
+
     explicit GatewayMACRefresh(Neuron *neuron) : owner(neuron)
     {
       arm(retryMs);
@@ -1049,6 +1071,12 @@ protected:
       }
       if (asked == false)
       {
+        owner->refreshPrivate4();
+        if (owner->private4.v4 == 0 || owner->gateway4.v4 == 0)
+        {
+          arm(retryMs);
+          return;
+        }
         asked = query.ask(owner->eth.ifidx, owner->eth.mac, owner->private4.v4, owner->gateway4.v4);
         arm(asked ? answerMs : retryMs);
         return;
@@ -1123,6 +1151,7 @@ protected:
 
     MachineHardwareProfile hardware;
     String serializedHardwareProfile;
+    bool gpusOnly = false;
   };
 
   std::mutex deferredHardwareInventoryMutex;
@@ -2243,6 +2272,109 @@ protected:
     if (removed > 0) basics_log("neuron removed %u unreferenced container images\n", removed);
   }
 
+  // A member or a process that may still use the storage under this UUID.
+  bool mayOwnStorage(uint128_t uuid) const
+  {
+    return isPendingContainerLaunch(uuid) || containerRestartInFlight(uuid) || heldWhiteholeMembers.contains(uuid) ||
+        containerCgroupOwned(uuid) || quarantinedContainerNetworks.contains(uuid) || ContainerManager::heldInPlaceRecoveries.contains(uuid);
+  }
+
+  // Until each container of this machine is known, any storage may have one.
+  bool knowsStorageOwners(String& failure) const
+  {
+    if (firstAddressAssigned || retainedRecoverySettled()) return liveContainerInventoryComplete(failure);
+    failure.assign("the containers of this machine are not all recovered yet"_ctv);
+    return false;
+  }
+
+  // One scan at a time: a disk that hangs keeps one worker step, not one more
+  // with each question. Meanwhile the answer is a list that says nothing, and
+  // the copies to delete wait for the next scan.
+  struct StatefulCopyQuestion {
+    const NeuronBrainControlStream *stream = nullptr;
+    uint64_t ioGeneration = 0;
+    bool operator==(const StatefulCopyQuestion&) const = default;
+  } statefulCopyQuestion;
+  bool statefulCopyScanInFlight = false;
+  Vector<ProdigyStatefulCopyName> statefulCopiesToRemove;
+  std::chrono::steady_clock::time_point statefulCopiesToRemoveSince;
+  // Why the last list may miss a copy. The machine's log has each reason once.
+  String statefulCopiesUnlisted;
+
+  StatefulCopyQuestion presentStatefulCopyQuestion(void) const
+  {
+    return brain ? StatefulCopyQuestion {brain, brain->ioGeneration} : StatefulCopyQuestion {};
+  }
+
+  void sendStatefulCopies(ProdigyStatefulCopyList& list, const String& unlisted)
+  {
+    if (list.complete) statefulCopiesUnlisted.clear();
+    else if (!statefulCopiesUnlisted.equals(unlisted))
+    {
+      statefulCopiesUnlisted = unlisted;
+      basics_log("neuron cannot list all stateful copies yet: %s\n", statefulCopiesUnlisted.c_str());
+    }
+    list.machineUUID = uuid;
+    String serialized;
+    BitseryEngine::serialize(serialized, list);
+    Message::construct(brain->wBuffer, NeuronTopic::statefulCopies, serialized);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  void scanStatefulCopies(void)
+  {
+    statefulCopyScanInFlight = true;
+    ProdigyStatefulCopyList list = {};
+    String unlisted;
+    const bool listed = co_await ContainerManager::listStatefulCopies(
+        [this](uint128_t uuid) { return mayOwnStorage(uuid); },
+        // Another master has not decided it.
+        [this, question = statefulCopyQuestion] {
+          String failure;
+          return presentStatefulCopyQuestion() == question && knowsStorageOwners(failure);
+        },
+        std::exchange(statefulCopiesToRemove, {}), statefulCopiesToRemoveSince, list, unlisted);
+    statefulCopyScanInFlight = false;
+    if (brain == nullptr || presentStatefulCopyQuestion() != statefulCopyQuestion) co_return;
+    String unknown;
+    const bool known = knowsStorageOwners(unknown);
+    if (known && statefulCopiesToRemove.empty() == false)
+    {
+      scanStatefulCopies();
+      co_return;
+    }
+    list.complete = list.complete && listed && known;
+    sendStatefulCopies(list, known ? unlisted : unknown);
+  }
+
+  void answerStatefulCopies(const ProdigyStatefulCopyRequest& request)
+  {
+    // The identity of this machine, which it has on every transport.
+    if (brain == nullptr || request.version != ProdigyStatefulCopyRequest::currentVersion || request.machineUUID == 0 ||
+        request.machineUUID != uuid) return;
+    if (presentStatefulCopyQuestion() != statefulCopyQuestion)
+    {
+      statefulCopyQuestion = presentStatefulCopyQuestion();
+      statefulCopiesToRemove.clear();
+    }
+    String unlisted;
+    const bool known = knowsStorageOwners(unlisted);
+    if (known && !request.remove.empty())
+    {
+      if (statefulCopiesToRemove.empty()) statefulCopiesToRemoveSince = std::chrono::steady_clock::now();
+      for (const ProdigyStatefulCopyName& name : request.remove)
+        if (statefulCopiesToRemove.size() < ProdigyStatefulCopyRequest::maximumRemovals) statefulCopiesToRemove.push_back(name);
+    }
+    if (known && !statefulCopyScanInFlight)
+    {
+      scanStatefulCopies();
+      return;
+    }
+    if (known) unlisted.assign("an earlier look at the disks has not ended"_ctv);
+    ProdigyStatefulCopyList list = {};
+    sendStatefulCopies(list, unlisted);
+  }
+
   void sweepRetainedWhiteholesOnceSettled(void)
   {
     sweepUnreferencedImagesOnceSettled();
@@ -2250,10 +2382,7 @@ protected:
     if (String failure = {}; storageTeardownRecoveryPending && retainedRecoverySettled() && liveContainerInventoryComplete(failure))
     {
       storageTeardownRecoveryPending = false;
-      const auto mayOwn = [this](uint128_t uuid) {
-        return isPendingContainerLaunch(uuid) || heldWhiteholeMembers.contains(uuid) || containerCgroupOwned(uuid) ||
-            quarantinedContainerNetworks.contains(uuid) || ContainerManager::heldInPlaceRecoveries.contains(uuid);
-      };
+      const auto mayOwn = [this](uint128_t uuid) { return mayOwnStorage(uuid); };
       ContainerManager::recoverStorageTeardowns(mayOwn);
       ContainerManager::retireForgottenArtifactRoots(mayOwn);
     }
@@ -2272,6 +2401,7 @@ protected:
 
   void openLocalWhiteholes(uint32_t containerID, const Vector<Whitehole>& whiteholes)
   {
+    unclaimedWhiteholes.erase(containerID);
     whiteholeBindingsByContainer.erase(containerID);
 
     for (const Whitehole& whitehole : whiteholes)
@@ -2291,6 +2421,7 @@ protected:
 
   void closeLocalWhiteholesToContainer(uint32_t containerID)
   {
+    unclaimedWhiteholes.erase(containerID);
     whiteholeBindingsByContainer.erase(containerID);
     syncWhiteholeBindingsProgram();
     syncTrackedContainerPeerWhiteholeBindings();
@@ -2993,10 +3124,56 @@ protected:
 
   void ensureGatewayMACRefresh(void)
   {
-    if (gatewayMACRefresh == nullptr && eth.ifidx != 0 && private4.v4 != 0 && gateway4.v4 != 0)
+    if (gatewayMACRefresh == nullptr && eth.ifidx != 0)
     {
       gatewayMACRefresh = new GatewayMACRefresh(this);
     }
+  }
+
+  // Whether any interface holds private4, and the private IPv4 addresses that
+  // this one holds, in its order. False when they cannot be read.
+  virtual bool readInterfacePrivate4(bool& present, Vector<uint32_t>& held)
+  {
+    struct ifaddrs *interfaces = nullptr;
+    if (getifaddrs(&interfaces) != 0) return false;
+    for (const struct ifaddrs *entry = interfaces; entry != nullptr; entry = entry->ifa_next)
+    {
+      if (entry->ifa_addr == nullptr || entry->ifa_name == nullptr || entry->ifa_addr->sa_family != AF_INET) continue;
+      const uint32_t address = reinterpret_cast<const struct sockaddr_in *>(entry->ifa_addr)->sin_addr.s_addr;
+      present = present || address == private4.v4;
+      if (std::strcmp(entry->ifa_name, eth.name.c_str()) == 0 && isRFC1918Private4(address)) held.push_back(address);
+    }
+    freeifaddrs(interfaces);
+    return true;
+  }
+
+  virtual uint32_t readPrivate4Gateway(uint32_t address)
+  {
+    return eth.getPrivate4Gateway(address);
+  }
+
+  // A DHCP lease can end, or first arrive, while this Neuron runs. The machine
+  // binds this address when it dials and asks for this gateway's MAC, so
+  // follow the interface. Without a successor, the last known values stay.
+  void refreshPrivate4(void)
+  {
+    bool present = false;
+    Vector<uint32_t> held;
+    if (readInterfacePrivate4(present, held) == false || (present == false && held.empty())) return;
+    if (present == false)
+    {
+      // The same choice as at boot: the interface's last private address.
+      basics_log("neuron private4 changed ifidx=%d from %u to %u\n", eth.ifidx, ntohl(private4.v4), ntohl(held.back()));
+      private4.is6 = false;
+      private4.v4 = held.back();
+    }
+    const uint32_t gateway = readPrivate4Gateway(private4.v4);
+    if (gateway == 0 || gateway == gateway4.v4) return;
+    basics_log("neuron gateway4 changed ifidx=%d from %u to %u\n", eth.ifidx, ntohl(gateway4.v4), ntohl(gateway));
+    const uint32_t previous = gateway4.v4;
+    gateway4.is6 = false;
+    gateway4.v4 = gateway;
+    if (thisBrain != nullptr) thisBrain->noteLocalGatewayChange(previous, gateway);
   }
 
   // Writes every copy even when the MAC is unchanged: a container whose
@@ -3087,7 +3264,19 @@ protected:
     return ownsMachineRootCgroup() && prodigyProcessInInitialKernelNamespaces();
   }
 
-  static DeferredHardwareInventoryResult collectDeferredHardwareInventoryResult(bool machineKernelOwned)
+  // The driver may initialize every GPU for each nvidia-smi run, which takes up
+  // to a few seconds per GPU. By now the machine is registered without them.
+  static DeferredHardwareInventoryResult collectDeferredGpuInventoryResult(void)
+  {
+    DeferredHardwareInventoryResult result = {};
+    ProdigyMachineHardwareCollectorOptions options = {};
+    options.gpuProbeTimeoutSeconds = 30;
+    prodigyCollectGpuInventory(result.hardware.gpus, options);
+    result.gpusOnly = true;
+    return result;
+  }
+
+  static DeferredHardwareInventoryResult collectDeferredHardwareInventoryResult(bool machineKernelOwned, bool acceptUnansweredProbes)
   {
     DeferredHardwareInventoryResult result = {};
     // Configure before measuring, so the report describes the machine as it
@@ -3103,6 +3292,7 @@ protected:
     // outside the boot path.
     hardwareCollectorOptions.allowLocalCommands = true;
     hardwareCollectorOptions.collectOptionalBenchmarks = false;
+    hardwareCollectorOptions.acceptUnansweredProbes = acceptUnansweredProbes;
     hardwareCollectorOptions.verifyQuotaRoot = ContainerManager::containerQuotaRootSample;
     prodigyCollectMachineHardwareProfile(result.hardware, hardwareCollectorOptions);
     result.hardware.memory.captures.push_back(std::move(transparentHugepages));
@@ -3131,6 +3321,14 @@ protected:
   static uint32_t deferredHardwareInventoryRetryDelayMs(uint32_t attempts)
   {
     return 250u << std::min(attempts, 4u);
+  }
+
+  // The inventory is adopted once per process, so a slow probe gets time to
+  // answer. A disk that hangs for good must not keep the rest of its machine
+  // out of the cluster.
+  static bool deferredHardwareInventoryAcceptsUnansweredProbes(uint32_t attempts)
+  {
+    return attempts >= 3;
   }
 
   // A canceled io_uring timeout can be dispatched after its original owner
@@ -3494,6 +3692,7 @@ protected:
     republishMachineHardwareProfile("internet-benchmark");
   }
 
+  // Send the changed profile to the Brain, which already has an earlier one.
   void republishMachineHardwareProfile(const char *reason)
   {
     serializeMachineHardwareProfileForBrainTransport(hardwareProfile, serializedHardwareProfile);
@@ -3619,7 +3818,7 @@ protected:
     }
   }
 
-  void beginDeferredHardwareInventoryCollection(void)
+  void beginDeferredHardwareInventoryCollection(bool gpusOnly = false)
   {
     {
       std::lock_guard<std::mutex> lock(deferredHardwareInventoryMutex);
@@ -3635,11 +3834,12 @@ protected:
     PRODIGY_DEBUG_FLUSH();
 
     const bool ownsKernel = ownsMachineKernel();
-    std::thread([this, ownsKernel]() mutable {
+    const bool acceptUnanswered = deferredHardwareInventoryAcceptsUnansweredProbes(deferredHardwareInventoryRetryAttempts);
+    std::thread([this, ownsKernel, acceptUnanswered, gpusOnly]() mutable {
       DeferredHardwareInventoryResult result = {};
       try
       {
-        result = collectDeferredHardwareInventoryResult(ownsKernel);
+        result = gpusOnly ? collectDeferredGpuInventoryResult() : collectDeferredHardwareInventoryResult(ownsKernel, acceptUnanswered);
       } catch (const std::exception& ex)
       {
         basics_log("Neuron deferred hardware inventory threw exception=%s\n", ex.what());
@@ -4049,6 +4249,10 @@ protected:
       // The boot-path inventory deliberately skips benchmarks. The machine
       // has joined: schedule its Internet measurement off that path.
       noteInternetBenchmarkJoined();
+      if (prodigyUnansweredToolRun(hardwareProfile.captures, "nvidia-smi"_ctv) != nullptr)
+      {
+        beginDeferredHardwareInventoryCollection(true);
+      }
       driveDiskWear();
     }
     PRODIGY_DEBUG_LOG(
@@ -4136,6 +4340,16 @@ protected:
     }
 
     DeferredHardwareInventoryResult result = std::move(*ready);
+    if (result.gpusOnly)
+    {
+      basics_log("neuron late gpu inventory gpus=%llu\n", (unsigned long long)result.hardware.gpus.size());
+      if (result.hardware.gpus.empty() == false)
+      {
+        hardwareProfile.gpus = std::move(result.hardware.gpus);
+        republishMachineHardwareProfile("late-gpu-inventory");
+      }
+      return true;
+    }
     PRODIGY_DEBUG_LOG(
                  "neuron deferred hardware complete-ready readyPresent=%d inFlight=%d inventoryComplete=%d serializedBytes=%llu brainPresent=%d brainActive=%d fd=%d fslot=%d pendingSend=%d pendingRecv=%d tlsNegotiated=%d peerVerified=%d\n",
                  int(deferredReadyPresent),
@@ -5737,14 +5951,16 @@ protected:
   SwitchboardLocalWormholeOwner localSwitchboardWormholeOwner(Container *container, bool recordProcess = false,
       const WorkerExecSnapshot *observation = nullptr)
   {
-    if (!brain || !streamIsActive(brain) || !container || container->pendingDestroy ||
-        container->pid <= 0 || container->pidfd < 0 || !container->plan.uuid || !container->plan.fragment) return {};
+    if (!container || container->pendingDestroy || container->pid <= 0 || container->pidfd < 0 ||
+        !container->plan.uuid || !container->plan.fragment) return {};
     if (!container->switchboardRuntimeIncarnation && recordProcess && nextSwitchboardRuntimeIncarnation < UINT64_MAX)
       container->switchboardRuntimeIncarnation = ++nextSwitchboardRuntimeIncarnation;
     // Without a proven control connection the endpoint has no retainable
-    // owner, but it still belongs to this process.
+    // owner, but it still belongs to this process. That holds without any
+    // connection too: a process can start while no master is there.
     SwitchboardLocalWormholeOwner unproven = {};
     unproven.incarnation = container->switchboardRuntimeIncarnation;
+    if (!brain || !streamIsActive(brain)) return unproven;
     if (isBrain)
     {
       if (brain->transportEncryptionEnabled())
@@ -7067,16 +7283,22 @@ public:
     if (switchboard) switchboard->releaseRetainedWorkerWormholeOwner(containerID);
   }
 
+  // A process that ended before the Brain re-opened its endpoints ends their
+  // place in the sealed set too, for the same reason.
   void retireInheritedEndpointProcess(uint128_t containerUUID)
   {
+    uint32_t containerID = 0;
     if (inheritedWorkerExecSnapshot)
     {
       auto& endpoints = inheritedWorkerExecSnapshot->endpoints;
-      endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(), [containerUUID](const auto& proof) {
-        return proof.endpoint.containerUUID == containerUUID;
+      endpoints.erase(std::remove_if(endpoints.begin(), endpoints.end(), [&](const auto& proof) {
+        if (proof.endpoint.containerUUID != containerUUID) return false;
+        containerID = proof.endpoint.containerID;
+        return true;
       }), endpoints.end());
     }
     inheritedWorkerExecEndpointsTaken.erase(containerUUID);
+    if (containerID && switchboard) switchboard->releaseRetainedWorkerWormholeOwner(containerID);
   }
 
   const String *readyInstalledBundleDigest(void) const override
@@ -8874,7 +9096,9 @@ public:
     if (container->tcpListenerProbePid != container->pid)
     {
       container->tcpListenerProbePid = container->pid;
-      container->tcpListenerProbeStartedAtMs = Time::now<TimeResolution::ms>();
+      // Time sync can step the wall clock while a rebooted machine's
+      // containers start. That must not use up their bound.
+      container->tcpListenerProbeStartedAtMs = Time::msSinceBoot();
     }
     return probeContainerTCPListenersNow(container);
   }
@@ -8889,7 +9113,7 @@ public:
                  (unsigned long long)container->plan.uuid, (unsigned long long)container->plan.config.deploymentID());
       return true;
     }
-    const int64_t waitedMs = Time::now<TimeResolution::ms>() - container->tcpListenerProbeStartedAtMs;
+    const int64_t waitedMs = Time::msSinceBoot() - container->tcpListenerProbeStartedAtMs;
     if (waitedMs >= int64_t(prodigyContainerTCPListenerProofTimeoutMs))
     {
       container->tcpListenerFailureReport.snprintf<"container reported healthy but did not accept TCP on its declared container port {itoa} within {itoa} ms"_ctv>(
@@ -8951,14 +9175,16 @@ public:
     admitContainerResize(container, request, resize.observationVersion);
   }
 
-  void pendingContainerLaunchSettled(uint128_t uuid) override
+  void pendingContainerLaunchSettled(uint128_t uuid, ApplicationLifetime lifetime) override
   {
+    auto live = containers.find(uuid);
+    // The launch started from its own copy of the plan.
+    if (live != containers.end()) relabelContainerPlan(live->second->plan, lifetime);
     auto pending = pendingContainerResizes.find(uuid);
     if (pending == pendingContainerResizes.end()) return;
     const BrainContainerResize resize = pending->second;
     pendingContainerResizes.erase(pending);
     // A launch that failed or was killed has nothing to resize.
-    auto live = containers.find(uuid);
     if (live != containers.end() && !live->second->pendingDestroy && !isContainerLaunchRetired(uuid))
       resizeContainerFromBrain(live->second, resize);
   }
@@ -10265,8 +10491,150 @@ public:
                  String::toHex(offered.operationID).c_str());
   }
 
+  void armUnclaimedRouteTick(void)
+  {
+    if (unclaimedRouteTickQueued || (unclaimedWormholes.empty() && unclaimedWhiteholes.empty())) return;
+    unclaimedRouteTick.clear();
+    unclaimedRouteTick.originator = this;
+    unclaimedRouteTick.setTimeoutMs(uint64_t(unclaimedRouteTickMs));
+    unclaimedRouteTickQueued = true;
+    Ring::queueTimeout(&unclaimedRouteTick);
+  }
+
+  bool localContainerID(uint32_t containerID) const
+  {
+    return containerID != 0 && generateLocalContainerID(uint8_t(containerID >> 24)) == containerID;
+  }
+
+  void closeRoutes(const Vector<uint32_t>& wormholes, const Vector<uint32_t>& whiteholes)
+  {
+    for (uint32_t containerID : whiteholes) closeLocalWhiteholesToContainer(containerID);
+    if (wormholes.empty()) return;
+    for (uint32_t containerID : wormholes)
+    {
+      unclaimedWormholes.erase(containerID);
+      namedWormholes.erase(containerID);
+      if (switchboard) switchboard->closeWormholesToContainer(containerID);
+    }
+    if (switchboard) syncSwitchboardBalancerOverlayRoutingProgram();
+    syncWhiteholeContainerWormholeRoutes();
+    for (uint32_t containerID : wormholes)
+      if (Container *container = findTrackedContainerByLocalID(containerID)) syncContainerSwitchboardRuntime(container);
+  }
+
+  // Whether the rows of a container ID still belong to the container that the
+  // master means. Rows of another machine's container that no master named by
+  // its UUID do not say.
+  bool wormholesBelongTo(uint32_t containerID, uint128_t containerUUID, bool whenUnknown) const
+  {
+    if (localContainerID(containerID))
+    {
+      const Container *container = findTrackedContainerByLocalID(containerID);
+      return container != nullptr && container->plan.uuid == containerUUID;
+    }
+    const uint128_t owner = switchboard ? switchboard->wormholeOwner(containerID) : uint128_t(0);
+    return owner == 0 ? whenUnknown : owner == containerUUID;
+  }
+
+  void receiveSwitchboardReplay(SwitchboardReplayStep step, const Vector<SwitchboardReplayOwner>& owners)
+  {
+    Vector<uint32_t> closingWormholes = {}, closingWhiteholes = {};
+    bytell_hash_map<uint32_t, const SwitchboardReplayOwner *> ownerByID;
+    for (const SwitchboardReplayOwner& owner : owners) ownerByID.insert_or_assign(owner.containerID, &owner);
+    const auto named = [&](uint32_t containerID, uint8_t route, bool whenUnknown) {
+      const auto owner = ownerByID.find(containerID);
+      return owner != ownerByID.end() && (owner->second->routes & route) &&
+             (route == SwitchboardReplayOwner::whiteholes || wormholesBelongTo(containerID, owner->second->containerUUID, whenUnknown));
+    };
+    if (step == SwitchboardReplayStep::end)
+    {
+      for (const auto& [containerID, remaining] : unclaimedWormholes)
+        if (named(containerID, SwitchboardReplayOwner::wormholes, false)) namedWormholes.insert(containerID);
+        else closingWormholes.push_back(containerID);
+      for (const auto& [containerID, remaining] : unclaimedWhiteholes)
+        if (!named(containerID, SwitchboardReplayOwner::whiteholes, false)) closingWhiteholes.push_back(containerID);
+      closeRoutes(closingWormholes, closingWhiteholes);
+      unclaimedWormholes.clear();
+      unclaimedWhiteholes.clear();
+      return;
+    }
+
+    syncOverlayRoutingPrograms();
+    Switchboard *routing = ensureSwitchboard();
+    routing->setLocalContainerSubnet(lcsubnet6);
+    // Check the programs' maps again, and try again what failed before.
+    routing->resetState(true);
+    namedWormholes.clear();
+    routing->forEachWormholeContainer([&](uint32_t containerID) { unclaimedWormholes.emplace(containerID, unclaimedRouteBoundMs); });
+    for (const auto& [containerID, bindings] : whiteholeBindingsByContainer) unclaimedWhiteholes.emplace(containerID, unclaimedRouteBoundMs);
+    const bool complete = step == SwitchboardReplayStep::beginComplete;
+    const auto closes = [&](uint32_t containerID, uint8_t route) {
+      if (localContainerID(containerID) && findTrackedContainerByLocalID(containerID) == nullptr) return true;
+      return named(containerID, route, true) != complete;
+    };
+    for (const auto& [containerID, remaining] : unclaimedWormholes)
+      if (closes(containerID, SwitchboardReplayOwner::wormholes)) closingWormholes.push_back(containerID);
+    for (const auto& [containerID, remaining] : unclaimedWhiteholes)
+      if (closes(containerID, SwitchboardReplayOwner::whiteholes)) closingWhiteholes.push_back(containerID);
+    closeRoutes(closingWormholes, closingWhiteholes);
+    armUnclaimedRouteTick();
+  }
+
+  void ageUnclaimedRoutes(void)
+  {
+    if (brain != nullptr && streamIsActive(brain))
+    {
+      Vector<uint32_t> expired[2] = {};
+      size_t index = 0;
+      for (auto *unclaimed : {&unclaimedWormholes, &unclaimedWhiteholes})
+      {
+        for (auto& [containerID, remaining] : *unclaimed)
+          if ((remaining -= unclaimedRouteTickMs) <= 0) expired[index].push_back(containerID);
+        ++index;
+      }
+      if (!expired[0].empty() || !expired[1].empty())
+        basics_log("neuron closes public routing that no replay claimed in time wormholes=%u whiteholes=%u\n",
+                   unsigned(expired[0].size()), unsigned(expired[1].size()));
+      closeRoutes(expired[0], expired[1]);
+    }
+    armUnclaimedRouteTick();
+  }
+
+  // The master opens a container's wormholes. Rows of an earlier stream serve
+  // on, with their owner generation, only where they are this container's:
+  // established flows must not reach another one. Returns whether this is the
+  // first open of the rows on this stream.
+  bool claimWormholes(uint32_t containerID, uint128_t containerUUID, bool retiring)
+  {
+    const bool waiting = unclaimedWormholes.erase(containerID) != 0;
+    const bool unclaimed = namedWormholes.erase(containerID) != 0 || waiting;
+    if (!switchboard || !switchboard->servesWormholesOf(containerID)) return unclaimed;
+    bool keep = true;
+    if (!unclaimed) keep = localContainerID(containerID) || containerUUID == 0 || wormholesBelongTo(containerID, containerUUID, true);
+    else if (localContainerID(containerID))
+    {
+      const Container *container = findTrackedContainerByLocalID(containerID);
+      keep = container != nullptr && switchboard->wormholesOfProcess(containerID, container->switchboardRuntimeIncarnation);
+    }
+    else keep = containerUUID != 0 && wormholesBelongTo(containerID, containerUUID, false);
+    // This master may not know the drain that an earlier one began.
+    if (unclaimed && !retiring && switchboard->wormholesDraining(containerID)) keep = false;
+    if (!keep) switchboard->closeWormholesToContainer(containerID);
+    return unclaimed;
+  }
+
+  // A bundle transition's carrier admits only the reset bound to it.
+  bool unboundSwitchboardResetRefused(void) const
+  {
+    return brain != nullptr && brain->acceptedWorkerBundleResetSequence == 0 &&
+           (inheritedWorkerBundleResetBinding() != nullptr || brain->workerBundleResetSolicitationAnswered);
+  }
+
   void applySwitchboardStateReset(bool retainLocalWormholes)
   {
+    unclaimedWormholes.clear();
+    unclaimedWhiteholes.clear();
+    namedWormholes.clear();
     if (!retainLocalWormholes)
     {
       // The private overlay's links stay attached, and nothing before the next
@@ -12573,6 +12941,37 @@ protected:
     return true;
   }
 
+  // A canary is never restarted: its exit is the verdict on it. A canary that
+  // the rollout keeps is restarted like any other base or surge container.
+  static void relabelContainerPlan(ContainerPlan& plan, ApplicationLifetime lifetime)
+  {
+    if (plan.lifetime == lifetime) return;
+    plan.lifetime = lifetime;
+    plan.restartOnFailure = plan.config.type != ApplicationType::task && lifetime != ApplicationLifetime::canary;
+  }
+
+  // The Brain sends this once, and the inventory names what is recorded here.
+  // A launch that is still pending keeps it in the plans it starts from.
+  void changeContainerLifetime(uint128_t containerUUID, ApplicationLifetime lifetime)
+  {
+    if (auto live = containers.find(containerUUID); live != containers.end())
+    {
+      PRODIGY_DEBUG_LOG("neuron changeContainerLifetime uuid=%llu deploymentID=%llu old=%u\n",
+                        (unsigned long long)containerUUID,
+                        (unsigned long long)live->second->plan.config.deploymentID(),
+                        unsigned(live->second->plan.lifetime));
+      PRODIGY_DEBUG_FLUSH();
+      relabelContainerPlan(live->second->plan, lifetime);
+    }
+    if (auto pending = pendingContainerLaunchPlans.find(containerUUID); pending != pendingContainerLaunchPlans.end())
+      relabelContainerPlan(pending->second, lifetime);
+    if (auto replay = pendingContainerLaunchReplays.find(containerUUID); replay != pendingContainerLaunchReplays.end())
+      relabelContainerPlan(replay->second.plan, lifetime);
+    if (auto restore = pendingStateUploadRestores.find(containerUUID);
+        restore != pendingStateUploadRestores.end() && restore->second != nullptr && restore->second->container != nullptr)
+      relabelContainerPlan(restore->second->container->plan, lifetime);
+  }
+
   bool retirePendingStateUploadRestore(uint128_t containerUUID)
   {
     auto found = pendingStateUploadRestores.find(containerUUID);
@@ -12995,6 +13394,7 @@ public:
           withheldInventoryStream = nullptr;
           stateUploadRestoreReplyPending = false;
           stateUploadPlansAdmitted = false;
+          firstAddressAssigned = false;
           heldWhiteholeUpload += 1;
           clearUnpinnedStateUploadMembers();
           retireCompletedStateUploadRestores();
@@ -13692,6 +14092,7 @@ public:
         {
           // fragment(4, 1)
 
+          if (haveFragments() == false) firstAddressAssigned = true;
           Message::extractBytes<Alignment::one>(args, (uint8_t *)&lcsubnet6, sizeof(struct local_container_subnet6));
           basics_log("neuron assignFragment dpfx=%u mpfx=%u.%u.%u brainPresent=%d brainActive=%d fd=%d fslot=%d\n",
                      unsigned(lcsubnet6.dpfx),
@@ -13934,19 +14335,10 @@ public:
           // containerUUID(16) lifetime(1)
 
           uint128_t containerUUID;
+          ApplicationLifetime lifetime = ApplicationLifetime::base;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
-
-          if (auto it = containers.find(containerUUID); it != containers.end())
-          {
-            Container *container = it->second;
-            PRODIGY_DEBUG_LOG(
-                         "neuron changeContainerLifetime uuid=%llu deploymentID=%llu old=%u\n",
-                         (unsigned long long)containerUUID,
-                         (unsigned long long)container->plan.config.deploymentID(),
-                         unsigned(container->plan.lifetime));
-            PRODIGY_DEBUG_FLUSH();
-            Message::extractArg<ArgumentNature::fixed>(args, container->plan.lifetime);
-          }
+          Message::extractArg<ArgumentNature::fixed>(args, lifetime);
+          changeContainerLifetime(containerUUID, lifetime);
 
           break;
         }
@@ -14091,10 +14483,11 @@ public:
         }
       case NeuronTopic::killContainer:
         {
-          // containerUUID(16)
+          // containerUUID(16), then keepStorage(1) if the data must stay
 
           uint128_t containerUUID;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          const bool keepStorage = args != terminal;
 
           forgetContainerLaunchConfirmation(containerUUID);
           // Kill is terminal for this UUID. It can overtake a queued spin whose
@@ -14112,6 +14505,8 @@ public:
           }
           if (!containers.contains(containerUUID)) dropPendingContainerPayloads(containerUUID);
 
+          if (const auto pending = pendingStateUploadRestores.find(containerUUID); keepStorage && pending != pendingStateUploadRestores.end() &&
+              pending->second && pending->second->container) pending->second->container->keepStorage = true;
           if (retirePendingStateUploadRestore(containerUUID))
           {
             break;
@@ -14119,6 +14514,7 @@ public:
           if (auto it = containers.find(containerUUID); it != containers.end())
           {
             Container *container = it->second;
+            if (keepStorage) container->keepStorage = true;
             PRODIGY_DEBUG_LOG(
                          "neuron killContainer command uuid=%llu deploymentID=%llu lifetime=%u pendingDestroy=%d killedOnPurpose=%d pid=%d\n",
                          (unsigned long long)containerUUID,
@@ -14166,8 +14562,7 @@ public:
           if (hasLocalOwnerProof) Message::extractToStringView(args, serialized);
           const bool hasBoundProof = !serialized.empty() &&
               uint8_t(serialized[0]) == ProdigyBoundWorkerSwitchboardReset::version;
-          if (!hasBoundProof && inheritedWorkerBundleResetBinding() && brain &&
-              brain->acceptedWorkerBundleResetSequence == 0)
+          if (!hasBoundProof && unboundSwitchboardResetRefused())
           {
             rejectWorkerBundleReset(nullptr);
             break;
@@ -14187,12 +14582,6 @@ public:
               break;
             }
             applyBoundWorkerSwitchboardReset(std::move(boundProof));
-            break;
-          }
-          else if (brain && brain->workerBundleResetSolicitationAnswered &&
-                   brain->acceptedWorkerBundleResetSequence == 0)
-          {
-            rejectWorkerBundleReset(nullptr);
             break;
           }
           else if (hasLocalOwnerProof && switchboard)
@@ -14217,6 +14606,30 @@ public:
           PRODIGY_DEBUG_LOG("neuron switchboard reset localOwnerProof=%d retainedLocalWormholes=%d\n",
                             int(hasLocalOwnerProof), int(retainLocalWormholes));
           applySwitchboardStateReset(retainLocalWormholes);
+          break;
+        }
+      case NeuronTopic::statefulCopies:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          if (ProdigyStatefulCopyRequest request = {}; BitseryEngine::deserializeSafe(serialized, request)) answerStatefulCopies(request);
+          break;
+        }
+      case NeuronTopic::switchboardReplay:
+        {
+          uint8_t step = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, step);
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          SwitchboardReplayOwners named = {};
+          // Without the list it cannot say which rows may stay.
+          if (unboundSwitchboardResetRefused() || step > uint8_t(SwitchboardReplayStep::end) ||
+              !BitseryEngine::deserializeSafe(serialized, named))
+          {
+            rejectWorkerBundleReset(nullptr);
+            break;
+          }
+          receiveSwitchboardReplay(SwitchboardReplayStep(step), named.owners);
           break;
         }
       case NeuronTopic::configureSwitchboardRoutableSubnets:
@@ -14298,6 +14711,8 @@ public:
         {
           String serialized;
           Message::extractToStringView(args, serialized);
+          uint128_t namedUUID = 0;
+          if (args < terminal) Message::extractArg<ArgumentNature::fixed>(args, namedUUID);
           SwitchboardWormholeOperation operation = {};
           SwitchboardWormholeDesiredState desired = {};
           String expectedRevision = {};
@@ -14326,6 +14741,8 @@ public:
               valid = valid && (retiring || !container->replacementTCPDrainPublished);
             }
           }
+          bool opening = false;
+          const bool unclaimed = operation.containerID != 0 && claimWormholes(operation.containerID, namedUUID, desired.retiring());
           if (valid == false)
           {
             basics_log("neuron openSwitchboardWormholes deserialize failed\n");
@@ -14336,11 +14753,19 @@ public:
             // A retirement marker (drain or restore) is a transition of the
             // already-applied endpoint set.  Reopening it could rebind targets
             // or erase TCP affinity on a non-owner router.
-            operation.status = desired.retiring()
+            // A new control stream or process may have lost that set. Without
+            // it this router could confirm neither marker, so apply it first.
+            Container *container = findTrackedContainerByLocalID(operation.containerID);
+            opening = !desired.retiring() ||
+                (!ensureSwitchboard()->servesWormholesOf(operation.containerID) &&
+                 (container == nullptr || !container->replacementTCPStopIssued));
+            SwitchboardWormholeDesiredState endpoints = {};
+            if (opening && desired.retiring()) endpoints.wormholes = desired.wormholes;
+            operation.status = !opening
                 ? SwitchboardWormholeOperationStatus::applied
-                : openWorkerWormholes(*ensureSwitchboard(), operation.containerID, desired,
-                    findTrackedContainerByLocalID(operation.containerID));
-            if (!desired.retiring())
+                : openWorkerWormholes(*ensureSwitchboard(), operation.containerID,
+                    desired.retiring() ? endpoints : desired, container);
+            if (opening)
             {
               syncSwitchboardBalancerOverlayRoutingProgram();
               syncWhiteholeContainerWormholeRoutes();
@@ -14349,11 +14774,7 @@ public:
             // The open topic must converge the live local peer runtime immediately
             // for the owning container, otherwise first in-cluster packets can race
             // ahead of the peer-program map update and miss the wormhole binding.
-            if (!desired.retiring())
-            {
-              if (Container *container = findTrackedContainerByLocalID(operation.containerID))
-                syncContainerSwitchboardRuntime(container);
-            }
+            if (opening && container != nullptr) syncContainerSwitchboardRuntime(container);
           }
           if (valid == false)
           {
@@ -14361,6 +14782,10 @@ public:
           }
           const uint32_t requestContainerID = operation.containerID;
           const bool admitted = valid && operation.status == SwitchboardWormholeOperationStatus::applied;
+          // The master takes a refusal on a new stream to leave nothing behind.
+          if (unclaimed && !admitted) closeRoutes({requestContainerID}, {});
+          else if (admitted && opening && !localContainerID(requestContainerID))
+            ensureSwitchboard()->noteWormholeOwner(requestContainerID, namedUUID);
           const bool retiring = admitted && desired.retirement == SwitchboardWormholeRetirement::drain;
           const bool restoring = admitted && desired.retirement == SwitchboardWormholeRetirement::restore;
           const uint128_t retiringUUID = desired.replacementSourceUUID;
@@ -14471,6 +14896,8 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, containerID);
 
           ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
+          unclaimedWormholes.erase(containerID);
+          namedWormholes.erase(containerID);
           ensureSwitchboard()->closeWormholesToContainer(containerID);
           releaseInheritedReplicatedOwner(containerID);
           syncWhiteholeContainerWormholeRoutes();
@@ -15845,6 +16272,13 @@ public:
       return;
     }
 
+    if (packet == &unclaimedRouteTick)
+    {
+      unclaimedRouteTickQueued = false;
+      if (result != -ECANCELED) ageUnclaimedRoutes();
+      return;
+    }
+
     if (packet == &inventoryRetryTick)
     {
       inventoryRetryTickQueued = false;
@@ -16335,6 +16769,10 @@ public:
     // Its endpoints may outlive it until the Brain closes them; an untracked
     // local endpoint admits no new flows.
     refreshLocalIngressAdmission(container);
+    // The master of an unfinished replay may not have known it at all.
+    if (const uint32_t containerID = generateLocalContainerID(container->plan.fragment);
+        unclaimedWormholes.contains(containerID) && findTrackedContainerByLocalID(containerID) == nullptr)
+      closeRoutes({containerID}, {});
     forgetContainerProcessIDs(container);
     singleHolderNotices.erase(container->plan.uuid);
     fleetClustersNotices.erase(container->plan.uuid);

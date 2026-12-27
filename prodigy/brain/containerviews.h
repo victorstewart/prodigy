@@ -221,14 +221,25 @@ public:
   // Whether this member ever reported healthy; empty while this Brain can't
   // tell. A Neuron keeps reporting `scheduled` for one that never did.
   std::optional<bool> reportedHealthy;
+  // Its Neuron confirmed the stop, and deletes the storage with it.
+  bool storageDeleted = false;
 
   // Runtime resource assignments tracked on the brain
   uint16_t runtime_nLogicalCores = 0;
   uint32_t runtime_memoryMB = 0;
   uint32_t runtime_storageMB = 0;
-  // The storage grant it holds when that is above its plan's: a volume that an
-  // update in place grew stays grown when the update is taken back.
+  // The storage grant it holds when that is above its plan's: a volume stays
+  // as large as it was when the plan steps down or when an update in place
+  // that grew it is taken back.
   uint32_t keptStorageMB = 0;
+
+  // Whether its Neuron applied this grant. Neurons never shrink a volume, so
+  // the storage can exceed it.
+  bool holdsGrant(const ApplicationConfig& config) const
+  {
+    return runtime_nLogicalCores == applicationSharedCPUCoreHint(config) &&
+        runtime_memoryMB == config.totalMemoryMB() && runtime_storageMB >= config.totalStorageMB();
+  }
 
   bytell_hash_set<uint16_t> advertisingOnPorts;
 
@@ -492,6 +503,64 @@ public:
     bool replayRuntime = false;
   };
   Vector<AwaitedSubscription> awaitedSubscriptions;
+
+  // A startup plan names services too, and its process dials them at once. So
+  // the launch waits until their machines can answer this address, but never
+  // longer than this: a service out of reach must not keep a process from
+  // starting. An answer normally takes one round trip, and a machine that has
+  // just joined gets its routes within seconds. Nothing durable: a new master
+  // launches at once.
+  static constexpr int64_t launchForwardingBoundMs = 3'000;
+  struct LaunchForwarding {
+    uint128_t advertiser = 0;
+    uint64_t askedIOGeneration = 0;
+  };
+  Vector<LaunchForwarding> launchForwarding;
+  int64_t launchForwardingDeadlineMs = 0; // set once this launch has asked
+
+  // Never for a stateful member: its group can depend on when it starts.
+  void askLaunchForwarding(int64_t nowMs)
+  {
+    if (launchForwardingDeadlineMs != 0 || isStateful || thisBrain == nullptr) return;
+    launchForwardingDeadlineMs = nowMs + launchForwardingBoundMs;
+    if (!thisBrain->confirmsPairingForwarding(machine)) return;
+    for (const auto& [service, advertisers] : subscribedTo)
+      for (MeshNode *node : advertisers)
+      {
+        if (node == nullptr || !node->readyForPairingNotifications() || !node->advertisements.contains(service)) continue;
+        ContainerView *advertiser = static_cast<ContainerView *>(node);
+        if (advertiser->machine == machine || !thisBrain->confirmsPairingForwarding(advertiser->machine) ||
+            std::any_of(launchForwarding.begin(), launchForwarding.end(),
+                        [&](const LaunchForwarding& asked) { return asked.advertiser == advertiser->uuid; })) continue;
+        launchForwarding.push_back({advertiser->uuid, advertiser->machine->neuron.ioGeneration});
+        thisBrain->askPairingForwarding(advertiser, pairingAddress());
+      }
+  }
+
+  // Whether that was the last answer the launch waited for.
+  bool noteLaunchForwarding(uint128_t advertiserUUID)
+  {
+    return std::erase_if(launchForwarding, [&](const LaunchForwarding& asked) { return asked.advertiser == advertiserUUID; }) != 0 &&
+           launchForwarding.empty();
+  }
+
+  bool launchAwaitsForwarding(int64_t nowMs)
+  {
+    // A machine that lost its stream answers nothing more.
+    std::erase_if(launchForwarding, [&](const LaunchForwarding& asked) {
+      const ContainerView *advertiser = thisBrain->pairingContainer(asked.advertiser);
+      return advertiser == nullptr || !thisBrain->confirmsPairingForwarding(advertiser->machine) ||
+             advertiser->machine->neuron.ioGeneration != asked.askedIOGeneration;
+    });
+    if (launchForwarding.empty()) return false;
+    if (nowMs < launchForwardingDeadlineMs) return true;
+    std::fprintf(stderr, "brain launches containerUUID=%llu deploymentID=%llu although %zu of its services did not confirm within %lld ms "
+                 "that they can answer it\n",
+                 (unsigned long long)uuid, (unsigned long long)deploymentID, size_t(launchForwarding.size()),
+                 (long long)launchForwardingBoundMs);
+    launchForwarding.clear();
+    return false;
+  }
 
   bool holdsSubscriptionPairing(uint128_t secret) const
   {

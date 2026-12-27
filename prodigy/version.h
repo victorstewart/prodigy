@@ -20,7 +20,10 @@
 // Version 78 lets a Neuron accept the list of the containers whose wormholes
 // the master still knows, and confirm that a container can send to a peer.
 // Version 79 can belong to a fleet of clusters.
-constexpr inline uint64_t ProdigyBinaryVersion = 79;
+// Version 80 lets a Neuron keep its public routing while a new control stream
+// replays it, and keeps an index of the stateful storage that no container owns
+// any more, which it deletes only when the master names the copy.
+constexpr inline uint64_t ProdigyBinaryVersion = 80;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
@@ -47,6 +50,12 @@ constexpr inline uint64_t ProdigyFleetMinimumVersion = 79;
 constexpr inline uint64_t ProdigyMachineLeaveMinimumVersion = 79;
 // An older Brain or Neuron refuses an IPv4 and an IPv6 wormhole of one port.
 constexpr inline uint64_t ProdigySharedWormholeTargetMinimumVersion = 79;
+// An older Neuron refuses NeuronTopic::switchboardReplay, and an open request
+// that names its container's UUID.
+constexpr inline uint64_t ProdigySwitchboardReplayMinimumVersion = 80;
+// An older Neuron refuses NeuronTopic::statefulCopies, and a stop that keeps
+// the storage of the container. A plain stop deletes that storage.
+constexpr inline uint64_t ProdigyStatefulCopiesMinimumVersion = 80;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is

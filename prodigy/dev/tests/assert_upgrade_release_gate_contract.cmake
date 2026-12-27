@@ -70,6 +70,62 @@ foreach (NEEDLE IN ITEMS
    require_text("${GATE_TEXT}" "${NEEDLE}" "in-place evidence check")
 endforeach()
 
+# A lost record fails the qualification. Mothership journals the start of each
+# probe, fault and master sample before it happens, and no caller may ignore a
+# record that could not be written.
+foreach (NEEDLE IN ITEMS
+      "if (!prodigyUpgradeQualificationJournalWhole(*journal)) return fail("
+      "if (probeStarts.unfinished(input.updateDispatchedAtMs, input.completionObservedAtMs))"
+      "if (masterStarts.unfinished(input.updateDispatchedAtMs, INT64_MAX))"
+      "if (faultStarts.unfinished(0, input.completionObservedAtMs)) return fail(")
+   require_text("${GATE_TEXT}" "${NEEDLE}" "lost evidence check")
+endforeach()
+require_text("${MOTHERSHIP_TEXT}" "[[nodiscard]] static bool appendUpgradeQualificationJournal(" "checked journal writer")
+string(REGEX MATCH "\\(void\\)[ ]*(append|start|finish|journal)UpgradeQualification" IGNORED_RECORD "${MOTHERSHIP_TEXT}")
+if (IGNORED_RECORD)
+   message(FATAL_ERROR "upgrade release gate contract: a caller ignores a lost journal record: ${IGNORED_RECORD}")
+endif()
+function(require_order first second label)
+   string(FIND "${MOTHERSHIP_TEXT}" "${first}" _first)
+   string(FIND "${MOTHERSHIP_TEXT}" "${second}" _second)
+   if (_first EQUAL -1 OR _second EQUAL -1 OR NOT _first LESS _second)
+      message(FATAL_ERROR "upgrade release gate contract: ${label} is not journaled before it starts")
+   endif()
+endfunction()
+require_order("cluster, \"probes\", probeID, probeStartedMs" "const bool probed = " "a probe")
+
+# Every command that injects a fault writes its start before the provider acts
+# and its result afterwards.
+function(require_journaled_fault handler provider_call)
+   string(FIND "${MOTHERSHIP_TEXT}" "  void ${handler}(int argc, char *argv[])\n  {" _begin)
+   if (_begin EQUAL -1)
+      message(FATAL_ERROR "upgrade release gate contract: missing fault command ${handler}")
+   endif()
+   string(SUBSTRING "${MOTHERSHIP_TEXT}" ${_begin} -1 _body)
+   string(FIND "${_body}" "\n  }\n" _end)
+   string(SUBSTRING "${_body}" 0 ${_end} _body)
+   string(FIND "${_body}" "startUpgradeQualificationObservation(cluster, \"faults\", faultID, faultStartedMs, failure)" _start)
+   string(FIND "${_body}" "${provider_call}" _provider)
+   string(FIND "${_body}" "finishUpgradeQualificationFault(cluster, faultID" _finish)
+   if (_start EQUAL -1 OR NOT _start LESS _provider OR NOT _provider LESS _finish)
+      message(FATAL_ERROR "upgrade release gate contract: ${handler} does not journal its fault before and after the provider call")
+   endif()
+endfunction()
+require_journaled_fault(runFaultTestClusterContainerKill "mothershipRunVirtualDatacenterProvider(")
+require_journaled_fault(runFaultTestClusterManagementEndpoint "mothershipRunVirtualDatacenterProvider(")
+require_journaled_fault(runFaultTestCluster "mothershipFaultVirtualDatacenterProvider(")
+require_journaled_fault(runArmTestWorkerExecFault "mothershipRunVirtualDatacenterProvider(")
+require_journaled_fault(runFaultTestClusterMemberStorage "mothershipRunVirtualDatacenterProvider(")
+require_text("${GATE_TEXT}"
+   "const bool baseline = observedFor == dispatch && observedAtMs <= uint64_t(input.updateDispatchedAtMs);"
+   "baseline bound to its dispatch")
+require_text("${MOTHERSHIP_TEXT}" "const bool qualifying = hasUpgradeCluster && upgradeQualificationKept(upgradeCluster);"
+   "qualification case recognized before the dispatch")
+foreach (NEEDLE IN ITEMS "the qualification baseline is not recorded" "the qualification dispatch is not recorded")
+   require_text("${MOTHERSHIP_TEXT}" "${NEEDLE}\\n\");\n          exit(EXIT_FAILURE);" "stop before an unrecorded dispatch")
+endforeach()
+require_order("journal(\"master\", start);" "const bool pulled = pullUpgradeRolloutReport(" "a master sample")
+
 # Mothership calls the gate from both planUpgrade and updateProdigy, and the
 # only exemption is a registered disposable test cluster.
 require_text("${MOTHERSHIP_TEXT}" "return prodigyRequireUpgradeQualification(targetBundlePath, pair, &failure);" "gate call")

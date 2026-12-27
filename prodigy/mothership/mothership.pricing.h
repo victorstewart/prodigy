@@ -326,6 +326,26 @@ static inline void mothershipCountryDisplayFromKey(const String& key, String& di
   {
     display.assign("Norway"_ctv);
   }
+  else if (key.equal("austria"_ctv))
+  {
+    display.assign("Austria"_ctv);
+  }
+  else if (key.equal("chile"_ctv))
+  {
+    display.assign("Chile"_ctv);
+  }
+  else if (key.equal("denmark"_ctv))
+  {
+    display.assign("Denmark"_ctv);
+  }
+  else if (key.equal("qatar"_ctv))
+  {
+    display.assign("Qatar"_ctv);
+  }
+  else if (key.equal("saudiarabia"_ctv))
+  {
+    display.assign("Saudi Arabia"_ctv);
+  }
   else
   {
     display.assign(key);
@@ -725,7 +745,10 @@ static inline bool mothershipResolveGcpRegionCountry(const String& region, Strin
       {"europe-west12",           "italy"        },
       {"europe-central2",         "poland"       },
       {"europe-north1",           "finland"      },
+      {"europe-north2",           "sweden"       },
       {"europe-southwest1",       "spain"        },
+      {"me-central1",             "qatar"        },
+      {"me-central2",             "saudiarabia"  },
       {"me-west1",                "israel"       },
       {"africa-south1",           "southafrica"  },
       {"asia-east1",              "taiwan"       },
@@ -736,6 +759,8 @@ static inline bool mothershipResolveGcpRegionCountry(const String& region, Strin
       {"asia-south1",             "india"        },
       {"asia-south2",             "india"        },
       {"asia-southeast1",         "singapore"    },
+      {"asia-southeast2",         "indonesia"    },
+      {"asia-southeast3",         "thailand"     },
       {"australia-southeast1",    "australia"    },
       {"australia-southeast2",    "australia"    }
   };
@@ -769,32 +794,53 @@ static inline bool mothershipResolveAzureLocationCountry(const String& location,
       {"canadaeast",         "canada"            },
       {"mexicocentral",      "mexico"            },
       {"brazilsouth",        "brazil"            },
+      {"brazilsoutheast",    "brazil"            },
+      {"chilecentral",       "chile"             },
       {"northeurope",        "ireland"           },
       {"westeurope",         "netherlands"       },
+      {"austriaeast",        "austria"           },
+      {"belgiumcentral",     "belgium"           },
+      {"denmarkeast",        "denmark"           },
       {"uksouth",            "unitedkingdom"     },
       {"ukwest",             "unitedkingdom"     },
       {"francecentral",      "france"            },
+      {"francesouth",        "france"            },
       {"germanywestcentral", "germany"           },
+      {"germanynorth",       "germany"           },
       {"swedencentral",      "sweden"            },
       {"switzerlandnorth",   "switzerland"       },
+      {"switzerlandwest",    "switzerland"       },
       {"italynorth",         "italy"             },
       {"polandcentral",      "poland"            },
       {"spaincentral",       "spain"             },
       {"norwayeast",         "norway"            },
+      {"norwaywest",         "norway"            },
       {"southafricanorth",   "southafrica"       },
+      {"southafricawest",    "southafrica"       },
       {"uaenorth",           "unitedarabemirates"},
+      {"uaecentral",         "unitedarabemirates"},
+      {"qatarcentral",       "qatar"             },
+      {"saudiarabiaeast",    "saudiarabia"       },
       {"israelcentral",      "israel"            },
       {"centralindia",       "india"             },
+      {"indiasouthcentral",  "india"             },
       {"southindia",         "india"             },
       {"westindia",          "india"             },
       {"jioindiawest",       "india"             },
       {"japaneast",          "japan"             },
       {"japanwest",          "japan"             },
       {"koreacentral",       "southkorea"        },
+      {"koreasouth",         "southkorea"        },
       {"southeastasia",      "singapore"         },
+      {"malaysiawest",       "malaysia"          },
+      {"southeastasia3",     "malaysia"          },
+      {"indonesiacentral",   "indonesia"         },
       {"eastasia",           "hongkong"          },
+      {"taiwannorth",        "taiwan"            },
       {"australiaeast",      "australia"         },
       {"australiasoutheast", "australia"         },
+      {"australiacentral",   "australia"         },
+      {"australiacentral2",  "australia"         },
       {"newzealandnorth",    "newzealand"        }
   };
 

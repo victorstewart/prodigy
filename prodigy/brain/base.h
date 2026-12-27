@@ -115,6 +115,7 @@ public:
   bool osUpdateStopCapabilityAcknowledged = false;
   bool shardGrowthCapabilityAcknowledged = false;
   bool clientTrustCapabilityAcknowledged = false;
+  bool statefulCopiesCapabilityAcknowledged = false;
   bool transportCredentialCompactionCapabilityAcknowledged = false;
   bool retainedContainersCapabilityAcknowledged = false;
   // It reconciled with this master and has not been told which containers exist.
@@ -246,6 +247,7 @@ public:
     osUpdateStopCapabilityAcknowledged = false;
     shardGrowthCapabilityAcknowledged = false;
     clientTrustCapabilityAcknowledged = false;
+    statefulCopiesCapabilityAcknowledged = false;
     transportCredentialCompactionCapabilityAcknowledged = false;
     retainedContainersCapabilityAcknowledged = false;
     retainedContainersDue = false;
@@ -887,7 +889,9 @@ public:
   {
     (void)delayMs;
   }
-  virtual int64_t singleHolderNowMs(void) const { return Time::now<TimeResolution::ms>(); }
+  // Measures how long a holder's stream has been lost. A step of the wall
+  // clock must neither demote a holder early nor keep a lost one in the role.
+  virtual int64_t singleHolderNowMs(void) const { return Time::msSinceBoot(); }
   // Reserved application names by ID.  Pairings name each peer from here.
   bytell_hash_map<uint16_t, String> reservedApplicationNamesByID;
   // The name a container is told for an application, or empty when none is
@@ -956,6 +960,7 @@ public:
   // A subscriber is told of a pairing once the advertiser can send to it.
   static bool confirmsPairingForwarding(const Machine *machine);
   void askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress);
+  void retryLaunchesAwaitingForwarding(uint64_t deploymentID);
   void notePairingForwarding(const Machine *machine, uint128_t advertiser, uint128_t subscriberAddress);
   void releasePairingsAwaiting(const Machine *machine);
   void demoteSingleHolderForStreamLoss(ContainerView *holder);
@@ -1169,6 +1174,15 @@ public:
     (void)uuid;
     return false;
   }
+  // Peers whose topology names no gateway are taken to share this machine's.
+  void noteLocalGatewayChange(uint32_t previous4, uint32_t current4)
+  {
+    for (BrainView *peer : brains)
+    {
+      if (peer != nullptr && peer->gatewayPrivate4 == previous4) peer->gatewayPrivate4 = current4;
+    }
+  }
+
   virtual void adoptLocalMachineHardwareProfile(const MachineHardwareProfile& hardware)
   {
     (void)hardware;
@@ -1389,6 +1403,18 @@ public:
   // view is finally destroyed, and delivers outstanding notices to a member
   // once it is runtime ready.
   virtual void recordStatefulMemberRetirement(ContainerView *) {}
+  // Healthy, reporting to this master, and with a complete store. No member
+  // is healthy before it has recovered, but for one that started a new store.
+  virtual bool statefulMemberHoldsData(const ContainerView *) const { return false; }
+  // The store of this group, or of the whole application, starts empty,
+  // though earlier members may have had data.
+  static constexpr uint32_t everyShardGroup = UINT32_MAX;
+  virtual void noteStatefulStoreStartsEmpty(uint16_t, uint32_t) {}
+  // This version serves the data of the other one now: its rollout is over.
+  virtual void noteStatefulVersionReplaced(uint64_t, uint64_t) {}
+  // Sends the stop of a member that failed for good. What a member that was
+  // healthy had stored stays on its machine.
+  virtual void stopFailedMember(ContainerView *) {}
   // A member with a same-container update in flight keeps its UUID through
   // it; no destruction during that update is reported as a retirement.
   bool statefulInPlaceUpdateOwnsMember(uint128_t containerUUID, bool receiptPending) const
@@ -1566,6 +1592,7 @@ protected:
           processFD, unsigned(neuron->saddrLen), unsigned(neuron->daddrLen), adoptErrno);
       PRODIGY_DEBUG_FLUSH();
       ::close(processFD);
+      neuron->fd = -1;
       return false;
     }
 
@@ -2276,6 +2303,10 @@ public:
   // False while a new master still collects the machines' inventories.
   virtual bool knowsEveryWormholeContainer(void) const { return true; }
   void appendNeuronWormholeContainers(Machine *machine);
+  static bool acceptsSwitchboardReplay(const Machine *machine);
+  static bool acceptsStatefulCopies(const Machine *machine);
+  static uint8_t keptSwitchboardRoutes(const ContainerView *container, const Machine *machine);
+  bool appendNeuronSwitchboardReplay(Machine *machine, bool begin);
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

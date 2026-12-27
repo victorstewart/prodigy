@@ -401,6 +401,15 @@ static inline void prodigyConfigureMachineNeuronEndpoint(
     remoteCandidate = candidate;
     break;
   }
+  // Its own Neuron answers on every address that this machine holds, so a
+  // recorded address that it has lost must not part the two.
+  const bool ownMachine = localNeuron != nullptr && machine.uuid != 0 && machine.uuid == localNeuron->uuid;
+  if (ownMachine && localNeuron->private4.v4 != 0 && peerAddress.isNull() == false && candidateIsLocal(peerAddress) == false)
+  {
+    peerAddress = localNeuron->private4;
+    remoteCandidate = {};
+    (void)ClusterMachine::renderIPAddressLiteral(peerAddress, remoteCandidate.address);
+  }
   if (peerAddress.isNull())
   {
     machine.neuron.daddrLen = 0;

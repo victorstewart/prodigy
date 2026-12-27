@@ -1376,6 +1376,66 @@ static void testNvidiaInventoryCreatesUnifiedMemoryDevice(TestSuite& suite)
   fs::remove_all(directory, ignored);
 }
 
+static void testUnansweredProbeKeepsInventoryIncomplete(TestSuite& suite)
+{
+  namespace fs = std::filesystem;
+  std::string directory = prodigyTestScratchTemplate("prodigy-slow-inventory-XXXXXX");
+  const bool created = ::mkdtemp(directory.data()) != nullptr;
+  suite.expect(created, "slow_inventory_fixture_created");
+  if (created == false) return;
+  const auto write = [&](const char *name, const std::string& text) {
+    const std::string path = directory + "/" + name;
+    std::ofstream(path) << text;
+    fs::permissions(path, fs::perms::owner_all);
+  };
+  write(".profile", "PATH=" + directory + ":$PATH\nexport PATH\n");
+  write("ip", "#!/bin/sh\n"
+              "case \"$*\" in\n"
+              "*link*) echo '[{\"ifname\":\"eth0\",\"flags\":[\"UP\"],\"address\":\"02:00:00:00:00:01\"}]';;\n"
+              "*address*) echo '[{\"ifname\":\"eth0\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"192.0.2.10\",\"prefixlen\":24}]}]';;\n"
+              "*) exit 2;;\n"
+              "esac\n");
+  write("nvidia-smi", "#!/bin/sh\nexit 9\n");
+  write("lspci", "#!/bin/sh\nexit 1\n");
+
+  // The machine offers some storage even without what lsblk would list.
+  ScopedEnvironmentValue home("HOME", directory.c_str());
+  ScopedEnvironmentValue devMode("PRODIGY_DEV_MODE", "1");
+  ScopedEnvironmentValue devStorage("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", directory.c_str());
+  ProdigyMachineHardwareCollectorOptions options = {};
+  options.collectOptionalBenchmarks = false;
+
+  MachineHardwareProfile hardware = {};
+  write("lsblk", "#!/bin/sh\nexec sleep 30\n");
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete == false && stringContains(hardware.inventoryFailure, "no answer from lsblk (inventory)"),
+               "inventory_with_an_unanswered_disk_probe_is_incomplete");
+
+  options.acceptUnansweredProbes = true;
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete, "inventory_with_an_unanswered_disk_probe_can_be_accepted");
+
+  options.acceptUnansweredProbes = false;
+  write("lsblk", "#!/bin/sh\nexit 1\n");
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete, "inventory_accepts_a_disk_probe_that_refuses");
+  suite.expect(prodigyUnansweredToolRun(hardware.captures, "nvidia-smi"_ctv) == nullptr, "gpu_probe_that_refuses_is_an_answer");
+
+  // A driver that first has to initialize a few GPUs.
+  write("nvidia-smi", "#!/bin/sh\nsleep 6\necho '00000000:41:00.0, NVIDIA A10, 23028'\n");
+  write("nvidia-modprobe", "#!/bin/sh\nexit 0\n");
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete && hardware.gpus.empty() &&
+                   prodigyUnansweredToolRun(hardware.captures, "nvidia-smi"_ctv) != nullptr,
+               "slow_gpu_probe_does_not_hold_up_the_inventory_and_is_noted");
+  options.gpuProbeTimeoutSeconds = 30;
+  prodigyCollectGpuInventory(hardware.gpus, options);
+  suite.expect(hardware.gpus.size() == 1, "slow_gpu_probe_answers_within_its_second_limit");
+
+  std::error_code ignored;
+  fs::remove_all(directory, ignored);
+}
+
 int main(int argc, char *argv[])
 {
   if (argc > 1 && std::strcmp(argv[1], ProdigyDiskWearReader::mode) == 0) return diskWearTestDrive(argc, argv);
@@ -1393,6 +1453,7 @@ int main(int argc, char *argv[])
   testTransparentHugepagePolicy(suite);
   testLspciGpuInventory(suite);
   testNvidiaInventoryCreatesUnifiedMemoryDevice(suite);
+  testUnansweredProbeKeepsInventoryIncomplete(suite);
 
   {
     String output = {};
@@ -1683,7 +1744,7 @@ int main(int argc, char *argv[])
     Vector<ProdigyLsblkRow> rows = {};
     suite.expect(
         prodigyParseLsblkJSON(
-            "{\"blockdevices\":[{\"name\":\"nvme0n1\",\"kname\":\"nvme0n1\",\"path\":\"/dev/nvme0n1\",\"type\":\"disk\",\"size\":21474836480,\"model\":\"Amazon Elastic Block Store\",\"serial\":\"vol0123\",\"wwn\":\"eui.abc\",\"rota\":0,\"tran\":\"nvme\",\"log-sec\":512,\"phy-sec\":4096,\"mountpoints\":[null],\"children\":[{\"name\":\"nvme0n1p1\",\"path\":\"/dev/nvme0n1p1\",\"type\":\"part\",\"size\":21473787904,\"mountpoints\":[\"/\"]}]}]}"_ctv,
+            "{\"blockdevices\":[{\"name\":\"nvme0n1\",\"kname\":\"nvme0n1\",\"path\":\"/dev/nvme0n1\",\"type\":\"disk\",\"size\":21474836480,\"model\":\"Amazon Elastic Block Store\",\"serial\":\"vol0123\",\"wwn\":\"eui.abc\",\"rota\":false,\"tran\":\"nvme\",\"log-sec\":512,\"phy-sec\":4096,\"mountpoints\":[null],\"children\":[{\"name\":\"nvme0n1p1\",\"path\":\"/dev/nvme0n1p1\",\"type\":\"part\",\"size\":21473787904,\"mountpoints\":[\"/\"]}]}]}"_ctv,
             rows),
         "parse_lsblk_json");
     suite.expect(rows.size() == 2, "parse_lsblk_json_rows");
@@ -1695,6 +1756,37 @@ int main(int argc, char *argv[])
     suite.expect(rows[0].physicalSectorBytes == 4096, "parse_lsblk_json_phy_sec");
     suite.expect(prodigyParseDiskBus(rows[0].transport, rows[0].name) == MachineDiskBus::pcie, "parse_disk_bus_pcie");
     suite.expect(prodigyParseDiskKind(rows[0]) == MachineDiskKind::nvme, "parse_disk_kind_nvme");
+  }
+
+  {
+    Vector<ProdigyLsblkRow> rows = {};
+    suite.expect(
+        prodigyParseLsblkJSON(
+            "{\"blockdevices\":[{\"name\":\"sda\",\"type\":\"disk\",\"size\":8001563222016,\"rota\":true,\"tran\":\"sata\"},"
+            "{\"name\":\"sdb\",\"type\":\"disk\",\"size\":960197124096,\"rota\":false,\"tran\":\"sata\"}]}"_ctv,
+            rows) && rows.size() == 2,
+        "parse_lsblk_json_rotational_rows");
+    suite.expect(rows.size() == 2 && prodigyParseDiskKind(rows[0]) == MachineDiskKind::hdd &&
+                     prodigyParseDiskKind(rows[1]) == MachineDiskKind::ssd,
+                 "parse_disk_kind_tells_hdd_from_ssd");
+  }
+
+  {
+    // A data disk whose first partition is swap still offers its data mount.
+    Vector<ProdigyLsblkRow> rows = {};
+    Vector<MachineDiskHardwareProfile> disks = {};
+    suite.expect(
+        prodigyParseLsblkJSON(
+            "{\"blockdevices\":[{\"name\":\"sda\",\"type\":\"disk\",\"size\":960197124096,\"mountpoints\":[null],\"children\":["
+            "{\"name\":\"sda1\",\"type\":\"part\",\"size\":8589934592,\"mountpoints\":[\"[SWAP]\"]},"
+            "{\"name\":\"sda2\",\"type\":\"part\",\"size\":951606140928,\"mountpoints\":[\"/srv/data\"]}]},"
+            "{\"name\":\"sdb\",\"type\":\"disk\",\"size\":8589934592,\"mountpoints\":[\"[SWAP]\"]}]}"_ctv,
+            rows),
+        "parse_lsblk_json_swap_rows");
+    prodigyBuildDisksFromLsblkRows(rows, disks);
+    Vector<String> mounts = {};
+    prodigyCollectUniqueContainerStorageMountPaths(disks, mounts);
+    suite.expect(mounts.size() == 1 && mounts[0] == "/srv/data"_ctv, "swap_is_no_container_storage_mount");
   }
 
   {
@@ -1724,6 +1816,30 @@ int main(int argc, char *argv[])
     suite.expect(disks.size() >= 1 && disks[0].mountPath == "/tmp"_ctv, "dev_storage_mounts_first_path");
     suite.expect(disks.size() >= 2 && disks[1].mountPath == "/var/tmp"_ctv, "dev_storage_mounts_second_path");
     suite.expect(disks.size() >= 1 && disks[0].benchmark.failure == "dev injected storage mount"_ctv, "dev_storage_mounts_mark_benchmark");
+
+    // The disk of the machine that runs the test cluster is not storage of its machines.
+    auto storageFilesystems = [](Vector<MachineDiskHardwareProfile> seen) {
+      const size_t before = seen.size();
+      uint64_t devices = 0;
+      prodigyAppendContainerStorageFilesystems(seen, [&](const String&, uint64_t& sizeMB, uint64_t& device) {
+        sizeMB = 1024;
+        device = ++devices;
+        return true;
+      });
+      String paths = {};
+      for (size_t index = before; index < seen.size(); ++index)
+      {
+        paths.append(seen[index].mountPath);
+        paths.append(" "_ctv);
+      }
+      return paths;
+    };
+    MachineDiskHardwareProfile inherited = {};
+    inherited.mountPath = "/inherited"_ctv;
+    disks.push_back(inherited);
+    suite.expect(storageFilesystems(disks) == "/containers /tmp /var/tmp "_ctv, "dev_storage_mounts_are_the_only_storage");
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", "", 1);
+    suite.expect(storageFilesystems(disks) == "/containers /inherited /tmp /var/tmp "_ctv, "storage_mounts_come_from_the_disks_without_a_list");
 
     if (savedDevMode != nullptr)
     {

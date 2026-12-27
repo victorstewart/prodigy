@@ -490,6 +490,7 @@ public:
   uint128_t clusterUUID = 0;
   MothershipClusterDeploymentMode deploymentMode = MothershipClusterDeploymentMode::local;
   MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
+  // Only clusters of older versions have it; createCluster sets it to false.
   bool includeLocalMachine = true;
   MothershipClusterProvider provider = MothershipClusterProvider::unknown;
   MachineCpuArchitecture architecture = MachineCpuArchitecture::unknown;

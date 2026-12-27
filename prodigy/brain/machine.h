@@ -617,6 +617,9 @@ public:
   int32_t sharedCPUMillis_available = 0;
   int32_t memoryMB_available = 0;
   int32_t storageMB_available = 0;
+  // The size of each stateful copy that takes space here without a container,
+  // as it is charged in the two storage figures.
+  Vector<uint32_t> statefulCopyStorageMB;
   bool quotaRoot = false;
   StoragePools storageCapacity;
   StoragePools storageReserved;
@@ -781,6 +784,8 @@ public:
   // syncs on that stream replay idempotently and never reset again.
   bool switchboardBaselineEstablished = false;
   uint64_t switchboardBaselineIOGeneration = 0;
+  // The control stream whose Neuron still waits for the end of the replay.
+  uint64_t switchboardReplayIOGeneration = 0;
   bytell_hash_set<uint32_t> usedContainerFragments;
 
   bool containerFragmentAvailable(uint8_t fragment, const std::bitset<256>& reserved = {}) const

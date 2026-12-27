@@ -686,6 +686,31 @@ static inline bool mothershipLocalMembershipCleanupIntentEqual(
   return leftBytes == rightBytes;
 }
 
+// One stored row, as a vault outside this registry keeps it.
+class MothershipVaultRow {
+public:
+  String family;
+  String key;
+  String value;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipVaultRow& row)
+{
+  serializer.text1b(row.family, 256);
+  serializer.text1b(row.key, 1024);
+  serializer.text1b(row.value, UINT32_MAX);
+}
+
+// What a vault keeps as rows. The fleet pool belongs to no cluster.
+enum class MothershipVaultRows : uint8_t {
+  fleetPool,
+  delegatedOrigin,
+  membershipCleanup,
+  runtimeRecovery,
+  statefulReseed,
+};
+
 class MothershipClusterRegistry {
 private:
 
@@ -2310,11 +2335,20 @@ private:
       {
         cluster.architecture = localArchitecture;
       }
-      else if (cluster.architecture != localArchitecture)
+      else if (mothershipClusterUsesVirtualDatacenter(cluster) && cluster.architecture != localArchitecture)
       {
         if (failure)
         {
-          failure->assign("local and test cluster architecture must match Mothership"_ctv);
+          failure->assign("test cluster architecture must match Mothership"_ctv);
+        }
+        return false;
+      }
+      else if (prodigyMachineCpuArchitectureSupportedTarget(cluster.architecture) == false)
+      {
+        // The machines of a local cluster are other ones than Mothership's.
+        if (failure)
+        {
+          failure->assign("local clusters require architecture=x86_64|aarch64"_ctv);
         }
         return false;
       }
@@ -2727,7 +2761,7 @@ private:
       {
         if (failure)
         {
-          failure->assign("local clusters without includeLocalMachine require adopted machines");
+          failure->assign("list the cluster's machines in machines, each with an SSH address; the machine that runs Mothership is never one of them"_ctv);
         }
         return false;
       }
@@ -3734,7 +3768,8 @@ public:
   // until it is wiped or the operator confirms that it is gone.
   bool recordUnwipedLocalClusterMachines(uint128_t clusterUUID, const String& desiredSpecSHA256,
                                          const Vector<MothershipProdigyClusterMachine>& machines,
-                                         MothershipLocalMembershipCleanupRecord& recorded, String *failure = nullptr)
+                                         MothershipLocalMembershipCleanupRecord& recorded, String *failure = nullptr,
+                                         bool confirmedGone = false)
   {
     G6OperationLock lock;
     String loadFailure = {};
@@ -3744,8 +3779,10 @@ public:
       if (!loadFailure.equal("record not found"_ctv)) { if (failure) *failure = loadFailure; return false; }
       recorded.clusterUUID = clusterUUID;
       recorded.desiredSpecSHA256 = desiredSpecSHA256;
+      recorded.membershipCommitted = true;
     }
-    recorded.membershipCommitted = true;
+    // A statement about one machine does not settle whether the others left.
+    if (confirmedGone == false) recorded.membershipCommitted = true;
     for (const auto& machine : machines)
       if (std::none_of(recorded.machines.begin(), recorded.machines.end(),
                        [&](const auto& entry) { return entry.machine.uuid == machine.uuid; }))
@@ -3754,6 +3791,9 @@ public:
         entry.machine = machine;
         recorded.machines.push_back(std::move(entry));
       }
+    if (confirmedGone)
+      for (auto& entry : recorded.machines)
+        if (std::any_of(machines.begin(), machines.end(), [&](const auto& machine) { return machine.uuid == entry.machine.uuid; })) entry.cleaned = true;
     if (!mothershipLocalMembershipCleanupRecordValid(recorded))
     { if (failure) failure->assign("local cluster removal cleanup is invalid"_ctv); return false; }
     String key = {}, encoded = {}; key.assignItoh(clusterUUID);
@@ -4774,7 +4814,12 @@ public:
       return false;
     }
     RemoteRuntimeRecoveryLock lock = {};
-    if (!lockRemoteRuntimeRecovery(lock, failure)) return false;
+    return lockRemoteRuntimeRecovery(lock, failure) && remoteRuntimeRecoveryPendingLocked(clusterUUID, pending, failure);
+  }
+
+  bool remoteRuntimeRecoveryPendingLocked(uint128_t clusterUUID, bool& pending, String *failure)
+  {
+    pending = false;
     Vector<String> cohorts = {};
     if (!db.listValues(remoteRuntimeRecoveryCohortsColumnFamily, cohorts, failure)) return false;
     for (const String& bytes : cohorts)
@@ -6798,6 +6843,280 @@ public:
     return db.write(clustersByUUIDColumnFamily, key, cluster.name, failure) &&
            db.write(clustersColumnFamily, cluster.name, bytes, failure);
   }
+
+private:
+
+  static Vector<String> vaultRowFamilies(MothershipVaultRows kind)
+  {
+    Vector<String> families = {};
+    if (kind == MothershipVaultRows::fleetPool) families.push_back(publicIPv6FleetPoolColumnFamily);
+    else if (kind == MothershipVaultRows::delegatedOrigin) families.push_back(delegatedPublicIPv6OriginsColumnFamily);
+    else if (kind == MothershipVaultRows::membershipCleanup) families.push_back(localMembershipCleanupColumnFamily);
+    else if (kind == MothershipVaultRows::statefulReseed) families.push_back(statefulReseedColumnFamily);
+    else
+    {
+      // A cohort is read through its admission and handoff, so it is written last.
+      families.push_back(upgradeAdmissionsColumnFamily);
+      families.push_back(remoteRuntimeRecoveryHandoffsColumnFamily);
+      families.push_back(remoteRuntimeRecoveryCohortsColumnFamily);
+    }
+    return families;
+  }
+
+  // The cluster and the key that a stored value itself names. The store lists
+  // values without their keys. False for a value that this version cannot read.
+  static bool vaultRowIdentity(const String& family, const String& value, uint128_t& clusterUUID, String& key)
+  {
+    clusterUUID = 0;
+    key.clear();
+    if (family.equals(publicIPv6FleetPoolColumnFamily))
+    {
+      MothershipPublicIPv6FleetPool pool = {};
+      key.assign("company"_ctv);
+      return BitseryEngine::deserializeSafe(value, pool) && pool.protocolVersion == MothershipPublicIPv6FleetPool::version;
+    }
+    if (family.equals(delegatedPublicIPv6OriginsColumnFamily))
+    {
+      MothershipDelegatedPublicIPv6Origin origin = {};
+      if (!BitseryEngine::deserializeSafe(value, origin) || origin.protocolVersion != MothershipDelegatedPublicIPv6Origin::version) return false;
+      clusterUUID = origin.siteClusterUUID;
+      key.assignItoh(clusterUUID);
+    }
+    else if (family.equals(localMembershipCleanupColumnFamily))
+    {
+      MothershipLocalMembershipCleanupRecord cleanup = {};
+      if (!BitseryEngine::deserializeSafe(value, cleanup) || !mothershipLocalMembershipCleanupRecordValid(cleanup)) return false;
+      clusterUUID = cleanup.clusterUUID;
+      key.assignItoh(clusterUUID);
+    }
+    else if (family.equals(upgradeAdmissionsColumnFamily))
+    {
+      MothershipUpgradeAdmissionRecord admission = {};
+      if (!BitseryEngine::deserializeSafe(value, admission) || admission.operationID == 0) return false;
+      clusterUUID = admission.clusterUUID;
+      remoteRuntimeRecoveryKey(clusterUUID, admission.operationID, key);
+    }
+    else if (family.equals(remoteRuntimeRecoveryHandoffsColumnFamily))
+    {
+      MothershipRemoteRuntimeRecoveryHandoffRecord handoff = {};
+      if (!BitseryEngine::deserializeSafe(value, handoff) || !remoteRuntimeRecoveryHandoffValid(handoff)) return false;
+      clusterUUID = handoff.clusterUUID;
+      remoteRuntimeRecoveryHandoffKey(clusterUUID, handoff.parentOperationID, key);
+    }
+    else if (family.equals(remoteRuntimeRecoveryCohortsColumnFamily))
+    {
+      MothershipRemoteRuntimeRecoveryCohortRecord cohort = {};
+      if (!BitseryEngine::deserializeSafe(value, cohort) || !remoteRuntimeRecoveryCohortValid(cohort)) return false;
+      clusterUUID = cohort.clusterUUID;
+      remoteRuntimeRecoveryKey(clusterUUID, cohort.operationID, key);
+    }
+    else if (family.equals(statefulReseedColumnFamily))
+    {
+      MothershipStatefulReseedStageRecord stage = {};
+      if (BitseryEngine::deserializeSafe(value, stage) && mothershipStatefulReseedStageRecordValid(stage))
+      {
+        clusterUUID = stage.intent.stale.targetClusterUUID;
+        key = statefulReseedStageKey(stage.intent.stale.targetContainerUUID);
+      }
+      else
+      {
+        MothershipStatefulReseedIntent intent = {};
+        if (!statefulReseedRowIntent(value, intent)) return false;
+        clusterUUID = intent.stale.targetClusterUUID;
+        key = statefulReseedRecordKey(intent.stale.targetContainerUUID);
+      }
+    }
+    return clusterUUID != 0;
+  }
+
+  static bool statefulReseedRowIntent(const String& value, MothershipStatefulReseedIntent& intent, bool *finished = nullptr)
+  {
+    MothershipStatefulReseedRecord record = {};
+    if (!BitseryEngine::deserializeSafe(value, record) || !mothershipStatefulReseedRecordValid(record))
+    {
+      MothershipStatefulReseedRecordLegacy legacy = {};
+      if (!BitseryEngine::deserializeSafe(value, legacy)) return false;
+      record = {};
+      record.intent = std::move(legacy.intent); record.cut = std::move(legacy.cut);
+      record.authorityDispatched = legacy.authorityDispatched; record.receipt = std::move(legacy.receipt);
+      record.retirementConfirmed = legacy.retirementConfirmed; record.manifestVersion = 0;
+      if (!mothershipStatefulReseedRecordValid(record)) return false;
+    }
+    intent = std::move(record.intent);
+    if (finished) *finished = record.retirementConfirmed;
+    return true;
+  }
+
+public:
+
+  // The rows of one kind that another Mothership would need to take over this
+  // cluster, in the order in which they must be written. A finished recovery
+  // or reseed needs none.
+  bool readVaultRows(MothershipVaultRows kind, uint128_t clusterUUID, Vector<MothershipVaultRow>& rows, String *failure = nullptr)
+  {
+    rows.clear();
+    RemoteRuntimeRecoveryLock lock = {};
+    if (kind == MothershipVaultRows::runtimeRecovery && !lockRemoteRuntimeRecovery(lock, failure)) return false;
+    return readVaultRowsLocked(kind, clusterUUID, rows, failure);
+  }
+
+private:
+
+  bool readVaultRowsLocked(MothershipVaultRows kind, uint128_t clusterUUID, Vector<MothershipVaultRow>& rows, String *failure)
+  {
+    rows.clear();
+    if (kind == MothershipVaultRows::runtimeRecovery)
+    {
+      bool pending = false;
+      if (!remoteRuntimeRecoveryPendingLocked(clusterUUID, pending, failure)) return false;
+      if (!pending) return true;
+    }
+    auto section = db.section();
+    for (const String& family : vaultRowFamilies(kind))
+    {
+      Vector<String> values = {};
+      if (!db.listValues(family, values, failure)) return false;
+      for (const String& value : values)
+      {
+        MothershipVaultRow row = {};
+        uint128_t owner = 0;
+        String stored = {}, readFailure = {};
+        if (!vaultRowIdentity(family, value, owner, row.key))
+        {
+          // Admissions of older versions stay behind and are planned again.
+          if (family.equals(upgradeAdmissionsColumnFamily)) continue;
+          if (failure) failure->snprintf<"the registry holds an unreadable {} record"_ctv>(family);
+          return false;
+        }
+        if (owner != clusterUUID && kind != MothershipVaultRows::fleetPool) continue;
+        if (!db.read(family, row.key, stored, &readFailure) || !stored.equals(value))
+        {
+          if (failure) failure->snprintf<"the registry holds a misplaced {} record"_ctv>(family);
+          return false;
+        }
+        row.family = family;
+        row.value = value;
+        rows.push_back(std::move(row));
+      }
+    }
+    if (kind == MothershipVaultRows::runtimeRecovery) dropFinishedRecoveryRows(rows);
+    if (kind == MothershipVaultRows::statefulReseed) dropFinishedReseedRows(rows);
+    return true;
+  }
+
+public:
+
+  // Makes the rows of one kind exactly these. A row that the kind does not
+  // hold, or that names another cluster or key, is refused before any write.
+  bool replaceVaultRows(MothershipVaultRows kind, uint128_t clusterUUID, const Vector<MothershipVaultRow>& rows, String *failure = nullptr)
+  {
+    // The lock that the writers of these rows take.
+    BGPOriginPolicyLock policyLock = {};
+    G6OperationLock operationLock;
+    RemoteRuntimeRecoveryLock recoveryLock = {};
+    if (kind == MothershipVaultRows::runtimeRecovery ? !lockRemoteRuntimeRecovery(recoveryLock, failure)
+        : kind == MothershipVaultRows::fleetPool || kind == MothershipVaultRows::delegatedOrigin ? !lockBGPOriginPolicy(policyLock, failure)
+                                                                                                 : !lockG6Operations(operationLock, failure)) return false;
+    const Vector<String> families = vaultRowFamilies(kind);
+    for (const MothershipVaultRow& row : rows)
+    {
+      uint128_t owner = 0;
+      String key = {};
+      if (std::none_of(families.begin(), families.end(), [&](const String& family) { return family.equals(row.family); }) ||
+          !vaultRowIdentity(row.family, row.value, owner, key) || !key.equals(row.key) ||
+          (kind != MothershipVaultRows::fleetPool && owner != clusterUUID))
+      {
+        if (failure) failure->assign("the copy holds a record that does not belong to it"_ctv);
+        return false;
+      }
+    }
+    Vector<MothershipVaultRow> current = {};
+    if (!readVaultRowsLocked(kind, clusterUUID, current, failure)) return false;
+    const auto within = [](const Vector<MothershipVaultRow>& all, const MothershipVaultRow& row) {
+      return std::any_of(all.begin(), all.end(), [&](const auto& other) { return other.family.equals(row.family) && other.key.equals(row.key); });
+    };
+    // Readers follow a cohort to its admission, so cohorts go first.
+    for (size_t index = current.size(); index-- > 0;)
+      if (!within(rows, current[index]) && !db.remove(current[index].family, current[index].key, failure)) return false;
+    for (const String& family : families)
+      for (const MothershipVaultRow& row : rows)
+        if (row.family.equals(family) && !db.write(row.family, row.key, row.value, failure)) return false;
+    return true;
+  }
+
+  // The recoveries that these rows leave unfinished.
+  static Vector<uint128_t> vaultRowRecoveryOperations(const Vector<MothershipVaultRow>& rows)
+  {
+    Vector<uint128_t> operations = {};
+    for (const MothershipVaultRow& row : rows)
+    {
+      MothershipRemoteRuntimeRecoveryCohortRecord cohort = {};
+      if (row.family.equals(remoteRuntimeRecoveryCohortsColumnFamily) && BitseryEngine::deserializeSafe(row.value, cohort) &&
+          !remoteRuntimeRecoveryTerminal(cohort.phase)) operations.push_back(cohort.operationID);
+    }
+    return operations;
+  }
+
+private:
+
+  // Keeps every unfinished cohort, the cohorts that it was handed off to, and
+  // the handoffs and admissions that bind them.
+  static void dropFinishedRecoveryRows(Vector<MothershipVaultRow>& rows)
+  {
+    Vector<uint128_t> kept = vaultRowRecoveryOperations(rows);
+    const auto keeps = [&](uint128_t operation) { return std::find(kept.begin(), kept.end(), operation) != kept.end(); };
+    for (bool grew = true; grew;)
+    {
+      grew = false;
+      for (const MothershipVaultRow& row : rows)
+      {
+        MothershipRemoteRuntimeRecoveryHandoffRecord handoff = {};
+        if (!row.family.equals(remoteRuntimeRecoveryHandoffsColumnFamily) || !BitseryEngine::deserializeSafe(row.value, handoff)) continue;
+        const bool parent = keeps(handoff.parentOperationID), child = keeps(handoff.childOperationID);
+        if (parent == child) continue;
+        kept.push_back(parent ? handoff.childOperationID : handoff.parentOperationID);
+        grew = true;
+      }
+    }
+    std::erase_if(rows, [&](const MothershipVaultRow& row) {
+      if (row.family.equals(remoteRuntimeRecoveryHandoffsColumnFamily))
+      {
+        MothershipRemoteRuntimeRecoveryHandoffRecord handoff = {};
+        return !BitseryEngine::deserializeSafe(row.value, handoff) || !keeps(handoff.parentOperationID);
+      }
+      if (row.family.equals(upgradeAdmissionsColumnFamily))
+      {
+        MothershipUpgradeAdmissionRecord admission = {};
+        return !BitseryEngine::deserializeSafe(row.value, admission) || !keeps(admission.operationID);
+      }
+      MothershipRemoteRuntimeRecoveryCohortRecord cohort = {};
+      return !BitseryEngine::deserializeSafe(row.value, cohort) || !keeps(cohort.operationID);
+    });
+  }
+
+  // A reseed ends when the Brain confirms the retirement of the stale member.
+  // Its stage ends with it, unless the stage already belongs to a later one.
+  static void dropFinishedReseedRows(Vector<MothershipVaultRow>& rows)
+  {
+    Vector<MothershipStatefulReseedIntent> ended = {};
+    for (const MothershipVaultRow& row : rows)
+    {
+      MothershipStatefulReseedIntent intent = {};
+      bool finished = false;
+      if (statefulReseedRowIntent(row.value, intent, &finished) && finished &&
+          row.key.equals(statefulReseedRecordKey(intent.stale.targetContainerUUID))) ended.push_back(std::move(intent));
+    }
+    std::erase_if(rows, [&](const MothershipVaultRow& row) {
+      return std::any_of(ended.begin(), ended.end(), [&](const MothershipStatefulReseedIntent& intent) {
+        if (row.key.equals(statefulReseedRecordKey(intent.stale.targetContainerUUID))) return true;
+        MothershipStatefulReseedStageRecord stage = {};
+        return row.key.equals(statefulReseedStageKey(intent.stale.targetContainerUUID)) &&
+               BitseryEngine::deserializeSafe(row.value, stage) && mothershipStatefulReseedStageMatchesIntent(stage, intent);
+      });
+    });
+  }
+
+public:
 
   bool removeClusterByIdentity(const String& identity, String *failure = nullptr)
   {

@@ -1,6 +1,6 @@
 # Run on private or existing cloud machines
 
-Use a `deploymentMode: "remote"` cluster to adopt machines that already exist. This is separate from the disposable `deploymentMode: "test"` cluster: the test path creates its own virtual datacenter and never adopts a local host or a remote machine. `deploymentMode: "local"` has local-membership semantics and is not the private-machine path.
+Use a `deploymentMode: "remote"` cluster to adopt machines that already exist. This is separate from the disposable `deploymentMode: "test"` cluster: the test path creates its own virtual datacenter and never adopts a local host or a remote machine. For machines without a cloud provider, use `deploymentMode: "local"` and list them in `machines`; its [membership commands](../reference/cli.md#machines-removed-from-a-cluster-that-lists-its-machines) differ. Prodigy never runs directly on the machine that runs Mothership; there it runs only inside an isolated test cluster.
 
 The canonical inventory shape is the checked-in [adopted AWS machine template](../../dev/tests/manual/aws/create_cluster.remote.machines.aws.template.json). Its `machines[]` entry is the provider-neutral part of the remote inventory: it records whether the machine is a Brain, its SSH endpoint, its private and public addresses, and its ownership mode. The AWS-specific `cloud` object identifies the existing provider machine. Use the matching [AWS manual flow](../../dev/tests/manual/aws/README.md) for the current managed and adopted AWS prerequisites.
 

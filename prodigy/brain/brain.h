@@ -789,7 +789,20 @@ inline void BrainBase::notePairingForwarding(const Machine *machine, uint128_t a
   for (const auto& [service, nodes] : advertiser->advertisingTo)
     for (MeshNode *node : nodes)
       if (node->pairingAddress() == subscriberAddress) subscribers.push_back(static_cast<ContainerView *>(node));
-  for (ContainerView *subscriber : subscribers) subscriber->deliverAwaitedSubscriptions(advertiserUUID);
+  Vector<uint64_t> launching = {};
+  for (ContainerView *subscriber : subscribers)
+  {
+    subscriber->deliverAwaitedSubscriptions(advertiserUUID);
+    if (subscriber->noteLaunchForwarding(advertiserUUID)) launching.push_back(subscriber->deploymentID);
+  }
+  // A launch can fail at once and free its view.
+  for (uint64_t deploymentID : launching) retryLaunchesAwaitingForwarding(deploymentID);
+}
+
+inline void BrainBase::retryLaunchesAwaitingForwarding(uint64_t deploymentID)
+{
+  if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second != nullptr)
+    it->second->retryLaunchesAwaitingForwarding();
 }
 
 // A machine that lost its stream answers nothing more. Its forwarding may well
@@ -952,7 +965,10 @@ static inline bool prodigyQueueSwitchboardWormholeOperation(Machine *machine,
   String serialized = {};
   SwitchboardWormholeOperation wire = operation;
   BitseryEngine::serialize(serialized, wire);
-  Message::construct(machine->neuron.wBuffer, NeuronTopic::openSwitchboardWormholes, serialized);
+  if (container != nullptr && container->uuid != 0 && BrainBase::acceptsSwitchboardReplay(machine))
+    Message::construct(machine->neuron.wBuffer, NeuronTopic::openSwitchboardWormholes, serialized, container->uuid);
+  else
+    Message::construct(machine->neuron.wBuffer, NeuronTopic::openSwitchboardWormholes, serialized);
   if (container != nullptr && machine != nullptr && machine->fragment != 0 &&
       container->wormholeRuntimePendingMachines.contains(machine->fragment))
   {
@@ -1052,6 +1068,74 @@ inline void BrainBase::appendNeuronWormholeContainers(Machine *machine)
   Message::construct(machine->neuron.wBuffer, NeuronTopic::switchboardWormholeContainers, containerIDs);
 }
 
+inline bool BrainBase::acceptsSwitchboardReplay(const Machine *machine)
+{
+  return machine != nullptr && machine->neuron.ioGeneration != 0 &&
+         machine->neuron.reportedBinaryVersionIOGeneration == machine->neuron.ioGeneration &&
+         machine->neuron.reportedBinaryVersion >= ProdigySwitchboardReplayMinimumVersion;
+}
+
+inline bool BrainBase::acceptsStatefulCopies(const Machine *machine)
+{
+  return machine != nullptr && machine->neuron.ioGeneration != 0 &&
+         machine->neuron.reportedBinaryVersionIOGeneration == machine->neuron.ioGeneration &&
+         machine->neuron.reportedBinaryVersion >= ProdigyStatefulCopiesMinimumVersion;
+}
+
+// The routes of a container that the machine may go on serving while a new
+// control stream replays them, from what the master knows now.
+inline uint8_t BrainBase::keptSwitchboardRoutes(const ContainerView *container, const Machine *machine)
+{
+  const ContainerState serving = container->serviceState();
+  const bool running = serving == ContainerState::healthy || serving == ContainerState::crashedRestarting;
+  // Its own machine opens a container's routes at launch.
+  const bool local = container->machine == machine;
+  const bool starting = local && serving == ContainerState::scheduled;
+  uint8_t routes = 0;
+  if ((container->wormholes.empty() == false || container->wormholeRuntimeDesired.empty() == false) &&
+      (running || starting) && container->switchboardAdmissionWithheld == false)
+    routes |= SwitchboardReplayOwner::wormholes;
+  if (local && container->whiteholes.empty() == false && (running || starting)) routes |= SwitchboardReplayOwner::whiteholes;
+  return routes;
+}
+
+// Brackets the replay on a new control stream, so that the Neuron forwards
+// throughout and still ends with this master's routes only.
+inline bool BrainBase::appendNeuronSwitchboardReplay(Machine *machine, bool begin)
+{
+  const bool complete = knowsEveryWormholeContainer();
+  if (!begin && !complete) return false;
+  SwitchboardReplayOwners kept = {}, withdrawn = {};
+  bytell_hash_map<uint32_t, uint128_t> keptIDs;
+  for (const auto& [uuid, container] : containers)
+  {
+    if (container == nullptr || container->machine == nullptr || container->machine->fragment == 0 || container->fragment == 0 ||
+        (container->wormholes.empty() && container->wormholeRuntimeDesired.empty() && container->whiteholes.empty())) continue;
+    const uint8_t routes = keptSwitchboardRoutes(container, machine);
+    SwitchboardReplayOwner owner = {.containerID = container->generateContainerID(), .routes = routes, .containerUUID = uuid};
+    if (routes)
+    {
+      kept.owners.push_back(owner);
+      keptIDs.insert_or_assign(owner.containerID, uuid);
+    }
+    owner.routes = uint8_t((SwitchboardReplayOwner::wormholes | SwitchboardReplayOwner::whiteholes) & ~routes);
+    if (owner.routes) withdrawn.owners.push_back(owner);
+  }
+  // A container ID passes on once its container is gone.
+  if (!complete)
+    std::erase_if(withdrawn.owners, [&](const SwitchboardReplayOwner& owner) {
+      const auto keeper = keptIDs.find(owner.containerID);
+      return keeper != keptIDs.end() && keeper->second != owner.containerUUID;
+    });
+  String owners = {};
+  if (!BitseryEngine::serialize(owners, complete ? kept : withdrawn)) return false;
+  const SwitchboardReplayStep step = !begin ? SwitchboardReplayStep::end :
+      complete ? SwitchboardReplayStep::beginComplete : SwitchboardReplayStep::beginPartial;
+  Message::construct(machine->neuron.wBuffer, NeuronTopic::switchboardReplay, uint8_t(step), owners);
+  machine->switchboardReplayIOGeneration = begin ? machine->neuron.ioGeneration : 0;
+  return true;
+}
+
 inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes,
     const bytell_hash_set<uint128_t> *checkpointLocalOwners)
 {
@@ -1131,13 +1215,16 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     if (!snapshot.owners.empty() && snapshot.owners.size() <= SwitchboardLocalWormholeSnapshot::maximumOwners &&
         !BitseryEngine::serialize(localWormholeProof, snapshot)) localWormholeProof.clear();
   }
-  // A reset closes the Neuron's wormholes and detaches its boundary router
-  // until the replay below reopens them. Only a stream's first sync needs it:
-  // afterwards this ordered stream carried every change, so an inventory
-  // refresh or configuration replay is idempotent and keeps traffic flowing.
+  // The start of a stream ends what an earlier one left on the Neuron. A reset
+  // closes the wormholes and detaches the boundary router until the replay
+  // below reopens them, so a Neuron that can keep them until then is asked to.
+  // Only a stream's first sync needs it: afterwards this ordered stream
+  // carried every change, so an inventory refresh or configuration replay is
+  // idempotent and keeps traffic flowing.
   const bool baselineEstablished = machine->switchboardBaselineEstablished &&
       machine->switchboardBaselineIOGeneration == machine->neuron.ioGeneration;
-  if (!workerResetApplied && !baselineEstablished)
+  if (!workerResetApplied && !baselineEstablished &&
+      !(acceptsSwitchboardReplay(machine) && appendNeuronSwitchboardReplay(machine, true)))
   {
     if (localWormholeProof.empty())
       Message::appendEcho(machine->neuron.wBuffer, static_cast<uint16_t>(NeuronTopic::resetSwitchboardState));
@@ -1274,6 +1361,8 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
   }
 
   appendNeuronWormholeContainers(machine);
+  if (machine->switchboardReplayIOGeneration == machine->neuron.ioGeneration && machine->neuron.ioGeneration != 0)
+    (void)appendNeuronSwitchboardReplay(machine, false);
   Ring::queueSend(&machine->neuron);
 }
 
@@ -5251,6 +5340,8 @@ public:
     if (shardGrowthRecordWithheld && shardGrowthReadersCurrent()) shardGrowthRecordWithheld = false;
     masterAuthorityRuntimeState.shardGrowths = shardGrowthRecordWithheld ? Vector<ProdigyShardGrowth>{} : shardGrowthRuntimeState;
     masterAuthorityRuntimeState.supersededMembers = shardGrowthRecordWithheld ? Vector<ProdigySupersededMember>{} : supersededMembers;
+    if (statefulCopyRecordsWithheld && statefulCopyReadersCurrent()) statefulCopyRecordsWithheld = false;
+    masterAuthorityRuntimeState.statefulCopies = statefulCopyRecordsWithheld ? Vector<ProdigyStatefulCopyRecord>{} : statefulCopyRecords;
     masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
     // A pre-v38 follower cannot decode the slot and would stop acknowledging
     // every later generation.  While one is in the topology the holds stay
@@ -7191,7 +7282,11 @@ public:
       {
         return false;
       }
-      spec.domains.push_back(std::move(canonical));
+      // The certificate names each domain once, and it is compared with this list.
+      if (publicTlsDomainMatchCount(spec.domains, canonical) == 0)
+      {
+        spec.domains.push_back(std::move(canonical));
+      }
     }
     if (spec.identityName.size() == 0 || spec.domains.empty())
     {
@@ -14774,10 +14869,11 @@ public:
   }
 
   // Once recovery is over, a newer version that leads the application has
-  // moved on without this one. Its copy stays where it is.
+  // moved on without this one. Its copy stays where it is. Tasks have no
+  // versions that replace each other.
   bool lackedVersionSuperseded(uint64_t deploymentID) const
   {
-    if (recoveringPersistedNeuronInventory) return false;
+    if (recoveringPersistedNeuronInventory || masterAuthorityRuntimeState.taskExecutions.contains(deploymentID)) return false;
     const auto head = deploymentsByApp.find(ApplicationConfig::extractApplicationID(deploymentID));
     return head != deploymentsByApp.end() && head->second != nullptr &&
         head->second->plan.config.deploymentID() > deploymentID;
@@ -15262,6 +15358,15 @@ public:
         statefulInPlaceUpdateOwnsMember(container->uuid, container->inPlaceUpdateReceiptPending)) return;
     if (auto holder = containers.find(container->uuid);
         holder != containers.end() && holder->second != nullptr && holder->second != container) return;
+    const uint64_t generation = masterAuthorityRuntimeState.generation;
+    const bool copyChanged = noteStatefulCopy(container);
+    noteRetirementForSurvivors(container);
+    // One revision carries both, if the survivors have to be told.
+    if (copyChanged) commitStatefulCopyRecords(generation);
+  }
+
+  void noteRetirementForSurvivors(ContainerView *container)
+  {
     auto& records = masterAuthorityRuntimeState.statefulMemberRetirements;
     for (const auto& record : records)
       if (record.containerUUID == container->uuid) return;
@@ -16417,8 +16522,9 @@ public:
           return eligible && member.containerUUID == uuid && member.machineUUID == machine->uuid;
         }) || prodigyContainerStorageBackingMB(storageMB) > UINT32_MAX - authority->targetConfig.filesystemMB) return;
     // An old successful reply cannot complete a newer desired revision.
+    // The volume can be larger than the grant (see holdsGrant).
     const bool matches = cores == applicationSharedCPUCoreHint(authority->targetConfig) &&
-        memoryMB == authority->targetConfig.memoryMB && storageMB == authority->targetConfig.storageMB;
+        memoryMB == authority->targetConfig.memoryMB && storageMB >= authority->targetConfig.storageMB;
     // A failed operation may report the previous allocation, but
     // cannot supply the positive observation that releases a move.
     if ((applied && !matches) || (prodigyMemberRelocationPhase(authority->phase) && !applied && matches)) return;
@@ -16537,7 +16643,15 @@ public:
   void resendOutstandingKills(Machine *machine)
   {
     if (!weAreMaster || machine == nullptr) return;
-    for (uint128_t uuid : outstandingKills(machine)) machine->queueSend(NeuronTopic::killContainer, uuid);
+    for (uint128_t uuid : outstandingKills(machine))
+    {
+      // The data of a superseded member may be the only copy of something. An
+      // older Neuron would delete it with the member, so the stop waits for a
+      // newer one. Until then nobody is paired with the member or routed to it.
+      if (!memberSuperseded(uuid)) machine->queueSend(NeuronTopic::killContainer, uuid);
+      else if (acceptsStatefulCopies(machine)) machine->queueSend(NeuronTopic::killContainer, uuid, uint8_t(1));
+      else basics_log("brain holds the stop of superseded member uuid=%llu until its Neuron can keep the storage\n", (unsigned long long)uuid);
+    }
   }
 
   // A reconnected Neuron (after its restart, its reconnect or a master
@@ -16723,8 +16837,7 @@ public:
         return false;
       // Every member serves at the plan's grant, except a source whose
       // in-place step its Neuron refused: the move gives it that grant.
-      if ((container->runtime_nLogicalCores != applicationSharedCPUCoreHint(config) ||
-           container->runtime_memoryMB != config.totalMemoryMB() || container->runtime_storageMB != config.totalStorageMB()) &&
+      if (!container->holdsGrant(config) &&
           !(container == source && pending.empty() && deployment->currentStatefulResizeRefusal(source->uuid) != nullptr))
         return false;
       BrainReplicatedContainerRuntimeState state;
@@ -16866,9 +16979,7 @@ public:
           live->second->state != ContainerState::healthy || !live->second->runtimeReady ||
           !prodigyMachineServes(live->second->machine) ||
           !statefulServingResourceObservationSupported(live->second->machine) ||
-          live->second->runtime_nLogicalCores != applicationSharedCPUCoreHint(current->targetConfig) ||
-          live->second->runtime_memoryMB != current->targetConfig.totalMemoryMB() ||
-          live->second->runtime_storageMB != current->targetConfig.totalStorageMB())
+          !live->second->holdsGrant(current->targetConfig))
         return StatefulServingResourceAdjustmentAdmission::pending;
       ++counts[live->second->machine];
     }
@@ -17554,9 +17665,7 @@ public:
                                            const ProdigyStatefulServingAuthority& move, const ContainerView& container)
   {
     // A queued predecessor keeps serving its original, already funded grant.
-    const auto& expected = move.pendingRelocation(container.uuid) ? deployment.plan.config : move.targetConfig;
-    return container.runtime_nLogicalCores == applicationSharedCPUCoreHint(expected) &&
-           container.runtime_memoryMB == expected.totalMemoryMB() && container.runtime_storageMB == expected.totalStorageMB();
+    return container.holdsGrant(move.pendingRelocation(container.uuid) ? deployment.plan.config : move.targetConfig);
   }
 
   bool relocationSurvivorsReady(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move) const
@@ -18378,7 +18487,8 @@ public:
   // the state still has a layout from before releases declared their reader.
   uint32_t requiredMasterAuthorityStateReaderVersion() const
   {
-    return !masterAuthorityRuntimeState.clientTrusts.empty()                    ? 53
+    return !masterAuthorityRuntimeState.statefulCopies.empty()                  ? 54
+         : !masterAuthorityRuntimeState.clientTrusts.empty()                    ? 53
          : shardGrowthRecorded()                                               ? 52
          : masterAuthorityRuntimeState.transportCredentialsCompactedThrough != 0 ? 51
          : masterAuthorityRuntimeState.osUpdateStop.active()                     ? 50
@@ -19167,6 +19277,7 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     shardGrowthRuntimeState = masterAuthorityRuntimeState.shardGrowths;
     restoreSupersededMembers();
+    restoreStatefulCopyRecords();
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     // The restored deadlines are of the wall clock as it is now.
     lateLaunchHealthGraces.clear();
@@ -19844,6 +19955,7 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     shardGrowthRuntimeState = masterAuthorityRuntimeState.shardGrowths;
     restoreSupersededMembers();
+    restoreStatefulCopyRecords();
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     // The restored deadlines are of the wall clock as it is now.
     lateLaunchHealthGraces.clear();
@@ -20766,6 +20878,489 @@ public:
       if (const auto it = deployments.find(id); it != deployments.end() && it->second) it->second->restartLostShardGrowth();
   }
 
+  // The data that stateful members left behind when they ended for good, in
+  // the order of the containers' UUIDs.
+  Vector<ProdigyStatefulCopyRecord> statefulCopyRecords;
+  // The revision that holds them as they are now.
+  uint64_t statefulCopyRevision = 0;
+  // As for shardGrowthRecordWithheld. A later master then knows of no copy,
+  // and keeps them all.
+  bool statefulCopyRecordsWithheld = false;
+
+  // What one machine last said about the copies on it.
+  struct StatefulCopyListing {
+    uint64_t authorityEpoch = 0;
+    uint64_t ioGeneration = 0;
+    int64_t askedAtMs = 0;
+    // Something changed there, so ask again soon.
+    bool stale = false;
+    // It answered on this connection, and knew each of its containers.
+    bool complete = false;
+    // Nothing was asked since that answer.
+    bool answered = false;
+    ProdigyStatefulCopyList list;
+  };
+  bytell_hash_map<uint128_t, StatefulCopyListing> statefulCopiesByMachine;
+  // When this master last asked for the deletion of a copy.
+  bytell_hash_map<uint128_t, int64_t> statefulCopyRemovalsAskedMs;
+  static constexpr int64_t statefulCopyPollMs = 60'000;
+  static constexpr int64_t statefulCopyStalePollMs = 2'000;
+
+  bool statefulCopyReaderCurrent(const BrainView *peer) const
+  {
+    return peer && peer->registrationFresh && peer->statefulCopiesCapabilityAcknowledged;
+  }
+
+  bool statefulCopyReadersCurrent(void) const
+  {
+    return std::all_of(brains.begin(), brains.end(), [&](const BrainView *peer) {
+      return peer == nullptr || !peer->registrationFresh || statefulCopyReaderCurrent(peer);
+    });
+  }
+
+  // Unless a change since `generation` has committed them already.
+  void commitStatefulCopyRecords(uint64_t generation)
+  {
+    statefulCopyRecordsWithheld = !statefulCopyReadersCurrent();
+    if (masterAuthorityRuntimeState.generation == generation) commitMasterAuthorityStateChangeAsync({});
+    // A term without revisions left commits nothing.
+    statefulCopyRevision = masterAuthorityRuntimeState.generation > generation ? masterAuthorityRuntimeState.generation : UINT64_MAX;
+  }
+
+  void settleStatefulCopyRecords(void)
+  {
+    statefulCopyRecordsWithheld = !statefulCopyReadersCurrent();
+    if (weAreMaster && !statefulCopyRecords.empty() && masterAuthorityRuntimeState.statefulCopies.empty() != statefulCopyRecordsWithheld)
+      commitStatefulCopyRecords(masterAuthorityRuntimeState.generation);
+  }
+
+  void restoreStatefulCopyRecords(void)
+  {
+    statefulCopyRecords = masterAuthorityRuntimeState.statefulCopies;
+    statefulCopyRevision = masterAuthorityRuntimeState.generation;
+  }
+
+  const ProdigyStatefulCopyRecord *statefulCopyRecord(uint128_t containerUUID) const
+  {
+    const auto record = std::lower_bound(statefulCopyRecords.begin(), statefulCopyRecords.end(), containerUUID,
+                                         [](const auto& held, uint128_t uuid) { return held.containerUUID < uuid; });
+    return record != statefulCopyRecords.end() && record->containerUUID == containerUUID ? &*record : nullptr;
+  }
+
+  // Whether the store of this member has what its group acknowledged, as far
+  // as it may be the only one that a later loss leaves.
+  bool statefulMemberKeepsData(const ContainerView *member) const
+  {
+    return member != nullptr && member->isStateful && member->machine != nullptr && !member->processLost && !member->initialEmptyStoreAuthorized &&
+        !statefulReseedRequired(member) && !statefulReseedPredecessorExcluded(member) &&
+        (member->state == ContainerState::healthy ||
+         ((member->state == ContainerState::scheduled || member->state == ContainerState::crashedRestarting) && member->reportedHealthy.value_or(false)));
+  }
+
+  bool statefulMemberHoldsData(const ContainerView *member) const override
+  {
+    return statefulMemberKeepsData(member) && member->state == ContainerState::healthy && member->runtimeReady && !member->recoveryHeld &&
+        !resizeAdoptionOutstanding(member->uuid) && !statefulReseedRepairOf(member) && currentMachineInventory(member->machine) != nullptr;
+  }
+
+  bool doubtStatefulCopies(uint16_t applicationID, uint32_t shardGroup, ProdigyStatefulCopyDoubt doubt)
+  {
+    bool changed = false;
+    for (auto& record : statefulCopyRecords)
+    {
+      if (!record.served || uint16_t(record.deploymentID >> 48) != applicationID || record.doubt >= doubt ||
+          (shardGroup != everyShardGroup && record.shardGroup != shardGroup)) continue;
+      record.doubt = doubt;
+      changed = true;
+    }
+    return changed;
+  }
+
+  void noteStatefulStoreStartsEmpty(uint16_t applicationID, uint32_t shardGroup) override
+  {
+    if (weAreMaster && doubtStatefulCopies(applicationID, shardGroup, ProdigyStatefulCopyDoubt::startedEmpty))
+      commitStatefulCopyRecords(masterAuthorityRuntimeState.generation);
+  }
+
+  void noteStatefulVersionReplaced(uint64_t replacedID, uint64_t successorID) override
+  {
+    if (!weAreMaster || replacedID == successorID || (replacedID >> 48) != (successorID >> 48)) return;
+    bool changed = false;
+    for (auto& record : statefulCopyRecords)
+    {
+      if (record.servingDeploymentID != replacedID) continue;
+      record.servingDeploymentID = successorID;
+      changed = true;
+    }
+    if (changed) commitStatefulCopyRecords(masterAuthorityRuntimeState.generation);
+  }
+
+  // A stateful member ended for good. Its storage may stay on its machine.
+  bool noteStatefulCopy(const ContainerView *container)
+  {
+    const bool served = container->reportedHealthy.value_or(true);
+    bool changed = container->storageDeleted &&
+        std::erase_if(statefulCopyRecords, [&](const auto& record) { return record.containerUUID == container->uuid; }) > 0;
+    const auto owner = deployments.find(container->deploymentID);
+    uint32_t storageMB = 0;
+    if (owner != deployments.end() && owner->second && container->shardGroup < owner->second->nShardGroups)
+    {
+      const ApplicationConfig& config = owner->second->plan.config;
+      const uint32_t observed = container->runtime_storageMB > config.filesystemMB ? container->runtime_storageMB - config.filesystemMB : 0;
+      storageMB = std::max({config.storageMB, observed, container->keptStorageMB});
+    }
+    if (!container->storageDeleted && storageMB != 0 && container->machine != nullptr && container->machine->uuid != 0)
+    {
+      ProdigyStatefulCopyRecord record = {};
+      record.containerUUID = container->uuid;
+      record.machineUUID = container->machine->uuid;
+      record.deploymentID = record.servingDeploymentID = container->deploymentID;
+      record.shardGroup = container->shardGroup;
+      record.nShardGroups = owner->second->nShardGroups;
+      record.storageMB = storageMB;
+      record.served = served;
+      record.endedAtMs = Time::now<TimeResolution::ms>();
+      const auto place = std::lower_bound(statefulCopyRecords.begin(), statefulCopyRecords.end(), record.containerUUID,
+                                          [](const auto& held, uint128_t uuid) { return held.containerUUID < uuid; });
+      if (place != statefulCopyRecords.end() && place->containerUUID == record.containerUUID)
+      {
+        // It had come back in the meantime. An earlier doubt stands.
+        record.doubt = place->doubt;
+        *place = record;
+        changed = true;
+      }
+      else if (statefulCopyRecords.size() < prodigyStatefulCopyMaximumRecords)
+      {
+        statefulCopyRecords.insert(place, record);
+        changed = true;
+      }
+      if (const auto listing = statefulCopiesByMachine.find(record.machineUUID); listing != statefulCopiesByMachine.end()) listing->second.stale = true;
+    }
+    if (served)
+    {
+      const uint32_t others = uint32_t(std::count_if(containers.begin(), containers.end(), [&](const auto& entry) {
+        const ContainerView *member = entry.second;
+        return member != container && statefulMemberKeepsData(member) && member->applicationID == container->applicationID &&
+            member->shardGroup == container->shardGroup;
+      }));
+      if (others * 2 <= statefulShardGroupReplicaCount)
+        changed = doubtStatefulCopies(container->applicationID, container->shardGroup, ProdigyStatefulCopyDoubt::majorityLost) || changed;
+    }
+    if (!changed) return false;
+    // The replacement is placed before the next heartbeat.
+    chargeStatefulCopies(container->machine, container->uuid);
+    statefulCopyRecordsWithheld = !statefulCopyReadersCurrent();
+    return true;
+  }
+
+  void stopFailedMember(ContainerView *container) override
+  {
+    if (container == nullptr || container->machine == nullptr) return;
+    // The repair of a stale store ends its own replacement, and only while
+    // another member holds the data.
+    const ProdigyStatefulServingAuthority *repair = statefulReseedRepairOf(container);
+    if (!container->isStateful || !container->reportedHealthy.value_or(true) ||
+        (repair != nullptr && repair->replacementContainerUUID == container->uuid))
+    {
+      container->storageDeleted = true;
+      container->machine->queueSend(NeuronTopic::killContainer, container->uuid);
+    }
+    else if (acceptsStatefulCopies(container->machine))
+      container->machine->queueSend(NeuronTopic::killContainer, container->uuid, uint8_t(1));
+    else
+      (void)supersedeStatefulMembers({container}); // resendOutstandingKills
+  }
+
+  // The space that copies without a container take on this machine. One that
+  // only the record names counts too, until the machine says it is gone.
+  // The container `ended` is one already.
+  Vector<uint32_t> statefulCopySizes(const Machine *machine, uint128_t ended = 0) const
+  {
+    const auto isCopy = [&](uint128_t uuid) { return uuid == ended || !containers.contains(uuid); };
+    Vector<uint32_t> sizes;
+    if (machine == nullptr || machine->uuid == 0 || !weAreMaster) return sizes;
+    const auto listing = statefulCopiesByMachine.find(machine->uuid);
+    const ProdigyStatefulCopyList *list =
+        listing != statefulCopiesByMachine.end() && listing->second.authorityEpoch == masterAuthorityEpoch ? &listing->second.list : nullptr;
+    if (list)
+      for (const ProdigyStatefulCopy& copy : list->copies)
+        if (copy.storageMB != 0 && isCopy(copy.containerUUID)) sizes.push_back(copy.storageMB);
+    for (const ProdigyStatefulCopyRecord& record : statefulCopyRecords)
+      if (record.machineUUID == machine->uuid && record.storageMB != 0 && isCopy(record.containerUUID) &&
+          (!list || std::none_of(list->copies.begin(), list->copies.end(), [&](const auto& copy) { return copy.containerUUID == record.containerUUID; })))
+        sizes.push_back(record.storageMB);
+    std::sort(sizes.begin(), sizes.end());
+    return sizes;
+  }
+
+  static void chargeStatefulCopy(Machine *machine, uint32_t storageMB, int64_t count)
+  {
+    ApplicationConfig config = {};
+    config.filesystemMB = 0;
+    config.storageMB = storageMB;
+    machine->storageMB_available -= int32_t(count * int64_t(storageMB));
+    machine->storageReserved.adjust(config, count);
+  }
+
+  void chargeStatefulCopies(Machine *machine, uint128_t ended = 0)
+  {
+    if (machine == nullptr) return;
+    Vector<uint32_t> sizes = statefulCopySizes(machine, ended);
+    if (sizes == machine->statefulCopyStorageMB) return;
+    for (uint32_t storageMB : machine->statefulCopyStorageMB) chargeStatefulCopy(machine, storageMB, -1);
+    for (uint32_t storageMB : sizes) chargeStatefulCopy(machine, storageMB, 1);
+    machine->statefulCopyStorageMB = std::move(sizes);
+    machineCapacityFreed = true;
+  }
+
+  // Why the master does not delete this copy by itself. Empty if it may.
+  String statefulCopyHold(uint128_t machineUUID, const ProdigyStatefulCopyName& copy) const
+  {
+    if (containers.contains(copy.containerUUID)) return "a container uses it"_ctv;
+    if (memberSuperseded(copy.containerUUID))
+    {
+      const Machine *machine = findMachineByUUID(machineUUID);
+      if (machine != nullptr && neuronControlStreamActive(machine) && !acceptsStatefulCopies(machine))
+        return "its container may still run: the stop waits until Prodigy is updated on that machine, because the older version would delete the data"_ctv;
+      return "its machine has not confirmed that its container stopped"_ctv;
+    }
+    const ProdigyStatefulCopyRecord *record = statefulCopyRecord(copy.containerUUID);
+    if (record == nullptr) return "no Brain has a record of how its container ended"_ctv;
+    if (record->machineUUID != machineUUID || record->deploymentID != copy.deploymentID || record->shardGroup != copy.shardGroup)
+      return "the machine and the Brains describe it differently"_ctv;
+    if (record->doubt == ProdigyStatefulCopyDoubt::startedEmpty)
+      return "its shard group started again with an empty store, so this may be the only copy"_ctv;
+    if (record->doubt == ProdigyStatefulCopyDoubt::majorityLost)
+      return "its shard group lost a majority of its members, so this may be the only copy of the last writes"_ctv;
+    const auto head = deploymentsByApp.find(uint16_t(record->deploymentID >> 48));
+    if (head == deploymentsByApp.end() || head->second == nullptr) return "its application was removed"_ctv;
+    const auto serving = deployments.find(record->servingDeploymentID);
+    if (serving == deployments.end() || serving->second == nullptr || !serving->second->plan.isStateful)
+      return "no rollout to the version that runs now took its data over"_ctv;
+    if (!isActiveMaster() || recoveringPersistedNeuronInventory || deploymentLifecycleRecoveryPending())
+      return "the master is still recovering"_ctv;
+    if (head->second != serving->second) return "a version change of the application is open"_ctv;
+    if (String open = serving->second->statefulCopyHold(record->shardGroup, record->nShardGroups); !open.empty()) return open;
+    if (statefulCopyRecordsWithheld || !authorityRevisionHeld(statefulCopyRevision))
+      return "a majority of the Brains does not have its record yet"_ctv;
+    return {};
+  }
+
+  void askStatefulCopies(Machine *machine, Vector<ProdigyStatefulCopyName>&& remove, int64_t nowMs)
+  {
+    StatefulCopyListing& listing = statefulCopiesByMachine[machine->uuid];
+    if (listing.ioGeneration != machine->neuron.ioGeneration || listing.authorityEpoch != masterAuthorityEpoch) listing.complete = false;
+    if (listing.authorityEpoch != masterAuthorityEpoch) listing.list = {};
+    listing.authorityEpoch = masterAuthorityEpoch;
+    listing.ioGeneration = machine->neuron.ioGeneration;
+    listing.askedAtMs = nowMs;
+    listing.stale = listing.answered = false;
+    ProdigyStatefulCopyRequest request = {};
+    request.machineUUID = machine->uuid;
+    request.remove = std::move(remove);
+    String serialized;
+    BitseryEngine::serialize(serialized, request);
+    machine->queueSend(NeuronTopic::statefulCopies, serialized);
+  }
+
+  // Each heartbeat looks at the copies again, because their groups become
+  // whole without any word from their machines.
+  void driveStatefulCopies(void)
+  {
+    if (!isActiveMaster() || recoveringPersistedNeuronInventory) return;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    bytell_hash_map<uint128_t, bool> machineGone;
+    for (const auto& record : statefulCopyRecords)
+      if (!machineGone.contains(record.machineUUID)) machineGone.insert_or_assign(record.machineUUID, retirementMachineGoneForGood(record.machineUUID));
+    if (std::erase_if(statefulCopyRecords, [&](const auto& record) { return machineGone.find(record.machineUUID)->second; }) > 0)
+      commitStatefulCopyRecords(masterAuthorityRuntimeState.generation);
+    for (auto it = statefulCopiesByMachine.begin(); it != statefulCopiesByMachine.end();)
+      it = findMachineByUUID(it->first) == nullptr ? statefulCopiesByMachine.erase(it) : std::next(it);
+    for (auto it = statefulCopyRemovalsAskedMs.begin(); it != statefulCopyRemovalsAskedMs.end();)
+      it = nowMs - it->second >= statefulCopyPollMs || nowMs < it->second ? statefulCopyRemovalsAskedMs.erase(it) : std::next(it);
+    for (Machine *machine : machines)
+    {
+      if (machine == nullptr) continue;
+      chargeStatefulCopies(machine);
+      if (!acceptsStatefulCopies(machine) || currentMachineInventory(machine) == nullptr) continue;
+      const auto listing = statefulCopiesByMachine.find(machine->uuid);
+      const bool answered = listing != statefulCopiesByMachine.end() && listing->second.complete &&
+          listing->second.ioGeneration == machine->neuron.ioGeneration && listing->second.authorityEpoch == masterAuthorityEpoch;
+      Vector<ProdigyStatefulCopyName> remove;
+      if (answered)
+        for (const ProdigyStatefulCopy& copy : listing->second.list.copies)
+        {
+          const ProdigyStatefulCopyName name = {copy.containerUUID, copy.deploymentID, copy.shardGroup};
+          if (copy.deleting || statefulCopyRemovalsAskedMs.contains(copy.containerUUID) || remove.size() == ProdigyStatefulCopyRequest::maximumRemovals ||
+              !statefulCopyHold(machine->uuid, name).empty()) continue;
+          basics_log("brain deletes the stateful copy uuid=%llu deploymentID=%llu shardGroup=%u: its group is whole\n",
+                     (unsigned long long)copy.containerUUID, (unsigned long long)copy.deploymentID, unsigned(copy.shardGroup));
+          statefulCopyRemovalsAskedMs.insert_or_assign(copy.containerUUID, nowMs);
+          remove.push_back(name);
+        }
+      const int64_t sinceMs = listing == statefulCopiesByMachine.end() ? statefulCopyPollMs : nowMs - listing->second.askedAtMs;
+      const bool due = sinceMs < 0 || sinceMs >= statefulCopyPollMs ||
+          (sinceMs >= statefulCopyStalePollMs && (listing->second.stale || listing->second.ioGeneration != machine->neuron.ioGeneration ||
+                                                  listing->second.authorityEpoch != masterAuthorityEpoch));
+      if (!remove.empty() || due) askStatefulCopies(machine, std::move(remove), nowMs);
+    }
+  }
+
+  // What this machine said on its present connection, or null.
+  const StatefulCopyListing *currentStatefulCopyListing(const Machine *machine) const
+  {
+    const auto listing = machine ? statefulCopiesByMachine.find(machine->uuid) : statefulCopiesByMachine.end();
+    return listing != statefulCopiesByMachine.end() && listing->second.complete && neuronControlStreamActive(machine) &&
+                   listing->second.ioGeneration == machine->neuron.ioGeneration && listing->second.authorityEpoch == masterAuthorityEpoch
+               ? &listing->second : nullptr;
+  }
+
+  void listStatefulCopiesTo(StatefulCopies& response) const
+  {
+    Vector<StatefulCopyReport> copies;
+    const auto add = [&](uint128_t machineUUID, const ProdigyStatefulCopyName& name, uint32_t storageMB, int64_t sinceMs) -> StatefulCopyReport * {
+      if ((response.machineUUID && response.machineUUID != machineUUID) || (response.containerUUID && response.containerUUID != name.containerUUID))
+        return nullptr;
+      if (copies.size() == StatefulCopies::maximumCopies)
+      {
+        response.omitted += 1;
+        return nullptr;
+      }
+      StatefulCopyReport& copy = copies.emplace_back();
+      copy.machineUUID = machineUUID;
+      copy.containerUUID = name.containerUUID;
+      copy.deploymentID = name.deploymentID;
+      copy.shardGroup = name.shardGroup;
+      copy.storageMB = storageMB;
+      copy.sinceMs = sinceMs;
+      if (const auto application = reservedApplicationNamesByID.find(uint16_t(name.deploymentID >> 48)); application != reservedApplicationNamesByID.end())
+        copy.applicationName.assign(application->second.substr(0, std::min<uint64_t>(application->second.size(), StatefulCopyReport::textLimit), Copy::yes));
+      copy.reason = statefulCopyHold(machineUUID, name);
+      return &copy;
+    };
+    for (const auto& [machineUUID, listing] : statefulCopiesByMachine)
+    {
+      const Machine *machine = findMachineByUUID(machineUUID);
+      if (currentStatefulCopyListing(machine) == nullptr) continue;
+      for (const ProdigyStatefulCopy& copy : listing.list.copies)
+        if (StatefulCopyReport *added = add(machineUUID, {copy.containerUUID, copy.deploymentID, copy.shardGroup}, copy.storageMB, copy.sinceMs))
+        {
+          added->onMachine = true;
+          added->deleting = copy.deleting;
+        }
+    }
+    for (const ProdigyStatefulCopyRecord& record : statefulCopyRecords)
+    {
+      const Machine *machine = findMachineByUUID(record.machineUUID);
+      if (containers.contains(record.containerUUID)) continue;
+      if (const StatefulCopyListing *listing = currentStatefulCopyListing(machine);
+          listing && std::any_of(listing->list.copies.begin(), listing->list.copies.end(), [&](const auto& copy) { return copy.containerUUID == record.containerUUID; }))
+        continue;
+      StatefulCopyReport *added = add(record.machineUUID, {record.containerUUID, record.deploymentID, record.shardGroup}, record.storageMB, record.endedAtMs);
+      if (added == nullptr || memberSuperseded(record.containerUUID)) continue;
+      if (machine == nullptr || !neuronControlStreamActive(machine)) added->reason = "its machine is away"_ctv;
+      else if (!acceptsStatefulCopies(machine)) added->reason = "Prodigy on its machine is too old to list or delete it"_ctv;
+      else if (const StatefulCopyListing *listing = currentStatefulCopyListing(machine);
+               listing && std::find(listing->list.inUse.begin(), listing->list.inUse.end(), record.containerUUID) != listing->list.inUse.end())
+        added->reason = "its machine has not let go of it yet"_ctv;
+      else added->reason = "its machine has not listed it yet"_ctv;
+    }
+    std::sort(copies.begin(), copies.end(), [](const auto& left, const auto& right) {
+      return left.machineUUID != right.machineUUID ? left.machineUUID < right.machineUUID : left.containerUUID < right.containerUUID;
+    });
+    response.copies = std::move(copies);
+  }
+
+  // Only what the machine lists as free can be named, and the machine checks
+  // it once more.
+  String refuseStatefulCopyRemoval(const StatefulCopies& request, ProdigyStatefulCopyName& name, bool& deleting) const
+  {
+    const Machine *machine = findMachineByUUID(request.machineUUID);
+    if (machine == nullptr) return "no machine of this cluster has that UUID"_ctv;
+    if (!neuronControlStreamActive(machine)) return "the machine is away; repeat the command when it is back"_ctv;
+    if (!acceptsStatefulCopies(machine)) return "Prodigy on that machine is too old to delete one copy; update it first"_ctv;
+    if (recoveringPersistedNeuronInventory || currentMachineInventory(machine) == nullptr || currentStatefulCopyListing(machine) == nullptr)
+      return "the machine has not reported all of its containers yet; repeat the command in a minute"_ctv;
+    if (containers.contains(request.containerUUID)) return "a container uses this data"_ctv;
+    const auto& copies = currentStatefulCopyListing(machine)->list.copies;
+    const auto copy = std::find_if(copies.begin(), copies.end(), [&](const auto& held) { return held.containerUUID == request.containerUUID; });
+    if (copy == copies.end()) return "the machine lists no copy of that container that is free to delete"_ctv;
+    name = {copy->containerUUID, copy->deploymentID, copy->shardGroup};
+    deleting = copy->deleting;
+    if (deleting) return {};
+    if (memberSuperseded(request.containerUUID)) return statefulCopyHold(request.machineUUID, name);
+    const String hold = statefulCopyHold(request.machineUUID, name);
+    if (hold.empty() || request.acceptLastCopy) return {};
+    String refusal;
+    refusal.snprintf<"this may be the last copy of its data: {}. Extract it first with extractStatefulCopy, or repeat the command with acceptLastCopy to delete it"_ctv>(hold);
+    return refusal;
+  }
+
+  void answerStatefulCopies(StatefulCopies& response)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    String failure;
+    if (!isActiveMaster()) failure = "this Brain is not the master; repeat the command"_ctv;
+    else if (response.clusterUUID && response.clusterUUID != brainConfig.clusterUUID) failure = "statefulCopies names another cluster"_ctv;
+    else if (response.action == StatefulCopies::remove)
+    {
+      ProdigyStatefulCopyName name = {};
+      bool deleting = false;
+      failure = refuseStatefulCopyRemoval(response, name, deleting);
+      if (failure.empty() && !deleting)
+      {
+        basics_log("brain deletes the stateful copy uuid=%llu deploymentID=%llu shardGroup=%u for an operator\n",
+                   (unsigned long long)name.containerUUID, (unsigned long long)name.deploymentID, unsigned(name.shardGroup));
+        statefulCopyRemovalsAskedMs.insert_or_assign(name.containerUUID, nowMs);
+        Vector<ProdigyStatefulCopyName> remove;
+        remove.push_back(name);
+        askStatefulCopies(findMachineByUUID(response.machineUUID), std::move(remove), nowMs);
+      }
+    }
+    else
+    {
+      listStatefulCopiesTo(response);
+      Machine *machine = findMachineByUUID(response.machineUUID);
+      const StatefulCopyListing *listing = currentStatefulCopyListing(machine);
+      response.current = listing != nullptr && listing->answered;
+      if (acceptsStatefulCopies(machine) && currentMachineInventory(machine) != nullptr && (listing == nullptr || nowMs - listing->askedAtMs >= 1'000 || nowMs < listing->askedAtMs))
+        askStatefulCopies(machine, {}, nowMs);
+    }
+    response.success = failure.empty();
+    response.failure.assign(failure.substr(0, std::min<uint64_t>(failure.size(), StatefulCopies::failureLimit), Copy::yes));
+  }
+
+  void receiveStatefulCopies(Machine *machine, ProdigyStatefulCopyList&& list)
+  {
+    if (!isActiveMaster() || machine == nullptr || list.version != ProdigyStatefulCopyList::currentVersion || list.machineUUID != machine->uuid) return;
+    const auto asked = statefulCopiesByMachine.find(machine->uuid);
+    if (asked == statefulCopiesByMachine.end() || asked->second.ioGeneration != machine->neuron.ioGeneration ||
+        asked->second.authorityEpoch != masterAuthorityEpoch) return;
+    // It does not know its containers yet. What it said before still counts.
+    const bool complete = list.complete, answered = complete || !list.copies.empty();
+    if (answered)
+    {
+      asked->second.complete = asked->second.answered = complete;
+      asked->second.list = std::move(list);
+    }
+    const ProdigyStatefulCopyList& held = asked->second.list;
+    // A member that just ended can take a few seconds to let go of its data.
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    asked->second.stale = asked->second.stale || std::any_of(held.copies.begin(), held.copies.end(), [](const auto& copy) { return copy.deleting; }) ||
+        std::any_of(statefulCopyRecords.begin(), statefulCopyRecords.end(), [&](const ProdigyStatefulCopyRecord& record) {
+          return record.machineUUID == machine->uuid && !containers.contains(record.containerUUID) &&
+              nowMs >= record.endedAtMs && nowMs - record.endedAtMs < statefulCopyPollMs &&
+              (!complete || std::find(held.inUse.begin(), held.inUse.end(), record.containerUUID) != held.inUse.end());
+        });
+    if (!answered) return;
+    if (held.complete && std::erase_if(statefulCopyRecords, [&](const ProdigyStatefulCopyRecord& record) {
+          return record.machineUUID == machine->uuid && !containers.contains(record.containerUUID) &&
+              std::find(held.inUse.begin(), held.inUse.end(), record.containerUUID) == held.inUse.end() &&
+              std::none_of(held.copies.begin(), held.copies.end(), [&](const auto& copy) { return copy.containerUUID == record.containerUUID; });
+        }) > 0) commitStatefulCopyRecords(masterAuthorityRuntimeState.generation);
+    chargeStatefulCopies(machine);
+  }
+
   bool clientTrustReaderCurrent(const BrainView *peer) const
   {
     return peer && peer->registrationFresh && peer->clientTrustCapabilityAcknowledged;
@@ -20881,6 +21476,7 @@ public:
            (!masterAuthorityRuntimeState.osUpdateStop.active() || osUpdateStopReaderCurrent(peer)) &&
            (!shardGrowthRecorded() || shardGrowthReaderCurrent(peer)) &&
            (masterAuthorityRuntimeState.clientTrusts.empty() || clientTrustReaderCurrent(peer)) &&
+           (masterAuthorityRuntimeState.statefulCopies.empty() || statefulCopyReaderCurrent(peer)) &&
            (masterAuthorityRuntimeState.transportCredentialsCompactedThrough == 0 || transportCredentialCompactionReaderCurrent(peer)) &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
@@ -26980,6 +27576,15 @@ public:
     return false;
   }
 
+  static bool machineHardRebootDue(void *context, uint128_t uuid, const String& cloudID)
+  {
+    const Brain& owner = *static_cast<const Brain *>(context);
+    return owner.weAreMaster && std::any_of(owner.machines.begin(), owner.machines.end(), [&](const Machine *machine) {
+      return machine != nullptr && machine->uuid == uuid && machine->cloudID.equals(cloudID) &&
+             machine->state == MachineState::hardRebooting;
+    });
+  }
+
   static void machineLifecycleCompleted(
       void *context,
       ProdigyBrainMachineLifecycleCoordinator::Action action,
@@ -28261,6 +28866,7 @@ public:
   {
     mesh = new Mesh();
     machineLifecycle.configureCompletion({this, machineLifecycleCompleted});
+    machineLifecycle.configureRebootGate({this, machineHardRebootDue});
     elasticAddressOperations.configureCompletion({this, elasticAddressOperationCompleted});
     elasticAddressOperations.configurePurchaseGate({this, elasticAddressPurchasesFrozen});
     dnsOperations.configure({this, dnsOperationCredential},
@@ -29560,6 +30166,15 @@ public:
                        [this](uint64_t id) { return lacksCopyOf(id); }) ||
            std::any_of(pendingReplicatedContainerRuntimeStates.begin(), pendingReplicatedContainerRuntimeStates.end(),
                        [this](const auto& entry) { return lacksCopyOf(entry.first); });
+  }
+
+  // An accepted task starts, or runs again, from the plan that the former
+  // master sent out after its record was durable. That master can stop between
+  // the two, and the record then stays without a plan on any Brain: it is
+  // looked for, but says nothing about which Brain is better equipped.
+  bool lacksPlanOfUnfinishedTask(const TaskExecutionRecord& record) const
+  {
+    return !record.terminal() && lacksCopyOf(record.executionID);
   }
 
   // This is the existing election's read barrier, not another authority store.
@@ -31857,6 +32472,21 @@ public:
     {
       brain->attemptConnect();
     }
+    else
+    {
+      retryBrainPeerSetup(brain, persistentReconnect);
+    }
+  }
+
+  // Nothing completes for a socket that failed before its connect, as when
+  // this machine has lost the address to bind. A timer retries instead.
+  void retryBrainPeerSetup(BrainView *brain, bool persistentReconnect)
+  {
+    if (Ring::getRingFD() <= 0)
+    {
+      return;
+    }
+    armBrainReconnectWaiterIfAbsent(brain, brainPeerReconnectDelayMs(brain), persistentReconnect, "peer-setup-failed", true);
   }
 
   void armBrainReconnectWaiterIfAbsent(BrainView *brain, int64_t delayMs, bool persistentReconnect, const char *reason, bool allowCloseInFlight = false)
@@ -32076,6 +32706,21 @@ public:
     {
       neuron->attemptConnect();
     }
+    else
+    {
+      retryNeuronControlSetup(neuron);
+    }
+  }
+
+  // The same for a Neuron's control socket.
+  void retryNeuronControlSetup(NeuronView *neuron)
+  {
+    if (neuron == nullptr || weAreMaster == false || Ring::getRingFD() <= 0)
+    {
+      return;
+    }
+    neuron->reconnectAfterClose = true;
+    armNeuronReconnectWaiterIfAbsent(neuron, neuronControlReconnectDelayMs(neuron), "neuron-control-setup-failed", true, true);
   }
 
   void armNeuronReconnectWaiterIfAbsent(NeuronView *neuron, int64_t delayMs, const char *reason, bool allowCloseInFlight = false, bool allowActiveTransport = false)
@@ -32771,6 +33416,7 @@ public:
     // The last older Neuron can also leave: its stream closes or its machine
     // is retired, and no registration follows.
     if (weAreMaster) resumeInPlaceRolloutsHeldForNeuronVersions();
+    driveStatefulCopies();
     offerFreedMachineCapacity();
     retryLostShardGrowths();
     retryDeferredMachineFragmentAssignments();
@@ -35336,6 +35982,8 @@ public:
     prodigyRecomputeMachineCPUAvailability(machine, prodigySharedCPUOvercommitPermille(brainConfig.sharedCPUOvercommitPermille));
 
     machine->storageReserved.clearDebits();
+    machine->statefulCopyStorageMB = statefulCopySizes(machine);
+    for (uint32_t storageMB : machine->statefulCopyStorageMB) chargeStatefulCopy(machine, storageMB, 1);
     auto debitClaim = [&](const Machine::Claim& claim) {
       if (!claim.nFit) return;
 
@@ -35728,6 +36376,20 @@ public:
     startPendingMachineHardwareTopologyPersistence();
   }
 
+  // A slow driver names its GPUs only after the machine has joined, and no
+  // machine event follows. Without a provider to buy from, a rollout or a
+  // canary stage short of GPUs waits for nothing, so let the retry that follows
+  // the profile place it.
+  void awaitPlacementOnNewGPUs()
+  {
+    for (const auto& [id, owner] : deployments)
+    {
+      if (owner && applicationRequiredWholeGPUs(owner->plan.config) > 0 && owner->nUnplaced() > 0 &&
+          (owner->state == DeploymentState::deploying || owner->state == DeploymentState::canaries))
+        owner->waitingForManagedSupply = true;
+    }
+  }
+
   void applyMachineHardwareProfile(Machine *machine, const MachineHardwareProfile& hardware)
   {
     if (machine == nullptr)
@@ -35740,6 +36402,9 @@ public:
       machine->hardwareInventoryFailure.clear();
     }
 
+    // A GPU known without its memory can also gain it.
+    const bool newGPUs = hardware.gpus.size() != machine->hardware.gpus.size() ||
+        !std::equal(hardware.gpus.begin(), hardware.gpus.end(), machine->hardware.gpus.begin());
     // The local Neuron hands over its raw profile and a remote one the frame
     // it sends. Compare one form, or the master's own machine changes each time.
     MachineHardwareProfile reported = hardware;
@@ -35769,6 +36434,8 @@ public:
       configuredCapacityChanged = applyConfiguredMachineCapacity(machine, configIt->second, true);
     else if (changed && !benchmarkOnly && prodigyMachineLiveHardwareInventoryReady(*machine))
       configuredCapacityChanged = applyConfiguredMachineCapacity(machine, MachineConfig {}, false);
+
+    if (newGPUs) awaitPlacementOnNewGPUs();
 
     if (changed == false && configuredCapacityChanged == false)
     {
@@ -41316,6 +41983,7 @@ public:
     }
     cancelPublicTlsACMEAccountContactProcess();
     publicTlsDNS01CleanupIntents.clear();
+    dnsOperations.cancelWaiting();
     for (const auto& [uuid, container] : containers)
     {
       (void)uuid;
@@ -41679,7 +42347,9 @@ public:
       if (peer != nullptr) peer->issuedOSUpdatesFollowed = false;
     inheritIssuedOSUpdates(false);
 
-    if (deploymentPlans.empty() == false || lacksNamedCopies())
+    const auto& tasks = masterAuthorityRuntimeState.taskExecutions;
+    if (deploymentPlans.empty() == false || lacksNamedCopies() ||
+        std::any_of(tasks.begin(), tasks.end(), [this](const auto& entry) { return lacksPlanOfUnfinishedTask(entry.second); }))
     {
       // Pairings are rebuilt from the Neuron inventories, never kept from
       // this Brain's follower or earlier-master view.
@@ -41732,6 +42402,8 @@ public:
     for (const auto& record : masterAuthorityRuntimeState.statefulServingAuthorities)
       if ((record.initialCohortV1 || !servedDeploymentHistoryKnown) && lacksCopyOf(record.deploymentID))
         copiesLackedAtPromotion.insert(record.deploymentID);
+    for (const auto& [executionID, record] : tasks)
+      if (lacksPlanOfUnfinishedTask(record)) copiesLackedAtPromotion.insert(executionID);
     // Ordinary plans are materialized into deployment owners on promotion and
     // therefore need not remain in the deferred-plan map.
     deploymentPlans.clear();
@@ -41904,6 +42576,7 @@ public:
               unsigned(machine->private4),
               nv->fd, nv->fslot, unsigned(nv->saddrLen), unsigned(nv->daddrLen));
           PRODIGY_DEBUG_FLUSH();
+          retryNeuronControlSetup(nv);
         }
       }
     }
@@ -45812,6 +46485,10 @@ protected:
                  neuron->fslot);
     PRODIGY_DEBUG_FLUSH();
     BrainBase::armMachineNeuronControl(machine);
+    if (neuron->connectAttemptPending() == false)
+    {
+      retryNeuronControlSetup(neuron);
+    }
   }
 
 public:
@@ -46414,10 +47091,7 @@ public:
                  int(report.size()), reinterpret_cast<const char *>(report.data()));
     pushSpinApplicationProgressToMothership(deployment, report);
     Machine *machine = container->machine;
-    if (machine != nullptr)
-    {
-      machine->queueSend(NeuronTopic::killContainer, container->uuid);
-    }
+    stopFailedMember(container);
     const uint64_t deploymentID = container->deploymentID;
     const bool restored = deployment->releaseRestoredRunningForMemberFailure();
     deployment->containerFailed(container, Time::now<TimeResolution::ms>(), 0, report, false);
@@ -46722,7 +47396,7 @@ public:
           runBrainPeerHeartbeatTick();
           reconcilePendingAdmittedUpdateObservationRenewal();
           expireContainerLogRequests();
-          expireUnconfirmedContainerLaunches(Time::now<TimeResolution::ms>());
+          expireUnconfirmedContainerLaunches(Time::msSinceBoot());
           reconcileTaskExecutions();
           brainPeerHeartbeatTicker.setTimeoutMs(brainPeerHeartbeatIntervalMs);
           Ring::queueTimeout(&brainPeerHeartbeatTicker);
@@ -51406,6 +52080,10 @@ public:
       {
         bv->attemptConnect();
       }
+      else
+      {
+        retryBrainPeerSetup(bv, true);
+      }
     }
   }
 
@@ -51437,6 +52115,10 @@ public:
       if (installNeuronControlSocket(neuron))
       {
         neuron->attemptConnect();
+      }
+      else
+      {
+        retryNeuronControlSetup(neuron);
       }
     }
   }
@@ -58439,7 +59121,7 @@ public:
         ProdigyOperatorDevicesCapability | ProdigyPanelsCapability | ProdigyOSUpdateStopCapability |
         ProdigyGrowthMaximumCapability | ProdigyTransportCredentialCompactionCapability |
         ProdigyRetainedContainersCapability | ProdigyIssuedOSUpdatesCapability | ProdigyShardGrowthCapability |
-        ProdigyClientTrustCapability | ProdigyFleetCapability;
+        ProdigyClientTrustCapability | ProdigyStatefulCopiesCapability | ProdigyFleetCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
     // Advertise reader support even when one peer finishes a round first.
@@ -59321,6 +60003,7 @@ public:
           bv->osUpdateStopCapabilityAcknowledged = false;
           bv->shardGrowthCapabilityAcknowledged = false;
           bv->clientTrustCapabilityAcknowledged = false;
+          bv->statefulCopiesCapabilityAcknowledged = false;
           bv->transportCredentialCompactionCapabilityAcknowledged = false;
           bv->retainedContainersCapabilityAcknowledged = false;
           bv->issuedOSUpdatesCapabilityAcknowledged = false;
@@ -60150,6 +60833,8 @@ public:
           bv->shardGrowthCapabilityAcknowledged = (capabilities & ProdigyShardGrowthCapability) != 0;
           settleShardGrowthRecords();
           bv->clientTrustCapabilityAcknowledged = (capabilities & ProdigyClientTrustCapability) != 0;
+          bv->statefulCopiesCapabilityAcknowledged = (capabilities & ProdigyStatefulCopiesCapability) != 0;
+          settleStatefulCopyRecords();
           bv->transportCredentialCompactionCapabilityAcknowledged = (capabilities & ProdigyTransportCredentialCompactionCapability) != 0;
           bv->retainedContainersCapabilityAcknowledged = (capabilities & ProdigyRetainedContainersCapability) != 0;
           bv->issuedOSUpdatesCapabilityAcknowledged = (capabilities & ProdigyIssuedOSUpdatesCapability) != 0;
@@ -60991,14 +61676,14 @@ public:
     {
       // Keep an identified request outstanding for a compatible registration.
       container->launchConfirmationDeadlineMs = operation ?
-          Time::now<TimeResolution::ms>() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs) : 0;
+          Time::msSinceBoot() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs) : 0;
       return;
     }
     if (operation) machine->queueSend(NeuronTopic::containerLaunched, container->uuid, operation);
     else machine->queueSend(NeuronTopic::containerLaunched, container->uuid);
     container->launchConfirmationIOGeneration = machine->neuron.ioGeneration;
     container->launchConfirmationDeadlineMs =
-        Time::now<TimeResolution::ms>() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs);
+        Time::msSinceBoot() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs);
   }
 
   // The Neuron confirmed the start, reported health or readiness, or
@@ -61024,6 +61709,8 @@ public:
   // never judged. An expired launch is killed on its Neuron (fencing a late
   // start of the UUID) and becomes a named failure: a task attempt fails per
   // its retry policy, any other container through containerFailed.
+  // The deadlines count time since boot: a step of the wall clock would
+  // otherwise fail every launch in progress at once, or never a lost one.
   void expireUnconfirmedContainerLaunches(int64_t nowMs)
   {
     if (weAreMaster == false)
@@ -61060,12 +61747,13 @@ public:
     }
     for (uint128_t uuid : expired)
     {
-      failUnconfirmedContainerLaunch(uuid, nowMs);
+      failUnconfirmedContainerLaunch(uuid);
     }
   }
 
-  void failUnconfirmedContainerLaunch(uint128_t containerUUID, int64_t nowMs)
+  void failUnconfirmedContainerLaunch(uint128_t containerUUID)
   {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
     auto it = containers.find(containerUUID);
     if (it == containers.end() || it->second == nullptr)
     {
@@ -61083,10 +61771,7 @@ public:
                  container->machine ? unsigned(container->machine->private4) : 0u,
                  unsigned(prodigyBrainContainerLaunchConfirmationTimeoutMs));
     std::fflush(stderr);
-    if (container->machine != nullptr)
-    {
-      container->machine->queueSend(NeuronTopic::killContainer, containerUUID);
-    }
+    stopFailedMember(container); // It may have taken over the storage of another.
 
     ApplicationDeployment *deployment = nullptr;
     if (auto deploymentIt = deployments.find(container->deploymentID); deploymentIt != deployments.end())
@@ -68234,6 +68919,20 @@ public:
           flushCommittedAuthorityReplies();
           break;
         }
+      case MothershipTopic::statefulCopies:
+        {
+          StatefulCopies response = {};
+          if (!ProdigyIngressValidation::extractStatefulCopiesRequest(args, message->terminal(), response))
+          {
+            queueCloseIfActive(mothership, "invalid-stateful-copies");
+            return;
+          }
+          answerStatefulCopies(response);
+          String bytes = {};
+          BitseryEngine::serialize(bytes, response);
+          Message::construct(mothership->wBuffer, MothershipTopic::statefulCopies, bytes);
+          break;
+        }
       case MothershipTopic::drainMachines:
         {
           ProdigyMachinesLeave request = {}, reply = {};
@@ -71309,10 +72008,14 @@ public:
     // A launch can fail at once and change the index; look each up again.
     Vector<uint64_t> held = {};
     for (const auto& [deploymentID, deployment] : deployments)
-      if (deployment != nullptr && deployment->launchRecordHold.size() > 0) held.push_back(deploymentID);
+      if (deployment != nullptr && (deployment->launchRecordHold.size() > 0 || deployment->holdsLaunchesForForwarding()))
+        held.push_back(deploymentID);
     for (uint64_t deploymentID : held)
-      if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second != nullptr)
+    {
+      retryLaunchesAwaitingForwarding(deploymentID);
+      if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second != nullptr && it->second->launchRecordHold.size() > 0)
         it->second->retryUnrecordedLaunches();
+    }
   }
 
   void replaceReplicasLostByFailedSuccessors(void)
@@ -72569,12 +73272,15 @@ public:
               container->clearStatefulTopologyCutoverBarrier();
             }
             container->machine = neuron->machine;
-            if (previousDeploymentID == container->deploymentID && previousLifetime == ApplicationLifetime::base &&
-                container->lifetime == ApplicationLifetime::canary)
+            if (previousDeploymentID == container->deploymentID && previousLifetime != ApplicationLifetime::canary &&
+                container->lifetime != previousLifetime)
             {
-              // Its canary stage ended while this Neuron's stream was down.
-              container->lifetime = ApplicationLifetime::base;
-              container->proxySend(NeuronTopic::changeContainerLifetime, container->uuid, ApplicationLifetime::base);
+              // Its canary stage ended, or autoscaling made it base or surge,
+              // while this Neuron's stream was down or this inventory was on
+              // its way. The deployment counts it under the new lifetime. Only
+              // the end of a canary stage can have been missed here.
+              container->lifetime = previousLifetime;
+              container->proxySend(NeuronTopic::changeContainerLifetime, container->uuid, previousLifetime);
             }
             container->createdAtMs = plan.createdAtMs;
             container->taskAttemptNumber = plan.taskAttemptNumber;
@@ -72646,7 +73352,7 @@ public:
             ApplicationDeployment *deployment = deploymentIt->second;
             deployment->observeVerticalResize(container, observedCores, observedMemoryMB, observedStorageMB,
                                               Time::now<TimeResolution::ms>());
-            const uint32_t keptStorageMB = container->isStateful &&
+            const uint32_t keptStorageMB =
                     validated.observedStorageGrantMB > deployment->resourceConfigForContainer(container).storageMB
                 ? validated.observedStorageGrantMB : 0;
             keptStorageChanged |= container->keptStorageMB != keptStorageMB;
@@ -73218,6 +73924,13 @@ public:
           noteApplicationMetrics(neuron, containerUUID, requestID, metrics);
           break;
         }
+      case NeuronTopic::statefulCopies:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          if (ProdigyStatefulCopyList list = {}; BitseryEngine::deserializeSafe(serialized, list)) receiveStatefulCopies(neuron->machine, std::move(list));
+          break;
+        }
       case NeuronTopic::pairingForwarding:
         {
           // containerUUID(16) peerAddress(16)
@@ -73524,8 +74237,18 @@ public:
             // second marks the member resizeRefused. Neither ever grows the
             // deployment horizontally.
             bool refused = false, retry = false;
-            const ProdigyResizeOutcome result = ProdigyResizeOutcome(outcome);
+            ProdigyResizeOutcome result = ProdigyResizeOutcome(outcome);
             if (boundedAuthorityEffects() && !isActiveMaster()) break;
+            // An update in place ends the resize that was open on the Neuron.
+            // Once the member is back in this version, the process that the
+            // rollback started runs on the target all the same.
+            if (const auto *asked = resizeAdoptionRecord(uuid); result == ProdigyResizeOutcome::failed && asked != nullptr &&
+                asked->deltaID == deltaID && asked->deploymentID == container->deploymentID && cores == asked->cores &&
+                memoryMB == asked->memoryMB && storageMB >= asked->storageMB)
+            {
+              result = ProdigyResizeOutcome::adopted;
+              applied = 1;
+            }
             if ((result == ProdigyResizeOutcome::adopted && !applied) ||
                 (result == ProdigyResizeOutcome::failed && applied)) break;
             // Persistence may complete inline and replace the member or the delta.
@@ -73782,6 +74505,8 @@ public:
             noteSupersededMemberStopped(neuron, containerUUID);
             break;
           }
+          if (const auto stopped = containers.find(containerUUID); stopped != containers.end() && stopped->second &&
+              neuron != nullptr && stopped->second->machine == neuron->machine) stopped->second->storageDeleted = true;
           if (containerRuntimeStateRetired(masterAuthorityRuntimeState, containerUUID))
           {
             // Journaled sources complete only from the durable authority

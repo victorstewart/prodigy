@@ -1847,6 +1847,26 @@ public:
     }
 #endif
 
+    // A member that can never start again on the storage it once used: its
+    // second process fails as a launch that cannot succeed does.
+    if (const char *once = getenv("PINGPONG_START_ONCE"); once && strcmp(once, "1") == 0)
+    {
+      const int marker = open("/storage/.pingpong-started", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, S_IRUSR | S_IWUSR);
+      if (marker < 0)
+      {
+        basics_log("pingpong cannot start a second time on this storage errno=%d\n", errno);
+        std::exit(125);
+      }
+      close(marker);
+    }
+
+    // A process that needs this long before it serves or says that it is ready.
+    if (const char *delay = getenv("PINGPONG_START_DELAY_MS"))
+    {
+      const long delayMs = strtol(delay, nullptr, 10);
+      if (delayMs > 0 && delayMs <= 60'000) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+    }
+
     if (const char *ipv6 = getenv("PINGPONG_IPV6_LISTENER"))
     {
       if (strcmp(ipv6, "1") != 0) std::exit(EXIT_FAILURE);

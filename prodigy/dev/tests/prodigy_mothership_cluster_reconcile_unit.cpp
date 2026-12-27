@@ -1,11 +1,14 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.machine.leave.h>
+#include <prodigy/peer.address.helpers.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 class TestSuite {
 public:
@@ -493,11 +496,103 @@ int main(void)
     // Only the Brain can issue the credentials that a new member needs.
     suite.expect(built == false && changed == false, "reconcile_local_add_to_existing_cluster_refused");
     suite.expect(request.readyMachines.empty() && request.adoptedMachines.empty(), "reconcile_local_add_requests_nothing");
-    suite.expect(std::strstr(failure.c_str(), "list it in machines") != nullptr, "reconcile_local_add_names_the_way_to_add_it");
+    suite.expect(std::strstr(failure.c_str(), "List other machines in machines") != nullptr, "reconcile_local_add_names_the_way_to_add_it");
 
     built = mothershipBuildDesiredClusterReconcileRequest(
         localControlCluster, localDesiredCluster, remoteOnlyTopology, request, changed, &failure, &localMachine, true);
     suite.expect(built && changed == false && failure.empty(), "reconcile_local_member_needs_no_change");
+  }
+
+  {
+    // Which of the names and addresses that SSH may be given are this machine.
+    std::string pattern = (std::filesystem::temp_directory_path() / "prodigy-host-keys-XXXXXX").string();
+    const std::filesystem::path hostKeys = ::mkdtemp(pattern.data());
+    std::ofstream(hostKeys / "ssh_host_rsa_key.pub") << "ssh-rsa AAAArsa root@here\n";
+    std::ofstream(hostKeys / "ssh_host_ed25519_key.pub") << "ssh-ed25519 AAAAhere root@here\n";
+    std::ofstream(hostKeys / "known_guest.pub") << "ssh-ed25519 AAAAguest root@guest\n";
+    const auto own = [&](const String& address, uint16_t port = 22, const String& hostKey = "ssh-ed25519 AAAAguest"_ctv) {
+      ClusterMachineSSH ssh = {};
+      ssh.address = address;
+      ssh.port = port;
+      ssh.hostPublicKeyOpenSSH = hostKey;
+      return mothershipSSHReachesThisMachine(ssh, hostKeys);
+    };
+    suite.expect(own("127.0.0.1"_ctv) && own("127.0.1.1"_ctv) && own("::1"_ctv) && own("localhost"_ctv), "own_machine_loopback");
+    suite.expect(own("192.0.2.77"_ctv) == false && own("2001:db8::77"_ctv) == false && own({}) == false, "own_machine_not_another");
+    suite.expect(own("127.0.0.1"_ctv, 2222) == false && own("127.0.0.1"_ctv, 2222, {}) == false, "own_machine_not_a_loopback_port_of_a_guest");
+    suite.expect(own("127.0.0.1"_ctv, 2222, "ssh-ed25519 AAAAhere"_ctv) && own("127.0.0.1"_ctv, 2222, "ssh-rsa AAAArsa other comment\n"_ctv), "own_machine_loopback_port_with_its_host_key");
+    suite.expect(own("192.0.2.77"_ctv, 2222, "ssh-ed25519 AAAAhere"_ctv) == false, "own_machine_not_another_address_with_its_host_key");
+    Vector<ClusterMachinePeerAddress> addresses = {};
+    prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, addresses);
+    bool usual = true, guest = false, proven = true;
+    for (const ClusterMachinePeerAddress& candidate : addresses)
+    {
+      usual = usual && own(candidate.address);
+      guest = guest || own(candidate.address, 2222);
+      proven = proven && own(candidate.address, 2222, "ssh-ed25519 AAAAhere"_ctv);
+    }
+    suite.expect(addresses.empty() == false && usual, "own_machine_every_interface_address");
+    suite.expect(guest == false, "own_machine_not_an_interface_port_of_a_guest");
+    suite.expect(proven, "own_machine_interface_port_with_its_host_key");
+    std::filesystem::remove_all(hostKeys);
+
+    Vector<MothershipProdigyClusterMachine> machines = {adoptedBrain}, stored = {};
+    failure.clear();
+    suite.expect(mothershipRefuseOwnMachine(machines, stored, &failure) && failure.empty(), "own_machine_others_are_accepted");
+    machines.push_back(adoptedBrain);
+    machines[1].ssh.address = "127.0.0.1"_ctv;
+    machines[1].ssh.port = 22;
+    suite.expect(mothershipRefuseOwnMachine(machines, stored, &failure) == false && std::strstr(failure.c_str(), "127.0.0.1 is the machine that runs Mothership") != nullptr,
+                 "own_machine_refused_by_address");
+    suite.expect(mothershipRefuseOwnMachine(machines, machines, &failure), "own_machine_of_an_older_cluster_stays");
+  }
+
+  {
+    // The registry of a cluster that includes "the local machine" moved.
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "old"_ctv;
+    cluster.clusterUUID = 0xC1;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    cluster.includeLocalMachine = true;
+    cluster.machines.push_back(adoptedBrain);
+    ClusterMachine declared = {}, member = {}, found = {};
+    mothershipFillAdoptedClusterMachine(adoptedBrain, declared);
+    member.uuid = 0xD2;
+    member.isBrain = true;
+    prodigyAppendUniqueClusterMachineAddress(member.addresses.privateAddresses, "10.9.0.5"_ctv);
+    prodigyAppendUniqueClusterMachinePeerAddress(member.peerAddresses, ClusterMachinePeerAddress {"10.9.0.5"_ctv, 24});
+    cluster.topology.machines.push_back(declared);
+    cluster.topology.machines.push_back(member);
+    suite.expect(mothershipFindIncludedLocalMember(cluster, found) && found.uuid == 0xD2, "local_member_is_the_undeclared_one");
+
+    MothershipThisMachine here = {};
+    prodigyAppendUniqueClusterMachinePeerAddress(here.probe.peerAddresses, ClusterMachinePeerAddress {"10.9.0.6"_ctv, 24});
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here) == false, "local_member_not_a_machine_without_state");
+    here.hasState = true;
+    here.ownerClusterUUID = 0xC2;
+    here.probe.peerAddresses[0].address = "10.9.0.5"_ctv;
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here) == false, "local_member_not_a_machine_of_another_cluster_with_its_address");
+    here.ownerClusterUUID = 0xC1;
+    here.probe.peerAddresses[0].address = "10.9.0.6"_ctv;
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here), "local_member_after_its_address_changed");
+    here = {};
+    prodigyAppendUniqueClusterMachinePeerAddress(here.probe.peerAddresses, ClusterMachinePeerAddress {"10.9.0.5"_ctv, 24});
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here), "local_member_that_was_wiped_already");
+
+    String text = {};
+    mothershipDescribeAbsentLocalMember(cluster, found, text);
+    suite.expect(std::strstr(text.c_str(), "10.9.0.5") != nullptr && std::strstr(text.c_str(), "still has the cluster's keys and data") != nullptr, "local_member_is_named_with_its_address");
+
+    // From elsewhere the member can stay or leave, and is wiped like others.
+    MothershipProdigyCluster desired = cluster;
+    AddMachines built = {};
+    bool changed = true;
+    suite.expect(mothershipBuildDesiredClusterReconcileRequest(cluster, desired, cluster.topology, built, changed, &failure, &found, true) && changed == false,
+                 "local_member_stays_when_managed_from_elsewhere");
+    desired.includeLocalMachine = false;
+    suite.expect(mothershipBuildDesiredClusterReconcileRequest(cluster, desired, cluster.topology, built, changed, &failure, &found, true) &&
+                     built.removedMachines.size() == 1 && built.removedMachines[0].uuid == 0xD2,
+                 "local_member_leaves_when_managed_from_elsewhere");
   }
 
   {

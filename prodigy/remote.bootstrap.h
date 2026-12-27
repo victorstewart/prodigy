@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <chrono>
+#include <functional>
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
@@ -572,10 +573,21 @@ static inline bool prodigyFreeBlockingSSHChannelUntil(LIBSSH2_SESSION *session, 
   return false;
 }
 
-static inline bool prodigyRunBlockingSSHCommandUntil(LIBSSH2_SESSION *& session, int& fd, const String& command, String *output, String *failure, ProdigySSHDeadline deadline)
+// With a sink, standard output goes there as it arrives and `deadline` moves on
+// by its stallMs with each part: the length of the output is not known before.
+struct ProdigySSHOutputSink {
+  std::function<bool(const uint8_t *, uint64_t, String&)> take;
+  int stallMs = 0;
+  // Names the command in failures, in place of its text.
+  String name;
+};
+
+static inline bool prodigyRunBlockingSSHCommandUntil(LIBSSH2_SESSION *& session, int& fd, const String& commandLine, String *output, String *failure, ProdigySSHDeadline deadline,
+                                                     const ProdigySSHOutputSink *sink = nullptr)
 {
+  const String& command = sink ? sink->name : commandLine;
   String commandText = {};
-  commandText.assign(command);
+  commandText.assign(commandLine);
   if (output)
   {
     output->clear();
@@ -651,7 +663,7 @@ static inline bool prodigyRunBlockingSSHCommandUntil(LIBSSH2_SESSION *& session,
     }
   }
 
-  char scratch[1024];
+  char scratch[16 * 1024];
   String stderrOutput = {};
   auto discardIncompleteChannel = [&]() {
     const bool closeOk = prodigyCloseBlockingSSHChannelUntil(session, fd, channel, command, deadline, nullptr);
@@ -670,7 +682,18 @@ static inline bool prodigyRunBlockingSSHCommandUntil(LIBSSH2_SESSION *& session,
       ssize_t readBytes = libssh2_channel_read(channel, scratch, sizeof(scratch));
       if (readBytes > 0)
       {
-        if (output)
+        if (sink)
+        {
+          String refusal = {};
+          if (sink->take(reinterpret_cast<const uint8_t *>(scratch), uint64_t(readBytes), refusal) == false)
+          {
+            if (failure) *failure = std::move(refusal);
+            discardIncompleteChannel();
+            return false;
+          }
+          deadline = prodigySSHDeadlineAfter(sink->stallMs);
+        }
+        else if (output)
         {
           output->append(reinterpret_cast<const uint8_t *>(scratch), uint64_t(readBytes));
         }
@@ -2049,7 +2072,7 @@ static inline void prodigyAppendRemoteContainerMountCommand(String& command, boo
   // also tightens a directory that an older release created world-readable.
   command.append("install -d -m 0700 /var/lib/prodigy; mkdir -p /containers; fs=$(stat -f -c "_ctv);
   command.append(systemdUnit ? "%%T" : "%T");
-  command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then img=/var/lib/prodigy/containers.btrfs.loop; if mountpoint -q /containers || [ ! -f \"$img\" ]; then echo '/containers must be on Btrfs' >&2; exit 1; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi"_ctv);
+  command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then img=/var/lib/prodigy/containers.btrfs.loop; if mountpoint -q /containers || [ ! -f \"$img\" ]; then echo '/containers must be on Btrfs' >&2; exit 1; fi; [ -e /dev/loop-control ] || modprobe loop || true; mount -o loop,nosuid,nodev \"$img\" /containers; fi"_ctv);
 }
 
 // Prepares the storage of a bare metal server that Prodigy itself bought: one
@@ -2306,8 +2329,8 @@ static inline void prodigyAppendRemoteContainerRootCommand(String& command, cons
 // removes it before it starts its Prodigy, so an instance listed here and
 // the one running now were started by the same install.
 static constexpr auto prodigyRemoteBootstrapInstanceLineagePath = "/var/lib/prodigy/prodigy.invocations"_ctv;
-// The lineage keeps its newest lines only; RestartSec=1 and the default start
-// limit make this hours of a crash loop.
+// The lineage keeps its newest lines only; RestartSec=1 makes this hours of a
+// crash loop.
 static constexpr uint32_t prodigyRemoteBootstrapInstanceLineageLines = 65'536;
 
 // For the unit's ExecStartPre, where systemd exports INVOCATION_ID. No '%'
@@ -2333,7 +2356,10 @@ static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, cons
   unit.append("[Unit]\n"_ctv);
   unit.append("Description=Prodigy\n"_ctv);
   unit.append("After=network-online.target\n"_ctv);
-  unit.append("Wants=network-online.target\n\n"_ctv);
+  unit.append("Wants=network-online.target\n"_ctv);
+  // By default systemd gives up for good after five quick failures. What stops
+  // Prodigy early in a boot, such as a disk that is not there yet, can pass.
+  unit.append("StartLimitIntervalSec=0\n\n"_ctv);
   unit.append("[Service]\n"_ctv);
   unit.append("Type=simple\n"_ctv);
   unit.append("UMask=0077\n"_ctv);

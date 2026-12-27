@@ -182,6 +182,18 @@ public:
 
 class TestBrain : public BrainBase {
 public:
+  // What decides whether the data that a former member left may be deleted.
+  std::vector<uint32_t> emptyStarts;
+  std::vector<std::pair<uint64_t, uint64_t>> replacedVersions;
+  std::vector<const ContainerView *> stoppedFailedMembers;
+  void noteStatefulStoreStartsEmpty(uint16_t, uint32_t shardGroup) override { emptyStarts.push_back(shardGroup); }
+  void noteStatefulVersionReplaced(uint64_t replaced, uint64_t successor) override { replacedVersions.push_back({replaced, successor}); }
+  void stopFailedMember(ContainerView *container) override
+  {
+    stoppedFailedMembers.push_back(container);
+    if (container != nullptr && container->machine != nullptr) container->machine->queueSend(NeuronTopic::killContainer, container->uuid);
+  }
+
   IPPrefix reservedForFleet = {};
   IPPrefix fleetReservedSubnet(void) const override { return reservedForFleet; }
   Vector<uint64_t> retiredInPlaceVersions = {};
@@ -2513,6 +2525,14 @@ struct ProdigyDeploymentTargetTestAccess {
     deployment.commitVerticalInPlace(next, perMachine, Time::now<TimeResolution::ms>());
   }
 
+  static bool stepInPlaceIfItFits(ApplicationDeployment& deployment, const ApplicationConfig& next)
+  {
+    bytell_hash_map<Machine *, uint32_t> perMachine;
+    if (!deployment.verticalHeadroom(next, perMachine)) return false;
+    stepInPlace(deployment, next, perMachine);
+    return true;
+  }
+
   static bool replaceStaleMemberFirst(ApplicationDeployment& deployment, ContainerView *stale)
   {
     return deployment.replaceStaleMemberFirst(stale);
@@ -2688,6 +2708,7 @@ struct ProdigyDeploymentTargetTestAccess {
 };
 
 static uint32_t countQueuedNeuronTopic(Machine& machine, NeuronTopic topic);
+static VerticalScaler sharedCPUScaler(Scaler::Direction direction, double threshold, uint32_t increment);
 
 static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestSuite& suite, bool allMasters)
 {
@@ -2904,7 +2925,18 @@ static __attribute__((noinline)) void testRecoveredStatefulSuccessorTarget(TestS
       suite.expect(brain->pendingRuntimePersistence.size() == 1 &&
                        countQueuedNeuronTopic(machines[2], NeuronTopic::spinContainer) == launchesBeforeFailure,
                    "running_all_masters_graph_inflight_rebind_repersistence_precedes_dispatch");
+      // The store grows meanwhile. The Neuron does not know the replacement
+      // yet and forgets this resize.
+      successor.plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::upscale, 80., 1));
+      for (Machine& machine : machines) machine.memoryMB_available += 1'024;
+      ApplicationConfig larger = successor.plan.config;
+      larger.memoryMB += 256;
+      suite.expect(ProdigyDeploymentTargetTestAccess::stepInPlaceIfItFits(successor, larger),
+                   "running_all_masters_graph_grows_while_a_launch_waits");
+      const uint32_t resizesBeforeLaunch = countQueuedNeuronTopic(machines[2], NeuronTopic::adjustContainerResources);
       brain->finishRuntimePersistence(true);
+      suite.expect(countQueuedNeuronTopic(machines[2], NeuronTopic::adjustContainerResources) == resizesBeforeLaunch + 1,
+                   "running_all_masters_graph_launch_is_followed_by_the_resize_it_missed");
       suite.expect(ProdigyDeploymentTargetTestAccess::deferredSpinCount(successor) == 0 &&
                        countQueuedNeuronTopic(machines[2], NeuronTopic::spinContainer) == launchesBeforeFailure + 1,
                    "running_all_masters_graph_replacement_dispatches_once_after_fragment_reattestation");
@@ -6921,6 +6953,99 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
   }
 }
 
+// A Neuron never shrinks a volume. A storage step down leaves each replica on
+// the volume it has, so the machine gives none of it to anybody else. A later
+// step back up needs no new room, and a replica that goes returns its volume
+// once and whole.
+static void testStatelessStorageStepDownKeepsTheVolumesCharged(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack rack;
+  rack.uuid = 0x19780000;
+  Machine machine;
+  ScopedSocketPair sockets;
+  const bool ready = sockets.create(suite, "stateless_storage_step_socket") &&
+      seedSchedulableMachine(brain, rack, machine, rack.uuid + 0x100, 0x0a000a02, "stateless-storage-step"_ctv, sockets);
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  const int32_t untouchedMB = machine.storageMB_available;
+  const int64_t untouchedDataMB = machine.storageReserved.dataMB;
+
+  ApplicationDeployment deployment {};
+  seedCommonPlan(deployment, false);
+  ApplicationConfig& config = deployment.plan.config;
+  config.storageMB = 512;
+  deployment.state = DeploymentState::running;
+  brain.deployments.insert_or_assign(config.deploymentID(), &deployment);
+  ContainerView *members[2] = {};
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    ContainerView *member = members[index] = new ContainerView();
+    member->uuid = rack.uuid + 0x200 + index;
+    member->deploymentID = config.deploymentID();
+    member->applicationID = config.applicationID;
+    member->machine = &machine;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(config));
+    member->runtime_memoryMB = config.totalMemoryMB();
+    member->runtime_storageMB = config.totalStorageMB();
+    deployment.containers.insert(member);
+    deployment.countPerMachine[&machine] += 1;
+    deployment.countPerRack[&rack] += 1;
+    brain.containers.insert_or_assign(member->uuid, member);
+    machine.upsertContainerIndexEntry(member->deploymentID, member);
+  }
+  deployment.nDeployedBase = deployment.nHealthyBase = 2;
+  prodigyDebitMachineScalarResources(&machine, config, 2);
+  const int32_t chargedMB = machine.storageMB_available;
+  auto unchanged = [&](int32_t takenMB) {
+    return machine.storageMB_available == chargedMB - takenMB && machine.storageReserved.dataMB == untouchedDataMB + 2 * 512;
+  };
+  auto step = [&](uint32_t storageMB) {
+    ApplicationConfig next = config;
+    next.storageMB = storageMB;
+    return ProdigyDeploymentTargetTestAccess::stepInPlaceIfItFits(deployment, next);
+  };
+
+  suite.expect(ready && step(256) && config.storageMB == 256 && unchanged(0), "stateless_storage_step_down_frees_no_volume");
+  // Its Neuron's answer names the volume it kept.
+  deployment.recordHeldStorage(members[0], 512);
+  suite.expect(unchanged(0), "stateless_storage_step_down_answer_is_not_charged_again");
+
+  // A volume that an earlier step never grew is smaller than that.
+  deployment.recordHeldStorage(members[1], 384);
+  const bool smaller = machine.storageMB_available == chargedMB + 128;
+  deployment.recordHeldStorage(members[1], 512);
+  suite.expect(smaller && unchanged(0), "stateless_answer_charges_the_volume_that_the_replica_has");
+
+  // Others take the rest of the machine.
+  machine.storageMB_available = 0;
+  suite.expect(!step(640) && config.storageMB == 256, "stateless_storage_step_above_the_volumes_needs_room");
+  suite.expect(step(512) && config.storageMB == 512 && unchanged(chargedMB), "stateless_storage_step_back_up_uses_the_volumes");
+  machine.storageMB_available = chargedMB;
+
+  suite.expect(step(256) && step(384) && unchanged(0), "stateless_storage_step_inside_the_volumes_charges_nothing");
+  deployment.destructContainer(members[0]);
+  const bool one = machine.storageMB_available == chargedMB + 512 + int32_t(config.filesystemMB);
+  deployment.destructContainer(members[1]);
+  suite.expect(one && machine.storageMB_available == untouchedMB && machine.storageReserved.dataMB == untouchedDataMB,
+               "stateless_replica_returns_its_whole_volume_once");
+
+  for (ContainerView *member : members)
+  {
+    machine.removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    delete member;
+  }
+  brain.deployments.erase(config.deploymentID());
+  brain.machines.erase(&machine);
+  brain.racks.erase(rack.uuid);
+  thisBrain = savedBrain;
+}
+
 // One replica refused the last memory step and keeps the smaller grant, which
 // is what its machine is charged. The next step asks it for the new grant like
 // every other replica, so its machine ends up charged for that grant in full.
@@ -9703,6 +9828,9 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
   suite.expect(sameMembers && successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
                    successor->previous == nullptr && successor->nHealthy() == 3,
                "routine_inplace_completes_with_the_same_three_containers");
+  suite.expect(fixture.brain.replacedVersions.size() == 1 && fixture.brain.replacedVersions[0].second == successorID &&
+                   fixture.brain.replacedVersions[0].first < successorID && fixture.brain.emptyStarts.empty(),
+               "routine_inplace_records_which_version_it_took_the_data_from");
   // Every member kept its UUID: an in-place rollout retires no one.
   suite.expect(fixture.brain.statefulRetirements.empty(), "stateful_retirement_never_for_an_in_place_rollout");
   // Once healthy and ready, an updated member is ordinary again: a later
@@ -9869,6 +9997,10 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
     if (!member) return;
     settle(corrected, member);
   }
+  suite.expect(fixture.brain.replacedVersions.size() == 1 && fixture.brain.replacedVersions[0].first < correctedID &&
+                   fixture.brain.replacedVersions[0].first != failed->plan.config.deploymentID() &&
+                   fixture.brain.replacedVersions[0].second == correctedID,
+               "corrected_plan_records_that_it_took_the_predecessors_data");
   // The predecessor is retired; the failed version is the previous now.
   suite.expect(corrected->previous == failed && ProdigyDeploymentTargetTestAccess::failedRemnant(*corrected) == nullptr &&
                    corrected->state == DeploymentState::deploying && corrected->containers.size() == 2 && keptAll(),
@@ -11061,6 +11193,68 @@ static void testRoutineStatefulInPlaceHealthDeadlineRollsBack(TestSuite& suite)
                      successor->inPlaceUpdateOwnsMember(member) == false && fixture.livePredecessors() == 3 &&
                      fixture.brain.failureCount == 1 && seedingPort() == port,
                  "routine_inplace_rolled_back_member_serves_its_predecessor_in_the_same_container");
+    fixture.source = nullptr;
+  }
+}
+
+// A member whose update did not stay comes back with the resize that was open
+// when it left. It is asked for again: at once when its process runs, and
+// after a rollback by the Brain once that process serves.
+static void testRoutineStatefulResizeResumesAfterAnUpdateComesBack(TestSuite& suite)
+{
+  for (const ContainerInPlaceUpdateResult ending : {ContainerInPlaceUpdateResult::refused, ContainerInPlaceUpdateResult::rolledBack,
+                                                    ContainerInPlaceUpdateResult::applied})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    ApplicationDeployment *successor = fixture.successor, *source = fixture.source;
+    if (!fixture.ready) return;
+    successor->deploy();
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    if (member == nullptr)
+    {
+      suite.expect(false, "routine_inplace_open_resize_adopts_a_member");
+      return;
+    }
+    ProdigyDeploymentTargetTestAccess::expectResize(*source, member->uuid);
+    auto asked = [&] {
+      uint32_t frames = 0;
+      auto& queued = member->machine->neuron.wBuffer;
+      for (uint8_t *cursor = queued.data(), *end = cursor + queued.size(); cursor < end;)
+      {
+        Message *message = reinterpret_cast<Message *>(cursor);
+        if (message->size == 0) break;
+        cursor += message->size;
+        if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) continue;
+        uint8_t *args = message->args;
+        uint128_t uuid = 0;
+        uint16_t cores = 0;
+        uint32_t memoryMB = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, uuid);
+        Message::extractArg<ArgumentNature::fixed>(args, cores);
+        Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+        frames += uuid == member->uuid && memoryMB == source->plan.config.memoryMB;
+      }
+      return frames;
+    };
+    if (ending != ContainerInPlaceUpdateResult::refused)
+      successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    bool early = asked() != 0;
+    successor->containerInPlaceUpdateReceipt(member, ending, String());
+    if (ending == ContainerInPlaceUpdateResult::applied)
+    {
+      successor->inPlaceAdoptions[member->uuid].healthDueMs = 0;
+      successor->inPlaceHealthDeadlineExpired();
+      successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+      successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+      source->containerIsHealthy(member);
+      early |= asked() != 0;
+      source->containerIsRuntimeReady(member);
+    }
+    suite.expect(!early && source->containers.contains(member) && asked() == 1,
+                 ending == ContainerInPlaceUpdateResult::refused      ? "routine_inplace_refused_member_is_asked_for_its_open_resize"
+                 : ending == ContainerInPlaceUpdateResult::rolledBack ? "routine_inplace_member_its_neuron_rolled_back_is_asked_for_its_open_resize"
+                                                                      : "routine_inplace_rolled_back_member_is_asked_for_its_open_resize_once_it_serves");
     fixture.source = nullptr;
   }
 }
@@ -13136,6 +13330,9 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
   suite.expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
                    successor->previous == nullptr && successor->nHealthy() == 3,
                "routine_constructive_completes_the_version_change");
+  suite.expect(fixture.brain.replacedVersions.size() == 1 && fixture.brain.replacedVersions[0].second == successor->plan.config.deploymentID() &&
+                   fixture.brain.replacedVersions[0].first < successor->plan.config.deploymentID() && fixture.brain.emptyStarts.empty(),
+               "routine_constructive_records_which_version_it_took_the_data_from");
   fixture.source = nullptr;
 }
 
@@ -13174,6 +13371,7 @@ static void testRoutineStatefulServingSuccessorLostIsReplaced(TestSuite& suite, 
   successor->containerFailed(first, 1, SIGSEGV, "failed"_ctv, false);
   expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 && successor->nDeployed() == 2 &&
              successor->pendingReplacementGroups.size() == 1 && fixture.brain.machineCapacityFreed, "leaves_an_open_slot");
+  expect(fixture.brain.stoppedFailedMembers == std::vector<const ContainerView *> {first}, "is_stopped_as_one_whose_data_may_be_needed");
   if (last) serve(awaited);
   successor->placePendingReplacements();
   if (!last)
@@ -13184,6 +13382,7 @@ static void testRoutineStatefulServingSuccessorLostIsReplaced(TestSuite& suite, 
   ContainerView *next = fixture.launchedSuccessor();
   expect(next != nullptr && next != awaited && !next->initialEmptyStoreAuthorized && next->subscriptions.contains(fixture.roles.seeding),
          "is_replaced_from_its_group");
+  expect(next != nullptr && next->reportedHealthy == false, "replacement_has_no_data_at_first");
   for (uint32_t step = 0; step < 4 && fixture.launchedSuccessor() != nullptr; ++step) serve(fixture.launchedSuccessor());
   expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 && successor->previous == nullptr &&
              successor->nHealthy() == 3 && successor->containers.size() == 3, "completes_the_version_change");
@@ -14349,6 +14548,10 @@ static void testSingleHolderPartitionedHolderLosesTheRole(TestSuite& suite)
   brain.reconcileAllSingleHolderServices();
   suite.expect(singleHolderOf(brain, fx.client) == holder && singleHolderGenerationOf(brain, fx.client) == generation,
                "single_holder_a_short_control_stream_loss_keeps_the_holder");
+  // The wall clock can be stepped while the stream is away.
+  const int64_t sinceBootMs = Time::msSinceBoot();
+  suite.expect(brain.BrainBase::singleHolderNowMs() >= sinceBootMs && brain.BrainBase::singleHolderNowMs() - sinceBootMs < 60'000,
+               "single_holder_stream_loss_is_not_timed_with_the_wall_clock");
   brain.singleHolderStreamLostAtMs.insert_or_assign(partitioned->uuid,
       brain.singleHolderNowMs() - int64_t(prodigyBrainSingleHolderStreamLossGraceMs) - 1);
   const uint32_t holderFramesBefore = uint32_t(singleHolderMachineEvents(*partitioned).size());
@@ -16228,6 +16431,111 @@ public:
   }
 };
 
+enum class LaunchForwardingEnd { answer, bound, streamLost, demoted, olderNeuron, sameMachine, resized, relabeled };
+
+// A process dials what its startup plan names at once. Its launch waits until
+// the other machine can answer it, for a bounded time and for nothing else.
+static void testLaunchWaitsForReachableServices(TestSuite& suite, LaunchForwardingEnd end)
+{
+  StatelessAutoscaleHarness h(suite, 31'141);
+  Machine *serving = h.addMachine(MachineLifetime::owned, 1);
+  Machine *launching = h.addMachine(MachineLifetime::owned, 1);
+  constexpr uint64_t service = 0x0200000000000001ULL;
+  h.deployment.plan.subscriptions.push_back(Subscription(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+  ContainerView *advertiser = h.seedHealthy(serving, ApplicationLifetime::base);
+  advertiser->fragment = 9;
+  advertiser->setMeshAddress(container_network_subnet6, h.brain.brainConfig.datacenterFragment, serving->fragment, advertiser->fragment);
+  advertiser->advertisements.emplace(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 7001));
+  h.brain.mesh->advertise(service, advertiser, 7001, false);
+  if (end == LaunchForwardingEnd::olderNeuron) serving->neuron.reportedBinaryVersion = ProdigyPairingForwardingMinimumVersion - 1;
+  if (end == LaunchForwardingEnd::sameMachine) advertiser->machine = launching;
+  suite.expect(h.ready && BrainBase::confirmsPairingForwarding(launching) &&
+                   BrainBase::confirmsPairingForwarding(serving) == (end != LaunchForwardingEnd::olderNeuron),
+               "launch_forwarding_fixture_ready");
+  h.addSurgeScalers();
+  h.feedHighQueueWait();
+  h.tick();
+  ContainerView *launched = nullptr;
+  for (ContainerView *container : h.deployment.containers)
+    if (container != advertiser) launched = container;
+  const auto launches = [&] { return h.queuedTopic(NeuronTopic::spinContainer); };
+  const auto asked = [&] { return countQueuedNeuronTopic(*serving, NeuronTopic::pairingForwarding); };
+  suite.expect(launched != nullptr && launched->machine == launching && launched->state == ContainerState::scheduled &&
+                   launched->subscribedTo.countEntriesFor(service) == 1, "launch_forwarding_fixture_plans_a_subscriber");
+  if (launched == nullptr) return;
+  if (end == LaunchForwardingEnd::olderNeuron || end == LaunchForwardingEnd::sameMachine)
+  {
+    suite.expect(launches() == 1 && asked() == 0, "launch_without_a_service_to_wait_for_is_not_held");
+    advertiser->machine = serving;
+    return;
+  }
+  suite.expect(launches() == 0 && asked() == 1 && h.deployment.ownsDeferredDurableContainerSpin(launching, launched->uuid) &&
+                   launched->launchConfirmationDeadlineMs == 0, "launch_waits_for_its_service_without_a_deadline_running");
+  h.brain.retryLaunchesAwaitingForwarding(h.deployment.plan.config.deploymentID());
+  suite.expect(launches() == 0 && asked() == 1, "launch_asks_once_and_keeps_waiting");
+  if (end == LaunchForwardingEnd::resized)
+  {
+    // Its Neuron forgets a resize of a container that it was not told of yet.
+    h.deployment.plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::upscale, 80., 1));
+    for (Machine *machine : {serving, launching}) machine->memoryMB_available += 1'024;
+    ApplicationConfig next = h.deployment.plan.config;
+    next.memoryMB += 256;
+    suite.expect(ProdigyDeploymentTargetTestAccess::stepInPlaceIfItFits(h.deployment, next) && launches() == 0,
+                 "launch_that_waits_is_resized_with_the_others");
+    launching->neuron.wBuffer.clear();
+    h.brain.notePairingForwarding(serving, advertiser->uuid, launched->pairingAddress());
+    const auto resizes = sharedCPUResourceCommands(*launching);
+    suite.expect(launches() == 1 && resizes.size() == 1 && resizes[0].uuid == launched->uuid &&
+                     NeuronTopic(reinterpret_cast<Message *>(launching->neuron.wBuffer.data())->topic) == NeuronTopic::spinContainer,
+                 "launch_that_waited_is_followed_by_its_resize");
+    return;
+  }
+  if (end == LaunchForwardingEnd::relabeled)
+  {
+    // So does a surge replica that became a base replica meanwhile.
+    h.deployment.nTargetBase += 1;
+    h.deployment.nTargetSurge -= 1;
+    suite.expect(launched->lifetime == ApplicationLifetime::surge && h.deployment.relabelStatelessLifetimesTowardTargets() == 1 &&
+                     launched->lifetime == ApplicationLifetime::base && launches() == 0,
+                 "launch_that_waits_is_relabeled");
+    launching->neuron.wBuffer.clear();
+    h.brain.notePairingForwarding(serving, advertiser->uuid, launched->pairingAddress());
+    const Message *first = reinterpret_cast<Message *>(launching->neuron.wBuffer.data());
+    suite.expect(launches() == 1 && h.queuedTopic(NeuronTopic::changeContainerLifetime) == 1 &&
+                     NeuronTopic(first->topic) == NeuronTopic::spinContainer,
+                 "launch_that_waited_is_followed_by_its_lifetime");
+    return;
+  }
+  switch (end)
+  {
+    case LaunchForwardingEnd::answer:
+      h.brain.notePairingForwarding(serving, advertiser->uuid, launched->pairingAddress() + 1);
+      suite.expect(launches() == 0, "launch_ignores_an_answer_for_another_address");
+      h.brain.notePairingForwarding(serving, advertiser->uuid, launched->pairingAddress());
+      break;
+    case LaunchForwardingEnd::bound:
+      launched->launchForwardingDeadlineMs = Time::msSinceBoot();
+      h.brain.retryLaunchesAwaitingForwarding(h.deployment.plan.config.deploymentID());
+      break;
+    case LaunchForwardingEnd::streamLost:
+      serving->neuron.ioGeneration += 1;
+      h.brain.retryLaunchesAwaitingForwarding(h.deployment.plan.config.deploymentID());
+      break;
+    default:
+      h.brain.launchEpoch += 1;
+      suite.expect(!h.deployment.ownsDeferredDurableContainerSpin(launching, launched->uuid),
+                   "held_launch_of_an_earlier_term_leaves_the_replay_to_start_it");
+      h.brain.retryLaunchesAwaitingForwarding(h.deployment.plan.config.deploymentID());
+      suite.expect(launches() == 0 && !h.deployment.holdsLaunchesForForwarding(), "held_launch_of_an_earlier_term_is_dropped");
+      return;
+  }
+  suite.expect(launches() == 1 && !h.deployment.holdsLaunchesForForwarding() && h.brain.failureCount == 0,
+               "launch_starts_once_when_the_wait_ends");
+  h.brain.notePairingForwarding(serving, advertiser->uuid, launched->pairingAddress());
+  suite.expect(launches() == 1 && h.markScheduledHealthy() == 1 && h.deployment.state == DeploymentState::running,
+               "launch_that_waited_completes");
+}
+
 // Items 1 + I: queue-wait load adds surge instances that launch and take
 // traffic; the downscale signal then drains them gracefully until the instance
 // count, not just the target, is back at base.
@@ -16710,6 +17018,14 @@ static void testStatelessCanariesWaitForNewMachine(TestSuite& suite)
 static void testStatelessAutoscale(TestSuite& suite)
 {
   testStatelessAutoscaleDownscaleRetiresSurplus(suite);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::answer);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::bound);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::streamLost);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::demoted);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::olderNeuron);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::sameMachine);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::resized);
+  testLaunchWaitsForReachableServices(suite, LaunchForwardingEnd::relabeled);
   testStatelessGrowthMaximum(suite);
   testGrowthWatch(suite);
   testStatelessCanariesWaitForNewMachine(suite);
@@ -20282,6 +20598,32 @@ static void testRolloutReusesTheMachinesItFrees(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// An old replica kept a volume larger than its plan's. Retiring it frees all
+// of that volume, so its machine has the room for a successor of that size.
+static void testRolloutCountsTheWholeVolumeOfARetiredReplica(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'163);
+  h.deployment.plan.moveConstructively = false;
+  h.deployment.plan.config.storageMB = 256;
+  Machine *machine = h.addMachine(MachineLifetime::owned, 1);
+  ContainerView *old = h.seedHealthy(machine, ApplicationLifetime::base);
+  h.deployment.recordHeldStorage(old, 1536);
+  // The first successor goes here.
+  h.addMachine(MachineLifetime::owned, 1);
+
+  ApplicationDeployment successor;
+  successor.plan = h.deployment.plan;
+  successor.plan.config.versionID = 2;
+  successor.plan.config.storageMB = 1536;
+  successor.previous = &h.deployment;
+  h.deployment.next = &successor;
+  h.brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+  h.brain.deploymentsByApp.insert_or_assign(successor.plan.config.applicationID, &successor);
+  suite.expect(h.ready && successor.measure() == 2, "retired_replica_frees_its_whole_volume");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 enum class UnpersistedCanary { lostReceipt, refusedRetry, refusedReplacement };
 
 // A canary whose launch record cannot be persisted ends the stage at once,
@@ -21914,6 +22256,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
                       [](TestSuite& local) { testServingReplicaLostDuringARolloutIsReplaced(local, true); });
   expectChildScenario(suite, "stalled_successor_is_not_the_last_data_holder", testStalledSuccessorIsNotTheLastDataHolder);
   expectChildScenario(suite, "rollout_reuses_the_machines_it_frees", testRolloutReusesTheMachinesItFrees);
+  expectChildScenario(suite, "rollout_counts_the_whole_volume_of_a_retired_replica", testRolloutCountsTheWholeVolumeOfARetiredReplica);
   expectChildScenario(suite, "destroyed_held_member_releases_the_rollout",
                       [](TestSuite& local) { testDestroyedHeldMemberReleasesTheRollout(local, false); });
   expectChildScenario(suite, "held_member_lost_with_its_machine_releases_the_rollout",
@@ -22076,6 +22419,7 @@ int main(void)
   {
     testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
     testStatelessStepChargesARefusedReplicaInFull(suite);
+    testStatelessStorageStepDownKeepsTheVolumesCharged(suite);
     testMixedCPUModesStepOnOneMachine(suite);
     testDedicatedPlacementNeverOvercommitsSharedPool(suite);
     testCPUDecreaseStopsAtTheDurableFloor(suite);
@@ -22175,6 +22519,7 @@ int main(void)
     testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(suite);
     testRoutineStatefulInPlaceSiblingWithdrawalsAcrossOutcomes(suite);
     testRoutineStatefulInPlaceHealthDeadlineRollsBack(suite);
+  testRoutineStatefulResizeResumesAfterAnUpdateComesBack(suite);
     testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
     testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
     testContainerHealthDeadlineFailureByKind(suite);
@@ -28107,6 +28452,7 @@ int main(void)
   testAllSubscriberFollowsEveryAllMastersMember(suite);
   testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
   testStatelessStepChargesARefusedReplicaInFull(suite);
+  testStatelessStorageStepDownKeepsTheVolumesCharged(suite);
   testDedicatedPlacementNeverOvercommitsSharedPool(suite);
   testMixedCPUModesStepOnOneMachine(suite);
   testCPUDecreaseStopsAtTheDurableFloor(suite);
@@ -34582,6 +34928,7 @@ int main(void)
   testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(suite);
   testRoutineStatefulInPlaceSiblingWithdrawalsAcrossOutcomes(suite);
   testRoutineStatefulInPlaceHealthDeadlineRollsBack(suite);
+  testRoutineStatefulResizeResumesAfterAnUpdateComesBack(suite);
   testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
   testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
   testContainerHealthDeadlineFailureByKind(suite);

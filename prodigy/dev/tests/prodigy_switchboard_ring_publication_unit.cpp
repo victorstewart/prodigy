@@ -2867,6 +2867,59 @@ public:
     return true;
   }
 
+  void deliver(String frame)
+  {
+    neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  }
+
+  void replay(SwitchboardReplayStep step, std::initializer_list<SwitchboardReplayOwner> owners)
+  {
+    // The test lets the time pass itself.
+    unclaimedRouteTickQueued = true;
+    SwitchboardReplayOwners named = {};
+    for (const auto& owner : owners) named.owners.push_back(owner);
+    String encoded = {}, frame = {};
+    BitseryEngine::serialize(encoded, named);
+    Message::construct(frame, NeuronTopic::switchboardReplay, uint8_t(step), encoded);
+    deliver(std::move(frame));
+  }
+
+  void openByTopic(uint32_t containerID, uint128_t containerUUID, const SwitchboardWormholeDesiredState& desired, bool damaged = false)
+  {
+    SwitchboardWormholeOperation operation = {};
+    operation.containerID = containerID;
+    prodigyEncodeWormholeDesiredState(desired, operation.desired);
+    prodigyComputeWormholeDesiredStateRevision(containerID + damaged, operation.desired, operation.revision);
+    String encoded = {}, frame = {};
+    BitseryEngine::serialize(encoded, operation);
+    Message::construct(frame, NeuronTopic::openSwitchboardWormholes, encoded, containerUUID);
+    deliver(std::move(frame));
+  }
+
+  void replayWaits(int64_t milliseconds)
+  {
+    for (; milliseconds > 0; milliseconds -= unclaimedRouteTickMs)
+    {
+      unclaimedRouteTickQueued = true;
+      ageUnclaimedRoutes();
+    }
+  }
+
+  static constexpr int64_t replayBoundMs = unclaimedRouteBoundMs, replayTickMs = unclaimedRouteTickMs;
+
+  void setControl(NeuronBrainControlStream *control) { brain = control; }
+
+  // The endpoints of this container came with the process that exec'd.
+  void sealLocalOwner(const Container& container, uint32_t containerID)
+  {
+    if (!inheritedWorkerExecSnapshot) inheritedWorkerExecSnapshot.emplace();
+    auto& proof = inheritedWorkerExecSnapshot->endpoints.emplace_back();
+    proof.endpoint.containerID = containerID;
+    proof.endpoint.containerUUID = container.plan.uuid;
+    SwitchboardRingTestAccess::setPendingRetainedOwner(*switchboard, containerID, true);
+  }
+  void forget(Container& container) { containers.erase(container.plan.uuid); }
+
   void trackCheckpointRuntime(NeuronBrainControlStream& control, Container& container)
   {
     isBrain = true;
@@ -3147,6 +3200,448 @@ static void runTCPInventoryReplayOwnerReproduction(TestSuite& suite)
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
       "tcp_inventory_replay_completes_fake_ring_tasks");
   container.pidfd = -1;
+  neuron.finish(router, ingress);
+}
+
+// A new control stream replays the public routing. What serves from the last
+// one must go on forwarding established and new flows until the replay has
+// claimed it, and what nobody claims must close.
+static void runReplayKeepsForwarding(TestSuite& suite)
+{
+  TestRing ring = {};
+  fakeKernel.reset();
+  BPFProgram router = {}, ingress = {};
+  PortalReplayNeuron neuron;
+  Switchboard& board = neuron.prepare(0x246a, 3, router, ingress);
+  board.setHostEgressRouter(&ingress);
+  NeuronBrainControlStream control;
+  control.connected = true;
+  control.isFixedFile = true;
+  control.fslot = 0;
+  control.pendingSend = true;
+  control.ioGeneration = 7;
+  Container container;
+  container.plan.uuid = 0x5eed;
+  container.plan.fragment = 2;
+  container.plan.state = ContainerState::healthy;
+  container.plan.runtimeReady = true;
+  container.pid = 4242;
+  container.pidfd = 0; // Fake process identity for the wrapped-map fixture.
+  neuron.trackCheckpointRuntime(control, container);
+  Vector<IPPrefix> prefixes = {};
+  prefixes.push_back(IPPrefix("2001:db8::44", true, 128));
+  board.setHostedIngressPrefixes(prefixes);
+
+  constexpr uint32_t localID = 0x02010203u, remoteID = 0x02040506u, goneID = 0x03040506u;
+  constexpr uint128_t remoteUUID = 0x7e, goneUUID = 0x90;
+  constexpr uint8_t wormholes = SwitchboardReplayOwner::wormholes;
+  const auto stateOf = [](uint32_t containerID) {
+    Wormhole listener = {};
+    listener.externalAddress = IPAddress("2001:db8::44", true);
+    listener.externalPort = containerID == localID ? 443 : containerID == remoteID ? 444 : 445;
+    listener.containerPort = 8443;
+    listener.layer4 = IPPROTO_TCP;
+    SwitchboardWormholeDesiredState desired = {};
+    desired.wormholes.push_back(listener);
+    return desired;
+  };
+  container.plan.wormholes = stateOf(localID).wormholes;
+  // The owner that established flows name, while new flows find a ring too.
+  const auto serving = [&](uint32_t containerID) -> uint64_t {
+    switchboard_wormhole_egress_key key = {};
+    switchboard_wormhole_egress_binding binding = {};
+    SwitchboardPortal shape = {};
+    const auto desired = stateOf(containerID);
+    shape.address = desired.wormholes[0].externalAddress;
+    shape.port = desired.wormholes[0].externalPort;
+    shape.proto = IPPROTO_TCP;
+    const portal_definition definition = shape.generatePortalDefinition();
+    portal_meta atRouter = {}, atIngress = {};
+    if (!SwitchboardRingTestAccess::egressKey(board, containerID, 8443, IPPROTO_TCP, key) ||
+        bpf_map_lookup_elem(ingressEgressMapFD, &key, &binding) != 0 ||
+        bpf_map_lookup_elem(routerPortalMapFD, &definition, &atRouter) != 0 ||
+        bpf_map_lookup_elem(ingressPortalMapFD, &definition, &atIngress) != 0 ||
+        !fakeKernel.outerSlotPresent(routerRingMapFD, atRouter.slot) ||
+        !fakeKernel.outerSlotPresent(ingressRingMapFD, atIngress.slot)) return 0;
+    return binding.owner_generation;
+  };
+  const auto settle = [&](uint32_t containerID) {
+    return ring.runUntil([&] { return serving(containerID) != 0; });
+  };
+  // Lets the asynchronous map updates run, and samples what they leave.
+  const auto keepsServing = [&](std::initializer_list<std::pair<uint32_t, uint64_t>> expected) {
+    bool kept = true;
+    uint32_t samples = 0;
+    (void)ring.runUntil([&] {
+      for (const auto& [containerID, generation] : expected) kept = kept && generation != 0 && serving(containerID) == generation;
+      return !kept || ++samples >= 150;
+    });
+    return kept;
+  };
+  const auto stops = [&](uint32_t containerID) {
+    return ring.runUntil([&] { return serving(containerID) == 0; });
+  };
+  const auto open = [&](uint32_t containerID, uint128_t uuid) { neuron.openByTopic(containerID, uuid, stateOf(containerID)); };
+  const auto reconnect = [&]() {
+    ++control.ioGeneration;
+    control.connectionLifetime = std::make_shared<uint8_t>(0);
+  };
+
+  open(localID, container.plan.uuid);
+  open(remoteID, remoteUUID);
+  open(goneID, goneUUID);
+  const bool published = settle(localID) && settle(remoteID) && settle(goneID);
+  const uint64_t local = serving(localID), remote = serving(remoteID), gone = serving(goneID);
+  suite.expect(published && local && remote && gone, "switchboard_replay_fixture_serves_three_containers");
+
+  // A master that does not know every container yet names none to close.
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  board.setHostedIngressPrefixes(prefixes);
+  suite.expect(keepsServing({{localID, local}, {remoteID, remote}, {goneID, gone}}),
+               "switchboard_replay_forwards_established_and_new_flows_before_any_claim");
+  open(localID, container.plan.uuid);
+  suite.expect(keepsServing({{localID, local}, {remoteID, remote}, {goneID, gone}}),
+               "switchboard_replay_claim_keeps_owner_generation_and_other_rows");
+  open(remoteID, remoteUUID);
+  suite.expect(keepsServing({{localID, local}, {remoteID, remote}, {goneID, gone}}),
+               "switchboard_replay_remote_claim_keeps_owner_generation");
+  neuron.replay(SwitchboardReplayStep::end, {{localID, wormholes, container.plan.uuid}, {remoteID, wormholes, remoteUUID}});
+  suite.expect(stops(goneID) && keepsServing({{localID, local}, {remoteID, remote}}),
+               "switchboard_replay_end_closes_only_the_unclaimed_container");
+
+  // Rows that the master names at the end stay without a claim, but only for
+  // the container it means.
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  neuron.replay(SwitchboardReplayStep::end, {{localID, wormholes, container.plan.uuid}, {remoteID, wormholes, remoteUUID + 1}});
+  suite.expect(stops(remoteID) && keepsServing({{localID, local}}),
+               "switchboard_replay_end_closes_an_id_that_another_container_took");
+
+  // What the master already knows closes at the start, as at a reset.
+  open(remoteID, remoteUUID);
+  suite.expect(settle(remoteID), "switchboard_replay_fixture_reopens_the_remote_container");
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {{remoteID, wormholes, remoteUUID}});
+  suite.expect(stops(remoteID) && keepsServing({{localID, local}}), "switchboard_replay_start_closes_a_withdrawn_container");
+  open(remoteID, remoteUUID);
+  suite.expect(settle(remoteID), "switchboard_replay_fixture_reopens_the_withdrawn_container");
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginComplete, {{localID, wormholes, container.plan.uuid}});
+  suite.expect(stops(remoteID) && keepsServing({{localID, local}}), "switchboard_replay_complete_start_closes_what_it_does_not_name");
+
+  // The endpoint belongs to the stream that claimed it, so a later transition
+  // that proves its owner can keep it too.
+  open(localID, container.plan.uuid);
+  SwitchboardLocalWormholeSnapshot proof;
+  proof.owners.emplace_back();
+  proof.owners.back().containerID = localID;
+  proof.owners.back().containerUUID = container.plan.uuid;
+  String encoded;
+  suite.expect(prodigyEncodeWormholeDesiredState(stateOf(localID), encoded) &&
+                   prodigyComputeWormholeDesiredStateRevision(localID, encoded, proof.owners.back().revision) &&
+                   ring.runUntil([&] { return board.canRetainLocalWormholes(proof, [&](const auto&) { return neuron.checkpointOwner(container); }); }),
+               "switchboard_replay_claim_binds_the_endpoint_to_the_new_stream");
+
+  // A changed container gets a new owner, or flows of the old one reach it.
+  open(remoteID, remoteUUID);
+  suite.expect(settle(remoteID), "switchboard_replay_fixture_reopens_the_unnamed_container");
+  const uint64_t beforeChange = serving(remoteID);
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  container.switchboardRuntimeIncarnation = 0;
+  open(localID, container.plan.uuid);
+  open(remoteID, remoteUUID + 1);
+  suite.expect(ring.runUntil([&] { return serving(localID) && serving(localID) != local && serving(remoteID) && serving(remoteID) != beforeChange; }),
+               "switchboard_replay_changed_process_or_container_gets_a_new_generation");
+  const uint64_t restarted = serving(localID), replaced = serving(remoteID);
+  open(remoteID, remoteUUID + 2);
+  suite.expect(ring.runUntil([&] { return serving(remoteID) && serving(remoteID) != replaced; }),
+               "switchboard_open_for_another_container_gets_a_new_generation_without_a_replay");
+  const uint64_t third = serving(remoteID);
+
+  // A refused claim leaves nothing behind.
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  neuron.openByTopic(remoteID, remoteUUID + 2, stateOf(remoteID), true);
+  suite.expect(third && stops(remoteID) && keepsServing({{localID, restarted}}), "switchboard_replay_refused_claim_closes_the_rows");
+
+  // A replay that never ends. Time without a master does not count, and
+  // another replay does not start it again.
+  open(remoteID, remoteUUID);
+  suite.expect(settle(remoteID), "switchboard_replay_fixture_reopens_the_refused_container");
+  const uint64_t bounded = serving(remoteID);
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  neuron.setControl(nullptr);
+  neuron.replayWaits(2 * PortalReplayNeuron::replayBoundMs);
+  neuron.setControl(&control);
+  suite.expect(keepsServing({{localID, restarted}, {remoteID, bounded}}), "switchboard_replay_waits_for_a_master");
+  neuron.replayWaits(PortalReplayNeuron::replayBoundMs - PortalReplayNeuron::replayTickMs);
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  open(localID, container.plan.uuid);
+  suite.expect(keepsServing({{localID, restarted}, {remoteID, bounded}}), "switchboard_replay_serves_up_to_its_bound");
+  neuron.replayWaits(PortalReplayNeuron::replayTickMs);
+  suite.expect(stops(remoteID) && keepsServing({{localID, restarted}}), "switchboard_replay_bound_closes_unclaimed_rows_across_replays");
+
+  // A process that starts while no master is there takes the endpoints over at
+  // once. The next master's first open proves the process, and must leave the
+  // connections that it has by then alone.
+  neuron.setControl(nullptr);
+  container.switchboardRuntimeIncarnation = 0;
+  open(localID, container.plan.uuid);
+  suite.expect(ring.runUntil([&] { return serving(localID) && serving(localID) != restarted; }),
+               "switchboard_process_started_without_a_master_replaces_the_previous_one");
+  const uint64_t startedAlone = serving(localID);
+  neuron.setControl(&control);
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  open(localID, container.plan.uuid);
+  suite.expect(keepsServing({{localID, startedAlone}}), "switchboard_first_open_keeps_a_process_started_without_a_master");
+  neuron.replay(SwitchboardReplayStep::end, {{localID, wormholes, container.plan.uuid}});
+  open(localID, container.plan.uuid);
+  suite.expect(keepsServing({{localID, startedAlone}}), "switchboard_later_open_keeps_a_process_started_without_a_master");
+
+  // The master can also open them while the container waits for its next
+  // process. They belong to that process from its start.
+  board.closeWormholesToContainer(localID);
+  const bool withdrawn = stops(localID);
+  const int nextPidfd = std::exchange(container.pidfd, -1);
+  container.switchboardRuntimeIncarnation = 0;
+  open(localID, container.plan.uuid);
+  suite.expect(withdrawn && settle(localID), "switchboard_replay_fixture_serves_a_container_without_a_process");
+  const uint64_t openedEarly = serving(localID);
+  container.pidfd = nextPidfd;
+  neuron.setControl(nullptr);
+  open(localID, container.plan.uuid);
+  neuron.setControl(&control);
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  open(localID, container.plan.uuid);
+  suite.expect(keepsServing({{localID, openedEarly}}), "switchboard_first_open_keeps_a_process_started_after_the_endpoints");
+  neuron.replay(SwitchboardReplayStep::end, {{localID, wormholes, container.plan.uuid}});
+
+  // The end can name a container before the master opens it. Its first open
+  // still proves the rows: here no process owned them when they were opened.
+  board.closeWormholesToContainer(localID);
+  const bool closed = stops(localID);
+  const int pidfd = std::exchange(container.pidfd, -1);
+  open(localID, container.plan.uuid);
+  container.pidfd = pidfd;
+  suite.expect(closed && settle(localID), "switchboard_replay_fixture_serves_an_unproven_process");
+  const uint64_t unproven = serving(localID);
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  neuron.replay(SwitchboardReplayStep::end, {{localID, wormholes, container.plan.uuid}});
+  suite.expect(keepsServing({{localID, unproven}}), "switchboard_replay_end_keeps_a_named_container");
+  open(localID, container.plan.uuid);
+  suite.expect(ring.runUntil([&] { return serving(localID) && serving(localID) != unproven; }),
+               "switchboard_replay_first_open_after_the_end_proves_the_process");
+
+  // Nor may it leave them out of the new-flow rings for a drain that this
+  // master does not know.
+  neuron.openByTopic(goneID, goneUUID, stateOf(localID));
+  SwitchboardWormholeDesiredState drain = stateOf(localID);
+  drain.retirement = SwitchboardWormholeRetirement::drain;
+  drain.replacementSourceUUID = container.plan.uuid;
+  drain.replacementSuccessorDeploymentID = 42;
+  bool drained = false;
+  board.drainRetiringWormholes(localID, drain, [&](bool ready) { drained = ready; });
+  suite.expect(ring.runUntil([&] { return drained; }) && board.wormholesDraining(localID), "switchboard_replay_fixture_drains_the_container");
+  {
+    // The process dies during the drain, and then the drain is called off. The
+    // next process serves from then on, and no later open may cut it.
+    container.switchboardRuntimeIncarnation = 0;
+    open(localID, container.plan.uuid);
+    const bool held = board.wormholesDraining(localID);
+    SwitchboardWormholeDesiredState restore = drain;
+    restore.retirement = SwitchboardWormholeRetirement::restore;
+    bool restored = false;
+    board.restoreRetiringWormholes(localID, restore, [&](bool ready) { restored = ready; });
+    const bool back = ring.runUntil([&] { return restored; }) && settle(localID);
+    const uint64_t resumed = serving(localID);
+    open(localID, container.plan.uuid);
+    suite.expect(held && back && !board.wormholesDraining(localID) && keepsServing({{localID, resumed}}),
+                 "switchboard_open_keeps_a_process_that_started_during_a_drain_called_off");
+    drained = false;
+    board.drainRetiringWormholes(localID, drain, [&](bool ready) { drained = ready; });
+    suite.expect(ring.runUntil([&] { return drained; }) && board.wormholesDraining(localID), "switchboard_replay_fixture_drains_the_container_again");
+  }
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  neuron.replay(SwitchboardReplayStep::end, {{localID, wormholes, container.plan.uuid}, {goneID, wormholes, goneUUID}});
+  suite.expect(board.wormholesDraining(localID), "switchboard_replay_end_keeps_a_drain");
+  open(localID, container.plan.uuid);
+  suite.expect(board.servesWormholesOf(localID) && !board.wormholesDraining(localID) && settle(localID),
+               "switchboard_replay_first_open_after_the_end_ends_an_unknown_drain");
+  board.closeWormholesToContainer(goneID);
+
+  // The Neuron knows best that a container of its own is gone.
+  neuron.forget(container);
+  reconnect();
+  neuron.replay(SwitchboardReplayStep::beginPartial, {});
+  suite.expect(stops(localID), "switchboard_replay_start_closes_a_local_container_that_is_gone");
+
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }), "switchboard_replay_drains_before_teardown");
+  container.pidfd = -1;
+  board.setHostEgressRouter(nullptr);
+  neuron.finish(router, ingress);
+}
+
+// A router that lost a source's endpoints, with its control stream or its
+// process, still confirms that source's drain and can restore it.
+static void runRetirementOfLostEndpoints(TestSuite& suite)
+{
+  TestRing ring = {};
+  fakeKernel.reset();
+  BPFProgram router = {}, ingress = {};
+  PortalReplayNeuron neuron;
+  Switchboard& board = neuron.prepare(0x246b, 3, router, ingress);
+  board.setHostEgressRouter(&ingress);
+  NeuronBrainControlStream control;
+  control.connected = true;
+  control.isFixedFile = true;
+  control.fslot = 0;
+  control.pendingSend = true;
+  control.ioGeneration = 7;
+  Container container;
+  container.plan.uuid = 0x5eee;
+  container.plan.fragment = 2;
+  container.plan.state = ContainerState::healthy;
+  container.plan.runtimeReady = true;
+  container.plan.config.type = ApplicationType::stateless;
+  container.pid = 4242;
+  container.pidfd = 0; // Fake process identity for the wrapped-map fixture.
+  neuron.trackCheckpointRuntime(control, container);
+  Vector<IPPrefix> prefixes = {};
+  prefixes.push_back(IPPrefix("2001:db8::44", true, 128));
+
+  constexpr uint32_t localID = 0x02010203u, remoteID = 0x02040506u, successorID = 0x03040506u;
+  constexpr uint128_t remoteUUID = 0x7e, successorUUID = 0x90;
+  SwitchboardWormholeDesiredState serve = {};
+  Wormhole listener = {};
+  listener.externalAddress = IPAddress("2001:db8::44", true);
+  listener.externalPort = 443;
+  listener.containerPort = 8443;
+  listener.layer4 = IPPROTO_TCP;
+  serve.wormholes.push_back(listener);
+  container.plan.wormholes = serve.wormholes;
+  const auto marked = [&](uint128_t source, SwitchboardWormholeRetirement retirement) {
+    SwitchboardWormholeDesiredState desired = serve;
+    desired.retirement = retirement;
+    desired.replacementSourceUUID = source;
+    desired.replacementSuccessorDeploymentID = 42;
+    desired.replacementWaiterDeploymentID = 43;
+    return desired;
+  };
+  // What the router answers the master, once it has published the change.
+  const auto answers = [&](uint32_t containerID, uint128_t uuid, const SwitchboardWormholeDesiredState& desired) {
+    control.wBuffer.clear();
+    neuron.openByTopic(containerID, uuid, desired);
+    SwitchboardWormholeOperationStatus answer = SwitchboardWormholeOperationStatus::request;
+    (void)ring.runUntil([&] {
+      for (uint8_t *cursor = control.wBuffer.pHead(), *tail = control.wBuffer.pTail(); cursor < tail;)
+      {
+        Message *message = reinterpret_cast<Message *>(cursor);
+        cursor += message->size;
+        String serialized = {};
+        uint8_t *args = message->args;
+        SwitchboardWormholeOperation operation = {};
+        if (NeuronTopic(message->topic) != NeuronTopic::openSwitchboardWormholes) continue;
+        Message::extractToStringView(args, serialized);
+        if (BitseryEngine::deserializeSafe(serialized, operation) && operation.containerID == containerID) answer = operation.status;
+      }
+      return answer != SwitchboardWormholeOperationStatus::request;
+    });
+    return answer;
+  };
+  constexpr auto applied = SwitchboardWormholeOperationStatus::applied;
+  constexpr auto drain = SwitchboardWormholeRetirement::drain, restore = SwitchboardWormholeRetirement::restore;
+  const auto loseEndpoints = [&]() {
+    neuron.resetThroughControlOwner();
+    board.setHostedIngressPrefixes(prefixes);
+    return !board.servesWormholesOf(remoteID) && !board.servesWormholesOf(localID);
+  };
+
+  board.setHostedIngressPrefixes(prefixes);
+  suite.expect(answers(remoteID, remoteUUID, serve) == applied && answers(localID, container.plan.uuid, serve) == applied &&
+                   answers(successorID, successorUUID, serve) == applied, "switchboard_retirement_fixture_serves_sources_and_successor");
+  suite.expect(loseEndpoints() && answers(successorID, successorUUID, serve) == applied, "switchboard_retirement_fixture_loses_the_sources");
+  suite.expect(answers(remoteID, remoteUUID, marked(remoteUUID, drain)) == applied && board.wormholesDraining(remoteID) &&
+                   board.wormholeOwner(remoteID) == remoteUUID, "switchboard_drain_of_lost_remote_endpoints_is_confirmed");
+  suite.expect(answers(localID, container.plan.uuid, marked(container.plan.uuid, drain)) == applied && board.wormholesDraining(localID) &&
+                   container.replacementTCPDrainPublished, "switchboard_drain_of_lost_local_endpoints_is_confirmed");
+
+  // The successor is lost too: the source is all there is.
+  suite.expect(loseEndpoints() && answers(remoteID, remoteUUID, marked(remoteUUID, restore)) == applied &&
+                   board.servesWormholesOf(remoteID) && !board.wormholesDraining(remoteID),
+               "switchboard_restore_of_lost_remote_endpoints_serves_again");
+  suite.expect(answers(localID, container.plan.uuid, marked(container.plan.uuid, restore)) == applied &&
+                   board.servesWormholesOf(localID) && !container.replacementTCPDrainPublished,
+               "switchboard_restore_of_lost_local_endpoints_serves_again");
+
+  // Nothing opens for a process that was told to stop.
+  suite.expect(loseEndpoints(), "switchboard_retirement_fixture_loses_the_stopping_source");
+  container.replacementTCPStopIssued = true;
+  suite.expect(answers(localID, container.plan.uuid, marked(container.plan.uuid, restore)) != applied && !board.servesWormholesOf(localID),
+               "switchboard_restore_does_not_open_a_stopping_source");
+
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }), "switchboard_retirement_drains_before_teardown");
+  container.pidfd = -1;
+  board.setHostEgressRouter(nullptr);
+  neuron.finish(router, ingress);
+}
+
+// While a worker's successor waits for the endpoints it inherited, it opens no
+// others. One whose process ended meanwhile is not re-opened by anyone.
+static void runInheritedOwnerThatEndedReleasesRouting(TestSuite& suite)
+{
+  TestRing ring = {};
+  fakeKernel.reset();
+  BPFProgram router = {}, ingress = {};
+  PortalReplayNeuron neuron;
+  Switchboard& board = neuron.prepare(0x246c, 3, router, ingress);
+  board.setHostEgressRouter(&ingress);
+  NeuronBrainControlStream control;
+  control.connected = true;
+  control.isFixedFile = true;
+  control.fslot = 0;
+  control.pendingSend = true;
+  control.ioGeneration = 7;
+  Container ended, running;
+  ended.plan.uuid = 0x5eef;
+  ended.plan.fragment = 2;
+  running.plan.uuid = 0x5ef0;
+  running.plan.fragment = 3;
+  neuron.trackCheckpointRuntime(control, ended);
+  neuron.trackCheckpointRuntime(control, running);
+  constexpr uint32_t endedID = 0x02010203u, runningID = 0x03010203u, remoteID = 0x02040506u;
+  neuron.sealLocalOwner(ended, endedID);
+  neuron.sealLocalOwner(running, runningID);
+  Vector<IPPrefix> prefixes = {};
+  prefixes.push_back(IPPrefix("2001:db8::44", true, 128));
+  board.setHostedIngressPrefixes(prefixes);
+
+  SwitchboardWormholeDesiredState desired = {};
+  Wormhole listener = {};
+  listener.externalAddress = IPAddress("2001:db8::44", true);
+  listener.externalPort = 443;
+  listener.containerPort = 8443;
+  listener.layer4 = IPPROTO_TCP;
+  desired.wormholes.push_back(listener);
+  const auto opens = [&]() {
+    neuron.openByTopic(remoteID, 0x7e, desired);
+    return board.servesWormholesOf(remoteID);
+  };
+  suite.expect(!opens(), "switchboard_inherited_owners_hold_other_routes");
+  neuron.popContainer(&ended);
+  suite.expect(!opens(), "switchboard_inherited_owner_that_runs_still_holds_other_routes");
+  neuron.popContainer(&running);
+  suite.expect(opens(), "switchboard_inherited_owners_that_ended_release_other_routes");
+
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }), "switchboard_inherited_owner_drains_before_teardown");
+  board.setHostEgressRouter(nullptr);
   neuron.finish(router, ingress);
 }
 
@@ -3575,6 +4070,9 @@ int main()
   runWormholeRingIdentityHashIsMachineIndependent(suite);
   runRingRepublishesOwnerChangeWithStableIdentity(suite);
   runTCPInventoryReplayOwnerReproduction(suite);
+  runReplayKeepsForwarding(suite);
+  runRetirementOfLostEndpoints(suite);
+  runInheritedOwnerThatEndedReleasesRouting(suite);
   runRetainedEndpointIdentityMatching(suite);
   runRetainedIPv4EndpointProof(suite);
   verifyExecutableSiblingBalancerObjectPath(suite);

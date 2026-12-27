@@ -303,9 +303,12 @@ public:
       pendingContainerLaunchDrained(uuid);
       return true;
     }
-    pendingContainerLaunchPlans.erase(uuid);
     pendingContainerLaunchGenerations.erase(found);
-    pendingContainerLaunchSettled(uuid);
+    auto pending = pendingContainerLaunchPlans.find(uuid);
+    if (pending == pendingContainerLaunchPlans.end()) return true;
+    const ApplicationLifetime lifetime = pending->second.lifetime;
+    pendingContainerLaunchPlans.erase(pending);
+    pendingContainerLaunchSettled(uuid, lifetime);
     return true;
   }
 
@@ -497,8 +500,9 @@ public:
   }
   virtual void popContainer(Container *container) = 0;
   virtual void pendingContainerLaunchDrained(uint128_t) {}
-  // A launch of the current control generation ended: published or failed.
-  virtual void pendingContainerLaunchSettled(uint128_t) {}
+  // A launch of the current control generation ended: published or failed. The
+  // lifetime is the last one that the Brain gave it.
+  virtual void pendingContainerLaunchSettled(uint128_t, ApplicationLifetime) {}
   virtual bool ensureHostNetworkingReady(String *failureReport = nullptr) = 0;
 
   // Seeding /sys/fs/cgroup/containers.slice rewrites the cgroup root of the

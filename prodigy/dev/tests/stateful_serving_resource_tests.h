@@ -214,6 +214,18 @@ static bool followerTakesCurrentRevision(StreamingTestBrain& brain, const Follow
   return follower.prepareReplicatedMasterAuthorityTransition(next, prepared);
 }
 
+// What a retired member stored stays on its machine, and charged, until the
+// machine says that it is gone.
+static void machineHoldsNoStatefulCopy(StreamingTestBrain& brain, Machine& machine)
+{
+  brain.askStatefulCopies(&machine, {}, Time::now<TimeResolution::ms>());
+  ProdigyStatefulCopyList list = {};
+  list.machineUUID = machine.uuid;
+  list.complete = true;
+  brain.receiveStatefulCopies(&machine, std::move(list));
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+}
+
 static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
                                             Machine *machines, bool secondGivenUp)
 {
@@ -234,9 +246,9 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
   Vector<ProdigyMemberRelocationReservation> pending = {{second, spare.uuid}};
   auto advance = [&] { deployment.resumeStatefulTopologyRetirement(); };
   auto frames = [&](unsigned i, NeuronTopic topic) { return countQueuedNeuronFrames(machines[i].neuron, topic); };
-  auto charged = [&](int originals) {
+  auto charged = [&](int originals, int copies = 0) {
     return brain.refreshStatefulServingMachineCapacity({&host, &spare}) &&
-           host.memoryMB_available == 1152 - originals * 512 && host.storageReserved.dataMB == originals * 1024 &&
+           host.memoryMB_available == 1152 - originals * 512 && host.storageReserved.dataMB == (originals + copies) * 1024 &&
            spare.memoryMB_available == 16'384 - 2 * 768 && spare.storageReserved.dataMB == 2 * 1024 &&
            spare.storageReserved.artifactMB == 2 * int64_t(target.filesystemMB);
   };
@@ -371,11 +383,13 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
     (void)brain.reconcileContainerRetirements();
     brain.finishRuntimePersistence(true);
     if (!suite.require(brain.statefulTopologyRetirementSettled(id, operation) && !brain.containers.contains(uuid) &&
-                       charged(1 - step), "sequential_move_releases_only_receipted_source")) return;
+                       charged(1 - step, 1), "sequential_move_releases_only_receipted_source")) return;
     advance();
-    suite.expect(deployment.containers.size() == 6 && charged(1 - step),
+    suite.expect(deployment.containers.size() == 6 && charged(1 - step, 1),
                  "sequential_move_handoff_keeps_both_destination_debits");
     brain.finishRuntimePersistence(true);
+    machineHoldsNoStatefulCopy(brain, host);
+    suite.expect(charged(1 - step), "sequential_move_releases_the_store_that_its_machine_deleted");
   }
   advance();
   suite.expect(!brain.memberRelocation(id) && deployment.plan.config.memoryMB == 768 && deployment.nShardGroups == 2 &&
@@ -579,7 +593,8 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                      "relocation_resizes_only_survivors_while_destination_short")) return;
   reportPools(growth.filesystemMB, growth.storageMB);
   auto sendResourceReply = servingResourceReplySender(suite, brain, machines);
-  sendResourceReply(1, 0x7a512001, 1, 768, 1024, true);
+  // Its volume is larger than the grant: an update that was taken back grew it.
+  sendResourceReply(1, 0x7a512001, 1, 768, 1536, true);
   sendResourceReply(1, 0x7a512002, 1, 768, 1024, true);
   sendResourceReply(2, 0x7a512002, 1, 768, 1023, true);
   sendResourceReply(2, 0x7a512002, 1, 768, 1024, false);
@@ -696,7 +711,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
     if (brain.containers.contains(sourceUUID) == released) return false;
     return brain.refreshStatefulServingMachineCapacity({&machines[0], &spare}) &&
            balance(brain, machines[0], replacement, false, released ? 640 : 128,
-                   released ? 8192 : 8128, released ? 57344 : 56320) &&
+                   released ? 8192 : 8128, 56320) && // its store is still there
            balance(brain, spare, replacement, true, 16'384 - 768, 0, 0);
   };
   suite.expect(retirement(cutover, cutover, false, false), "relocation_survivor_failure_keeps_source_charged");
@@ -742,8 +757,11 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                    brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().members.size() == 3,
                "relocation_finishes_one_shard_without_a_second_cohort");
   suite.expect(brain.refreshStatefulServingMachineCapacity({&machines[0], &spare}) &&
-                   !machines[0].storageReserved.artifactMB && !machines[0].storageReserved.dataMB && chargedOnce(spare),
+                   !machines[0].storageReserved.artifactMB && machines[0].storageReserved.dataMB == 1024 && chargedOnce(spare),
                "relocation_retirement_releases_only_predecessor_pools");
+  machineHoldsNoStatefulCopy(brain, machines[0]);
+  suite.expect(brain.refreshStatefulServingMachineCapacity({&machines[0], &spare}) && !machines[0].storageReserved.dataMB && chargedOnce(spare),
+               "relocation_releases_the_store_that_its_machine_deleted");
   suite.expect(deployment.canPlaceReplicaForShardGroupOnRack(0, machines[0].rack) &&
                    !deployment.canPlaceReplicaForShardGroupOnRack(0, spare.rack),
                "relocation_retirement_opens_the_rack_of_the_predecessor");
@@ -783,8 +801,12 @@ static void testRefusedMemberRelocation(TestSuite& suite, StreamingTestBrain& br
   deployment.plan.config.memoryMB = 768;
   brain.deploymentPlans.insert_or_assign(id, deployment.plan);
   brain.finishRuntimePersistence(true);
+  ContainerView *grown = nullptr;
   for (auto *member : deployment.containers)
-    if (member != source) member->runtime_memoryMB = deployment.plan.config.totalMemoryMB();
+    if (member != source) (grown = member)->runtime_memoryMB = deployment.plan.config.totalMemoryMB();
+  // One has a volume that an update grew before it was taken back.
+  grown->keptStorageMB = deployment.plan.config.storageMB + 512;
+  grown->runtime_storageMB += 512;
   machines[3].memoryMB_available = 16'384;
   Machine& spare = machines[3];
   spare.hardware.disks.front().model.assign(prodigyContainerQuotaRootModel);
@@ -819,6 +841,8 @@ static void testRefusedMemberRelocation(TestSuite& suite, StreamingTestBrain& br
   deployment.statefulResizeRefusals.clear();
   deployment.plan.config = before;
   for (auto *member : deployment.containers) member->runtime_memoryMB = before.totalMemoryMB();
+  grown->keptStorageMB = 0;
+  grown->runtime_storageMB -= 512;
 }
 
 // A plan that does not move members leaves a refused member on its grant and
@@ -1755,6 +1779,14 @@ static void testRecordedMemberReturnsFromAnUpdate(TestSuite& suite, StreamingTes
   if (!suite.require(sealed != brain.statefulServingRuntimeStates.end(), "rollback_fixture_has_a_sealed_plan")) return;
   const ContainerPlan before = sealed->plan;
   const auto records = brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+  // A resize of its own version was open when the update took the member.
+  const ApplicationConfig& grant = deployment.plan.config;
+  const uint16_t cores = uint16_t(applicationSharedCPUCoreHint(grant));
+  bool assigned = false;
+  member->deploymentID = grant.deploymentID();
+  const uint64_t deltaID = brain.resizeDeltaIDFor(member, cores, grant.memoryMB, grant.storageMB, false, assigned);
+  member->deploymentID = successor.plan.config.deploymentID();
+  ProdigyDeploymentTargetTestAccess::expectResize(deployment, member->uuid);
   successor.containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
   successor.containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
   if (underNewMaster)
@@ -1796,6 +1828,29 @@ static void testRecordedMemberReturnsFromAnUpdate(TestSuite& suite, StreamingTes
                    brain.masterAuthorityRuntimeState.statefulServingAuthorities.size() == records.size() &&
                    brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().members.size() == 3,
                "rolled_back_member_serves_what_its_record_says");
+
+  // An earlier case can have reconnected this Neuron. The Brain takes a resize
+  // answer only from a stream whose bundle it has checked.
+  member->machine->neuron.verifiedInstalledBundleIOGeneration = member->machine->neuron.ioGeneration;
+  member->machine->neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  // Its Neuron gave the resize up when it replaced the process. The process
+  // that the rollback started runs on the target, so the answer ends the wait.
+  auto adjustments = [&] { return countQueuedNeuronFrames(member->machine->neuron, NeuronTopic::adjustContainerResources); };
+  const auto adjustedBefore = adjustments();
+  const uint32_t refusals = deployment.statefulResizeRefusalReports;
+  deployment.containerIsHealthy(member);
+  deployment.containerIsRuntimeReady(member);
+  durableResizeRequests(brain);
+  const bool asked = assigned && adjustedBefore == 0 && adjustments() == 1 &&
+      ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, member->uuid);
+  String reason = {};
+  reason.assign("an in-place update replaced the deployment"_ctv);
+  (void)sendResizeAdoptionReply(brain, *member->machine, member->uuid, cores, grant.memoryMB, grant.storageMB, false, deltaID,
+                                ProdigyResizeOutcome::failed, reason);
+  durableResizeRequests(brain);
+  suite.expect(asked && !ProdigyDeploymentTargetTestAccess::awaitsResize(deployment, member->uuid) &&
+                   !brain.resizeAdoptionOutstanding(member->uuid) && deployment.statefulResizeRefusalReports == refusals,
+               "rolled_back_member_ends_the_resize_that_the_update_interrupted");
 }
 
 enum class StaleMember : uint8_t { alone, underNewMaster, besideRollout };
@@ -2940,6 +2995,25 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
 
   const int32_t availableAfterDesiredReservation = machines[0].memoryMB_available;
   const int32_t storageAfterDesiredReservation = machines[0].storageMB_available;
+  // A volume above the target stays: the member still only grows.
+  clearNeuronBuffers();
+  const uint32_t heldStorageMB = std::exchange(containers[0].runtime_storageMB, desired.totalStorageMB() + 512);
+  bool onlyGrows = brain.restoreStatefulServingDecision(&deployment) && countFrames(NeuronTopic::adjustContainerResources) == 3;
+  for (auto& machine : machines)
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::adjustContainerResources) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0; uint16_t cores = 0; uint32_t memoryMB = 0, storageMB = 0;
+      bool isDownscale = true;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, cores);
+      Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+      Message::extractArg<ArgumentNature::fixed>(args, storageMB);
+      Message::extractArg<ArgumentNature::fixed>(args, isDownscale);
+      onlyGrows &= !isDownscale;
+    });
+  containers[0].runtime_storageMB = heldStorageMB;
+  suite.expect(onlyGrows, "serving_resource_larger_volume_does_not_make_a_growth_a_downscale");
   clearNeuronBuffers();
   suite.expect(brain.restoreStatefulServingDecision(&deployment),
                "serving_resource_restore_retries_while_resource_reply_is_lost");
@@ -3052,11 +3126,14 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   ApplicationConfig smaller = desired;
   smaller.memoryMB = base.memoryMB;
   brain.holdRuntimePersistence = true;
+  // The volume that an update grew before it was taken back holds up nothing.
+  containers[1].runtime_storageMB += 512;
   suite.expect(brain.prepareStatefulServingResourceAdjustment(&deployment, smaller) == Admission::pending &&
                    brain.pendingRuntimePersistence.size() == 1 &&
                    machines[0].memoryMB_available == availableAfterDesiredReservation &&
                    machines[0].storageMB_available == storageAfterDesiredReservation,
                "serving_resource_downscale_stages_without_releasing_observed_capacity");
+  containers[1].runtime_storageMB -= 512;
   brain.finishRuntimePersistence(false);
   suite.expect(containers[0].runtime_memoryMB == desiredTotalMemory &&
                    machines[0].memoryMB_available == availableAfterDesiredReservation &&
