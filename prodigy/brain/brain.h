@@ -1334,7 +1334,7 @@ inline void BrainBase::sendNeuronOpenSwitchboardWormholes(ContainerView *contain
   container->wormholeRuntimeFailure.clear();
   for (Machine *machine : machines)
   {
-    if (prodigyWormholeRuntimeTargetMachine(machine) && !carrierResetOwesRoutes(machine))
+    if (prodigyWormholeRuntimeTargetMachine(machine) && !carrierResetOwesRoutes(machine) && !bareMetalAwaitsReturn(machine))
     {
       container->wormholeRuntimePendingMachines.insert(machine->fragment);
     }
@@ -2906,11 +2906,22 @@ public:
     uint32_t destroyFailureCount = 0;
     int64_t nextDestroyAttemptMs = 0;
     uint64_t destroyAuthorityEpoch = 0;
+    bool destroyHeldForData = false; // Reported once; not journaled.
+    bool dataGivenUp = false; // By confirmMachineGone; not journaled.
   };
   bytell_hash_map<NeuronView *, MachineRetirement> retiringMachinesByNeuron;
   bytell_hash_map<MachineSSH *, uint64_t> retiringMachineSSHs;
   bytell_hash_map<uint64_t, RetiredMachineIdentity> retiredMachineIdentities;
   uint64_t nextRetiredMachineIdentityID = 1;
+  // The database shard groups with a member on a machine that is lost or
+  // leaves, by its UUID. It is complete when this master had read the
+  // machine's own inventory before, and so knew every member there.
+  struct HostedShardGroups {
+    bytell_hash_set<uint64_t> groups;
+    bool complete = false;
+  };
+  bytell_hash_map<uint128_t, HostedShardGroups> hostedShardGroups;
+  static uint64_t hostedShardGroup(uint16_t applicationID, uint32_t shardGroup) { return (uint64_t(applicationID) << 32) | shardGroup; }
   constexpr static uint64_t machineRetirementJournalExecutionID = 0;
   constexpr static uint64_t machineRetirementJournalVersionID = 0x4d52544a0001ULL;
   constexpr static uint64_t machineRetirementJournalMinimumPeerVersion = 5;
@@ -18672,8 +18683,10 @@ public:
         }
         continue;
       }
-      settled = false;
       Machine *machine = findMachineByUUID(intent.machineUUID);
+      // Recovery cannot wait that long for this answer. The kill is sent once
+      // the server is back.
+      settled = settled && machine != nullptr && bareMetalAwaitsReturn(machine);
       if (machine == nullptr || !containerRetirementNeuronAuthorized(&machine->neuron, intent.machineUUID))
       {
         // The process went with its machine, and nothing is left to answer:
@@ -18816,6 +18829,13 @@ public:
     uint32_t observedOwners = 0;
     for (const Machine *machine : machines)
     {
+      if (machine != nullptr && machine->uuid != 0 && bareMetalAwaitsReturn(machine))
+      {
+        // A row that is still planned was never sent. Should this server run
+        // the container all the same, its inventory reports it on its return.
+        sourceMachinePresent |= machine->uuid == state.machineUUID;
+        continue;
+      }
       if (machine == nullptr || machine->uuid == 0 || !machine->runtimeReady || !neuronControlStreamActive(machine) ||
           !persistedMachineInventoryUploaded.contains(machine->uuid)) return false;
       const auto inventory = containerRetirementInventoryByMachine.find(machine->uuid);
@@ -26807,6 +26827,91 @@ public:
         });
   }
 
+  // Remembers which database shard groups a machine had while they are still
+  // indexed on it: a drain removes them long before the server is deleted.
+  void noteHostedShardGroups(Machine *machine)
+  {
+    if (weAreMaster == false || machine == nullptr || machine->uuid == 0) return;
+    HostedShardGroups& hosted = hostedShardGroups[machine->uuid];
+    for (auto& [deploymentID, members] : machine->containersByDeploymentID)
+    {
+      (void)deploymentID;
+      for (const ContainerView *member : members)
+        if (member != nullptr && member->isStateful)
+          hosted.groups.insert(hostedShardGroup(member->applicationID, member->shardGroup));
+    }
+    hosted.complete = hosted.complete ||
+        (recoveringPersistedNeuronInventory == false && machine->inventoryAcceptedEpoch == masterAuthorityEpoch);
+  }
+
+  // True while a database shard group that may have served has no healthy
+  // member in any version of its application, and the server had a member of
+  // it, or this Brain cannot tell. The provider deletes a server's disks with
+  // the server, and this one may then hold the last copy.
+  bool serverMayHoldLastCopy(uint128_t machineUUID, const ApplicationDeployment *head, uint32_t *unhealthyGroup = nullptr) const
+  {
+    const auto known = hostedShardGroups.find(machineUUID);
+    const HostedShardGroups *hosted = known != hostedShardGroups.end() && known->second.complete ? &known->second : nullptr;
+    uint32_t nGroups = 0;
+    for (const ApplicationDeployment *version = head; version != nullptr; version = version->previous)
+    {
+      if (version->plan.isStateful == false) continue;
+      nGroups = std::max({nGroups, uint32_t(version->nShardGroups),
+                          desiredStatefulShardGroupCount(version->plan.config.deploymentID())});
+      // Until a new master resumes this version, it cannot say how many
+      // groups there are. One that only waits its turn has none.
+      if (version->shardGroupsCounted() == false && version->shardGroupMayHoldData(0) &&
+          (version->state != DeploymentState::waitingToDeploy || version->containers.empty() == false) &&
+          (hosted == nullptr || std::any_of(hosted->groups.begin(), hosted->groups.end(), [&](uint64_t group) {
+             return (group >> 32) == version->plan.config.applicationID;
+           }))) return true;
+    }
+    for (uint32_t group = 0; group < nGroups; ++group)
+    {
+      if (hosted != nullptr && hosted->groups.contains(hostedShardGroup(head->plan.config.applicationID, group)) == false) continue;
+      bool needed = false, healthy = false;
+      for (const ApplicationDeployment *version = head; version != nullptr; version = version->previous)
+      {
+        healthy = healthy || (version->plan.isStateful && version->statefulSeedSourceAvailable(group));
+        needed = needed || version->shardGroupMayHoldData(group);
+      }
+      if (needed == false || healthy) continue;
+      if (unhealthyGroup != nullptr) *unhealthyGroup = group;
+      return true;
+    }
+    return false;
+  }
+
+  bool serverMayHoldLastCopy(uint128_t machineUUID) const
+  {
+    return deploymentLifecycleRecoveryPending() ||
+           std::any_of(deploymentsByApp.begin(), deploymentsByApp.end(), [&](const auto& application) {
+             return application.second != nullptr && serverMayHoldLastCopy(machineUUID, application.second);
+           });
+  }
+
+  String retiredServerHold(uint64_t deploymentID) const override
+  {
+    String holds = {};
+    const auto deployment = deployments.find(deploymentID);
+    if (isActiveMaster() == false || recoveringPersistedNeuronInventory || deployment == deployments.end() ||
+        deployment->second == nullptr || deployment->second->plan.isStateful == false) return holds;
+    const auto head = deploymentsByApp.find(deployment->second->plan.config.applicationID);
+    if (head == deploymentsByApp.end() || head->second == nullptr) return holds;
+    for (const auto& [identityID, retirement] : retiredMachineIdentities)
+    {
+      (void)identityID;
+      uint32_t group = 0;
+      if (retirement.destroyHeldForData == false || serverMayHoldLastCopy(retirement.machine.uuid, head->second, &group) == false) continue;
+      if (holds.size()) holds.append("; "_ctv);
+      String machineUUID = {};
+      machineUUID.assignItoh(retirement.machine.uuid);
+      holds.snprintf_add<"retired server {} is not deleted and is still billed: shard group {itoa} has no healthy member, and the server may hold its last copy; to give up that data, run confirmMachineGone for machine {}"_ctv>(
+          retirement.machine.cloud.cloudID, group, machineUUID);
+    }
+    return holds;
+  }
+
   bool driveRetiredMachineDestroy(RetiredMachineIdentity& retirement)
   {
     if (isActiveMaster() == false || machineRetirementJournalHasDurableQuorum() == false ||
@@ -26821,6 +26926,18 @@ public:
     {
       return false;
     }
+
+    // Each recheck asks again, so the server goes once the data is safe.
+    if (!retirement.dataGivenUp && serverMayHoldLastCopy(retirement.machine.uuid))
+    {
+      if (std::exchange(retirement.destroyHeldForData, true) == false)
+        basics_log("provider machine destroy held uuid=%llu cloudID=%.*s: a database shard group has no healthy member, and this machine may hold its last copy\n",
+                   (unsigned long long)retirement.machine.uuid,
+                   int(retirement.machine.cloud.cloudID.size()),
+                   reinterpret_cast<const char *>(retirement.machine.cloud.cloudID.data()));
+      return false;
+    }
+    retirement.destroyHeldForData = false;
 
     retirement.destroyQueued = true;
     retirement.destroyAuthorityEpoch = masterAuthorityEpoch;
@@ -26888,16 +27005,20 @@ public:
       return;
     }
 
-    owner.cancelMachineHardRebootWatchdog(machine);
-    TimeoutPacket *timeout = new TimeoutPacket();
-    timeout->flags = uint64_t(BrainTimeoutFlags::hardRebootedMachine);
-    timeout->identifier = machine->uuid;
-    timeout->originator = machine;
-    timeout->dispatcher = &owner;
-    timeout->setTimeoutMs(prodigyBrainHardRebootWatchdogMs);
-    RingDispatcher::installMultiplexee(timeout, &owner);
-    Ring::queueTimeout(timeout);
-    machine->hardRebootWatchdog = timeout;
+    // Only an accepted request starts the machine's own time to reboot. After
+    // a refusal nothing has rebooted it, so it is asked for again until the
+    // time that the first one started ends.
+    if (failure.empty())
+    {
+      machine->hardRebootRequestFailures = 0;
+      owner.cancelMachineHardRebootWatchdog(machine);
+    }
+    else
+    {
+      machine->hardRebootRequestFailures += 1;
+      owner.armMachineHardRebootRetry(machine);
+    }
+    if (machine->hardRebootWatchdog == nullptr) owner.armMachineHardRebootWatchdog(machine);
 
     // let's also tell neuron and possibly brain to keep trying to reconnect?
     // we likely have to recreate the socket here
@@ -26905,7 +27026,7 @@ public:
     {
       // Keep retry budget for the reboot window, but recycle any active
       // fixed-file slot through normal close completion before reopening.
-      owner.armMachineNeuronReconnect(machine, prodigyBrainHardRebootReconnectWindowMs);
+      owner.armMachineNeuronReconnect(machine, machineRebootReconnectWindowMs(machine));
     }
   }
 
@@ -30052,7 +30173,7 @@ public:
         continue;
       }
 
-      if (machineAwayEmptyForOSUpdate(machine)) continue;
+      if (machineAwayEmptyForOSUpdate(machine) || bareMetalAwaitsReturn(machine)) continue;
 
       if (machine->uuid == 0 || machine->runtimeReady == false ||
           persistedMachineInventoryUploaded.contains(machine->uuid) == false)
@@ -30199,12 +30320,14 @@ public:
       // A terminal machine passed the inventory barrier without an upload.
       // Remove its retained declarations before replay can pair a surviving
       // endpoint straight back to it. Retirement still owns the containers.
+      // Those of a bare metal server declare themselves again on its return.
       for (const auto& [uuid, container] : containers)
       {
         (void)uuid;
         if (!container || !container->machine) continue;
         const MachineState state = container->machine->state;
-        if (state != MachineState::hardwareFailure && state != MachineState::decommissioning) continue;
+        if (state != MachineState::hardwareFailure && state != MachineState::decommissioning &&
+            bareMetalAwaitsReturn(container->machine) == false) continue;
         mesh->stopAllSubscriptions(container);
         mesh->stopAllAdvertisments(container);
       }
@@ -30225,10 +30348,11 @@ public:
     // State sync marks recovered wormholes pending on every live Switchboard.
     // Keep scheduling stopped until those exact desired-state revisions have
     // been acknowledged; a rejected or timed-out route must remain fail closed.
-    // A machine away for its OS update gets every route again on its return.
+    // A machine that is away gets every route again on its return.
     bytell_hash_set<uint32_t> awayFragments;
     for (Machine *machine : machines)
-      if (machine != nullptr && machine->fragment != 0 && machineAwayEmptyForOSUpdate(machine)) awayFragments.insert(machine->fragment);
+      if (machine != nullptr && machine->fragment != 0 &&
+          (machineAwayEmptyForOSUpdate(machine) || bareMetalAwaitsReturn(machine))) awayFragments.insert(machine->fragment);
     const auto owedByMachineInReach = [&](const auto& fragments) {
       return std::any_of(fragments.begin(), fragments.end(), [&](uint32_t fragment) { return awayFragments.contains(fragment) == false; });
     };
@@ -30267,6 +30391,11 @@ public:
 #if PRODIGY_DEBUG
     traceAuthorityCommit("inventory-recovered", masterAuthorityRuntimeState.generation);
 #endif
+    // The members of a server that is still away must be judged against what
+    // it runs when it returns, as after any other loss of its stream.
+    for (Machine *machine : machines)
+      if (machine != nullptr && bareMetalAwaitsReturn(machine)) machinesAwaitingPostCloseInventory.insert(machine->uuid);
+    evacuateAwaitedBareMetal();
     Vector<uint128_t> lostTaskContainers = {};
     for (uint128_t uuid : persistedInventoryConfirmedAbsentContainers) lostTaskContainers.push_back(uuid);
     persistedInventoryConfirmedAbsentContainers.clear();
@@ -30630,6 +30759,7 @@ public:
       head->recoverAfterReboot();
     }
     deploymentRecoveryOwed = false;
+    evacuateAwaitedBareMetal(); // What resumed only now.
     // Tasks are in no application chain. The heartbeat starts what they lack,
     // after the terminal reports that follow the last inventory.
   }
@@ -33948,8 +34078,11 @@ public:
       // members belong to that machine's retirement, which drains and
       // replaces them once the deployment resumes. Waiting here for a replay
       // that cannot come would hold recovery, and so that very drain, forever.
+      // A bare metal server that may be away for long is replayed its members
+      // when it returns.
       if (machine != nullptr &&
-          (machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning))
+          (machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning ||
+           bareMetalAwaitsReturn(machine)))
       {
         observed.push_back(uuid);
         continue;
@@ -37521,6 +37654,7 @@ public:
           machineRetirementIdentityHasObjects(retirement->first) == false &&
           retirementStillProvesTransportRevocation(retirement->second.machine.uuid) == false)
       {
+        hostedShardGroups.erase(retirement->second.machine.uuid);
         retirement = retiredMachineIdentities.erase(retirement);
         changed = true;
       }
@@ -37883,6 +38017,7 @@ public:
       machine->cloudID.clear();
     }
     machine->topologySource = uint8_t(clusterMachine.source);
+    machine->bareMetal = clusterMachine.kind == MachineConfig::MachineKind::bareMetal;
     machine->sshAddress = clusterMachine.ssh.address;
     machine->sshPort = clusterMachine.ssh.port > 0 ? clusterMachine.ssh.port : 22;
     machine->sshUser = clusterMachine.ssh.user;
@@ -41002,6 +41137,7 @@ public:
     // The writes that could still refuse these cancellations belong to the
     // earlier epoch, and their callbacks change nothing in this one.
     failuresBehindCancellation.clear();
+    hostedShardGroups.clear();
     auto abandoned = std::move(authorityCommitWaiters);
     authorityCommitWaiters.clear();
     // A live Neuron control stream keeps the projection capability it proved
@@ -41075,6 +41211,7 @@ public:
       cancelOSUpdateCommandWatchdog(machine);
       machine->osUpdateCommandIssued = false;
       machine->sshRestartAttempts = 0;
+      machine->bareMetalLostAtMs = 0;
       // A journaled retirement is durable, and a failure that the machine
       // itself reported stays true.
       if (machine->state == MachineState::healthy || machine->state == MachineState::deploying ||
@@ -43847,6 +43984,7 @@ public:
     }
     MachineRetirement& retirement = existing->second;
     retirement.identityID = identityID;
+    noteHostedShardGroups(machine);
     for (ApplicationDeployment *deployment : graph)
     {
       if (deploymentIsActive(deployment))
@@ -44132,6 +44270,7 @@ public:
     {
       return;
     }
+    noteHostedShardGroups(machine);
 
     // drainMachine removes its current container-index entry.  Snapshot the
     // deployment IDs so that removal cannot invalidate this traversal.
@@ -44151,7 +44290,11 @@ public:
         {
           bytell_hash_set<uint128_t> drainNow;
           it->second->holdStatefulMembersThroughMachineOutage(machine, drainNow);
-          if (drainNow.empty() == false)
+          if (drainNow.empty() == false && it->second->lifecycleAwaitingPromotionResume() && bareMetalAwaitsReturn(machine))
+          {
+            armDeploymentRecoveryRecheck();
+          }
+          else if (drainNow.empty() == false)
           {
             it->second->drainMachine(machine, true, false, &drainNow);
           }
@@ -44214,6 +44357,19 @@ public:
     }
     // The deployment drain removes its old entries. A replacement may already
     // own a scheduled entry on this host; retain it for reconnect bootstrap.
+  }
+
+  // Recovery does not wait for a bare metal server that may be away for long.
+  // Once it is over, such a server is an ordinary missing machine: its
+  // stateless work moves, and its stateful members are held. Repeating this
+  // changes nothing, and catches a deployment that resumed since.
+  void evacuateAwaitedBareMetal(void)
+  {
+    Vector<Machine *> away;
+    for (Machine *machine : machines)
+      if (machine != nullptr && bareMetalAwaitsReturn(machine)) away.push_back(machine);
+    for (Machine *machine : away)
+      if (machines.contains(machine)) evacuateFailedMachineContainers(machine, true);
   }
 
   uint32_t normalizedMaxOSDrains(void) const
@@ -44282,7 +44438,7 @@ public:
       return configIt->second.kind == MachineConfig::MachineKind::vm;
     }
 
-    return machine->cloudID.size() > 0 || machine->currentImageURI.size() > 0;
+    return machine->bareMetal == false && (machine->cloudID.size() > 0 || machine->currentImageURI.size() > 0);
   }
 
   const OperatingSystemUpdatePolicy *osUpdatePolicyForMachine(const Machine *machine) const
@@ -44819,9 +44975,16 @@ public:
   bytell_hash_map<uint128_t, IssuedOSUpdate> issuedOSUpdates;
   uint128_t issuedOSUpdatesFrom = 0; // the master whose list this is
 
-  int64_t osUpdateWholeWindowMs(void) const
+  static uint32_t osUpdateRebootWatchdogMs(const Machine *machine)
   {
-    return normalizedOSUpdateCommandRebootDeadlineMs() + int64_t(prodigyBrainOSUpdateRebootWatchdogMs);
+    return machine != nullptr && machine->bareMetal
+               ? std::max(prodigyBrainOSUpdateRebootWatchdogMs, prodigyBrainBareMetalRebootWatchdogMs)
+               : prodigyBrainOSUpdateRebootWatchdogMs;
+  }
+
+  int64_t osUpdateWholeWindowMs(const Machine *machine) const
+  {
+    return normalizedOSUpdateCommandRebootDeadlineMs() + int64_t(osUpdateRebootWatchdogMs(machine));
   }
 
   // A window of an update that was taken over twice ends with the update.
@@ -44829,7 +44992,7 @@ public:
   {
     const auto update = issuedOSUpdates.find(machine->uuid);
     if (update == issuedOSUpdates.end() || update->second.windowRestarted == false) return wholeMs;
-    const int64_t leftMs = std::max<int64_t>(update->second.awayUntilMs - Time::msSinceBoot(), prodigyBrainHardRebootWatchdogMs);
+    const int64_t leftMs = std::max<int64_t>(update->second.awayUntilMs - Time::msSinceBoot(), machineRebootWatchdogMs(machine));
     return std::min(wholeMs, leftMs);
   }
 
@@ -44867,7 +45030,7 @@ public:
     update.osID.assign(machine->osID);
     update.fromVersionID.assign(machine->osVersionID);
     update.unchangedReturns = machine->osUpdateUnchangedReturns;
-    update.awayUntilMs = Time::msSinceBoot() + osUpdateWholeWindowMs();
+    update.awayUntilMs = Time::msSinceBoot() + osUpdateWholeWindowMs(machine);
     issuedOSUpdates.insert_or_assign(machine->uuid, std::move(update));
     issuedOSUpdatesFrom = selfBrainUUID();
     for (BrainView *peer : brains) sendIssuedOSUpdates(peer);
@@ -44897,7 +45060,7 @@ public:
       update.fromVersionID.assign(entry.fromVersionID);
       update.unchangedReturns = entry.unchangedReturns;
       update.windowRestarted = entry.windowRestarted;
-      update.awayUntilMs = Time::msSinceBoot() + std::min<int64_t>(entry.awayForMs, osUpdateWholeWindowMs());
+      update.awayUntilMs = Time::msSinceBoot() + std::min<int64_t>(entry.awayForMs, osUpdateWholeWindowMs(findMachineByUUID(entry.machineUUID)));
       issuedOSUpdates.insert_or_assign(entry.machineUUID, std::move(update));
     }
   }
@@ -44925,7 +45088,7 @@ public:
         settled.push_back(uuid);
         continue;
       }
-      if (update.windowRestarted == false) update.awayUntilMs = nowMs + osUpdateWholeWindowMs();
+      if (update.windowRestarted == false) update.awayUntilMs = nowMs + osUpdateWholeWindowMs(machine);
       update.windowRestarted = true;
       // Its policy is found by the OS, which this Brain may not have heard yet.
       if (machine->osID.size() == 0) machine->osID.assign(update.osID);
@@ -45618,6 +45781,7 @@ public:
   void noteMachineInventoryQuarantined(Machine *machine)
   {
     machine->inventoryQuarantined = true;
+    machine->bareMetalLostAtMs = 0;
     if (machine->state != MachineState::missing && machine->state != MachineState::unresponsive &&
         (machine->state != MachineState::hardRebooting || machine->osUpdateCommandIssued)) return;
     cancelMachineSSHRemediation(machine);
@@ -45669,6 +45833,100 @@ public:
     Ring::queueTimeout(machine->softWatchdog);
   }
 
+  // How long a machine that was told to reboot may take to return before it is
+  // declared failed, and how long its Neuron is dialed meanwhile.
+  static uint32_t machineRebootWatchdogMs(const Machine *machine)
+  {
+    return machine->bareMetal ? prodigyBrainBareMetalRebootWatchdogMs : prodigyBrainHardRebootWatchdogMs;
+  }
+
+  static uint32_t machineRebootReconnectWindowMs(const Machine *machine)
+  {
+    return machine->bareMetal ? prodigyBrainBareMetalRebootReconnectWindowMs : prodigyBrainHardRebootReconnectWindowMs;
+  }
+
+  void armMachineHardRebootWatchdog(Machine *machine, uint32_t extensionMs = 0)
+  {
+    TimeoutPacket *timeout = new TimeoutPacket();
+    timeout->flags = uint64_t(BrainTimeoutFlags::hardRebootedMachine);
+    timeout->identifier = machine->uuid;
+    timeout->originator = machine;
+    timeout->dispatcher = this;
+    timeout->setTimeoutMs(extensionMs ? extensionMs : machineRebootWatchdogMs(machine));
+    RingDispatcher::installMultiplexee(timeout, this);
+    Ring::queueTimeout(timeout);
+    machine->hardRebootWatchdog = timeout;
+  }
+
+  void armMachineHardRebootRetry(Machine *machine)
+  {
+    TimeoutPacket *timeout = new TimeoutPacket();
+    timeout->flags = uint64_t(BrainTimeoutFlags::performHardReboot);
+    timeout->identifier = machine->uuid;
+    timeout->originator = machine;
+    timeout->dispatcher = this;
+    timeout->setTimeoutMs(machine->hardRebootRequestFailures < 6 ? prodigyBrainHardRebootRetryMs : prodigyBrainHardRebootSlowRetryMs);
+    RingDispatcher::installMultiplexee(timeout, this);
+    Ring::queueTimeout(timeout);
+  }
+
+  // The windows in which any other machine returns are over, but this server
+  // may still be in its firmware. It has long windows of its own, before a
+  // power cycle and after it, and is neither declared failed nor deleted
+  // meanwhile. Nothing else may wait for it that long: it is gone until its
+  // Brain or its Neuron is back.
+  bool bareMetalAwaitsReturn(const Machine *machine) const override
+  {
+    return machine->bareMetal && machine->bareMetalLostAtMs != 0 &&
+           (machine->state == MachineState::missing || machine->state == MachineState::unresponsive ||
+            machine->state == MachineState::hardRebooting) &&
+           neuronControlStreamActive(machine) == false && machineHasCurrentAuthenticatedBrainReturn(machine) == false;
+  }
+
+  // Its window ended, but its Neuron is connected and has yet to report.
+  static bool extendBareMetalReturn(Machine *machine)
+  {
+    if (!machine->bareMetal || !machine->neuron.connected ||
+        machine->bareMetalReturnExtensions >= prodigyBrainBareMetalReturnExtensions) return false;
+    machine->bareMetalReturnExtensions += 1;
+    return true;
+  }
+
+  // A lost bare metal server is first given time to come back by itself: keep
+  // dialing its Neuron, and let the soft watchdog escalate when that time ends.
+  bool awaitBareMetalReturn(Machine *machine)
+  {
+    if (machine->bareMetal == false)
+    {
+      return false;
+    }
+    const int64_t nowMs = Time::msSinceBoot();
+    if (machine->bareMetalLostAtMs == 0)
+    {
+      machine->bareMetalLostAtMs = std::max<int64_t>(nowMs, 1);
+      if (recoveringPersistedNeuronInventory) armDeploymentRecoveryRecheck();
+      // Rollouts would fail on the routes that it cannot confirm meanwhile.
+      retireWormholeRuntimeMachine(machine);
+    }
+    const int64_t leftMs = machine->bareMetalLostAtMs + int64_t(prodigyBrainBareMetalSelfRecoveryMs) - nowMs;
+    if (leftMs <= 0)
+    {
+      return false;
+    }
+    std::fprintf(stderr,
+                 "prodigy recovery waits for bare metal uuid=%llu private4=%u generation=%llu waitMs=%lld\n",
+                 (unsigned long long)machine->uuid,
+                 unsigned(machine->private4),
+                 (unsigned long long)masterAuthorityRuntimeState.generation,
+                 (long long)leftMs);
+    if (isActiveMaster())
+    {
+      armMachineNeuronReconnect(machine, leftMs);
+    }
+    armMachineSoftWatchdog(machine, uint32_t(leftMs) + 1);
+    return true;
+  }
+
   // Escalate an unrecovered machine to a provider hard reboot. A provider
   // that cannot power-cycle it (no cloud identity, as for test-cluster
   // machines, or a full lifecycle queue) leaves only the bounded final
@@ -45676,6 +45934,11 @@ public:
   // reports hardware failure and retires the host, instead of waiting forever.
   void escalateMachineHardReboot(Machine *machine)
   {
+    if (awaitBareMetalReturn(machine))
+    {
+      return;
+    }
+    machine->hardRebootRequestFailures = 0;
     basics_log("machine hard reboot escalation uuid=%llu private4=%u hardRebootAttempts=%u creationTimeMs=%lld\n",
                (unsigned long long)machine->uuid,
                unsigned(machine->private4),
@@ -45697,18 +45960,10 @@ public:
                  (unsigned long long)machine->uuid,
                  unsigned(machine->private4),
                  (unsigned long long)masterAuthorityRuntimeState.generation,
-                 unsigned(prodigyBrainHardRebootWatchdogMs));
+                 unsigned(machineRebootWatchdogMs(machine)));
     if (machine->hardRebootWatchdog == nullptr)
     {
-      TimeoutPacket *timeout = new TimeoutPacket();
-      timeout->flags = uint64_t(BrainTimeoutFlags::hardRebootedMachine);
-      timeout->identifier = machine->uuid;
-      timeout->originator = machine;
-      timeout->dispatcher = this;
-      timeout->setTimeoutMs(prodigyBrainHardRebootWatchdogMs);
-      RingDispatcher::installMultiplexee(timeout, this);
-      Ring::queueTimeout(timeout);
-      machine->hardRebootWatchdog = timeout;
+      armMachineHardRebootWatchdog(machine);
     }
   }
 
@@ -46610,6 +46865,10 @@ public:
             stopOSUpdates(machine, osUpdateReturnedOn(machine));
             returnMachineAfterFailedOSUpdate(machine);
           }
+          else if (extendBareMetalReturn(machine))
+          {
+            armMachineHardRebootWatchdog(machine, prodigyBrainHardRebootReconnectWindowMs);
+          }
           else
           {
             iaas->reportHardwareFailure(machine->uuid, ""_ctv);
@@ -46713,13 +46972,17 @@ public:
                      (long long)machine->creationTimeMs);
           // Move to medium escalation. An exhausted SSH budget already labeled
           // the machine unresponsive and left this check as its owner.
-          if (machine->state == MachineState::unresponsive)
+          if (machine->state != MachineState::unresponsive)
           {
-            escalateMachineHardReboot(machine);
+            handleMachineStateChange(machine, MachineState::unresponsive);
+          }
+          else if (extendBareMetalReturn(machine))
+          {
+            armMachineSoftWatchdog(machine, prodigyBrainHardRebootReconnectWindowMs);
           }
           else
           {
-            handleMachineStateChange(machine, MachineState::unresponsive);
+            escalateMachineHardReboot(machine);
           }
           break;
         }
@@ -46748,18 +47011,22 @@ public:
         }
       case BrainTimeoutFlags::performHardReboot:
         {
-          Machine *machine = nullptr;
-          Machine *candidate = (Machine *)packet->originator;
-          if (machines.contains(candidate))
-          {
-            machine = candidate;
-          }
+          Machine *machine = findMachineByUUID(packet->identifier);
           RingDispatcher::eraseMultiplexee(packet);
           delete packet;
 
-          if (machine)
+          // Ask again only while the refused reboot is still this machine's
+          // recovery: this Brain may have stepped down, or the machine may be
+          // back and about to report its containers. If it goes away again
+          // before that, the next check asks.
+          if (machine && isActiveMaster() && machine->state == MachineState::hardRebooting &&
+              machine->osUpdateCommandIssued == false && machine->hardRebootWatchdog != nullptr)
           {
-            (void)queueMachineHardReboot(machine);
+            if (machineHasCurrentAuthenticatedBrainReturn(machine) || neuronControlStreamActive(machine) ||
+                queueMachineHardReboot(machine) == false)
+            {
+              armMachineHardRebootRetry(machine);
+            }
           }
 
           break;
@@ -48715,6 +48982,9 @@ public:
           // The SSH budget belongs to one loss incident; a later loss starts
           // its own bounded remediation.
           machine->sshRestartAttempts = 0;
+          machine->bareMetalLostAtMs = 0;
+          machine->bareMetalReturnExtensions = 0;
+          hostedShardGroups.erase(machine->uuid);
           machine->bootstrapObservedHealthy = true;
           cancelMachineSoftWatchdog(machine);
           cancelMachineHardRebootWatchdog(machine);
@@ -49127,7 +49397,7 @@ public:
               {
                 // Still draining, so nothing told it to reboot: it is lost.
                 if (machine->osUpdateCommandIssued == false) break;
-                const int64_t watchdogMs = osUpdateWindowMs(machine, prodigyBrainOSUpdateRebootWatchdogMs);
+                const int64_t watchdogMs = osUpdateWindowMs(machine, osUpdateRebootWatchdogMs(machine));
                 const int64_t reconnectWindowMs = watchdogMs - (prodigyBrainOSUpdateRebootWatchdogMs - prodigyBrainOSUpdateReconnectWindowMs);
                 basics_log("machine os update reboot wait uuid=%llu private4=%u watchdogMs=%lld reconnectWindowMs=%lld\n",
                            (unsigned long long)machine->uuid,
@@ -53746,6 +54016,20 @@ public:
     auto& state = masterAuthorityRuntimeState;
     const uint128_t node = request.machineUUID;
     const auto refuse = [&](const auto& reason) { failure.assign(reason); return false; };
+    // For a retired server that is kept because it may hold the last copy of a
+    // database, the statement gives up that data. Its deletion goes on, which
+    // also proves that a server deleted by hand is gone. A new master holds it
+    // again and needs the statement again.
+    if (isActiveMaster() && masterAuthorityEpoch && request.clusterUUID == brainConfig.clusterUUID)
+      for (auto& [identityID, retirement] : retiredMachineIdentities)
+      {
+        (void)identityID;
+        if (retirement.machine.uuid != node || !retirement.destroyHeldForData) continue;
+        retirement.dataGivenUp = true;
+        basics_log("the operator gave up the data of a retired server cloudID=%s\n", String(retirement.machine.cloud.cloudID).c_str());
+        armMachineRetirementRecheck();
+        return true;
+      }
     if (!isActiveMaster() || !masterAuthorityEpoch || !budgetAuthorityDurable() || !internalTransportAEGISRequired() ||
         request.clusterUUID != brainConfig.clusterUUID || state.generation >= UINT64_MAX - 1)
       return refuse("cluster authority unavailable"_ctv);
@@ -72438,6 +72722,7 @@ public:
             persistedMachineStateUploadPlansByMachine.insert_or_assign(
                 neuron->machine->uuid, std::move(acceptedStateUploadPlans));
             persistedMachineInventoryUploaded.insert(neuron->machine->uuid);
+            neuron->machine->inventoryAcceptedEpoch = masterAuthorityEpoch;
             if (lostFormerMasterUUID == neuron->machine->uuid) lostFormerMasterUUID = 0;
             ContainerRetirementInventory retirementInventory = {};
             retirementInventory.authorityEpoch = masterAuthorityEpoch;

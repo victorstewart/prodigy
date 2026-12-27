@@ -1664,6 +1664,8 @@ int main(void)
                "remote_vultr_provider_managed_bgp_requires_propagation");
 
   MothershipProdigyCluster storedRemoteVultrBGP = remoteVultrBGP;
+  // A schema without a region gets the cluster's own.
+  for (auto& schema : storedRemoteVultrBGP.machineSchemas) schema.region = "ewr"_ctv;
   storedRemoteVultrBGP.includeLocalMachine = false;
   storedRemoteVultrBGP.bootstrapSshUser = defaultMothershipClusterSSHUser();
   storedRemoteVultrBGP.remoteProdigyPath = defaultMothershipRemoteProdigyPath();

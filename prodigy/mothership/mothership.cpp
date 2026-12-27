@@ -10825,6 +10825,18 @@ private:
     return true;
   }
 
+  // The cluster plans purchases for its workloads from the usable size of
+  // every machine type. One type without a size ends all of them, silently.
+  static void warnMachineSchemasWithoutSize(const char *operationName, const MothershipProdigyCluster& cluster)
+  {
+    for (const MothershipProdigyClusterMachineSchema& schema : cluster.machineSchemas)
+    {
+      if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote || schema.deployable.valid()) continue;
+      basics_log("%s warning: machine schema %s has no deployable size. While any schema lacks one, the cluster replaces lost Brains but buys no machine for a workload\n",
+                 operationName, String(schema.schema).c_str());
+    }
+  }
+
   bool preflightClusterProviderCreate(const MothershipProdigyCluster& cluster,
                                       const MothershipProviderCredential *credential,
                                       String& failure)
@@ -10834,6 +10846,7 @@ private:
     {
       return true;
     }
+    warnMachineSchemasWithoutSize("createCluster", cluster);
 
     BrainIaaSClusterCreatePreflight preflight = {};
     if (buildClusterProviderCreatePreflight(cluster, preflight, failure) == false || preflight.configs.empty())
@@ -10936,7 +10949,7 @@ private:
     // roster goes through the provider's verified-deletion owner first.
     const bool destroyed = mothershipRunProviderMachineDestroyJob(
         hostRuntime, credential, runtimeEnvironment, cluster.clusterUUID, cloudIDs, failure,
-        MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+        MultiCurlClient::Clock::now() + mothershipMachineDestroyTimeout(runtimeEnvironment.kind));
     if (!destroyed) return false;
     destroyedCloudMachines = uint32_t(createdMachines.size());
 
@@ -10981,7 +10994,7 @@ private:
     clusterUUID.assignItoh(clusterUUIDValue);
     return mothershipRunProviderClusterSweepJob(
         hostRuntime, credential, runtimeEnvironment, clusterUUID, destroyed, failure,
-        MultiCurlClient::Clock::now() + std::chrono::minutes(10), skipCloudIDs);
+        MultiCurlClient::Clock::now() + mothershipMachineDestroyTimeout(runtimeEnvironment.kind), skipCloudIDs);
   }
 
   bool clearReleasedAdoptedVultrMachineTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String& failure)
@@ -12575,14 +12588,14 @@ private:
       }
     };
 
-    bool waitForClusterRequest(const MothershipProdigyCluster& cluster, auto&& action, String *failure = nullptr)
+    bool waitForClusterRequest(const MothershipProdigyCluster& cluster, auto&& action, String *failure = nullptr, uint64_t minimumBudgetMs = 0)
     {
       if (failure)
       {
         failure->clear();
       }
 
-      int64_t deadlineMs = Time::now<TimeResolution::ms>() + int64_t(clusterControlRetryBudgetMs(cluster));
+      int64_t deadlineMs = Time::now<TimeResolution::ms>() + int64_t(std::max(clusterControlRetryBudgetMs(cluster), minimumBudgetMs));
       String lastFailure;
       uint32_t attempt = 0;
 
@@ -12672,6 +12685,49 @@ private:
         return false;
       }
       return mothershipAdoptedMachinesRecorded(stored, machines, failure);
+    }
+
+    // A cluster answers a schema request that it already works on at once,
+    // with the topology it has now. So a connection lost during the long
+    // purchase must not end as a success with one Brain: this waits for the
+    // purchase itself, without asking for it again.
+    bool awaitBrainPurchase(const MothershipProdigyCluster& cluster, ClusterTopology& topology, int64_t deadlineMs, String *failure)
+    {
+      String lastFailure = {};
+      // Between two steps of a purchase one look can find neither.
+      for (uint32_t stopped = 0; stopped < 3;)
+      {
+        if (Time::now<TimeResolution::ms>() >= deadlineMs)
+        {
+          mothershipStripNonRetryableFailurePrefix(lastFailure);
+          if (failure) failure->assign("the cluster did not finish the purchase of its remaining Brains in time"_ctv);
+          if (failure && lastFailure.size()) failure->snprintf_add<": {}"_ctv>(lastFailure);
+          return false;
+        }
+        ::usleep(5'000'000);
+        FreezeProvisioning request = {}, report = {};
+        request.clusterUUID = request.removalID = cluster.clusterUUID;
+        request.action = FreezeProvisioning::inspect;
+        const bool configured = owner->socket.configureClusterBootstrapControl(cluster, &lastFailure);
+        if (configured) owner->socket.setRemoteIOTimeoutMs(60'000);
+        const bool answered = configured &&
+            owner->requestTopicRoundTrip(MothershipTopic::freezeProvisioning, request, report, lastFailure);
+        owner->socket.close();
+        if (!answered || !prodigyFreezeProvisioningResponseValid(request, report) || !report.hasTopology) continue;
+        const MothershipBrainPurchase state = mothershipBrainPurchaseState(cluster, report);
+        if (state == MothershipBrainPurchase::complete)
+        {
+          topology = std::move(report.topology);
+          if (failure) failure->clear();
+          return true;
+        }
+        stopped = state == MothershipBrainPurchase::running ? 0 : stopped + 1;
+        if (state == MothershipBrainPurchase::held)
+          lastFailure.assign("the purchase of the cluster's remaining Brains is held, and its outcome at the provider is unknown"_ctv);
+        else lastFailure.assign("the cluster stopped buying its remaining Brains"_ctv);
+      }
+      if (failure) *failure = lastFailure;
+      return false;
     }
 
   public:
@@ -13047,7 +13103,7 @@ private:
       if (cluster.provider == MothershipClusterProvider::gcp)
       {
         const MultiCurlClient::TimePoint deadline =
-            MultiCurlClient::Clock::now() + mothershipSeedProvisioningJobTimeout;
+            MultiCurlClient::Clock::now() + mothershipSeedProvisioningJobTimeout(instruction.kind);
         ProdigyRuntimeEnvironmentConfig sourceEnvironment = {};
         sourceEnvironment.kind = ProdigyEnvironmentKind::gcp;
         sourceEnvironment.providerScope = cluster.providerScope;
@@ -13137,7 +13193,7 @@ private:
       const bool provisioned = mothershipRunProviderHostJob(
           owner->hostRuntime,
           runtimeEnvironment,
-          MultiCurlClient::Clock::now() + mothershipSeedProvisioningJobTimeout,
+          MultiCurlClient::Clock::now() + mothershipSeedProvisioningJobTimeout(instruction.kind),
           "seed provisioning",
           localFailure,
           [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
@@ -13259,7 +13315,7 @@ private:
       mothershipCollectAdoptedClusterRemoveMachines(cluster, adoptedMachines);
       const bool destroyed = mothershipRunCreatedSeedDestroyJob(
           owner->hostRuntime, credential, runtimeEnvironment, cluster.clusterUUID, seedMachine.cloud.cloudID,
-          adoptedMachines.empty(), localFailure, MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+          adoptedMachines.empty(), localFailure, MultiCurlClient::Clock::now() + mothershipMachineDestroyTimeout(runtimeEnvironment.kind));
       if (failure) *failure = localFailure;
       return destroyed;
     }
@@ -13745,6 +13801,8 @@ private:
       request.patches = patches;
 
       UpsertMachineSchemas response = {};
+      const int64_t purchaseDeadlineMs = Time::now<TimeResolution::ms>() +
+          int64_t(std::max(clusterControlRetryBudgetMs(cluster), mothershipBrainPurchaseBudgetMs(cluster)));
       basics_log("mothership control request-upsertMachineSchemas cluster=%.*s patches=%u\n",
                  int(cluster.name.size()),
                  reinterpret_cast<const char *>(cluster.name.data()),
@@ -13752,7 +13810,7 @@ private:
       if (waitForClusterRequest(cluster, [&](String& requestFailure) -> bool {
             return owner->requestUpsertMachineSchemas(request, response, requestFailure);
           },
-                                failure) == false)
+                                failure, mothershipBrainPurchaseBudgetMs(cluster)) == false)
       {
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
         if (timingAttribution != nullptr)
@@ -13775,6 +13833,8 @@ private:
       }
 
       topology = response.topology;
+      if (clusterTopologyBrainCount(topology) < cluster.nBrains &&
+          awaitBrainPurchase(cluster, topology, purchaseDeadlineMs, failure) == false) return false;
       basics_log("mothership control request-upsertMachineSchemas success cluster=%.*s topologyMachines=%u\n",
                  int(cluster.name.size()),
                  reinterpret_cast<const char *>(cluster.name.data()),
@@ -22383,13 +22443,15 @@ LOCAL_RUNTIME
     }
 
     MothershipProviderCredential referencedCredential = {};
-    if (validateClusterProviderCredentialReference(desiredCluster, failure, &referencedCredential) == false || inferClusterMachineSchemaCpuCapabilities(desiredCluster, &referencedCredential, failure) == false)
+    if (mothershipResolveVultrSchemaRegions(desiredCluster, &failure) == false ||
+        validateClusterProviderCredentialReference(desiredCluster, failure, &referencedCredential) == false || inferClusterMachineSchemaCpuCapabilities(desiredCluster, &referencedCredential, failure) == false)
     {
       basics_log("upsertMachineSchemas success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
     }
 
     bool changed = mothershipEqualClusterMachineSchemas(controlCluster.machineSchemas, desiredCluster.machineSchemas) == false;
+    warnMachineSchemasWithoutSize("upsertMachineSchemas", desiredCluster);
 
     Vector<ProdigyManagedMachineSchemaPatch> requestPatches = {};
     requestPatches.reserve(patches.size());
@@ -28257,7 +28319,7 @@ LOCAL_RUNTIME
       destroyed = mothershipRunProviderHostJob(
           hostRuntime,
           runtimeEnvironment,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          MultiCurlClient::Clock::now() + mothershipMachineDestroyTimeout(runtimeEnvironment.kind),
           "machine destroy",
           failure,
           [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& completed, String& jobFailure) -> void {
@@ -28485,7 +28547,7 @@ LOCAL_RUNTIME
       completed = mothershipRunProviderHostJob(
           hostRuntime,
           runtimeEnvironment,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          MultiCurlClient::Clock::now() + mothershipMachineDestroyTimeout(runtimeEnvironment.kind),
           "cluster destroy",
           failure,
           [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& jobCompleted, String& jobFailure) -> void {

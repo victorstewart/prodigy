@@ -720,6 +720,30 @@ int main(void)
     machine.neuron.close();
   }
 
+  // A Vultr server's private network has a NIC of its own, while the Neuron
+  // looks at the public one. The kernel must then choose the source, also when
+  // an earlier endpoint had bound another.
+  for (const bool publicPeer : {false, true})
+  {
+    TestNeuronBase neuron = {};
+    Machine machine = {};
+    machine.neuron.setSaddr(IPAddress("203.0.113.10", false));
+    ClusterMachinePeerAddress peer = {};
+    peer.address.assign(publicPeer ? "203.0.113.22" : "10.214.32.22");
+    machine.peerAddresses.push_back(std::move(peer));
+    Vector<ClusterMachinePeerAddress> publicOnly = {};
+    publicOnly.push_back(ClusterMachinePeerAddress {"203.0.113.11"_ctv, 24});
+    prodigyConfigureMachineNeuronEndpoint(machine, &neuron, &publicOnly);
+    IPAddress source = {};
+    String sourceText = {};
+    const bool bound = machine.neuron.saddrLen > 0 &&
+                       prodigySockaddrToIPAddress(machine.neuron.saddr<struct sockaddr>(), source, &sourceText);
+    suite.expect(machine.neuron.daddrLen > 0 && bound == publicPeer && (bound == false || sourceText == "203.0.113.11"_ctv),
+                 publicPeer ? "machine_neuron_endpoint_binds_public_source_for_public_peer"
+                            : "machine_neuron_endpoint_never_binds_public_source_for_private_peer");
+    machine.neuron.close();
+  }
+
   Machine orderByAddressA = {};
   orderByAddressA.private4 = IPAddress("10.0.0.9", false).v4;
   orderByAddressA.peerAddresses.push_back(ClusterMachinePeerAddress {"fd00:3::b"_ctv, 64});

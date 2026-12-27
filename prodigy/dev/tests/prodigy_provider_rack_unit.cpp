@@ -295,9 +295,12 @@ static void testVultrFailedPurchase(TestSuite& suite)
           http.complete(MultiCurlClient::Status::success, 200, "null"_ctv);
         }
         if (fresh && http.requests.size() == 6 && http.requests[5].method == MultiCurlClient::Method::delete_)
+        {
           http.complete(MultiCurlClient::Status::success, 204);
+          http.complete(MultiCurlClient::Status::success, 404);
+        }
         suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && !failure.empty() && machines.empty() &&
-                         http.requests.size() == (fresh ? 6u : 5u) &&
+                         http.requests.size() == (fresh ? 7u : 5u) &&
                          http.requests[3].method == MultiCurlClient::Method::post &&
                          http.requests[4].method == MultiCurlClient::Method::get &&
                          (!fresh || (http.requests[5].method == MultiCurlClient::Method::delete_ &&
@@ -306,13 +309,11 @@ static void testVultrFailedPurchase(TestSuite& suite)
                      fresh ? "vultr_wait_failure_rolls_back_only_new_id" : "vultr_aliased_create_preserves_inventory_id");
         continue;
       }
-      // Two identical failed reads require a delay, which this fixture cannot schedule.
+      // A failed read requires a delay, which this fixture cannot schedule.
       http.complete(MultiCurlClient::Status::transportFailure, 503);
-      http.complete(MultiCurlClient::Status::transportFailure, 503);
-      suite.expect(progress.acceptedCalls == 1 && failure == "vultr machine readiness unconfirmed"_ctv &&
+      suite.expect(progress.acceptedCalls == 1 && failure == "vultr machine readiness unconfirmed; vultr machine recovered-id may still exist and be billed"_ctv &&
                        !stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
-                       http.requests.size() == 4 && http.requests[2].method == MultiCurlClient::Method::get &&
-                       http.requests[3].method == MultiCurlClient::Method::get,
+                       http.requests.size() == 3 && http.requests[2].method == MultiCurlClient::Method::get,
                    "vultr_interrupted_wait_preserves_existing_machine_without_settlement");
       continue;
     }
@@ -329,7 +330,7 @@ static void testVultrFailedPurchase(TestSuite& suite)
     bool resumed = delay.complete();
     if (resumed) http.complete(MultiCurlClient::Status::success, 200, exactPage);
     suite.expect(resumed && progress.acceptedCalls == 1 &&
-                     failure == "vultr create unconfirmed after identity recovery"_ctv &&
+                     failure == "vultr create unconfirmed after identity recovery; vultr machine recovered-id may still exist and be billed"_ctv &&
                      !stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
                      http.requests.size() == 6 && http.requests[2].method == MultiCurlClient::Method::post &&
                      http.requests[5].method == MultiCurlClient::Method::get,
@@ -443,7 +444,7 @@ static void testVultrBoundPurchase(TestSuite& suite)
           if (cut == Cut::uncertain) http.complete(MultiCurlClient::Status::transportFailure, 503);
           else http.complete(MultiCurlClient::Status::success, 202, "{}"_ctv);
         }
-        suite.expect(http.requests.size() == lookups + 1 && failure == "vultr create unconfirmed"_ctv,
+        suite.expect(http.requests.size() == lookups + 1 && stringContains(failure, "vultr create unconfirmed label="),
                      "vultr_bound_ambiguous_create_never_retries_or_adopts_by_label");
       }
       else
@@ -1051,7 +1052,7 @@ int main(void)
   {
     String body = {};
     body.assign("{\"region\":\"ewr\"");
-    vultrAppendManagedVPCCreateFields(MachineConfig::MachineKind::vm, "ee803b61-0fbd-4bd2-a312-04d4bfb86618"_ctv, body);
+    vultrAppendManagedVPCCreateFields("ee803b61-0fbd-4bd2-a312-04d4bfb86618"_ctv, body);
     body.append('}');
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
@@ -1082,20 +1083,19 @@ int main(void)
     }
   }
 
+  // Bare metal reports physical cores and its memory as text.
+  for (const auto& [json, cores, memoryMB] : std::initializer_list<std::tuple<const char *, uint32_t, uint32_t>> {
+           {R"json({"cpu_count":6,"ram":"32768 MB"})json", 6, 32768},
+           {R"json({"vcpu_count":4,"ram":8192})json",      4, 8192 },
+           {R"json({"cpu_count":6,"ram":"32 GB"})json",    6, 0    },
+           {R"json({"ram":"MB"})json",                     0, 0    },
+           {R"json({})json",                               0, 0    }
+  })
   {
-    String body = {};
-    body.assign("{\"region\":\"ewr\"");
-    vultrAppendManagedVPCCreateFields(MachineConfig::MachineKind::bareMetal, "ee803b61-0fbd-4bd2-a312-04d4bfb86618"_ctv, body);
-    body.append('}');
     simdjson::dom::parser parser;
     simdjson::dom::element doc = {};
-    bool parsed = parseJSON(body, parser, doc);
-    suite.expect(parsed, "vultr_bare_metal_create_body_json_parses");
-    if (parsed)
-    {
-      suite.expect(doc["enable_vpc"].is_bool() == false, "vultr_bare_metal_create_body_skips_vm_enable_vpc");
-      suite.expect(doc["attach_vpc"].is_array() == false, "vultr_bare_metal_create_body_skips_vm_attach_vpc");
-    }
+    suite.expect(parseJSON(String(json), parser, doc) && vultrMachineCores(doc) == cores && vultrMachineMemoryMB(doc) == memoryMB,
+                 "vultr_machine_resources_read_both_kinds");
   }
 
   {
@@ -1261,6 +1261,16 @@ int main(void)
     suite.expect(
         VultrBrainIaaS::nextMachineProvisioningPollDelayMs(&initial, changed) == 0,
         "vultr_machine_provisioning_changed_phase_polls_immediately");
+
+    bool slow = true;
+    for (const auto *previous : {static_cast<const VultrBrainIaaS::MachineProvisioningPollObservation *>(nullptr), &std::as_const(initial)})
+      for (const auto& current : {unchanged, changed})
+        slow = slow && VultrBrainIaaS::nextMachineProvisioningPollDelayMs(previous, current, MachineConfig::MachineKind::bareMetal) ==
+                           vultrBareMetalProvisioningPollSleepMs;
+    suite.expect(slow && vultrBareMetalProvisioningPollSleepMs >= 5'000, "vultr_bare_metal_provisioning_always_polls_slowly");
+    suite.expect(vultrProvisioningTimeoutMs(MachineConfig::MachineKind::vm) == 600'000 &&
+                     vultrProvisioningTimeoutMs(MachineConfig::MachineKind::bareMetal) >= 3'600'000,
+                 "vultr_bare_metal_install_gets_an_hour");
   }
 
   for (unsigned scenario = 0; scenario < 2; ++scenario)
@@ -1393,6 +1403,34 @@ int main(void)
     http.complete(MultiCurlClient::Status::success, 204);
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty(),
                  "vultr_hard_reboot_accepts_empty_success_receipt");
+  }
+
+  // The Brain acts on this answer, so an unreadable kind is not "not found",
+  // and it does not hide a machine of the other kind.
+  for (const bool bareMetal : {true, false})
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.hardRebootMachine(&stack, "reboot-machine"_ctv, failure);
+    if (bareMetal)
+    {
+      http.complete(MultiCurlClient::Status::success, 200, R"json({"bare_metal":{"id":"reboot-machine"}})json"_ctv);
+      suite.expect(http.requests.size() == 2 && http.requests[1].url == "https://api.vultr.com/v2/bare-metals/reboot"_ctv &&
+                       http.requests[1].body == R"json({"baremetal_ids":["reboot-machine"]})json"_ctv,
+                   "vultr_hard_reboot_reaches_bare_metal");
+      http.complete(MultiCurlClient::Status::success, 503);
+      suite.expect(!stack.hasSuspendedCoroutines() && stringContains(failure, "http=503"), "vultr_hard_reboot_reports_a_refusal");
+    }
+    else
+    {
+      http.complete(MultiCurlClient::Status::success, 429);
+      http.complete(MultiCurlClient::Status::success, 404);
+      suite.expect(!stack.hasSuspendedCoroutines() && http.requests.size() == 2 && stringContains(failure, "lookup before reboot failed"),
+                   "vultr_hard_reboot_does_not_call_an_unreadable_machine_absent");
+    }
   }
 
   {
