@@ -188,8 +188,8 @@ SWITCHBOARD_STATIC_ASSERT(sizeof(struct switchboard_wormhole_flow) == 112,
 // owner gave that ID to some client, not necessarily at this address.
 #define SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED 1
 
-// Which of the container's programs used a wh_quic row since host ingress last
-// extended it.
+// Which of the container's programs used a wh_quic row since it was last
+// extended.
 enum {
   SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS = 1,
   SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS = 2,

@@ -414,6 +414,8 @@ void testSharedHostMapUpgrade(const std::filesystem::path& fixtures, uint32_t if
     SwitchboardRuntimeBPFSuccessor successor;
     std::string reason;
     ready = predecessors[i].load(before, String(names[i]), [&](bpf_object *object, Vector<int>& retained) {
+              // As the source runtime sizes them on this kind of machine.
+              switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
               if (sharesAffinity && i != 0) (void)switchboardReusePinnedHostAffinity(object, ifindex, retained);
             }) && (!sharesAffinity || switchboardPinHostAffinity(&predecessors[i], ifindex)) &&
         switchboardLoadRuntimeBPFSuccessor(after, String(names[i]), predecessors[i].prog_fd, sourceShared, successor, reason);
@@ -452,7 +454,7 @@ void testSharedHostMapUpgrade(const std::filesystem::path& fixtures, uint32_t if
              prodigyRecoverRuntimeBPFHandoff(journal, true, kernel, failure) == Outcome::successor,
          exchangedBySource ? "exchanged_host_hooks_converge_on_the_shared_tables"
                            : "prepared_host_hooks_converge_on_the_shared_tables");
-  expect(!sharesAffinity || affinityTables() == sourceTables, "a_shared_affinity_table_keeps_its_connections");
+  expect(ready && (!sharesAffinity || affinityTables() == sourceTables), "a_shared_affinity_table_keeps_its_connections");
   std::set<uint32_t> tables, phones;
   for (const auto& hook : journal.hooks)
   {

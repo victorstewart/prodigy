@@ -231,6 +231,7 @@ __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablis
 enum {
   SWITCHBOARD_WORMHOLE_OWNER_ABSENT = 0,
   SWITCHBOARD_WORMHOLE_OWNER_MATCH = 1,
+  SWITCHBOARD_WORMHOLE_OWNER_UNMARKED = 2, // wh_quic only: the row matches, but its container's programs may not see it
   SWITCHBOARD_WORMHOLE_OWNER_CONFLICT = -1,
 };
 
@@ -278,21 +279,24 @@ __attribute__((__always_inline__)) static inline void switchboardMarkQuicFlow(st
   }
 }
 
-// The owner's datagram toward its connected phone. Until the phone writes
-// again, a new row keeps its short first life.
+// The owner's datagram toward its connected phone. It extends the row once per
+// packet from the phone, so a new row keeps its short first life and a phone
+// that is gone keeps none for long.
 __attribute__((__always_inline__)) static inline void switchboardAnswerQuicPhone(struct switchboard_quic_flow *row, __u64 now)
 {
-  if (row->programs & SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS)
+  if ((row->programs & SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS) && switchboardExtendQuicFlow(row, now))
   {
-    (void)switchboardExtendQuicFlow(row, now);
+    row->programs = SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS;
+    return;
   }
   switchboardMarkQuicFlow(row, SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS);
 }
 
 // A datagram toward a connected phone's owner. MATCH: nothing else needs to
-// know this flow. ABSENT: the pending table decides, because the phone has no
-// row, because a program of its container has not marked the row, or because
-// the client uses a connection ID of another container than the row's owner.
+// know this flow. UNMARKED: the row stands, but the container's programs may
+// still need a pending row. ABSENT: the pending table decides, because the
+// phone has no row or because the client uses a connection ID of another
+// container than the row's owner.
 __attribute__((__always_inline__)) static inline int switchboardRefreshQuicFlow(const struct switchboard_wormhole_flow_key *ownerKey,
                                                                                 const struct switchboard_wormhole_egress_binding *binding,
                                                                                 const __u8 container[5],
@@ -309,15 +313,16 @@ __attribute__((__always_inline__)) static inline int switchboardRefreshQuicFlow(
   {
     // The marks must be earned again after each extension. A change of release
     // that is taken back can leave the container with programs that hold other
-    // instances of this table: they never mark this one, so from the next
-    // packet on the pending row is kept for them.
+    // instances of this table. They never mark this one, so the packet after
+    // the next extension, WORMHOLE_QUIC_FLOW_REFRESH_NS after the last at the
+    // earliest, brings back the pending row they need.
     const __u8 programs = row->programs;
     if (switchboardExtendQuicFlow(row, now))
     {
       row->programs = 0;
     }
     return programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS ? SWITCHBOARD_WORMHOLE_OWNER_MATCH
-                                                               : SWITCHBOARD_WORMHOLE_OWNER_ABSENT;
+                                                               : SWITCHBOARD_WORMHOLE_OWNER_UNMARKED;
   }
   // As with a pending row, a live owner keeps the address from a client that
   // selection sends elsewhere. A connection ID proves which container a packet
@@ -338,7 +343,7 @@ __attribute__((__always_inline__)) static inline int switchboardRefreshQuicFlow(
 // container that held the address passes to this one.
 //
 // One ID can name any number of client addresses, so the row lasts for only
-// WORMHOLE_FLOW_EMBRYONIC_NS until a packet from this one follows.
+// WORMHOLE_QUIC_FLOW_FIRST_LIFE_NS until a packet from this one follows.
 __attribute__((__always_inline__)) static inline void switchboardRememberQuicPhone(struct switchboard_wormhole_flow *pending,
                                                                                    const struct switchboard_wormhole_flow_key *ownerKey,
                                                                                    const struct switchboard_wormhole_egress_binding *binding,
@@ -349,7 +354,7 @@ __attribute__((__always_inline__)) static inline void switchboardRememberQuicPho
   struct switchboard_quic_flow *row = bpf_map_lookup_elem(&wh_flow_scratch, &scratchKey);
   if (row != NULL)
   {
-    row->expiresAtNs = bpf_ktime_get_ns() + WORMHOLE_FLOW_EMBRYONIC_NS;
+    row->expiresAtNs = bpf_ktime_get_ns() + WORMHOLE_QUIC_FLOW_FIRST_LIFE_NS;
     row->endpoint_generation = switchboardQuicFlowEndpoint(binding);
     bpf_memcpy(row->container, container, sizeof(row->container));
     row->programs = SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS;
@@ -521,7 +526,7 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimPublicData
 {
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
   const int phone = switchboardRefreshQuicFlow(&ownerKey, binding, container, ownerSlot, serverChoseContainer);
-  if (phone != SWITCHBOARD_WORMHOLE_OWNER_ABSENT)
+  if (phone == SWITCHBOARD_WORMHOLE_OWNER_MATCH || phone == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT)
   {
     return phone == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
   }
@@ -532,7 +537,9 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimPublicData
     return false;
   }
   desired->reserved = serverChoseContainer ? SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED : 0;
-  return switchboardClaimPendingWormholeFlow(&ownerKey, desired, ownerSlot);
+  // A pending row can be expired, or name another container, while the phone's
+  // own row proves the owner.
+  return switchboardClaimPendingWormholeFlow(&ownerKey, desired, ownerSlot) || phone == SWITCHBOARD_WORMHOLE_OWNER_UNMARKED;
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFlow(const struct flow_key *key,

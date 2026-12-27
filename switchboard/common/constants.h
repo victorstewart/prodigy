@@ -43,6 +43,9 @@
 // (switchboardProvideQuicFlowMap): a release that does not know the map gives
 // every program its own copy when it updates a machine to this one.
 #define WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES 1024U
+// A new row's life until its phone writes again. An idle phone writes every 30
+// seconds, so this covers one lost keepalive.
+#define WORMHOLE_QUIC_FLOW_FIRST_LIFE_NS (90ULL * 1000ULL * 1000ULL * 1000ULL)
 // Traffic extends such a row at most this often.
 #define WORMHOLE_QUIC_FLOW_REFRESH_NS (10ULL * 1000ULL * 1000ULL * 1000ULL)
 // A pass over wh_quic starts at most this often: a pass reads every bucket,

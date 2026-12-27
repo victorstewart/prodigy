@@ -8513,7 +8513,10 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, PhoneTables tab
     {
       policy.containerFragment = otherTarget.container[4];
       egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+      // A connected phone has no pending row.
+      (void)deleteProgramMapElement(host, "wh_pending"_ctv, rowKey(50'004));
       expectNamed(installWormholeExposure(egress, portal, ipv6, otherTarget.container, targetPort, meta.slot + 1u) && serverSends(50'004) &&
+                      lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'004), row) == false &&
                       lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) &&
                       std::memcmp(phone.container, container, sizeof(container)) == 0,
                   "a_late_answer_passes_without_taking_the_address_back");
@@ -8541,14 +8544,21 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, PhoneTables tab
     // answers alone don't keep the row of an address that never wrote back.
     expectNamed(phoneSends(50'009, false) && serverSends(50'009) && phoneSends(50'009, true) && serverSends(50'009) &&
                     lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'009), phone) &&
-                    phone.expiresAtNs <= monotonicNs() + WORMHOLE_FLOW_EMBRYONIC_NS,
+                    phone.expiresAtNs <= monotonicNs() + WORMHOLE_QUIC_FLOW_FIRST_LIFE_NS,
                 "a_new_row_starts_with_a_short_life");
     const uint64_t firstLifeNs = phone.expiresAtNs;
     expectNamed(serverSends(50'009) && lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'009), phone) && phone.expiresAtNs == firstLifeNs,
                 "answers_alone_do_not_extend_a_new_row");
-    expectNamed(portExtendedBy(50'009, [&] { return phoneSends(50'009, true); }) && portExpiresIn(50'009, WORMHOLE_FLOW_EMBRYONIC_NS) &&
-                    portExtendedBy(50'009, [&] { return serverSends(50'009); }),
-                "the_phones_next_packet_gives_its_row_a_full_life");
+    // An idle phone writes nothing but a keepalive every 30 seconds.
+    constexpr uint64_t keepaliveNs = 31'000'000'000ull;
+    phone.expiresAtNs -= keepaliveNs;
+    expectNamed(updateProgramMapElement(host, "wh_quic"_ctv, rowKey(50'009), phone) &&
+                    portExtendedBy(50'009, [&] { return phoneSends(50'009, true); }),
+                "an_idle_phones_keepalive_gives_its_row_a_full_life");
+    expectNamed(portExpiresIn(50'009, keepaliveNs) && portExtendedBy(50'009, [&] { return serverSends(50'009); }) &&
+                    phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS && portExpiresIn(50'009, keepaliveNs) && serverSends(50'009) &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'009), phone) && phone.expiresAtNs <= monotonicNs() + keepaliveNs,
+                "answers_extend_a_row_once_per_packet_from_the_phone");
 
     // Traffic either way keeps the row, and writes to it only now and then.
     auto expiresIn = [&](uint64_t leftNs) { return portExpiresIn(50'000, leftNs); };
@@ -8562,7 +8572,24 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, PhoneTables tab
                     lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone) && phone.expiresAtNs == freshNs,
                 "a_row_just_extended_is_left_alone");
 
+    // The row proves the owner when the pending row does not: here the phone
+    // sends twice in a row while its earlier pending row waits to be collected.
+    row = {};
+    std::memcpy(row.container, container, sizeof(row.container));
+    row.disposition = SWITCHBOARD_WORMHOLE_FLOW_PUBLIC;
+    row.phase = SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN;
+    row.expiresAtNs = 1;
+    phone.programs = SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS;
+    expectNamed(updateProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone) && updateProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000), row) &&
+                    phoneSends(50'000, true) && phoneSends(50'000, true) && serverSends(50'000) &&
+                    deleteProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000)),
+                "an_expired_pending_row_does_not_stop_a_connected_phone");
+
     // Another machine of the cluster took this phone's packets in.
+    uint8_t overlaySource[16] = {}, overlayDestination[16] = {};
+    parseIPv6Bytes("fd00:10::a", overlaySource);
+    parseIPv6Bytes("fd00:10::b", overlayDestination);
+    expectNamed(installOverlayIngressPeerIPv6(host, overlaySource, overlayDestination), "authorizes_the_other_machine");
     auto phoneSendsElsewhere = [&](uint16_t port, bool connected) {
       return run(host, makeWormholeIPv6OverlayFrame(makeQuicPhoneFrame(ipv6, client, external, port, connected ? &cid : nullptr), container),
                  0, false) == TC_ACT_REDIRECT &&
@@ -8638,14 +8665,27 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, PhoneTables tab
 
     // The update is taken back while phones are connected: the container's
     // programs know nothing of the machine's table any more, while its rows
-    // and the host's program stay. A phone has to get through again at once,
-    // also when its first contact row is long gone.
+    // and the host's program stay. A phone has to get through again soon, also
+    // when its first contact row is long gone.
     constexpr uint64_t earlierNs = WORMHOLE_FLOW_UDP_IDLE_NS - 2 * WORMHOLE_QUIC_FLOW_REFRESH_NS;
-    expectNamed(lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone) && phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS &&
-                    lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000), row) == false && expiresIn(earlierNs),
+    const bool connected = expiresIn(WORMHOLE_FLOW_UDP_IDLE_NS) && phoneSends(50'000, true) && serverSends(50'000);
+    (void)deleteProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000));
+    expectNamed(connected && lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone) &&
+                    phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS && expiresIn(earlierNs),
                 "a_connected_phone_before_the_update_is_taken_back");
+    // Container ingress alone goes back.
+    toServer = &formerIngress;
+    expectNamed(serverSends(50'000) && phoneSends(50'000, true), "a_phone_that_only_answers_outlives_a_partly_restored_container");
+    toServer = &ingress;
+    expectNamed(phoneSends(50'000, true) && serverSends(50'000) && deleteProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000)) &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone) && phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS,
+                "the_phone_is_connected_through_the_update_again");
+
+    // Both go back. A row extended a moment ago still speaks for the programs
+    // that marked it; the next extension settles that.
     toServer = &formerIngress;
     fromServer = &formerEgress;
+    expectNamed(phoneSends(50'000, true) == false && expiresIn(earlierNs), "marks_last_until_the_next_extension");
     (void)phoneSends(50'000, true);
     bool reached = true;
     for (uint32_t round = 0; round < 3; ++round)
