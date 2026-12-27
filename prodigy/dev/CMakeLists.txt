@@ -2648,6 +2648,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_container_storage_btrfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
    add_test(
+      NAME prodigy_bare_metal_disk_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_disk_unit.sh
+   )
+   set_tests_properties(prodigy_bare_metal_disk_unit PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
       NAME prodigy_bare_metal_disk_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_disk_fixture.sh
    )

@@ -2052,94 +2052,214 @@ static inline void prodigyAppendRemoteContainerMountCommand(String& command, boo
   command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then img=/var/lib/prodigy/containers.btrfs.loop; if mountpoint -q /containers || [ ! -f \"$img\" ]; then echo '/containers must be on Btrfs' >&2; exit 1; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi"_ctv);
 }
 
-// Prepares the storage of a bare metal server that Prodigy itself bought. Its
-// stock image fills one disk and leaves the other empty, so there is neither a
-// Btrfs /containers nor a data mount for databases. The empty disk becomes
-// both. Data is its first partition, because a Neuron counts one mount a disk,
-// the first.
+// Prepares the storage of a bare metal server that Prodigy itself bought: one
+// LVM volume group, "prodigy", over all the space that the system does not
+// need. Every empty disk joins it whole, and the system's disk with what lies
+// behind the system. It holds two volumes:
 //
-// It formats nothing that carries any content: only a whole disk without
-// partitions, holders, mounts or signatures (an empty partition table aside)
-// is partitioned, and only its own named partitions are formatted, while they
-// are still blank. An interrupted run therefore continues where it stopped,
-// and a server whose /containers is on Btrfs already is left as it is.
+//   data        /mnt/prodigy-data  databases and other container storage,
+//                                  striped across all of its disks
+//   containers  /containers        container images, on Btrfs
 //
-// systemd mounts both for prodigy.service alone: a failed disk keeps Prodigy
-// down, which replaces the server, while the server itself still boots.
+// It uses only disks without partitions, holders, mounts or signatures (an
+// empty partition table aside), so a disk with data stays as it is, and a
+// server whose /containers is on Btrfs already is left alone. LVM's tags
+// record each finished step: an interrupted run continues where it stopped.
+//
+// systemd mounts both for prodigy.service alone. LVM starts the group only
+// when all of its disks are there, so one lost disk keeps Prodigy down, which
+// replaces the server, while the server itself still boots. Losing one disk
+// loses the whole volume, and databases have their copies on other servers.
 static inline void prodigyAppendBareMetalStorageCommand(String& command)
 {
   command.append(R"SH(
 if [ "$(stat -f -c %T /containers)" != btrfs ]; then
   prodigy_disk_failure() {
-    echo "cannot prepare this server's second disk: $1" >&2
-    lsblk -o NAME,SIZE,TYPE,RO,FSTYPE,PARTLABEL,MOUNTPOINTS >&2 || true
+    echo "cannot prepare this server's storage: $1" >&2
+    lsblk -o NAME,SIZE,TYPE,RO,FSTYPE,MOUNTPOINTS >&2 || true
+    cat /var/lib/prodigy-system-disk >&2 2>/dev/null || true
     exit 1
   }
-  if ! command -v mkfs.xfs >/dev/null 2>&1 || ! command -v sfdisk >/dev/null 2>&1; then
+  prodigy_has_tools() {
+    command -v lvcreate && command -v mkfs.xfs && command -v sfdisk
+  }
+  if ! prodigy_has_tools >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
       export DEBIAN_FRONTEND=noninteractive
-      apt-get update && apt-get install -y --no-install-recommends xfsprogs fdisk
+      apt-get update && apt-get install -y --no-install-recommends lvm2 xfsprogs fdisk
     elif command -v pacman >/dev/null 2>&1; then
-      pacman -S --noconfirm --needed xfsprogs util-linux
+      pacman -S --noconfirm --needed lvm2 xfsprogs util-linux
     fi
-    command -v mkfs.xfs >/dev/null 2>&1 && command -v sfdisk >/dev/null 2>&1 || prodigy_disk_failure 'xfsprogs or sfdisk is missing'
+    prodigy_has_tools >/dev/null 2>&1 || prodigy_disk_failure 'lvm2, xfsprogs or sfdisk is missing'
   fi
-  prodigy_find_partitions() {
-    prodigy_data=; prodigy_root=
-    for prodigy_path in $(lsblk -nrpo PATH,TYPE | sed -n 's/ part$//p'); do
-      case "$(blkid -p -s PART_ENTRY_NAME -o value "$prodigy_path" || true)" in
-        prodigy-data) prodigy_data="$prodigy_data$prodigy_path" ;;
-        prodigy-containers) prodigy_root="$prodigy_root$prodigy_path" ;;
-      esac
-    done
+  prodigy_parent() { lsblk -dnro PKNAME "$1" | sed 's|^.|/dev/&|'; }
+  # Databases want the fastest disks: 2 is NVMe, 1 another SSD, 0 rotates.
+  prodigy_speed() {
+    case "$(prodigy_parent "$1")$1" in
+      /dev/nvme*) echo 2 ;;
+      *) if [ "$(lsblk -dnro ROTA "$1" | tr -d ' ')" = 1 ]; then echo 0; else echo 1; fi ;;
+    esac
   }
-  prodigy_find_partitions
-  if [ -z "$prodigy_data$prodigy_root" ]; then
-    prodigy_disk=; prodigy_disk_mib=65535
-    for prodigy_path in $(lsblk -dnrpo PATH,TYPE,RO,RM | sed -n 's/ disk 0 0$//p'); do
-      [ "$(lsblk -nro NAME "$prodigy_path" | wc -l)" = 1 ] || continue
-      [ -z "$(partx --show --noheadings "$prodigy_path" 2>/dev/null)" ] || continue
-      [ -z "$(lsblk -dnro MOUNTPOINTS "$prodigy_path")" ] || continue
-      prodigy_content=$(wipefs --no-act --noheadings --output TYPE "$prodigy_path") || continue
-      prodigy_content=$(printf '%s\n' "$prodigy_content" | tr -d ' ' | grep -vxE 'gpt|PMBR|dos|' || true)
-      [ -z "$prodigy_content" ] || continue
-      prodigy_mib=$(($(blockdev --getsize64 "$prodigy_path") / 1048576))
-      [ "$prodigy_mib" -gt "$prodigy_disk_mib" ] || continue
-      prodigy_disk=$prodigy_path; prodigy_disk_mib=$prodigy_mib
-    done
-    [ -n "$prodigy_disk" ] || prodigy_disk_failure 'found no empty disk of at least 64 GiB'
-    prodigy_mib=$((prodigy_disk_mib / 10))
-    [ "$prodigy_mib" -ge 32768 ] || prodigy_mib=32768
-    [ "$prodigy_mib" -le 131072 ] || prodigy_mib=131072
-    printf 'label: gpt\nsize=%sMiB, name="prodigy-data"\nname="prodigy-containers"\n' "$((prodigy_disk_mib - prodigy_mib - 2))" |
-      sfdisk --quiet --wipe always --wipe-partitions always "$prodigy_disk" >&2 || prodigy_disk_failure "cannot partition $prodigy_disk"
-    for prodigy_try in 1 2 3 4 5 6 7 8 9 10; do
+  # Without content, or prepared for LVM by an interrupted run.
+  prodigy_is_empty() {
+    prodigy_content=$(wipefs --no-act --noheadings --output TYPE "$1") || return 1
+    prodigy_content=$(printf '%s\n' "$prodigy_content" | tr -d ' ' | grep -vxE 'gpt|PMBR|dos|' || true)
+    [ -n "$prodigy_content" ] || return 0
+    [ "$prodigy_content" = LVM2_member ] && prodigy_group=$(pvs --noheadings -o vg_name "$1" 2>/dev/null) && [ -z "$(echo $prodigy_group)" ]
+  }
+  # The system keeps 48 GiB of its disk, and a partition for the volume takes
+  # the rest. bare.metal.user.data.h made that room when the server first
+  # started. Its image can also have left the system small instead.
+  prodigy_free_space() {
+    sfdisk --list-free --quiet --output Start,Sectors "$prodigy_system_disk" |
+      awk -v bytes="$(blockdev --getss "$prodigy_system_disk")" '$1 ~ /^[0-9]+$/ && $1 >= start { start = $1; sectors = $2 }
+        END { step = 1048576 / bytes; first = int((start + step - 1) / step) * step; left = start + sectors - first
+              printf "%.0f %d\n", first, left > 0 ? left * bytes / 1073741824 : 0 }'
+  }
+  prodigy_system=$(findmnt -nro SOURCE /)
+  prodigy_system_disk=
+  if [ "$(lsblk -dnro TYPE "$prodigy_system" 2>/dev/null)" = part ] && ! vgs prodigy >/dev/null 2>&1; then
+    prodigy_system_disk=$(prodigy_parent "$prodigy_system")
+    prodigy_system_gib=$(($(blockdev --getsize64 "$prodigy_system") / 1073741824))
+    prodigy_free=$(prodigy_free_space)
+    if [ "$(findmnt -nro FSTYPE /)" = ext4 ]; then
+      if [ "$prodigy_system_gib" -lt 48 ] && [ "${prodigy_free#* }" -gt 0 ]; then
+        prodigy_size=48GiB
+        [ "$((prodigy_system_gib + ${prodigy_free#* }))" -ge 80 ] || prodigy_size=+
+        prodigy_number=$(cat "/sys/class/block/${prodigy_system##*/}/partition")
+        echo "size=$prodigy_size" | sfdisk --quiet --no-reread --no-tell-kernel -N "$prodigy_number" "$prodigy_system_disk" >&2 &&
+          partx --update "$prodigy_system_disk" >&2 || prodigy_disk_failure 'cannot give the system 48 GiB'
+        prodigy_free=$(prodigy_free_space)
+      fi
+      resize2fs "$prodigy_system" >&2 || prodigy_disk_failure 'cannot grow the system to its partition'
+    fi
+    if [ "${prodigy_free#* }" -ge 32 ]; then
+      echo "start=${prodigy_free% *}, type=lvm" |
+        sfdisk --quiet --append --no-reread --no-tell-kernel --wipe-partitions always "$prodigy_system_disk" >&2 &&
+        partx --update "$prodigy_system_disk" >&2 || prodigy_disk_failure "cannot use the free space of $prodigy_system_disk"
       udevadm settle --timeout=10 2>/dev/null || true
-      prodigy_find_partitions
-      [ -z "$prodigy_data" ] || [ -z "$prodigy_root" ] || break
-      sleep 1
-    done
-  fi
-  [ -b "$prodigy_data" ] && [ -b "$prodigy_root" ] || prodigy_disk_failure 'its prodigy-data and prodigy-containers partitions are missing or not unique'
-  prodigy_format() {
-    prodigy_content=$(wipefs --no-act "$1") || prodigy_disk_failure "cannot read $1"
-    [ -n "$prodigy_content" ] || "mkfs.$2" -q -L "$3" "$1" >&2 || prodigy_disk_failure "cannot format $1"
-  }
-  prodigy_format "$prodigy_data" xfs prodigy-data
-  prodigy_format "$prodigy_root" btrfs prodigy-containers
-  prodigy_mount() {
-    prodigy_uuid=$(blkid -p -s UUID -o value "$1") && [ -n "$prodigy_uuid" ] || prodigy_disk_failure "cannot identify $1"
-    if ! grep -q "^UUID=$prodigy_uuid " /etc/fstab; then
-      [ -z "$(tail -c 1 /etc/fstab)" ] || echo >>/etc/fstab
-      echo "UUID=$prodigy_uuid $2 $3 nosuid,nodev,noatime,nofail,x-systemd.before=prodigy.service,x-systemd.required-by=prodigy.service 0 0" >>/etc/fstab
     fi
+  fi
+  if ! vgs prodigy >/dev/null 2>&1; then
+    prodigy_found=; prodigy_best=0
+    for prodigy_path in $(lsblk -nrpo PATH,TYPE,RO,RM | sed -n -e 's/ disk 0 0$//p' -e 's/ part 0 0$//p'); do
+      if [ "$(lsblk -dnro TYPE "$prodigy_path")" = part ]; then
+        [ "$(prodigy_parent "$prodigy_path")" = "$prodigy_system_disk" ] || continue
+        case "$(blkid -p -s PART_ENTRY_TYPE -o value "$prodigy_path" || true)" in
+          0x8e|e6d6d379-f507-44c2-a23c-238f2a3df928) ;;
+          *) continue ;;
+        esac
+      else
+        [ -z "$(partx --show --noheadings "$prodigy_path" 2>/dev/null)" ] || continue
+      fi
+      [ "$(lsblk -nro NAME "$prodigy_path" | wc -l)" = 1 ] || continue
+      [ -z "$(lsblk -dnro MOUNTPOINTS "$prodigy_path")" ] || continue
+      prodigy_gib=$(($(blockdev --getsize64 "$prodigy_path") / 1073741824))
+      [ "$prodigy_gib" -ge 32 ] || continue
+      if ! prodigy_is_empty "$prodigy_path"; then
+        echo "leaves $prodigy_path alone, because it holds data" >&2
+        continue
+      fi
+      prodigy_rank=$(prodigy_speed "$prodigy_path")
+      [ "$prodigy_rank" -le "$prodigy_best" ] || prodigy_best=$prodigy_rank
+      prodigy_found="$prodigy_found $prodigy_path,$prodigy_rank,$prodigy_gib"
+    done
+    # A rotating disk slows every container that it is shared with.
+    prodigy_disks=; prodigy_total=0
+    for prodigy_path in $prodigy_found; do
+      prodigy_gib=${prodigy_path##*,}; prodigy_path=${prodigy_path%,*}
+      [ "${prodigy_path##*,}" -gt 0 ] || [ "$prodigy_best" = 0 ] || continue
+      prodigy_disks="$prodigy_disks ${prodigy_path%,*}"; prodigy_total=$((prodigy_total + prodigy_gib))
+    done
+    [ "$prodigy_total" -ge 64 ] || prodigy_disk_failure 'found less than 64 GiB on empty disks and behind the system'
+    for prodigy_path in $prodigy_disks; do
+      wipefs --all "$prodigy_path" >&2 || prodigy_disk_failure "cannot clear $prodigy_path"
+    done
+    vgcreate --yes --physicalextentsize 32m prodigy $prodigy_disks >&2 || prodigy_disk_failure "cannot join$prodigy_disks"
+  fi
+  vgchange --activate y prodigy >&2 || prodigy_disk_failure 'a disk of its volume is missing'
+  # Reads "disk speed extents" lines and prints "volume stripes extents disks"
+  # lines. Images get a tenth of the fastest disks' size, 32 to 128 GiB, on
+  # slower disks if there are any, otherwise from the fullest supply, so that
+  # databases stripe across disks with equal space left. Unequal disks add
+  # narrower stripes at the end.
+  prodigy_layout() {
+    awk '
+      { disk[NR] = $1; speed[NR] = $2; free[NR] = $3; if ($2 > best) best = $2 }
+      END {
+        for (i = 1; i <= NR; i++) if (speed[i] == best) fast += free[i]; else slow += free[i]
+        want = int(fast / 10)
+        if (want < 1024) want = 1024
+        if (want > 4096) want = 4096
+        shared = slow < want
+        low = 0; high = 0
+        for (i = 1; i <= NR; i++) if ((speed[i] == best) == shared && free[i] > high) high = free[i]
+        while (low < high) {
+          level = int((low + high) / 2); taken = 0
+          for (i = 1; i <= NR; i++) if ((speed[i] == best) == shared && free[i] > level) taken += free[i] - level
+          if (taken > want) low = level + 1; else high = level
+        }
+        taken = 0; names = ""
+        for (i = 1; i <= NR; i++) if ((speed[i] == best) == shared && free[i] > low) {
+          names = names " " disk[i] ":0-" (free[i] - low - 1); taken += free[i] - low; free[i] = low
+        }
+        print "containers 1 " taken names
+        while (1) {
+          stripes = 0; least = 0; names = ""
+          for (i = 1; i <= NR; i++) if (speed[i] == best && free[i] > 0) {
+            stripes++; names = names " " disk[i]
+            if (least == 0 || free[i] < least) least = free[i]
+          }
+          if (stripes == 0) break
+          if (stripes * least >= 32) print "data " stripes " " stripes * least names
+          for (i = 1; i <= NR; i++) if (speed[i] == best && free[i] > 0) free[i] -= least
+        }
+      }'
+  }
+  # Nothing is formatted before both volumes are complete, so an interrupted
+  # layout starts over.
+  prodigy_tags=$(vgs --noheadings -o vg_tags prodigy) || prodigy_disk_failure 'cannot read its volumes'
+  if ! printf '%s\n' "$prodigy_tags" | grep -qw complete; then
+    lvremove --yes prodigy >&2 || prodigy_disk_failure 'cannot clear an unfinished layout'
+    prodigy_supply=$(pvs --noheadings -o pv_name,pv_pe_count --select vg_name=prodigy | while read -r prodigy_path prodigy_extents; do
+      echo "$prodigy_path $(prodigy_speed "$prodigy_path") $prodigy_extents"
+    done)
+    printf '%s\n' "$prodigy_supply" | prodigy_layout | while read -r prodigy_volume prodigy_stripes prodigy_extents prodigy_disks; do
+      if [ -z "$(lvs --noheadings -o lv_name "prodigy/$prodigy_volume" 2>/dev/null)" ]; then
+        set -- lvcreate --yes --name "$prodigy_volume" --extents "$prodigy_extents"
+        prodigy_target=prodigy
+      else
+        set -- lvextend --extents "+$prodigy_extents"
+        prodigy_target=prodigy/$prodigy_volume
+      fi
+      [ "$prodigy_stripes" = 1 ] && set -- "$@" --type linear || set -- "$@" --type striped --stripes "$prodigy_stripes" --stripesize 256k
+      "$@" "$prodigy_target" $prodigy_disks </dev/null >&2 || exit 1
+    done && vgchange --addtag complete prodigy >&2 || prodigy_disk_failure 'cannot lay out its volumes'
+  fi
+  prodigy_format() {
+    prodigy_volume=$1; shift
+    prodigy_tags=$(lvs --noheadings -o lv_tags "prodigy/$prodigy_volume") || prodigy_disk_failure 'cannot read its volumes'
+    printf '%s\n' "$prodigy_tags" | grep -qw formatted ||
+      { "$@" "/dev/mapper/prodigy-$prodigy_volume" >&2 && sync && lvchange --addtag formatted "prodigy/$prodigy_volume" >&2; } ||
+      prodigy_disk_failure "cannot format the $prodigy_volume volume"
+  }
+  prodigy_stripes=$(lvs --noheadings --segments -o stripes prodigy/data | head -n 1 | tr -d ' ')
+  # Without its own small log unit, XFS pads every log write to a full stripe.
+  if [ "$prodigy_stripes" -gt 1 ]; then set -- -d "su=256k,sw=$prodigy_stripes" -l su=4k; else set --; fi
+  prodigy_format data mkfs.xfs -q -f -L prodigy-data "$@"
+  prodigy_format containers mkfs.btrfs -q -f -L containers
+  prodigy_mount() {
+    grep -q "^/dev/mapper/prodigy-$1 " /etc/fstab || {
+      [ -z "$(tail -c 1 /etc/fstab)" ] || echo >>/etc/fstab
+      echo "/dev/mapper/prodigy-$1 $2 $3 nosuid,nodev,noatime,nofail,x-systemd.before=prodigy.service,x-systemd.required-by=prodigy.service 0 0" >>/etc/fstab
+    }
     mkdir -p "$2"
     systemctl daemon-reload
-    mountpoint -q "$2" || mount "$2" >&2 || prodigy_disk_failure "cannot mount $1 on $2"
+    mountpoint -q "$2" || mount "$2" >&2 || prodigy_disk_failure "cannot mount the $1 volume on $2"
   }
-  prodigy_mount "$prodigy_data" /mnt/prodigy-data xfs
+  prodigy_mount data /mnt/prodigy-data xfs
   chmod 0700 /mnt/prodigy-data
-  prodigy_mount "$prodigy_root" /containers btrfs
+  prodigy_mount containers /containers btrfs
   [ "$(stat -f -c %T /containers)" = btrfs ] || prodigy_disk_failure 'something else is mounted on /containers'
   sync
 fi
