@@ -40904,6 +40904,7 @@ public:
     if (mesh != nullptr && collectingRecoveredPairingHalves()) mesh->discardPairings();
     advanceMasterAuthorityEpoch();
     weAreMaster = false;
+    forgetIngressWeights();
     resetCopyFetches();
     Vector<String> publicTlsJobKeys;
     publicTlsJobKeys.reserve(publicTlsCertbotJobs.size());
@@ -60495,6 +60496,18 @@ public:
   };
   IngressBalancer ingress;
 
+  // A re-election can come before the next heartbeat, while the previous
+  // term's reports still look fresh. Only reports to the new master count.
+  void forgetIngressWeights()
+  {
+    ingress = {};
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container) container->ingressShares.clear();
+    }
+  }
+
   void appendNeuronIngressWeights(Machine *machine) override
   {
     if (!ingress.published || machine->neuron.reportedBinaryVersionIOGeneration != machine->neuron.ioGeneration ||
@@ -60508,7 +60521,7 @@ public:
   {
     if (!weAreMaster)
     {
-      ingress = {};
+      if (ingress.sinceMs != 0) forgetIngressWeights();
       return;
     }
     if (!isActiveMaster() || !knowsEveryWormholeContainer()) return;

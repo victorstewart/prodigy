@@ -70014,7 +70014,8 @@ static void testIngressWeightsWaitForANewMastersReports(TestSuite& suite)
   f.brain.weAreMaster = false;
   f.drive(2'000);
   f.brain.weAreMaster = true;
-  int64_t now = 100'000;
+  // Both previous reports would still be fresh on a fast re-election.
+  int64_t now = 3'000;
   bool early = false;
   for (const int64_t start = now; now < start + 90'000; now += 1'000)
   {
