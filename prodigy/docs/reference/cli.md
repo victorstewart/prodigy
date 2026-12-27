@@ -12,6 +12,8 @@ containerLogs [target] [application] [optional maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
 growMachines [name|clusterUUID] [schema] [count]
+retireMachineType [name|clusterUUID] [schema] [--check] [--wait=seconds]
+retireMachineType [name|clusterUUID] [schema] --cancel
 listMachinePurchases [name|clusterUUID] [--provisioning]
 setClusterMachines [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
 setLocalClusterMembership [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
@@ -57,6 +59,14 @@ Prodigy rents machines by itself when a deployment has no room. Raising a budget
 `growMachines prod vbm-8c-132gb-v2 7` makes the cluster own 7 machines of that type. The count is a total and includes Brains, adopted cloud machines, machines that run and machines on their way. Prodigy orders only what is missing, so repeating the command never orders twice, and it never removes a machine.
 
 The command returns once the order is recorded, before the provider has delivered. Installing a bare metal server can take about an hour. Follow it with `listMachinePurchases`, which also shows an order that failed or could not be sent, and with `clusterReport`, which lists each machine that joined. The command orders nothing and names the reason when the type's budget is too small, when an earlier order for the type is still open or waits for your decision, when the cluster still has to replace a Brain, during a Prodigy update, and while a removal of the cluster holds all orders.
+
+## Retiring a machine type
+
+Run `retireMachineType prod small --check` to see whether the other approved types can take the work within their budgets. This prints the plan without changing the cluster. The command requires a remote cluster whose Brains support retirement. It refuses a type that includes a Brain or a provider-created machine. The cluster requires an odd Brain count and this command cannot safely replace a Brain or return a rented server. It also stops if the Brain cannot verify the current placement and capacity.
+
+Omit `--check` to print the plan and mark the type. The mark prevents new purchases and placements on the type. The command uses `growMachines` for missing capacity and waits for replacements to become ready. It then empties one adopted worker at a time and checks the plan again before removing it. Clients of a moving app server may need to reconnect. An adopted machine leaves the cluster and stays at the provider.
+
+The default wait is 7200 seconds for the whole retirement. Set `--wait=seconds` to a value from 1 to 86400. A timeout or interruption leaves the mark in place. Repeat the command to continue from the machines still present. To stop, interrupt the command and run `retireMachineType prod small --cancel`. This clears the mark. An outstanding drain lease can take up to a minute to expire. Cancellation leaves orders and completed removals intact. Neither `--now` nor `--accept-data-loss` is available.
 
 ## Machines that left without a record
 
