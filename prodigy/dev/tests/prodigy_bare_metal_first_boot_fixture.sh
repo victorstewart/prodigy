@@ -179,14 +179,24 @@ def guest(case, phase, resets):
         if phase in ('install', 'remount'):
             remote(b'''test "$(findmnt -nro FSTYPE -M /containers)" = btrfs
 test "$(findmnt -nro FSTYPE -M /mnt/prodigy-data)" = xfs
-test "$(findmnt -nro MAJ:MIN -M /mnt/prodigy-data)" = "$(lsblk -dnro MAJ:MIN /dev/mapper/prodigy-data)"
-test "$(findmnt -nro MAJ:MIN -M /containers)" = "$(lsblk -dnro MAJ:MIN /dev/mapper/prodigy-containers)"
+# Btrfs mount device numbers can be anonymous. Compare the block sources.
+verify_source() {
+    source=$(findmnt -nro SOURCE --nofsroot -M "$1")
+    actual=$(readlink -e "$source")
+    expected=$(readlink -e "/dev/mapper/prodigy-$2")
+    test -b "$actual"
+    test "$actual" = "$expected"
+}
+verify_source /containers containers
+verify_source /mnt/prodigy-data data
 test -f /containers/first-boot-test && test -f /mnt/prodigy-data/first-boot-test || exit 1
 { findmnt -nro UUID -M /containers; findmnt -nro UUID -M /mnt/prodigy-data; } | cmp - /var/tmp/first-boot-ids
 ''')
             if case == 'equal':
                 remote(b'''devices=$(lvs --noheadings --segments -o devices prodigy/data)
-for disk in /dev/nvme*n1; do case "$devices" in *"$disk"*) ;; *) exit 1;; esac; done
+set -- /dev/nvme*n1
+test "$#" = 2
+for disk do case "$devices" in *"$disk"*) ;; *) exit 1;; esac; done
 ''')
         qmp('query-status')
         require(len(observed) == resets, 'wrong guest restart count')
