@@ -533,9 +533,7 @@ export const ContainerTopic =
    // accepts it and ignores the body.
    StatefulShardGroups: 39,
    // 40 is container -> Neuron recovery progress, which no SDK sends yet.
-   // One encoded conditional handoff, relayed to a member of a group with
-   // conditional routing. The SDK accepts it and ignores the body.
-   ConditionalHandoff: 41,
+   // 41 carried the retired conditional handoff; never reused.
    // Container -> Neuron only: a delivered credential does not work.
    CredentialFailing: 42,
    // An application's own metrics. This SDK does not offer them yet, so the
@@ -607,7 +605,6 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.StatefulMemberRetired:
       case ContainerTopic.SingleHolder:
       case ContainerTopic.StatefulShardGroups:
-      case ContainerTopic.ConditionalHandoff:
       case ContainerTopic.CredentialFailing:
       case ContainerTopic.ApplicationMetrics:
       case ContainerTopic.Panel:
@@ -2868,7 +2865,6 @@ export class NeuronHub
          case ContainerTopic.StatefulStoreSourceCut:
          case ContainerTopic.StatefulStoreProofRecovery:
          case ContainerTopic.StatefulShardGroups:
-         case ContainerTopic.ConditionalHandoff:
          case ContainerTopic.ApplicationMetrics:
          case ContainerTopic.Panel:
          {

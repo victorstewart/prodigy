@@ -2978,107 +2978,9 @@ static void testMachineBudgetReceipts(TestSuite& suite)
                "machine_budget_at_capacity_refuses_new_without_eviction");
 }
 
-static void testConditionalHandoff(TestSuite& suite)
-{
-  using Phase = ProdigyConditionalHandoffPhase;
-  ProdigyConditionalHandoff request = {}, decoded = {};
-  String bytes = {};
-  auto roundTrips = [&](ProdigyConditionalHandoff& value) {
-    return BitseryEngine::serialize(bytes, value) && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == value;
-  };
-  suite.expect(roundTrips(request) && !prodigyConditionalHandoffValid(request), "handoff_absent_only_in_authority");
-  request.operationID = 23;
-  request.deploymentID = 17;
-  request.shardGroup = 2;
-  request.sourceEpoch = 3;
-  request.predecessorUUID = (uint128_t(1) << 100) | 7;
-  request.successorUUID = 8;
-  request.predecessorMachineUUID = 9;
-  request.successorMachineUUID = 10;
-  request.predecessorAddress = (uint128_t(0x20010db8) << 96) | 1;
-  request.successorAddress = (uint128_t(0x20010db8) << 96) | 2;
-  request.slot = 3;
-  request.oldRevision = 18;
-  request.standbyRevision = 21;
-  request.newRevision = 23;
-  suite.expect(BitseryEngine::serialize(bytes, request) && !BitseryEngine::deserializeSafe(bytes, decoded),
-               "handoff_inactive_requires_exact_default");
-
-  for (auto phase : {Phase::prepareStandby, Phase::fenceOld, Phase::verifyReplacement, Phase::activateReplacement, Phase::reopenOld})
-  {
-    request.phase = phase;
-    const bool toPredecessor = phase == Phase::fenceOld || phase == Phase::reopenOld;
-    if (phase == Phase::reopenOld)
-    {
-      suite.expect(!prodigyConditionalHandoffValid(request), "handoff_reopening_carries_no_fence_proof");
-      request.proof.clear();
-    }
-    suite.expect(prodigyConditionalHandoffValid(request) && roundTrips(request) &&
-                     request.recipientUUID() == (toPredecessor ? request.predecessorUUID : request.successorUUID) &&
-                     request.recipientMachineUUID() == (toPredecessor ? request.predecessorMachineUUID : request.successorMachineUUID),
-                 "handoff_request_routes_by_phase");
-    auto reply = request;
-    reply.response = true;
-    suite.expect(prodigyConditionalHandoffMatches(request, reply) && !reply.ready && roundTrips(reply),
-                 "handoff_matched_pending_is_not_ready");
-    if (phase == Phase::prepareStandby)
-    {
-      reply.baseProof.assign("abcdef0123456789abcdef0123456789"_ctv);
-      reply.baseProof[0] = 0;
-      suite.expect(!prodigyConditionalHandoffValid(reply), "handoff_pending_prepare_has_no_base");
-      auto early = request;
-      early.baseProof = reply.baseProof;
-      suite.expect(!prodigyConditionalHandoffValid(early), "handoff_prepare_request_has_no_base");
-    }
-    else
-    {
-      auto changed = reply;
-      changed.baseProof[31] = 0;
-      suite.expect(!prodigyConditionalHandoffMatches(request, changed), "handoff_pending_reply_preserves_base");
-      changed.baseProof.clear();
-      suite.expect(!prodigyConditionalHandoffValid(changed), "handoff_later_phases_require_base");
-    }
-    reply.ready = true;
-    if (phase == Phase::fenceOld)
-    {
-      suite.expect(!prodigyConditionalHandoffMatches(request, reply), "handoff_fence_needs_exact_proof");
-      reply.proof.assign("0123456789abcdef0123456789abcdef"_ctv);
-      reply.proof[0] = 0;
-    }
-    suite.expect(prodigyConditionalHandoffMatches(request, reply) && roundTrips(reply), "handoff_exact_ready_reply");
-    auto altered = reply;
-    altered.baseProof[31] = 0;
-    if (phase != Phase::prepareStandby)
-      suite.expect(!prodigyConditionalHandoffMatches(request, altered), "handoff_ready_reply_preserves_base");
-    altered.baseProof.clear();
-    suite.expect(!prodigyConditionalHandoffValid(altered), "handoff_ready_reply_requires_base");
-    request.baseProof = reply.baseProof;
-    request.proof = reply.proof;
-    if (phase == Phase::verifyReplacement || phase == Phase::activateReplacement)
-    {
-      reply.proof[31] = 0;
-      suite.expect(!prodigyConditionalHandoffMatches(request, reply), "handoff_proof_must_match_after_embedded_zero");
-    }
-  }
-  auto stale = request;
-  stale.response = true;
-  stale.successorAddress = 0;
-  suite.expect(!prodigyConditionalHandoffValid(stale), "handoff_requires_successor_address");
-  stale.successorAddress = stale.predecessorAddress;
-  suite.expect(!prodigyConditionalHandoffValid(stale), "handoff_distinct_peer_addresses");
-  stale.successorAddress = request.successorAddress + 1;
-  suite.expect(!prodigyConditionalHandoffMatches(request, stale), "handoff_binds_successor_address");
-  stale.successorAddress = request.successorAddress;
-  stale.predecessorAddress += 2;
-  suite.expect(!prodigyConditionalHandoffMatches(request, stale), "handoff_binds_predecessor_address");
-  stale.predecessorAddress = request.predecessorAddress;
-  --stale.standbyRevision;
-  suite.expect(!prodigyConditionalHandoffMatches(request, stale), "handoff_rejects_other_standby_revision");
-  request.newRevision = request.standbyRevision;
-  suite.expect(!prodigyConditionalHandoffValid(request), "handoff_must_advance_both_revisions");
-}
-
-static void testConditionalSlotTopology(TestSuite& suite)
+// No deployment ever enabled conditional slots. Ordinary topologies keep their
+// bytes, and one that announces the retired slot tail is refused by name.
+static void testRetiredConditionalSlotTopology(TestSuite& suite)
 {
   StatefulTopology topology = {};
   topology.shardGroup = 1;
@@ -3088,36 +2990,25 @@ static void testConditionalSlotTopology(TestSuite& suite)
   topology.targetEpoch = 11;
   topology.bridgeMode = StatefulTopologyBridgeMode::bidirectional;
   topology.servingMode = StatefulTopologyServingMode::serve;
-  String legacy = {};
-  suite.expect(BitseryEngine::serialize(legacy, topology) && legacy.size() == 30 && legacy.data()[29] == 3,
-               "conditional_slot_legacy_bridge_unchanged");
-
-  topology.conditionalSlotRevision = 19;
+  String ordinary = {};
   StatefulTopology decoded = {};
-  for (uint8_t slot = 0; slot <= 3; ++slot)
-  {
-    topology.conditionalSlot = slot;
-    String bytes = {};
-    suite.expect(BitseryEngine::serialize(bytes, topology) && bytes.size() == 40 && bytes.data()[29] == 0x83 &&
-                     bytes.data()[30] == 1 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == topology,
-                 "conditional_slot_standby_and_owners_preserve_worker_topology");
-  }
-  suite.expect(BitseryEngine::deserializeSafe(legacy, decoded) && !decoded.hasConditionalSlotExtension(),
-               "conditional_slot_legacy_decode_clears_assignment");
-  String malformed = {};
-  if (!BitseryEngine::serialize(malformed, topology) || malformed.size() != 40)
-  {
-    suite.expect(false, "conditional_slot_fixture_encodes");
-    return;
-  }
-  malformed.data()[30] = 2;
-  suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "conditional_slot_unknown_version");
-  malformed.data()[30] = 1;
-  malformed.data()[31] = 4;
-  suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "conditional_slot_fourth_owner_refused");
-  malformed.data()[31] = 0;
-  std::memset(malformed.data() + 32, 0, 8);
-  suite.expect(!BitseryEngine::deserializeSafe(malformed, decoded), "conditional_slot_zero_revision_refused");
+  suite.expect(BitseryEngine::serialize(ordinary, topology) && ordinary.size() == 30 && ordinary.data()[29] == 3 &&
+                   BitseryEngine::deserializeSafe(ordinary, decoded) && decoded == topology,
+               "retired_conditional_slot_leaves_ordinary_topology_bytes");
+  if (ordinary.size() != 30) return;
+
+  // The retired layout: the announced bridge byte, a layout version, the slot
+  // and its revision.
+  String retired = {};
+  retired.assign(ordinary);
+  retired.data()[29] |= 0x80;
+  const uint8_t tail[10] = {1, 3, 19};
+  retired.append(tail, sizeof(tail));
+  prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+  suite.expect(!BitseryEngine::deserializeSafe(retired, decoded) &&
+                   prodigyMasterAuthorityRuntimeStateRetiredStateFailure == prodigyMasterAuthorityRuntimeStateRetiredConditionalSlotFailure,
+               "retired_conditional_slot_topology_refused_by_name");
+  prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
 
   ContainerParameters startup = {}, received = {};
   startup.applicationName.assign("Inventory"_ctv);
@@ -3125,16 +3016,15 @@ static void testConditionalSlotTopology(TestSuite& suite)
   startup.shardGroup = topology.shardGroup;
   startup.statefulTopology = topology;
   String output = {};
-  suite.expect(!ProdigyWire::serializeContainerParameters(output, startup) && output.size() == 0 &&
-                   ProdigyWire::serializeFullContainerParameters(output, startup) &&
+  suite.expect(ProdigyWire::serializeFullContainerParameters(output, startup) &&
                    ProdigyWire::deserializeStartupContainerParameters(output, received) &&
                    received.statefulTopology == topology,
-               "conditional_slot_only_full_startup_carries_assignment");
-  startup.shardGroup = 0;
-  suite.expect(!ProdigyWire::serializeFullContainerParameters(output, startup), "conditional_slot_wrong_group_refused");
-  startup.shardGroup = topology.shardGroup;
-  startup.statefulTopology.conditionalSlotRevision = 0;
-  suite.expect(!ProdigyWire::serializeFullContainerParameters(output, startup), "conditional_slot_owner_needs_revision");
+               "full_startup_carries_the_topology");
+  auto *sent = static_cast<uint8_t *>(memmem(output.data(), output.size(), ordinary.data(), ordinary.size()));
+  if (sent) sent[29] |= 0x80;
+  suite.expect(sent && !ProdigyWire::deserializeStartupContainerParameters(output, received),
+               "retired_conditional_slot_startup_refused");
+  prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
 }
 
 // A container artifact travels in one control frame; Mothership refuses one
@@ -3266,12 +3156,6 @@ int main(int argc, char **argv)
     testStartupChildControls04(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (argc == 2 && std::strcmp(argv[1], "--conditional-slot") == 0)
-  {
-    testConditionalSlotTopology(suite);
-    testConditionalHandoff(suite);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
   if (argc == 2 && std::strcmp(argv[1], "--machine-budget-receipts") == 0)
   {
     testMachineBudgetReceipts(suite);
@@ -3285,8 +3169,7 @@ int main(int argc, char **argv)
   testFleetContainerWireMatchesTheSDKFixtures(suite);
   testContainerArtifactWireLimit(suite);
   testMachineBudgetReceipts(suite);
-  testConditionalSlotTopology(suite);
-  testConditionalHandoff(suite);
+  testRetiredConditionalSlotTopology(suite);
   testResizeAdoptionDecisions(suite);
   testResizeAdoptionWaitsForTheReadyFrame(suite);
   suite.expect(std::strcmp(prodigyMothershipTopicName(MothershipTopic::statefulStoreSeedPairingPreflight),
@@ -3406,6 +3289,28 @@ int main(int argc, char **argv)
         !ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
         !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal());
     suite.expect(neuronRejected && containerRejected, "retired_local_topology_handoff_topics_rejected");
+  }
+
+  {
+    // The conditional handoff left. Its Neuron and container topics stay
+    // reserved; ingress rejects the frames that they carried.
+    static_assert(uint16_t(NeuronTopic::reserved92) == 92);
+    static_assert(uint16_t(ContainerTopic::reserved41) == 41);
+    String encoded;
+    encoded.assign("handoff"_ctv);
+    String frame;
+    Message::construct(frame, NeuronTopic::reserved92, uint128_t(1), encoded);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    const bool neuronRejected =
+        !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    frame.clear();
+    Message::construct(frame, ContainerTopic::reserved41, encoded);
+    message = reinterpret_cast<Message *>(frame.data());
+    const bool containerRejected =
+        !ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal());
+    suite.expect(neuronRejected && containerRejected, "retired_conditional_handoff_topics_rejected");
   }
 
   {

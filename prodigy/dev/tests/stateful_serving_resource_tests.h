@@ -1876,16 +1876,13 @@ static void testStaleMemberUnderServingRecord(TestSuite& suite, StreamingTestBra
     others[0]->statefulReseedCrashCount = others[0]->nCrashes;
     const bool twoStale = brain.staleMemberDelaysRollout(&deployment);
     others[0]->statefulReseedControlGeneration = 0;
-    brain.conditionalSlotApplications.insert(deployment.plan.config.applicationID);
-    const bool conditional = brain.staleMemberDelaysRollout(&deployment);
-    brain.conditionalSlotApplications.erase(deployment.plan.config.applicationID);
     others[1]->machine->neuron.connected = false;
     const bool disconnected = brain.staleMemberDelaysRollout(&deployment);
     others[1]->machine->state = MachineState::missing;
     const bool missing = brain.staleMemberDelaysRollout(&deployment);
     others[1]->machine->state = MachineState::healthy;
     others[1]->machine->neuron.connected = true;
-    suite.expect(waits && disconnected && !twoStale && !conditional && !missing, "only_a_replaceable_stale_member_delays_a_rollout");
+    suite.expect(waits && disconnected && !twoStale && !missing, "only_a_replaceable_stale_member_delays_a_rollout");
 
     successor = new ApplicationDeployment();
     successor->plan = deployment.plan;
@@ -1924,10 +1921,6 @@ static void testStaleMemberUnderServingRecord(TestSuite& suite, StreamingTestBra
                        others[1]->advertisements.contains(service), "stale_member_loses_the_client_role");
     }
     others[0]->runtimeReady = true;
-    brain.conditionalSlotApplications.insert(deployment.plan.config.applicationID);
-    settle();
-    suite.expect(!kills() && brain.containers.contains(staleUUID) && held("conditional store"), "stale_member_of_a_conditional_store_stays");
-    brain.conditionalSlotApplications.erase(deployment.plan.config.applicationID);
     deployment.statefulWorkerTopologyUpgradePending = true;
     brain.replaceStaleServingMembers();
     suite.require(!kills() && brain.containers.contains(staleUUID) && held("still being changed"), "stale_member_stays_while_an_upgrade_starts");

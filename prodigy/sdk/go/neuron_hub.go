@@ -401,10 +401,7 @@ const ContainerTopicStatefulShardGroups ContainerTopic = 39
 
 // 40 is container -> Neuron recovery progress, which no SDK sends yet.
 
-// ContainerTopicConditionalHandoff carries one encoded conditional handoff,
-// relayed to a member of a group with conditional routing. The SDK accepts it
-// and ignores the body.
-const ContainerTopicConditionalHandoff ContainerTopic = 41
+// 41 carried the retired conditional handoff; never reused, rejected by HandleFrame.
 
 // ContainerTopicCredentialFailing is container -> Neuron only: a delivered
 // credential does not work.
@@ -1097,7 +1094,7 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		return outbound, nil
 	case ContainerTopicStatefulStoreSeedAuthority, ContainerTopicStatefulStoreSourceCut,
 		ContainerTopicStatefulStoreProofRecovery, ContainerTopicStatefulShardGroups,
-		ContainerTopicConditionalHandoff, ContainerTopicApplicationMetrics, ContainerTopicPanel:
+		ContainerTopicApplicationMetrics, ContainerTopicPanel:
 		return outbound, nil
 	case ContainerTopicStop:
 		hub.shutdownRequested.Store(true)

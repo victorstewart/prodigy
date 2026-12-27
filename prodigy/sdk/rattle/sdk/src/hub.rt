@@ -405,10 +405,9 @@ impl<D: Dispatch> NeuronHub<D>
          | ContainerTopic::StatefulStoreSourceCut
          | ContainerTopic::StatefulStoreProofRecovery
          | ContainerTopic::StatefulShardGroups
-         | ContainerTopic::ConditionalHandoff
-         | ContainerTopic::CredentialFailing
-         | ContainerTopic::ApplicationMetrics
-         | ContainerTopic::Panel => {}
+          | ContainerTopic::CredentialFailing
+          | ContainerTopic::ApplicationMetrics
+          | ContainerTopic::Panel => {}
       }
       Ok(self.drain_outbound())
    }

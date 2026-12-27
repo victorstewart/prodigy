@@ -625,8 +625,9 @@ enum class NeuronTopic : uint16_t {
   // Neuron refused this pairing activation because the container cannot be
   // told the peer (prodigy/sdk/WIRE.md pairing frame). No reply.
   pairingActivationRefused = 91,
-  // Recipient container UUID followed by one encoded ProdigyConditionalHandoff in either direction.
-  conditionalHandoff = 92,
+  // 92 carried the retired conditional handoff. The slot stays reserved
+  // (never reuse or renumber); ingress rejects it.
+  reserved92 = 92,
   // Brain -> Neuron, empty: this Brain accepts the topic back; sent only to a
   // Neuron running the Brain's own bundle. Neuron -> Brain, only once asked on
   // this connection: containerUUID(16) and the container's
@@ -753,8 +754,9 @@ enum class ContainerTopic : uint16_t {
   // deadline then bounds a lack of progress, not the recovery's total time.
   // Phase held (200) reports "held, needs an operator". No reply.
   recoveryProgress = 40,
-  // One encoded ProdigyConditionalHandoff in either direction.
-  conditionalHandoff = 41,
+  // 41 carried the retired conditional handoff. The slot stays reserved
+  // (never reuse or renumber); ingress rejects it.
+  reserved41 = 41,
   // Container -> Neuron only: one ProdigyCredentialFailure (prodigy/wire.h).
   // An older Neuron closes the stream on it, so a container sends it only
   // after this connection's Neuron answered a ping with a pong naming

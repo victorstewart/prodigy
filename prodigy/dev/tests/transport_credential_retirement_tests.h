@@ -2171,16 +2171,6 @@ static void testOperationsWhileABrainIsGone(TestSuite& suite, bool bounded)
              says(resolved.failure, otherName, " (connected, has not confirmed yet)") && says(resolved.failure, goneName, " (not connected)"),
          "purchase_resolution_answer_names_the_missing_brains");
 
-  // A new conditional store needs every Brain's proof that it can read it.
-  constexpr uint16_t conditional = 36'203;
-  brain.conditionalSlotApplications.insert(conditional);
-  suite.require(brain.reserveApplicationIDMapping("ConditionalApp"_ctv, conditional), "absent_brain_fixture_conditional_application");
-  acknowledge();
-  sendDeploymentVersionReservation(brain, mothership, conditional, 'a', 'b');
-  const auto versions = takeDeploymentVersionReplies(mothership);
-  expect(versions.size() == 1 && !versions[0].success && says(versions[0].failure, goneName, " (not connected)"),
-         "conditional_store_refusal_names_the_absent_brain");
-
   brain.activeMotherships.erase(&mothership);
 }
 

@@ -350,7 +350,7 @@ static void testUndeliveredState()
   const ProdigyUndeliveredContainerControl left(joined(
       {inputs, frame(ContainerTopic::stop, ""), activation, holder(1, 4, true), shardGroups(2, 3), frame(ContainerTopic::pong, "12345678"),
        frame(ContainerTopic::wormholesRefresh, "old"), handover, shardGroups(4, 3), frame(ContainerTopic::panel, "request"), credentials,
-       resize(7), frame(ContainerTopic::conditionalHandoff, "asked again"), frame(ContainerTopic::statefulMemberRetired, "asked again"),
+       resize(7), frame(ContainerTopic::statefulMemberRetired, "asked again"),
        revocation, shardGroups(2, 5), frame(ContainerTopic::applicationMetrics, "request"), holder(1, 5, false),
        frame(ContainerTopic::wormholesRefresh, "new"), resize(8), store}));
   expect(left.changes.equals(joined({inputs, activation, handover, credentials, revocation, store})), "undelivered_changes_keep_their_order");

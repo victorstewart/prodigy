@@ -462,9 +462,7 @@ class ContainerTopic(IntEnum):
    # accepts it and ignores the body.
    STATEFUL_SHARD_GROUPS = 39
    # 40 is container -> Neuron recovery progress, which no SDK sends yet.
-   # One encoded conditional handoff, relayed to a member of a group with
-   # conditional routing. The SDK accepts it and ignores the body.
-   CONDITIONAL_HANDOFF = 41
+   # 41 carried the retired conditional handoff; never reused, parsing rejects it.
    # Container -> Neuron only: a delivered credential does not work.
    CREDENTIAL_FAILING = 42
    # An application's own metrics. This SDK does not offer them yet, so the
@@ -2296,7 +2294,6 @@ class NeuronHub:
          ContainerTopic.STATEFUL_STORE_SOURCE_CUT,
          ContainerTopic.STATEFUL_STORE_PROOF_RECOVERY,
          ContainerTopic.STATEFUL_SHARD_GROUPS,
-         ContainerTopic.CONDITIONAL_HANDOFF,
          ContainerTopic.APPLICATION_METRICS,
          ContainerTopic.PANEL,
       ):

@@ -7463,9 +7463,7 @@ private:
     }
 
     container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(container->shardGroup);
-    auto topology = statefulWorkerTopologyUpgradeSourceTopology(container->shardGroup);
-    prodigyPreserveConditionalSlot(topology, container->explicitStatefulTopology, true);
-    container->explicitStatefulTopology = topology;
+    container->explicitStatefulTopology = statefulWorkerTopologyUpgradeSourceTopology(container->shardGroup);
   }
 
   void configureStatefulWorkerTopologyUpgradeTarget(ContainerView *container)
@@ -7476,9 +7474,7 @@ private:
     }
 
     container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(container->shardGroup);
-    auto topology = statefulWorkerTopologyUpgradeTargetTopology(container->shardGroup);
-    prodigyPreserveConditionalSlot(topology, container->explicitStatefulTopology, true);
-    container->explicitStatefulTopology = topology;
+    container->explicitStatefulTopology = statefulWorkerTopologyUpgradeTargetTopology(container->shardGroup);
   }
 
 public:
@@ -7515,12 +7511,10 @@ public:
         statefulWorkerTopologyUpgradePhase = previousPhase;
         return false;
       }
-      auto topology = phase == StatefulWorkerTopologyUpgradePhase::none
+      candidate.statefulTopology = phase == StatefulWorkerTopologyUpgradePhase::none
           ? statefulWorkerTopologyUpgradeSteadyTopology(candidate.shardGroup, givenUp)
           : (source ? statefulWorkerTopologyUpgradeSourceTopology(candidate.shardGroup)
                     : statefulWorkerTopologyUpgradeTargetTopology(candidate.shardGroup));
-      prodigyPreserveConditionalSlot(topology, candidate.statefulTopology, true);
-      candidate.statefulTopology = topology;
       if (!source) candidate.config = statefulWorkerTopologyUpgradeTargetConfig();
       else if (givenUp) candidate.config = plan.config;
     }
@@ -7654,17 +7648,6 @@ public:
         container->advertisingOnPorts.insert(advertisement.port);
       const bool client = candidate.advertisements.contains(candidate.statefulMeshRoles.client);
       reconcileLiveStatefulTopologyServices(container, true, client ? 1 : 0);
-      // Complete the ordinary all-feeder subscription after the confirmed
-      // activation. Existing edges remain paired through repeated projection.
-      if (authority.conditionalHandoff.phase == ProdigyConditionalHandoffPhase::activateReplacement &&
-          authority.conditionalHandoff.successorUUID == container->uuid)
-      {
-        const auto seeding = candidate.statefulMeshRoles.seeding;
-        auto subscription = container->subscriptions.find(seeding);
-        if (subscription != container->subscriptions.end() &&
-            serviceBlueprintActiveAtContainerState(subscription->second, container->state))
-          thisBrain->mesh->subscribe(seeding, container, subscription->second.nature, true);
-      }
       if (phaseChanged) clearStatefulWorkerTopologyCutoverBarrier(container);
     }
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none && statefulWorkerTopologyUpgradePending)
@@ -10126,8 +10109,6 @@ private:
       deferDurableContainerSpinForPersistence(std::move(deferred));
       return;
     }
-    if (initialOperationID && deferred.launchPlan.statefulTopology.hasConditionalSlotExtension())
-      prodigyPreserveConditionalSlot(launchContainer->explicitStatefulTopology, deferred.launchPlan.statefulTopology, true);
     const auto servingAdmission = initialOperationID ? BrainBase::StatefulServingLaunchAdmission::ready
         : brain->prepareStatefulServingLaunch(this, launchContainer, deferred.launchPlan, machine->uuid);
     if (servingAdmission == BrainBase::StatefulServingLaunchAdmission::pending)
@@ -10222,11 +10203,9 @@ private:
             return;
           }
           // A survivor can lose its confirmed allocation while the local
-          // launch record is being persisted. A positional predecessor can
-          // also have been fenced in that interval, even if the move ended.
+          // launch record is being persisted. Reuse the same admission gate.
           if (const auto *move = deferred.launchPlan.isStateful ? brain->memberRelocation(deploymentID) : nullptr;
-              ((move && move->replacementContainerUUID == containerUUID) ||
-               (!deferred.initialOperationID && deferred.launchPlan.statefulTopology.hasConditionalSlotExtension())) &&
+              move && move->replacementContainerUUID == containerUUID &&
               brain->prepareStatefulServingLaunch(this, container, deferred.launchPlan, deferred.machine->uuid) !=
                   BrainBase::StatefulServingLaunchAdmission::ready)
           {
@@ -10394,10 +10373,7 @@ private:
         member.state != ContainerState::healthy || !member.runtimeReady || member.processLost ||
         member.recoveryHeld || member.inPlaceUpdateReceiptPending) return false;
 
-    // A constructive standby can already advertise while it waits for a slot.
-    const auto topology = member.effectiveStatefulTopology(owner);
-    if (!prodigyStatefulTopologyServesClients(topology) || !topology.conditionalSlotValid() ||
-        (topology.conditionalSlotRevision && !topology.conditionalSlot)) return false;
+    if (!prodigyStatefulTopologyServesClients(member.effectiveStatefulTopology(owner))) return false;
 
     const uint64_t client = member.effectiveStatefulMeshRoles(owner).client;
     auto declaration = member.advertisements.find(client);
@@ -13252,7 +13228,6 @@ public:
     StatefulTopology topology = {};
     prodigyPopulateDefaultStatefulTopology(topology, 0, plan.config);
     topology.servingMode = StatefulTopologyServingMode::catchupOnly;
-    prodigyPreserveConditionalSlot(topology, container->explicitStatefulTopology, true);
     container->explicitStatefulTopology = topology;
   }
 
@@ -16884,35 +16859,6 @@ public:
         [](const auto& spin) { return spin.initialOperationID != 0; });
   }
 
-  // The launch callback and the authority digest must see the same plans.
-  // Stage every byte before publishing any of the three private copies.
-  bool stageInitialConditionalSlots(uint64_t operation,
-                                   const Vector<BrainReplicatedContainerRuntimeState>& states)
-  {
-    if (!operation || states.size() != 3 || deferredDurableContainerSpins.size() != 3) return false;
-    std::array<String, 3> encoded;
-    for (unsigned i = 0; i < encoded.size(); ++i)
-    {
-      const auto& spin = deferredDurableContainerSpins[i];
-      const auto& state = states[i];
-      if (spin.initialOperationID != operation || spin.containerUUID != state.plan.uuid ||
-          spin.replaceContainerUUID || !spin.waitingForServingAuthority || spin.persistenceInFlight ||
-          !currentDurableContainerSpin(thisBrain, spin) || spin.machine->uuid != state.machineUUID) return false;
-      NeuronContainerBootstrap bootstrap = {};
-      if (!BitseryEngine::deserializeSafe(spin.bootstrap, bootstrap) ||
-          bootstrap.plan.uuid != spin.containerUUID) return false;
-      bootstrap.plan = state.plan;
-      if (!BitseryEngine::serialize(encoded[i], bootstrap)) return false;
-    }
-    for (unsigned i = 0; i < encoded.size(); ++i)
-    {
-      auto& spin = deferredDurableContainerSpins[i];
-      spin.launchPlan = states[i].plan;
-      spin.bootstrap = std::move(encoded[i]);
-    }
-    return true;
-  }
-
   void stageInitialServingBatch()
   {
     if (!thisBrain || deferredDurableContainerSpins.size() != 3) return;
@@ -18376,20 +18322,10 @@ public:
             if (const auto *move = thisBrain->memberRelocation(container->deploymentID);
                 move && move->replacementContainerUUID == container->uuid)
             {
-              // Keep ordinary moves dormant. An enrolled replacement can pair
-              // at health without taking its live predecessor's slot.
+              // The listener must exist in the launch plan, but health alone
+              // cannot publish it before the replicated placement cutover.
               auto client = container->advertisements.find(container->effectiveStatefulMeshRoles(plan).client);
-              if (client != container->advertisements.end())
-              {
-                auto found = thisBrain->containers.find(move->relocationSourceUUID);
-                auto *source = found == thisBrain->containers.end() ? nullptr : found->second;
-                const bool standby = move->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember &&
-                    thisBrain->conditionalSlotApplications.contains(plan.config.applicationID) &&
-                    thisBrain->conditionalStandbyRevision(plan.config.applicationID) && source && containers.contains(source) &&
-                    source->state == ContainerState::healthy && source->runtimeReady && source->shardGroup == container->shardGroup &&
-                    prodigyConditionalRelocationStandby(*move, source->explicitStatefulTopology, container->explicitStatefulTopology);
-                client->second.startAt = standby ? ContainerState::healthy : ContainerState::none;
-              }
+              if (client != container->advertisements.end()) client->second.startAt = ContainerState::none;
             }
 
             ApplicationConfig containerConfig = resourceConfigForContainer(container);
@@ -18397,10 +18333,6 @@ public:
             container->runtime_memoryMB = containerConfig.totalMemoryMB();
             container->runtime_storageMB = containerConfig.totalStorageMB();
             pinStatefulLaunchTopology(container, containerConfig);
-            if (container->isStateful && !initialOperationID &&
-                !container->explicitStatefulTopology.hasConditionalSlotExtension())
-              container->explicitStatefulTopology.conditionalSlotRevision =
-                  thisBrain->conditionalStandbyRevision(plan.config.applicationID);
             ContainerPlan containerPlan = container->generatePlan(plan, nShardGroups, &containerConfig);
             if (containerPlan.isStateful)
             {
@@ -19111,7 +19043,7 @@ public:
       else if (member->runtimeReady) ++holders;
     });
     if (stale == nullptr || live != statefulShardGroupReplicaCount || holders + 1 != live ||
-        staleMembersReplaced.contains(stale->uuid) || stale->explicitStatefulTopology.hasConditionalSlotExtension() ||
+        staleMembersReplaced.contains(stale->uuid) ||
         !BrainBase::neuronControlStreamActive(stale->machine)) return nullptr;
     auto found = thisBrain->containers.find(stale->uuid);
     return found != thisBrain->containers.end() && found->second == stale &&
@@ -22612,9 +22544,6 @@ public:
     if (!container) return false;
     container->shardGroup = source->shardGroup;
     container->explicitStatefulTopology = source->effectiveStatefulTopology(plan);
-    container->explicitStatefulTopology.conditionalSlot = 0;
-    if (container->explicitStatefulTopology.conditionalSlotRevision)
-      container->explicitStatefulMeshRoles = statefulMeshRolesForShardGroup(container->shardGroup);
     containersByShardGroup.insert(container->shardGroup, container);
     ++nDeployedBase;
     ++countPerMachine[destination];
@@ -22639,7 +22568,6 @@ public:
     if (!container) return false;
     container->shardGroup = binding.shardGroup;
     pinStatefulLaunchTopology(container, plan.config);
-    prodigyPreserveConditionalSlot(container->explicitStatefulTopology, stale->explicitStatefulTopology, false);
     container->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::allMastersSeedBootstrap;
     container->explicitStatefulTopology.allMastersSeedBootstrap = binding;
     containersByShardGroup.insert(binding.shardGroup, container);

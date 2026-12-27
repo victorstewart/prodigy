@@ -136,6 +136,9 @@ static void testRestoredRuntimeRequiresFreshInventory(TestSuite& suite)
   second.plan = makeDeploymentPlan(62051, 1);
   for (auto *deployment : {&first, &second})
   {
+    // The master holds the plan of every version whose containers it waits for;
+    // records without one belong to a culled version and are dropped.
+    brain.deploymentPlans.insert_or_assign(deployment->plan.config.deploymentID(), deployment->plan);
     deployment->plan.stateless.nBase = 1;
     deployment->nTargetBase = 1;
     ContainerView seed = {};
