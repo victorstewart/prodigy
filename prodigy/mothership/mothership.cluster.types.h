@@ -635,6 +635,22 @@ static inline bool mothershipClusterIncludesLocalMachine(const MothershipProdigy
   return cluster.deploymentMode == MothershipClusterDeploymentMode::local && cluster.includeLocalMachine;
 }
 
+// A remote cluster made only of machines that somebody owns, each listed by
+// SSH address. It has no account to buy machines from, tag them in or delete
+// them through, so nothing may ask a provider on its behalf.
+static inline bool mothershipClusterHasNoProvider(const MothershipProdigyCluster& cluster)
+{
+  return cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+         cluster.provider == MothershipClusterProvider::unknown;
+}
+
+// The record lists every machine, and only the operator changes the list. A
+// machine that leaves is wiped over SSH, because nothing else would end it.
+static inline bool mothershipClusterListsItsMachines(const MothershipProdigyCluster& cluster)
+{
+  return cluster.deploymentMode == MothershipClusterDeploymentMode::local || mothershipClusterHasNoProvider(cluster);
+}
+
 static inline MothershipProdigyClusterMachineSchema *mothershipFindClusterMachineSchema(Vector<MothershipProdigyClusterMachineSchema>& machineSchemas, const String& schema)
 {
   for (MothershipProdigyClusterMachineSchema& candidate : machineSchemas)

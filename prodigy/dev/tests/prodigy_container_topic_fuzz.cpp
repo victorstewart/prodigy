@@ -14,7 +14,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     return 0;
   }
 
-  constexpr static std::array<ContainerTopic, 14> topics = {
+  constexpr static std::array<ContainerTopic, 16> topics = {
       ContainerTopic::none,
       ContainerTopic::ping,
       ContainerTopic::pong,
@@ -29,6 +29,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       ContainerTopic::resourceDeltaAck,
       ContainerTopic::credentialsRefresh,
       ContainerTopic::wormholesRefresh,
+      ContainerTopic::fleetClusters,
+      ContainerTopic::cousinProgress,
   };
 
   std::vector<uint8_t> bytes(data, data + size);

@@ -2,6 +2,7 @@
 #include <services/debug.h>
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/types.h>
+#include <prodigy/disk.wear.reader.h>
 #include <prodigy/neuron/container.storage.layout.h>
 
 #include <cstring>
@@ -11,6 +12,8 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <map>
+#include <sstream>
 #include <string>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -642,6 +645,678 @@ static void testInternetBenchmarkMachineRecord(TestSuite& suite)
                "internet_benchmark_failover_keeps_measurement_until_neuron_remeasures");
 }
 
+// Answers like a drive: each command by the page or table it names.
+class RecordedDrive final : public ProdigyDriveCommands {
+public:
+
+  using Block = std::array<uint8_t, 512>;
+  std::map<uint32_t, Block> blocks; // ATA: command << 16 | log << 8 | page. SAS and NVMe: the page.
+  uint32_t commands = 0;
+
+  static void put(Block& block, size_t at, uint64_t value, size_t bytes)
+  {
+    for (size_t index = 0; index < bytes; ++index) block[at + index] = uint8_t(value >> (8 * index));
+  }
+
+  // statistics: the pages of the Device Statistics log.
+  void identify(std::string model, bool logs, std::initializer_list<uint8_t> statistics = {}, bool smart = true, std::string firmware = "")
+  {
+    blocks.clear();
+    Block& block = blocks[0xEC << 16];
+    firmware.resize(8, ' ');
+    model.resize(40, ' ');
+    const std::string text = firmware + model;
+    for (size_t at = 0; at < text.size(); at += 2)
+    {
+      block[46 + at] = uint8_t(text[at + 1]);
+      block[47 + at] = uint8_t(text[at]);
+    }
+    put(block, 168, logs ? 0x4063 : 0x4043, 2);
+    put(block, 170, smart ? 0x7469 : 0x7468, 2);
+    if (smart) attributes({});
+    if (logs) put(blocks[0x2F << 16], 8, statistics.size() == 0 ? 0 : 8, 2);
+    if (statistics.size() == 0) return;
+    Block& list = blocks[0x2F << 16 | 0x0400];
+    list[0] = 1;
+    list[8] = uint8_t(statistics.size());
+    std::copy(statistics.begin(), statistics.end(), list.begin() + 9);
+  }
+
+  void statistic(uint8_t page, size_t at, uint64_t value, uint8_t flags = 0xC0)
+  {
+    Block& block = blocks[0x2F << 16 | 0x0400 | page];
+    block[0] = 1;
+    block[2] = page;
+    put(block, at, value, 6);
+    block[at + 7] = flags;
+  }
+
+  struct Attribute {
+    uint8_t id, normalized;
+    uint32_t raw = 0;
+  };
+
+  // SMART READ DATA
+  void attributes(std::initializer_list<Attribute> values, uint8_t checksumError = 0)
+  {
+    Block& block = blocks[0xB0 << 16];
+    block = {};
+    size_t at = 2;
+    for (const auto& [id, normalized, raw] : values)
+    {
+      block[at] = id;
+      block[at + 3] = normalized;
+      put(block, at + 5, raw, 4);
+      at += 12;
+    }
+    uint8_t sum = 0;
+    for (uint8_t byte : block) sum = uint8_t(sum + byte);
+    block[511] = uint8_t(0 - sum + checksumError);
+  }
+
+  bool nvmeLog(uint8_t page, std::span<uint8_t> data) override
+  {
+    return answer(page, data) > 0;
+  }
+
+  int scsi(std::span<const uint8_t> command, std::span<uint8_t> data) override
+  {
+    commands += 1;
+    if (command[0] == 0x4D) return answer(command[2] & 0x3F, data);
+    // Only reads: PIO data-in, one block of 512 bytes, from the drive.
+    if (command.size() != 16 || command[0] != 0x85 || (command[1] >> 1) != 4 || command[2] != 0x0E || command[6] != 1) return -1;
+    switch (command[14])
+    {
+      case 0xEC: return answer(0xEC << 16, data);
+      case 0x2F: return (command[1] & 1) == 1 ? answer(0x2F << 16 | uint32_t(command[8]) << 8 | command[10], data) : -1;
+      case 0xB0: return command[4] == 0xD0 && command[10] == 0x4F && command[12] == 0xC2 ? answer(0xB0 << 16, data) : -1;
+      default: return -1;
+    }
+  }
+
+private:
+
+  int answer(uint32_t key, std::span<uint8_t> data) const
+  {
+    const auto block = blocks.find(key);
+    if (block == blocks.end()) return -1;
+    std::copy_n(block->second.begin(), data.size(), data.begin());
+    return int(data.size());
+  }
+};
+
+static void testDiskWearReading(TestSuite& suite)
+{
+  constexpr uint64_t terabyte = 1'000'000'000'000ULL;
+  RecordedDrive drive;
+  MachineDiskWear wear;
+  {
+    suite.expect(prodigyReadNVMeWear(drive, wear) == MachineDiskWear::silent, "disk_wear_nvme_refusal_is_unknown");
+    RecordedDrive::Block& log = drive.blocks[0x02];
+    log = {};
+    suite.expect(prodigyReadNVMeWear(drive, wear) == prodigyDriveTellsNoWear, "disk_wear_nvme_empty_log_is_unknown");
+    log[3] = 100;
+    log[4] = 10;
+    log[5] = 104;
+    RecordedDrive::put(log, 48, 1'953'125'000, 8);
+    RecordedDrive::put(log, 128, 9000, 8);
+    suite.expect(prodigyReadNVMeWear(drive, wear).empty() && wear.usedPercent == 104 && wear.writtenBytes == 1000 * terabyte && !wear.spareLow && !wear.failing(),
+                 "disk_wear_nvme_reads_percent_and_bytes");
+    log[0] = 0x0F;
+    suite.expect(prodigyReadNVMeWear(drive, wear).empty() && wear.spareLow && wear.unreliable && wear.readOnly, "disk_wear_nvme_reads_warnings");
+    log[0] = 0x02;
+    suite.expect(prodigyReadNVMeWear(drive, wear).empty() && !wear.spareLow && !wear.failing(), "disk_wear_nvme_ignores_temperature");
+  }
+
+  // Reads the drive afresh. -1 when it gives no figure.
+  std::string_view reason;
+  const auto used = [&](uint32_t sectorBytes = 512) {
+    wear = {};
+    reason = prodigyReadATAWear(drive, sectorBytes, wear);
+    return reason.empty() ? int(wear.usedPercent) : -1;
+  };
+  const auto silent = [&] { return used() == -1 && reason == MachineDiskWear::silent; };
+  const auto tellsNothing = [&] { return used() == -1 && reason == prodigyDriveTellsNoWear; };
+  {
+    // A data center SATA drive: the standard's own statistics.
+    drive.blocks.clear();
+    suite.expect(silent(), "disk_wear_sata_refusal_is_unknown");
+    drive.identify("Micron_5300_MTFDDAK960TDS", true, {0, 1, 7});
+    drive.statistic(7, 8, 37);
+    drive.statistic(1, 16, 20'000);
+    drive.statistic(1, 24, 976'562'500'000);
+    drive.attributes({{9, 99}, {202, 63}});
+    suite.expect(used() == 37 && wear.writtenBytes == 500 * terabyte, "disk_wear_sata_reads_device_statistics");
+    suite.expect(used(4096) == 37 && wear.writtenBytes == 4000 * terabyte, "disk_wear_sata_counts_logical_sectors");
+    // What was refused is asked again, and never made up from another figure.
+    for (const uint32_t refused : {0xEC << 16, 0x2F << 16, 0x2F << 16 | 0x0400, 0x2F << 16 | 0x0407, 0xB0 << 16})
+    {
+      const auto kept = drive.blocks;
+      drive.blocks.erase(refused);
+      suite.expect(silent(), "disk_wear_sata_one_refused_command_is_unknown");
+      drive.blocks = kept;
+    }
+    drive.blocks.erase(0x2F << 16 | 0x0401);
+    suite.expect(used() == 37 && wear.writtenBytes == 0, "disk_wear_sata_total_can_be_missing");
+    // Some drives tell their hours only in the maker's table.
+    drive.statistic(1, 16, 0, 0);
+    suite.expect(used() == 37 && wear.writtenBytes == 0, "disk_wear_sata_total_without_hours_is_not_told");
+    drive.statistic(1, 24, 976'562'500'000);
+    drive.attributes({{9, 99, 20'000}, {202, 63}});
+    suite.expect(used() == 37 && wear.writtenBytes == 500 * terabyte, "disk_wear_sata_reads_the_hours_from_the_attributes");
+    drive.attributes({{9, 99, 200}, {202, 63}});
+    suite.expect(used() == 37 && wear.writtenBytes == 0, "disk_wear_sata_checks_the_total_against_those_hours");
+    // Supported but without a valid value: the maker's attribute is left.
+    drive.statistic(7, 8, 0, 0x80);
+    drive.attributes({{202, 81}});
+    suite.expect(used() == 19, "disk_wear_sata_falls_back_to_the_makers_attribute");
+    drive.attributes({{9, 99}});
+    suite.expect(tellsNothing(), "disk_wear_sata_invalid_statistic_is_unknown");
+  }
+  {
+    // Totals that are none, from real drives.
+    drive.identify("CT1000MX500SSD4", true, {1, 7});
+    drive.statistic(7, 8, 11);
+    drive.attributes({{202, 89}});
+    drive.statistic(1, 16, 21'000);
+    drive.statistic(1, 24, 1'491'510'045);
+    suite.expect(used() == 11 && wear.writtenBytes == 0, "disk_wear_sata_total_that_starts_over_is_not_told");
+    drive.statistic(1, 24, 0xFFFFFFFFFFFF);
+    suite.expect(used() == 11 && wear.writtenBytes == 0, "disk_wear_sata_total_of_all_ones_is_not_told");
+    drive.statistic(1, 16, 9'000);
+    drive.statistic(1, 24, 67'865'000'000'000);
+    suite.expect(used() == 11 && wear.writtenBytes == 0, "disk_wear_sata_total_faster_than_sata_is_not_told");
+  }
+  {
+    // Micron's older drives: only the attribute tells, and it goes on below 0
+    // past the rated life.
+    drive.identify("Micron_M500_MTFDDAK960MAV", true, {1, 7});
+    drive.statistic(7, 8, 2);
+    drive.attributes({{202, 193}});
+    suite.expect(used() == 163, "disk_wear_sata_micron_past_its_life");
+    drive.identify("M4-CT064M4SSD2", true, {1, 7});
+    drive.statistic(7, 8, 40);
+    drive.attributes({{202, 99}});
+    suite.expect(used() == 1, "disk_wear_sata_micron_statistic_too_high");
+    drive.identify("MTFDDAK256MAY-1AH1ZABHA", true, {1, 7});
+    drive.statistic(7, 8, 12);
+    drive.attributes({{173, 49}});
+    suite.expect(used() == 51, "disk_wear_sata_micron_by_its_erases");
+    drive.identify("Micron_M550_MTFDDAK256MAY", true, {1, 7});
+    drive.statistic(7, 8, 12);
+    drive.attributes({{9, 99}});
+    suite.expect(tellsNothing(), "disk_wear_sata_micron_statistic_alone_is_unknown");
+    drive.identify("ADATA SP920SS", true, {1, 7}, true, "MU02");
+    drive.statistic(7, 8, 3);
+    drive.attributes({{202, 61}});
+    suite.expect(used() == 39, "disk_wear_sata_micron_under_another_name");
+    // Micron's drives for Dell: 202 counts spare blocks.
+    drive.identify("MTFDDAK960TDS", true, {1, 7});
+    drive.statistic(7, 8, 4);
+    drive.attributes({{202, 15}, {245, 96}});
+    suite.expect(used() == 4, "disk_wear_sata_micron_for_dell");
+    // SandForce: the statistic is always 255. Elsewhere it is the most there is.
+    drive.identify("INTEL SSDSC2CW240A3", true, {1, 7});
+    drive.statistic(7, 8, 255);
+    drive.attributes({{233, 97}});
+    suite.expect(used() == 3, "disk_wear_sata_statistic_of_255_is_none");
+    drive.identify("KINGSTON SKC300S37A240G", true, {1, 7});
+    drive.statistic(7, 8, 255);
+    drive.attributes({{231, 97}});
+    suite.expect(tellsNothing(), "disk_wear_sata_statistic_of_255_alone_is_unknown");
+    drive.identify("SanDisk SSD U110 16GB", true, {7});
+    drive.statistic(7, 8, 255);
+    suite.expect(used() == 255, "disk_wear_sata_statistic_of_255_past_the_life");
+    // Statistics that count down, or tell something else.
+    for (const auto& [model, firmware] : std::initializer_list<std::pair<const char *, const char *>> {{"SSSTC CVB-8D128-HP", "FG2110A"}, {"2.5\" SATA SSD 3TG6-P", "A19307"}, {"Patriot P220 256GB", "HDFE1234"}})
+    {
+      drive.identify(model, true, {7}, true, firmware);
+      drive.statistic(7, 8, 99);
+      suite.expect(tellsNothing(), "disk_wear_sata_unsound_statistic_is_unknown");
+    }
+    // The wear of the most used block alone. The attribute has the drive's.
+    drive.identify("P4-960", true, {7}, true, "SN3060");
+    drive.statistic(7, 8, 163);
+    drive.attributes({{206, 200, 11}, {207, 200, 1226}, {208, 200, 79}, {231, 91, 2309}});
+    suite.expect(used() == 9, "disk_wear_sata_statistic_of_one_block_is_none");
+    drive.attributes({{206, 200, 11}, {207, 200, 1226}, {208, 200, 79}});
+    suite.expect(used() == 163, "disk_wear_sata_statistic_of_one_block_alone_is_kept");
+    drive.attributes({{206, 1, 11}, {207, 1, 1226}, {208, 1, 79}, {231, 91, 2309}});
+    suite.expect(used() == 163, "disk_wear_sata_other_makers_use_those_attributes_too");
+    drive.blocks.erase(0xB0 << 16);
+    suite.expect(silent(), "disk_wear_sata_refused_table_of_any_maker_is_unknown");
+    drive.identify("KINGSTON SA400S37480G", true, {7}, true, "S3401103");
+    drive.statistic(7, 8, 105);
+    drive.attributes({{231, 54, 54}});
+    suite.expect(used() == 46, "disk_wear_sata_kingston_statistic_of_one_block_is_none");
+    // The same model with another controller: 0 again after the end.
+    drive.identify("KINGSTON SA400S37120G", true, {7}, true, "SBFK61K1");
+    drive.statistic(7, 8, 92);
+    drive.attributes({{231, 100, 7}}, 1);
+    suite.expect(used() == 92, "disk_wear_sata_kingston_near_its_end");
+    drive.statistic(7, 8, 0);
+    drive.attributes({{231, 100, 0}});
+    suite.expect(used() == 100, "disk_wear_sata_kingston_past_its_end");
+    drive.attributes({{231, 100, 99}});
+    suite.expect(used() == 0, "disk_wear_sata_kingston_that_is_new");
+    drive.identify("KINGSTON SUV500120G", true, {7}, true, "003056RI");
+    drive.statistic(7, 8, 0);
+    drive.attributes({{231, 100, 0}});
+    suite.expect(used() == 0, "disk_wear_sata_other_kingston_that_is_new");
+    drive.identify("LITEON CV1-8B128-HP", true, {7}, true, "4835T04");
+    drive.statistic(7, 8, 11);
+    suite.expect(used() == 11, "disk_wear_sata_sound_statistic_of_the_same_maker");
+    // Intel's drives for Dell: 233 counts writes and stays at 100.
+    drive.identify("INTEL SSDSC2BB160G4T", true);
+    drive.attributes({{233, 100}, {245, 27}});
+    suite.expect(used() == 73, "disk_wear_sata_intel_for_dell");
+  }
+  {
+    drive.identify("SAMSUNG MZ7LM960HCHP-00003", false);
+    drive.statistic(7, 8, 99); // must not be asked for: IDENTIFY says there are no logs
+    drive.attributes({{177, 88}});
+    suite.expect(used() == 12 && wear.writtenBytes == 0, "disk_wear_sata_without_logs_uses_the_attribute");
+    drive.attributes({{177, 88}}, 1);
+    suite.expect(silent(), "disk_wear_sata_damaged_table_is_unknown");
+    drive.attributes({{177, 200}});
+    suite.expect(tellsNothing(), "disk_wear_sata_impossible_value_is_unknown");
+    drive.identify("SAMSUNG MZ7LM960HCHP-00003", false, {}, false);
+    suite.expect(tellsNothing(), "disk_wear_sata_smart_switched_off_is_unknown");
+    drive.identify("SAMSUNG MZ7LM960HCHP-00003", true, {7});
+    drive.statistic(7, 8, 0);
+    drive.attributes({{177, 86}});
+    suite.expect(used() == 14, "disk_wear_sata_the_higher_figure_counts");
+    // Samsung's drives for IBM and Lenovo have 177 for something else.
+    drive.identify("MZ7LM960HCHP-000M3   00LY411 00LY407IBM", true, {7});
+    drive.statistic(7, 8, 1);
+    drive.attributes({{173, 98}, {177, 50}, {231, 98}});
+    suite.expect(used() == 2, "disk_wear_sata_samsung_for_ibm");
+    // Another maker's 177 is something else.
+    drive.identify("TOSHIBA THNSN8960PCSE", false);
+    drive.attributes({{177, 88}});
+    suite.expect(tellsNothing(), "disk_wear_sata_unlisted_maker_is_unknown");
+  }
+  {
+    drive.blocks.clear();
+    wear = {};
+    suite.expect(prodigyReadSCSIWear(drive, wear) == MachineDiskWear::silent, "disk_wear_sas_refusal_is_unknown");
+    drive.blocks[0] = {0, 0, 0, 3, 0, 0x0D, 0x2F};
+    suite.expect(prodigyReadSCSIWear(drive, wear) == prodigyDriveTellsNoWear, "disk_wear_sas_without_the_page_is_unknown");
+    drive.blocks[0] = {0, 0, 0, 4, 0, 0x0D, 0x11, 0x2F};
+    suite.expect(prodigyReadSCSIWear(drive, wear) == MachineDiskWear::silent, "disk_wear_sas_refused_page_is_unknown");
+    drive.blocks[0x11] = {0x11, 0, 0, 8, 0, 1, 3, 4, 0, 0, 0, 42};
+    suite.expect(prodigyReadSCSIWear(drive, wear).empty() && wear.usedPercent == 42, "disk_wear_sas_reads_percent");
+  }
+}
+
+static void testDiskWearOfWhichDisks(TestSuite& suite)
+{
+  using Kind = MachineDiskKind;
+  using Bus = MachineDiskBus;
+  enum class Told { asked, unknown, untracked };
+  struct Attached {
+    std::string vendor, driver;
+    uint32_t channel = 0;
+    bool device = true, present = true;
+  };
+  const auto told = [](std::string name, Attached to, std::string model, Kind kind, Bus bus) {
+    ProdigyDiskWearReading disk = {};
+    disk.name = name;
+    disk.model = model;
+    disk.kind = kind;
+    disk.bus = bus;
+    const bool asked = prodigyDiskTellsWear(disk, {to.present, to.device, to.vendor, to.driver, to.channel, ""});
+    return asked && disk.wear.reason.size() == 0 ? Told::asked : disk.wear.applies ? Told::unknown : Told::untracked;
+  };
+  suite.expect(told("sda", {"ATA     ", "ahci"}, "Micron_5300_MTFDDAK960TDS", Kind::ssd, Bus::sata) == Told::asked, "disk_wear_asks_sata");
+  suite.expect(told("nvme0n1", {}, "SAMSUNG MZQL21T9HCJR-00A07", Kind::nvme, Bus::pcie) == Told::asked, "disk_wear_asks_nvme");
+  suite.expect(told("sda", {"SEAGATE ", "mpt3sas"}, "XS960SE70045", Kind::ssd, Bus::scsi) == Told::asked, "disk_wear_asks_sas");
+  suite.expect(told("sda", {"HP      ", "smartpqi"}, "MO000400JWDKU", Kind::ssd, Bus::scsi) == Told::asked, "disk_wear_asks_a_server_makers_drive");
+  suite.expect(told("sdb", {"ATA     ", "megaraid_sas", 0}, "SAMSUNG MZ7LM960HCHP", Kind::ssd, Bus::scsi) == Told::asked, "disk_wear_asks_a_drive_passed_through");
+  suite.expect(told("vda", {"0x1af4"}, "", Kind::hdd, Bus::virtio) == Told::untracked, "disk_wear_skips_virtio");
+  suite.expect(told("zram0", {"", "", 0, false}, "", Kind::ssd, Bus::unknown) == Told::untracked, "disk_wear_skips_disks_without_a_device");
+  suite.expect(told("sda", {"Google  "}, "PersistentDisk", Kind::ssd, Bus::scsi) == Told::untracked, "disk_wear_skips_cloud_scsi_disks");
+  suite.expect(told("sda", {"Msft    "}, "Virtual Disk", Kind::ssd, Bus::scsi) == Told::untracked, "disk_wear_skips_hyper_v_disks");
+  suite.expect(told("sda", {"QEMU    ", "megaraid_sas", 2}, "QEMU HARDDISK", Kind::ssd, Bus::scsi) == Told::untracked, "disk_wear_skips_disks_behind_an_emulated_controller");
+  suite.expect(told("nvme0n1", {}, "Amazon Elastic Block Store", Kind::nvme, Bus::pcie) == Told::untracked, "disk_wear_skips_cloud_nvme_disks");
+  suite.expect(told("sdb", {"ATA     ", "ahci"}, "ST4000NM000A", Kind::hdd, Bus::sata) == Told::untracked, "disk_wear_skips_rotating_disks");
+  suite.expect(told("sdb", {"HP      ", "hpsa"}, "MM1000FBFVR", Kind::hdd, Bus::scsi) == Told::untracked, "disk_wear_skips_a_server_makers_rotating_disk");
+  suite.expect(told("sdc", {"Samsung ", "uas"}, "PSSD T7", Kind::ssd, Bus::usb) == Told::unknown, "disk_wear_behind_usb_is_unknown");
+  // A controller often calls its volume a rotating disk.
+  for (const auto& [to, model] : std::initializer_list<std::pair<Attached, const char *>> {
+           {{"DELL    ", "megaraid_sas", 2}, "PERC H730P Mini"}, {{"Lenovo  ", "megaraid_sas", 2}, "RAID 930-8i-2GB"}, {{"Cisco   ", "megaraid_sas", 2}, "UCSC-MRAID12G"},
+           {{"HPE     ", "smartpqi"}, "LOGICAL VOLUME"}, {{"LSI     ", "mpt3sas"}, "Logical Volume"}, {{"Dell    ", "mpt3sas"}, "Virtual Disk"}, {{"ASR8405 ", "aacraid"}, "data"},
+           {{"Areca   ", "arcmsr"}, "ARC-1883-VOL#000"}, {{"3ware   ", "(null)"}, "Logical Disk 0"}})
+    suite.expect(told("sda", to, model, Kind::hdd, Bus::scsi) == Told::unknown, "disk_wear_behind_a_raid_controller_is_unknown");
+}
+
+// Stands in for the process that asks one drive.
+static int diskWearTestDrive(int argc, char *argv[])
+{
+  const std::string_view path = argc > 2 ? argv[2] : "";
+  if (!path.starts_with("/dev/test-")) return ProdigyDiskWearReader::answer(argc, argv);
+  if (argc != 6 || !ProdigyDiskWearReader::detach(uint32_t(std::atoi(argv[5])))) return EXIT_FAILURE;
+  if (path == "/dev/test-hangs") ::pause();
+  if (path == "/dev/test-cut-short") return ::write(STDOUT_FILENO, "\nreadAtMs=0 usedPerc", 20) == 20 ? EXIT_SUCCESS : EXIT_FAILURE;
+  const char *libraries = std::getenv("LD_LIBRARY_PATH");
+  MachineDiskWear wear;
+  wear.usedPercent = 41;
+  wear.writtenBytes = 5'000'000'000'000'000;
+  wear.readOnly = std::string_view(argv[3]) == "scsi" && std::string_view(argv[4]) == "4096" && ::fcntl(3, F_GETFD) < 0;
+  wear.unreliable = libraries != nullptr && std::string_view(libraries) == "/a/bundle/lib";
+  String figures = {};
+  prodigyEncodeDiskWear(wear, figures);
+  figures.append("\n"_ctv);
+  std::printf("\n%s", figures.c_str());
+  return EXIT_SUCCESS;
+}
+
+static void testDiskWearProcess(TestSuite& suite)
+{
+  const auto disk = [](const char *path) {
+    ProdigyDiskWearReading out = {};
+    out.name = path + 5;
+    out.path = path;
+    out.sectorBytes = 4096;
+    out.kind = MachineDiskKind::ssd;
+    return out;
+  };
+  const char *libraries = std::getenv("LD_LIBRARY_PATH");
+  const std::string before = libraries != nullptr ? libraries : "";
+  (void)::setenv("LD_LIBRARY_PATH", "/a/bundle/lib", 1);
+  ProdigyDiskWearReader reader;
+  if (libraries != nullptr) (void)::setenv("LD_LIBRARY_PATH", before.c_str(), 1);
+  else (void)::unsetenv("LD_LIBRARY_PATH");
+  const auto ask = [&](const char *path) {
+    ProdigyDiskWearReading asked = disk(path);
+    reader.ask(asked, "scsi");
+    return asked.wear;
+  };
+  const String silent = String(MachineDiskWear::silent);
+  const MachineDiskWear told = ask("/dev/test-tells");
+  suite.expect(told.measured() && told.usedPercent == 41 && told.writtenBytes == 5'000'000'000'000'000, "disk_wear_process_hands_back_the_figures");
+  suite.expect(told.readOnly, "disk_wear_process_gets_its_arguments_and_no_descriptors");
+  suite.expect(told.unreliable, "disk_wear_process_finds_the_bundles_libraries");
+  suite.expect(ask("/dev/null").reason.equal(silent), "disk_wear_process_of_no_drive_is_unknown");
+  suite.expect(ask("/dev/is-not-there").reason.equal(silent), "disk_wear_process_of_a_missing_drive_is_unknown");
+  suite.expect(!ask("/dev/test-cut-short").measured(), "disk_wear_process_that_dies_is_unknown");
+
+  using Clock = std::chrono::steady_clock;
+  reader.patience = std::chrono::milliseconds(200);
+  suite.expect(ask("/dev/test-hangs").reason.equal(silent) && ::waitpid(-1, nullptr, WNOHANG) < 0 && errno == ECHILD, "disk_wear_process_that_hangs_is_no_child");
+  Clock::time_point start = Clock::now();
+  suite.expect(ask("/dev/test-hangs").reason.equal(silent) && Clock::now() - start < std::chrono::milliseconds(150), "disk_wear_drive_that_hangs_is_asked_once");
+  // The process ends itself. Then the drive is asked again.
+  ::usleep(1'500'000);
+  start = Clock::now();
+  suite.expect(ask("/dev/test-hangs").reason.equal(silent) && Clock::now() - start > std::chrono::milliseconds(190), "disk_wear_drive_that_hung_is_asked_again");
+  reader.patience = std::chrono::seconds(60);
+
+  // What became of a drive since Prodigy started.
+  const ProdigyDiskAttachment first = {true, true, "SEAGATE ", "mpt3sas", 0, "7"};
+  ProdigyDiskAttachment now = first;
+  const auto read = [&] {
+    ProdigyDiskWearReading out = disk("/dev/test-swapped");
+    reader.read(out, now);
+    return out.wear;
+  };
+  const MachineDiskWear worn = read();
+  suite.expect(worn.measured() && worn.usedPercent == 41, "disk_wear_reads_an_attached_drive");
+  now.sequence = "8";
+  MachineDiskWear after = read();
+  suite.expect(after.applies && !after.measured() && !worn.outlasts(after), "disk_wear_of_a_swapped_drive_is_unknown");
+  now = {};
+  after = read();
+  suite.expect(after.applies && !after.measured() && !worn.outlasts(after), "disk_wear_of_a_drive_that_is_gone_is_unknown");
+  now = first;
+  suite.expect(read().measured(), "disk_wear_reads_the_first_drive_again");
+  ProdigyDiskWearReading made = disk("/dev/test-made-up");
+  reader.read(made, {true, false, "", "", 0, "9"});
+  suite.expect(!made.wear.applies, "disk_wear_of_a_made_up_disk_is_not_tracked");
+  made = disk("/dev/test-made-up");
+  reader.read(made, {});
+  suite.expect(!made.wear.applies, "disk_wear_of_a_made_up_disk_that_is_gone_is_not_tracked");
+}
+
+static void testDiskWearForecast(TestSuite& suite)
+{
+  constexpr uint64_t terabyte = 1'000'000'000'000ULL;
+  constexpr int64_t dayMs = ProdigyDiskWearHistory::dayMs, startMs = 1'800'000'000'000;
+  const std::string id = "Micron_5300_MTFDDAK960TDS 2103ABCDEF";
+  ProdigyDiskWearHistory history;
+  MachineDiskWear wear;
+  // Answers whether the file is out of date.
+  const auto read = [&](double day, uint64_t terabytes, uint32_t usedPercent) {
+    wear = {};
+    wear.readAtMs = startMs + int64_t(day * double(dayMs));
+    wear.writtenBytes = terabytes * terabyte;
+    wear.usedPercent = usedPercent;
+    return history.observe(id, wear);
+  };
+  const auto tells = [&](uint64_t dailyBytes, uint32_t daysLeft) { return wear.dailyBytes == dailyBytes && wear.daysLeft == daysLeft; };
+
+  // A rented server whose former tenant wrote half of it.
+  suite.expect(read(0, 505, 50) && tells(0, 0), "disk_wear_first_reading_starts_history");
+  suite.expect(!read(1, 508, 52) && tells(0, 0), "disk_wear_one_day_is_no_forecast");
+  suite.expect(!read(10, 510, 51) && tells(terabyte / 2, 0), "disk_wear_one_point_is_no_forecast");
+  suite.expect(!read(20, 525, 52) && tells(terabyte, 480) && !wear.worn(), "disk_wear_forecasts_from_this_machines_writes");
+  suite.expect(read(20, 710, 70) && wear.daysLeft == 30 && wear.worn(), "disk_wear_soon_worn_out_is_worn");
+
+  // The file keeps two readings and reads back what it wrote.
+  suite.expect(read(31, 520, 53) && history.drives.size() == 1 && history.drives[0].second.atMs == startMs + 31 * dayMs, "disk_wear_history_keeps_a_second_reading");
+  suite.expect(read(61, 580, 59) && history.drives[0].first.atMs == startMs + 31 * dayMs && history.drives[0].second.atMs == startMs + 61 * dayMs, "disk_wear_history_moves_on");
+  ProdigyDiskWearHistory restored;
+  std::istringstream file(history.text());
+  restored.load(file);
+  suite.expect(restored.text() == history.text() && restored.drives.size() == 1 && restored.drives[0].id == id, "disk_wear_history_round_trips");
+  std::istringstream damaged("12 nonsense\n");
+  restored.load(damaged);
+  suite.expect(restored.drives.empty(), "disk_wear_history_ignores_a_damaged_file");
+  suite.expect(!read(63, 584, 61) && tells(2 * terabyte, 156), "disk_wear_rate_follows_the_last_window");
+
+  // The total only fills in the rate: without it, or with one that went back,
+  // the percentage still tells.
+  suite.expect(!read(63, 0, 61) && tells(0, 156), "disk_wear_lost_total_keeps_the_forecast");
+  suite.expect(!read(63, 1, 61) && tells(0, 156), "disk_wear_total_that_went_back_is_no_rate");
+  // Two devices can be one drive.
+  suite.expect(read(91, 610, 65) && !read(91, 610, 65) && tells(terabyte, 175), "disk_wear_one_drive_twice_keeps_the_forecast");
+  // Another drive, or a clock that was wrong.
+  suite.expect(read(92, 611, 12) && tells(0, 0), "disk_wear_percentage_that_went_back_starts_over");
+  suite.expect(read(80, 611, 12) && tells(0, 0), "disk_wear_clock_that_went_back_starts_over");
+  // Months off, or a clock that was far behind, are no days of few writes.
+  suite.expect(read(280, 700, 70) && tells(0, 0), "disk_wear_long_time_off_starts_over");
+  suite.expect(!read(284, 740, 74) && tells(10 * terabyte, 26) && !wear.worn(), "disk_wear_forecasts_again_after_a_long_time_off");
+  suite.expect(read(312, 1000, 90) && tells(300 * terabyte / 32, 16), "disk_wear_two_days_off_start_nothing_over");
+
+  // The days left jump with each whole point. The warning does not.
+  history.drives.clear();
+  const auto changes = [&](double days, auto percent) {
+    uint32_t count = 0;
+    bool worn = false;
+    history.drives.clear();
+    for (double day = 0; day <= days; day += 0.25)
+    {
+      (void)read(day, 100, uint32_t(percent(day)));
+      count += std::exchange(worn, wear.worn()) != wear.worn();
+      std::istringstream saved(history.text()); // Prodigy restarts all the time
+      history.load(saved);
+    }
+    return worn ? int(count) : -int(count);
+  };
+  suite.expect(changes(20, [](double day) { return 60 + day; }) == 1, "disk_wear_warning_stays");
+  suite.expect(changes(20, [](double day) { return 55 + 1.2 * day; }) == 1, "disk_wear_warning_stays_at_another_rate");
+  suite.expect(changes(29, [](double day) { return day < 1 ? 60 + 5 * day : 65; }) == 0, "disk_wear_one_busy_day_is_no_warning");
+
+  // One drive on two paths wears 2.5 points a day. Both paths tell the same.
+  std::vector<ProdigyDiskWearReading> disks(2);
+  for (ProdigyDiskWearReading& disk : disks) disk.model = "SAMSUNG MZILT960HBHQ", disk.serial = "S5G1NE0N";
+  const auto days = [&](uint32_t firstPercent, uint32_t secondPercent) {
+    history.drives.clear();
+    for (int day = 0; day <= 8; day += 2)
+    {
+      for (ProdigyDiskWearReading& disk : disks)
+      {
+        disk.wear = {};
+        disk.wear.readAtMs = startMs + day * dayMs;
+        disk.wear.writtenBytes = uint64_t(100 + day) * terabyte;
+      }
+      disks[0].wear.usedPercent = firstPercent + uint32_t(day * 5 / 2);
+      disks[1].wear.usedPercent = secondPercent + uint32_t(day * 5 / 2);
+      disks[1].wear.writtenBytes += 1'000'000'000; // read a little later
+      (void)prodigyForecastDiskWear(disks, history);
+    }
+  };
+  days(40, 40);
+  suite.expect(history.drives.size() == 1 && disks[0].wear.daysLeft == 16 && disks[0].wear.soon && disks[1].wear.daysLeft == 16 && disks[1].wear.soon && disks[1].wear.dailyBytes == terabyte,
+               "disk_wear_forecasts_a_drive_on_two_paths");
+  days(40, 41);
+  suite.expect(disks[0].wear.soon && disks[1].wear.soon, "disk_wear_forecasts_a_drive_that_moves_on_between_its_paths");
+  // One path that is gone takes nothing from the other.
+  disks[0].wear = {};
+  disks[0].wear.reason.assign(MachineDiskWear::silent);
+  disks[1].wear.soon = false;
+  (void)prodigyForecastDiskWear(disks, history);
+  suite.expect(disks[1].wear.soon && !disks[0].wear.measured() && !disks[0].wear.soon, "disk_wear_forecasts_a_drive_on_the_path_that_is_left");
+  // Two drives that share a serial number tell different figures.
+  days(40, 10);
+  suite.expect(history.drives.empty() && disks[0].wear.daysLeft == 0 && disks[1].wear.daysLeft == 0, "disk_wear_forecasts_no_drives_with_a_shared_serial");
+}
+
+static MachineHardwareProfile diskWearTestHardware(uint32_t disks = 2)
+{
+  MachineHardwareProfile hardware = internetBenchmarkTestHardware();
+  hardware.disks.clear();
+  for (uint32_t index = 0; index < disks; ++index)
+  {
+    MachineDiskHardwareProfile& disk = hardware.disks.emplace_back();
+    disk.name.assign(std::string("sd") + char('a' + index));
+    disk.path.snprintf<"/dev/{}"_ctv>(disk.name);
+    disk.model.assign("Micron_5300_MTFDDAK960TDS"_ctv);
+    disk.serial.snprintf<"serial-{}"_ctv>(disk.name);
+    disk.sizeMB = 915'715;
+    disk.captures.push_back(MachineToolCapture {.tool = "smartctl"_ctv, .phase = "inventory"_ctv, .output = "raw"_ctv, .attempted = true, .succeeded = true});
+  }
+  return hardware;
+}
+
+static void testDiskWearMachineRecord(TestSuite& suite)
+{
+  constexpr uint64_t terabyte = 1'000'000'000'000ULL;
+  constexpr uint32_t limit = 512;
+  MachineHardwareProfile hardware = diskWearTestHardware();
+  MachineDiskWear read, wear;
+  suite.expect(!prodigyDiskWearRead(hardware) && prodigyDisksOfUnknownWear("m"_ctv, hardware).empty() && prodigyDescribeWornDisks(hardware, limit).size() == 0,
+               "disk_wear_not_read_yet_raises_nothing");
+
+  read.usedPercent = 81;
+  read.writtenBytes = 1234 * terabyte + 560'000'000'000;
+  read.dailyBytes = 640'000'000'000;
+  read.daysLeft = 456;
+  read.readAtMs = 1'800'000'000'000;
+  prodigySetDiskWear(hardware.disks[0], read);
+  MachineDiskWear silent;
+  silent.reason.assign(MachineDiskWear::silent);
+  prodigySetDiskWear(hardware.disks[1], silent);
+  suite.expect(prodigyDiskWearRead(hardware) && prodigyDiskWear(hardware.disks[0], wear) && wear.measured() && wear.usedPercent == 81 && wear.writtenBytes == read.writtenBytes &&
+                   wear.dailyBytes == read.dailyBytes && wear.daysLeft == 456 && wear.readAtMs == read.readAtMs && wear.sameFinding(read),
+               "disk_wear_capture_round_trips");
+  suite.expect(prodigyDescribeWornDisks(hardware, limit).equals("Nearly worn out: sda has 81% of its rated writes used, 1234.5 TB written, 640 GB a day, about 456 days left. Replace the machine"_ctv),
+               "disk_wear_names_the_worn_drive");
+  suite.expect(prodigyDisksOfUnknownWear("10.0.0.5"_ctv, hardware) == "10.0.0.5 sdb", "disk_wear_names_the_silent_drive");
+
+  // It reaches the Brain and the cluster report, unlike the raw captures.
+  MachineHardwareProfile sent = hardware;
+  prodigyStripMachineHardwareCapturesForBrainTransport(sent);
+  prodigyStripMachineHardwareCapturesForClusterReport(sent);
+  suite.expect(sent.disks[0].captures.size() == 1 && prodigyDiskWear(sent.disks[0], wear) && wear.usedPercent == 81, "disk_wear_survives_report_strip");
+  String text = {};
+  prodigyStringifyMachineHardwareProfile(sent, text, 0);
+  suite.expect(stringContains(text, "wear: 81% of its rated writes used, 1234.5 TB written, 640 GB a day, about 456 days left"), "disk_wear_report_shows_the_figures");
+  suite.expect(stringContains(text, "wear: unknown, the drive did not answer"), "disk_wear_report_says_when_it_cannot_tell");
+  suite.expect(!stringContains(text, "usedPercent="), "disk_wear_report_hides_the_raw_capture");
+
+  // The durable topology never holds it.
+  ClusterTopology topology = {};
+  topology.machines.emplace_back().hardware = hardware;
+  prodigyStripMachineHardwareCapturesFromClusterTopology(topology);
+  suite.expect(topology.machines[0].hardware.disks.size() == 2 && topology.machines[0].hardware.disks[0].captures.empty(), "disk_wear_stays_out_of_the_topology");
+
+  // A drive keeps its reading when its device name changes, not when it is another.
+  MachineHardwareProfile renamed = diskWearTestHardware();
+  std::swap(renamed.disks[0].serial, renamed.disks[1].serial);
+  renamed.disks[0].serial.assign("replacement"_ctv);
+  suite.expect(prodigyCopyDiskWear(hardware, renamed, false) && !prodigyDiskWear(renamed.disks[0], wear) && prodigyDiskWear(renamed.disks[1], wear) && wear.usedPercent == 81,
+               "disk_wear_follows_the_drive");
+
+  // Two disks can have one serial number. Each keeps what it told.
+  MachineHardwareProfile twins = diskWearTestHardware(), same = {};
+  twins.disks[1].serial = twins.disks[0].serial;
+  read.usedPercent = 95;
+  prodigySetDiskWear(twins.disks[1], read);
+  read.usedPercent = 5;
+  prodigySetDiskWear(twins.disks[0], read);
+  same = twins;
+  suite.expect(prodigyCopyDiskWear(twins, same, true) && same == twins && prodigyDiskWear(same.disks[1], wear) && wear.usedPercent == 95, "disk_wear_of_twins_stays_apart");
+  read.usedPercent = 81;
+
+  // Silence hides a reading only once it lasts. Any other finding counts at once.
+  constexpr int64_t hourMs = 60LL * 60 * 1000;
+  silent.readAtMs = read.readAtMs + 47 * hourMs;
+  suite.expect(read.outlasts(silent), "disk_wear_outlasts_a_silent_day");
+  silent.readAtMs += 2 * hourMs;
+  suite.expect(!read.outlasts(silent), "disk_wear_lasting_silence_is_unknown");
+  silent.readAtMs = read.readAtMs - hourMs;
+  suite.expect(!read.outlasts(silent), "disk_wear_reading_from_the_future_does_not_stay");
+  silent.readAtMs = read.readAtMs + hourMs;
+  suite.expect(!silent.outlasts(silent) && !read.outlasts(read), "disk_wear_only_silence_is_waited_out");
+  silent.reason.assign("another drive is in its place"_ctv);
+  suite.expect(!read.outlasts(silent), "disk_wear_of_another_drive_does_not_stay");
+
+  read.usedPercent = 12;
+  read.daysLeft = 0;
+  suite.expect(!read.worn() && !read.failing(), "disk_wear_young_drive_is_fine");
+  read.spareLow = true;
+  suite.expect(read.worn() && !read.failing(), "disk_wear_low_spare_is_worn");
+  read.spareLow = false;
+  read.readOnly = true;
+  prodigySetDiskWear(hardware.disks[0], read);
+  suite.expect(prodigyDescribeWornDisks(hardware, limit).size() == 0 &&
+                   prodigyDescribeFailingDisks(hardware, limit).equals("Failing: sda has 12% of its rated writes used, 1234.5 TB written, 640 GB a day, the drive no longer accepts writes. Replace the machine"_ctv),
+               "disk_wear_failing_drive_is_not_called_worn");
+  silent.applies = false;
+  silent.reason.assign("a virtual disk has no write limit of its own"_ctv);
+  suite.expect(prodigyDescribeDiskWear(silent).equals("not tracked, a virtual disk has no write limit of its own"_ctv), "disk_wear_virtual_disk_is_not_tracked");
+  prodigySetDiskWear(hardware.disks[1], silent);
+  suite.expect(prodigyDisksOfUnknownWear("m"_ctv, hardware).empty(), "disk_wear_virtual_disk_is_not_unknown");
+
+  // An issue holds 512 bytes. What doesn't fit is counted, not cut.
+  MachineHardwareProfile many = diskWearTestHardware(8);
+  read = {};
+  read.usedPercent = 88;
+  read.writtenBytes = 4321 * terabyte;
+  read.dailyBytes = 3 * terabyte;
+  read.daysLeft = 44;
+  for (MachineDiskHardwareProfile& disk : many.disks) prodigySetDiskWear(disk, read);
+  const String worn = prodigyDescribeWornDisks(many, limit);
+  suite.expect(worn.size() <= limit && stringContains(worn, "Nearly worn out: sda has 88%") && stringContains(worn, "; and 4 more drives, see clusterReport. Replace the machine"),
+               "disk_wear_counts_the_worn_drives_that_do_not_fit");
+  std::vector<std::string> machines;
+  for (uint32_t index = 0; index < 40; ++index) machines.push_back("10.128.15." + std::to_string(200 - index) + " sda, sdb");
+  const String unknown = prodigyDescribeUnknownWear(machines, limit);
+  suite.expect(unknown.size() <= limit && unknown.size() > limit - 40 && stringContains(unknown, "Unknown wear: 10.128.15.161 sda, sdb; 10.128.15.162") &&
+                   stringContains(unknown, " more machines, see clusterReport. Prodigy can't warn before these drives wear out"),
+               "disk_wear_counts_the_machines_that_do_not_fit");
+  suite.expect(prodigyUnknownWearOf("10.128.15.162"_ctv, unknown) == "10.128.15.162 sda, sdb" && prodigyUnknownWearOf("10.128.15.161"_ctv, unknown) == "10.128.15.161 sda, sdb" &&
+                   prodigyUnknownWearOf("10.128.15.16"_ctv, unknown).empty() && prodigyUnknownWearLeavesOut(unknown),
+               "disk_wear_finds_a_machine_in_an_earlier_issue");
+  machines.assign(1, "10.0.0.5 sdb");
+  const String one = prodigyDescribeUnknownWear(machines, limit);
+  suite.expect(prodigyUnknownWearOf("10.0.0.5"_ctv, one) == "10.0.0.5 sdb" && !prodigyUnknownWearLeavesOut(one), "disk_wear_finds_the_only_machine_in_an_earlier_issue");
+  machines.assign(1, "10.0.0.5 " + std::string(limit, 'x'));
+  suite.expect(prodigyDescribeUnknownWear(machines, limit).equals("Unknown wear: 1 machine, see clusterReport. Prodigy can't warn before these drives wear out"_ctv),
+               "disk_wear_names_none_when_none_fits");
+}
+
 static void testLspciGpuInventory(TestSuite& suite)
 {
   // A server's management chip, two graphics cards and a network controller,
@@ -701,14 +1376,20 @@ static void testNvidiaInventoryCreatesUnifiedMemoryDevice(TestSuite& suite)
   fs::remove_all(directory, ignored);
 }
 
-int main(void)
+int main(int argc, char *argv[])
 {
+  if (argc > 1 && std::strcmp(argv[1], ProdigyDiskWearReader::mode) == 0) return diskWearTestDrive(argc, argv);
   TestSuite suite;
 
   testInternetBenchmarkPolicyEnvironment(suite);
   testInternetBenchmarkSchedule(suite);
   testInternetBenchmarkMeasurement(suite);
   testInternetBenchmarkMachineRecord(suite);
+  testDiskWearReading(suite);
+  testDiskWearOfWhichDisks(suite);
+  testDiskWearProcess(suite);
+  testDiskWearForecast(suite);
+  testDiskWearMachineRecord(suite);
   testTransparentHugepagePolicy(suite);
   testLspciGpuInventory(suite);
   testNvidiaInventoryCreatesUnifiedMemoryDevice(suite);

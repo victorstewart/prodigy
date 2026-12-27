@@ -117,6 +117,7 @@ A bare metal server is installed from its firmware up, and Prodigy treats it as 
 - During that time, stateless containers move to other machines, and databases serve from their other members. The members on the lost server stay assigned to it and are not rebuilt elsewhere. This also holds when the lost server was the master: the new master does not wait for it.
 - `removeCluster` leaves the cluster tag on an adopted bare metal server. Remove that tag at Vultr before you run `destroyProviderClusterMachines` for the same cluster, because that command deletes every server that carries it.
 - Prodigy does not reimage a bare metal server for an OS update. The update must run on the server itself.
+- The drives belong to the server and wear out. Vultr promises neither new drives nor a replacement for worn ones, and doesn't tell their model beforehand. See [Disk wear](run-clusters/inspect-and-update.md#disk-wear).
 
 On a server that Prodigy created, all the disk space that the system does not need becomes one LVM volume group, `prodigy`. Every empty disk of at least 32 GiB joins it, and so does the rest of the system's disk. Together they need at least 64 GiB. The group holds two volumes:
 

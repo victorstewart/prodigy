@@ -64,6 +64,10 @@ public:
   // then, or once deadlineMs has passed. If the replacement is revoked first,
   // the retiring pairing is in ordinary use again.
   virtual void pairingHandover(uint128_t retiring, uint128_t replacement, uint32_t deadlineMs) {}
+  // The clusters of the fleet, whole each time; only for a container whose
+  // plan has a fleet section (prodigy/fleet.container.wire.h). `reachable` is
+  // a hint: never wait for another cluster.
+  virtual void fleetClusters(const ProdigyFleetContainerNotice& notice) {}
 };
 
 class NeuronHubSingleHolderState {
@@ -177,9 +181,12 @@ private:
   bool neuronAcceptsPairingHandover = false;
   bool pairingHandoverDeclared = false;
   bool pairingHandoverDeclarationSent = false;
+  ProdigyFleetContainerNotice fleetNotice;
+  bool fleetToldOnThisConnection = false;
 
   void forgetNeuronCapabilities(void)
   {
+    fleetToldOnThisConnection = false;
     neuronAcceptsPairingHandover = false;
     pairingHandoverDeclarationSent = false;
     neuronAcceptsApplicationMetrics = false;
@@ -625,6 +632,20 @@ public:
     sendPairingHandoverDeclaration();
   }
 
+  // The last notice of this container's fleet; localTag is 0 before the first.
+  const ProdigyFleetContainerNotice& fleetClusters(void) const { return fleetNotice; }
+
+  // How far one stream between this shard group and its cousins has got: at
+  // most once a second while it changes, and every 30 seconds while it does
+  // not. One reported before this connection has told the fleet is dropped,
+  // because the next one says the same. Returns false if it is malformed.
+  bool reportCousinProgress(const ProdigyCousinProgress& progress)
+  {
+    String payload = {};
+    if (prodigyEncodeCousinProgress(progress, payload) == false) return false;
+    return fleetToldOnThisConnection == false || queuePackedFrame(ContainerTopic::cousinProgress, payload);
+  }
+
   // This container no longer uses the retiring pairing. Keep its entry until
   // the revoke arrives. Returns false for a zero secret.
   bool confirmPairingHandover(uint128_t retiring)
@@ -982,6 +1003,15 @@ public:
           ProdigyPairingHandover notice = {};
           if (prodigyDecodePairingHandover(args, uint64_t(terminal - args), notice))
             target->pairingHandover(notice.retiring, notice.replacement, notice.deadlineMs);
+          break;
+        }
+      case ContainerTopic::fleetClusters:
+        {
+          ProdigyFleetContainerNotice notice = {};
+          if (prodigyDecodeFleetContainerNotice(args, uint64_t(terminal - args), notice) == false) break;
+          fleetNotice = notice;
+          fleetToldOnThisConnection = true;
+          target->fleetClusters(fleetNotice);
           break;
         }
       case ContainerTopic::applicationMetrics:

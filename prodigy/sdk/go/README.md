@@ -5,7 +5,7 @@ Transport-neutral Go module for the Prodigy neuron/container control protocol.
 - Module path: `github.com/victorstewart/prodigy/prodigy/sdk/go/v2`
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `8`
+- Wire protocol version: `9`
 
 The module keeps socket ownership external by default so applications can integrate the decoder and frame builders into their own netpoll or goroutine model.
 
@@ -19,6 +19,7 @@ Pairings and identity:
 - The optional `SingleHolderDispatch.SingleHolder(hub, role, shardGroup, generation, isHolder)` reports single-holder status; `NeuronHub.SingleHolderState(role, shardGroup)` returns the latest.
 - Decoders reject malformed or truncated pairing, single-holder and retirement frames with an error.
 - An application can take part in [pairing handovers](../INTERFACES.md#pairing-handover), which let Prodigy move it to another advertiser without cutting off requests in flight. Call `DeclarePairingHandover()` once on the hub or on the reactor's handle. When the optional `PairingHandoverDispatch.PairingHandover(hub, retiring, replacement, deadlineMs)` is called, send new work on the replacement, finish what is in flight on the retiring pairing, close that connection, then call `ConfirmPairingHandover(retiring)`. This is optional.
+- An application whose plan has a `fleet` section learns the clusters it runs in from the [fleet notice](../INTERFACES.md#fleet-clusters). The optional `FleetClustersDispatch.FleetClusters(hub, notice)` reports every change, and `FleetClusters()` on the hub or on the reactor's handle returns the latest one and whether there is one. A store reports how far each stream to or from another cluster has got with `ReportCousinProgress(progress)`. Nothing is sent until the connection has carried a notice.
 
 Neuron restarts:
 

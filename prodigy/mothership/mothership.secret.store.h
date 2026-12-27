@@ -773,6 +773,38 @@ static inline bool mothershipClusterSecretRecord(const MothershipProdigyCluster&
   return ok;
 }
 
+static inline std::string mothershipFleetSecretKey(uint128_t fleetUUID)
+{
+  String text;
+  text.assignItoh(fleetUUID);
+  return "fleet/" + mothershipSecretText(text);
+}
+
+// The signing key, the roster and the application IDs. What each cluster has
+// been told changes often and is learned again by asking.
+static inline bool mothershipFleetSecretRecord(const MothershipFleetRecord& fleet, MothershipSecretRecord& record)
+{
+  record = {};
+  record.key = mothershipFleetSecretKey(fleet.roster.fleetUUID);
+  record.title = "Prodigy fleet";
+  String bytes, stable;
+  MothershipFleetRecord identity = fleet;
+  for (MothershipFleetMember& member : identity.members)
+  {
+    const uint128_t clusterUUID = member.clusterUUID;
+    OPENSSL_cleanse(member.pendingPrivateKey.data(), member.pendingPrivateKey.size());
+    member = {};
+    member.clusterUUID = clusterUUID;
+  }
+  identity.leavers.clear();
+  const bool ok = mothershipEncodeFleetRecord(fleet, bytes) && mothershipEncodeFleetRecord(identity, stable) && mothershipSecretDigest(stable, record.digest);
+  record.bytes = mothershipSecretText(bytes);
+  OPENSSL_cleanse(bytes.data(), bytes.size());
+  OPENSSL_cleanse(stable.data(), stable.size());
+  record.plain.push_back({"clusters", std::to_string(fleet.roster.clusters.size())});
+  return ok;
+}
+
 static inline bool mothershipCredentialSecretRecord(const MothershipProviderCredential& credential, MothershipSecretRecord& record)
 {
   record = {};

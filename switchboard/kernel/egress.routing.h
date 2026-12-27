@@ -9,6 +9,9 @@
 #include <switchboard/kernel/overlay.routing.h>
 #include <switchboard/kernel/whitehole.routing.h>
 #include <switchboard/kernel/wormhole.flow.h>
+#ifdef SWITCHBOARD_CONTAINER_ROUTER
+#include <switchboard/kernel/fleet.wrap.skb.h>
+#endif
 
 __attribute__((__always_inline__)) static inline bool switchboardRewriteWormholeIPv6SourceTupleSKB(
     struct __sk_buff *skb,
@@ -375,6 +378,27 @@ __attribute__((__always_inline__)) static inline int switchboardMaybeEncapOverla
   if (overlayRouteKeyFromIPv6(ip6h->daddr.s6_addr32, &key) == false)
   {
     return TC_ACT_SHOT;
+  }
+
+  // Byte 11 of a container address names its cluster. A packet for another
+  // cluster has one way out, the wrapper, and only a container may send one.
+  if (container_overlay)
+  {
+    __u32 zero = 0;
+    const struct local_container_subnet6 *local = bpf_map_lookup_elem(&lc_subnet, &zero);
+    const __u32 tag = ip6h->daddr.s6_addr[11];
+    if (local == NULL)
+    {
+      return TC_ACT_SHOT;
+    }
+    if (tag != local->dpfx)
+    {
+#ifdef SWITCHBOARD_CONTAINER_ROUTER
+      return switchboardFleetWrapContainerSKB(skb, tag, containerInterContainerMTU());
+#else
+      return TC_ACT_SHOT;
+#endif
+    }
   }
 
   struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(key.fragment);

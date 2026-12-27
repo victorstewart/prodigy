@@ -5,11 +5,13 @@ import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
+   buildCousinProgressPayload,
    buildCredentialFailingPayload,
    buildMessageFrame,
    buildPairingHandoverConfirmPayload,
    buildStatefulMemberRetiredAckPayload,
    ContainerTopic,
+   CousinStreamState,
    CredentialKind,
    decodeResizeAdoptionDeclaration,
    decodeResourceDeltaPayload,
@@ -22,11 +24,14 @@ import {
    decodeContainerParameters,
    decodeCredentialBundle,
    decodeCredentialDelta,
+   decodeFleetClustersNotice,
    decodeMetricPairs,
    decodePairingHandoverNotice,
    decodePairingPayload,
    decodeStatefulMemberRetirementPayload,
    decodeSingleHolderNotice,
+   FleetClusterState,
+   fleetTagRetired,
    NO_SHARD_GROUP,
    parseMessageFrame,
    ServiceRole,
@@ -111,7 +116,7 @@ interface FixtureEntry
 
 // The strict decoder each malformed fixture targets; every SDK maps these
 // names onto its own decoder and must reject the bytes.
-type MalformedDecoder = "pairingPayload" | "containerParameters" | "singleHolderNotice" | "statefulMemberRetiredNotice" | "pairingHandoverNotice"
+type MalformedDecoder = "pairingPayload" | "containerParameters" | "singleHolderNotice" | "statefulMemberRetiredNotice" | "pairingHandoverNotice" | "fleetClustersNotice"
 
 interface MalformedEntry
 {
@@ -582,6 +587,73 @@ function encodePairingHandoverPayload(retiring: Uint8Array, replacement: Uint8Ar
    return writer.finish()
 }
 
+interface FleetNoticeFixture
+{
+   version: number
+   localTag: number
+   historyPercent: number
+   count: number
+   rosterGeneration: bigint
+   retiredTags: number[]
+   // tag, state, reachable, replicates
+   clusters: Array<[number, number, number, number]>
+}
+
+// The container's own cluster is 23, as in the startup fixture.
+const FLEET_NOTICE_THREE: FleetNoticeFixture = {
+   version: 1,
+   localTag: 23,
+   historyPercent: 40,
+   count: 3,
+   rosterGeneration: 0x0102030405060708n,
+   retiredTags: [1, 130, 255],
+   clusters: [
+      [7, FleetClusterState.Draining, 0, 1],
+      [23, FleetClusterState.Serving, 1, 0],
+      [200, FleetClusterState.Joining, 1, 1]
+   ]
+}
+
+// The last notice after the container's own cluster was removed.
+const FLEET_NOTICE_REMOVED: FleetNoticeFixture = {
+   ...FLEET_NOTICE_THREE,
+   count: 1,
+   rosterGeneration: 0x0102030405060709n,
+   retiredTags: [1, 23, 130, 255],
+   clusters: [[7, FleetClusterState.Serving, 1, 0]]
+}
+
+// version u8, local_tag u8, history_percent u8, count u8, roster_generation
+// u64, retired_tags 32 bytes, then { tag, state, reachable, replicates } u8s.
+function encodeFleetNotice(notice: FleetNoticeFixture): Buffer
+{
+   const retired = Buffer.alloc(32)
+   for (const tag of notice.retiredTags) retired[tag >> 3]! |= 1 << (tag & 7)
+   const writer = new Writer()
+   writer.u8(notice.version)
+   writer.u8(notice.localTag)
+   writer.u8(notice.historyPercent)
+   writer.u8(notice.count)
+   writer.u64(notice.rosterGeneration)
+   writer.raw(retired)
+   for (const cluster of notice.clusters) writer.raw(Buffer.from(cluster))
+   return writer.finish()
+}
+
+// version u8, from_tag u8, to_tag u8, state u8, bytes_behind u64,
+// oldest_waiting_ms u64.
+function encodeCousinProgressPayload(): Buffer
+{
+   const writer = new Writer()
+   writer.u8(1)
+   writer.u8(23)
+   writer.u8(7)
+   writer.u8(CousinStreamState.Streaming)
+   writer.u64(0x1112131415161718n)
+   writer.u64(1500n)
+   return writer.finish()
+}
+
 function encodeStatisticsPayload(): Buffer
 {
    const writer = new Writer()
@@ -733,6 +805,8 @@ function writeMalformedFixtures(
    const materialInvalid = withByte(containerParametersBytes, stringOffset("token-material-123"), 0xC0)
    const renamed = (peerApplicationName: string): Buffer =>
       encodePairingPayload({ ...SUBSCRIPTION_PAIRING_FIXTURE, peerApplicationName })
+   const fleet = (defect: Partial<FleetNoticeFixture>): Buffer => encodeFleetNotice({ ...FLEET_NOTICE_THREE, ...defect })
+   const [first, own, last] = FLEET_NOTICE_THREE.clusters as [FleetNoticeFixture["clusters"][0], FleetNoticeFixture["clusters"][0], FleetNoticeFixture["clusters"][0]]
    const defects: Array<[string, MalformedDecoder, string, Buffer]> = [
       ["pairing.version_1", "pairingPayload", "retired version 1", withByte(subscriptionPairingPayload, 0, 1)],
       ["pairing.activate_2", "pairingPayload", "activate is 2, not 0 or 1", withByte(subscriptionPairingPayload, 1, 2)],
@@ -767,7 +841,30 @@ function writeMalformedFixtures(
       ["pairing_handover.replacement_zero", "pairingHandoverNotice", "the replacement secret is zero", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, new Uint8Array(16), 30000)],
       ["pairing_handover.equal_secrets", "pairingHandoverNotice", "both secrets are the same", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_RETIRING, 30000)],
       ["pairing_handover.deadline_0", "pairingHandoverNotice", "deadline_ms is 0", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_REPLACEMENT, 0)],
-      ["pairing_handover.deadline_600001", "pairingHandoverNotice", "deadline_ms is 600001, above 600000", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_REPLACEMENT, 600001)]
+      ["pairing_handover.deadline_600001", "pairingHandoverNotice", "deadline_ms is 600001, above 600000", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_REPLACEMENT, 600001)],
+      ["fleet_clusters.length_43", "fleetClustersNotice", "43 bytes, one short of the fixed part", fleet({ count: 0, clusters: [] }).subarray(0, 43)],
+      ["fleet_clusters.truncated", "fleetClustersNotice", "one byte short of 44 + 4n", fleet({}).subarray(0, 55)],
+      ["fleet_clusters.trailing_byte", "fleetClustersNotice", "one byte follows the last cluster", Buffer.concat([fleet({}), Buffer.from([0])])],
+      ["fleet_clusters.count_2", "fleetClustersNotice", "count is 2, but 3 clusters follow", fleet({ count: 2 })],
+      ["fleet_clusters.version_2", "fleetClustersNotice", "version is 2, not 1", fleet({ version: 2 })],
+      ["fleet_clusters.local_tag_0", "fleetClustersNotice", "local_tag is 0", fleet({ localTag: 0 })],
+      ["fleet_clusters.history_percent_0", "fleetClustersNotice", "history_percent is 0", fleet({ historyPercent: 0 })],
+      ["fleet_clusters.history_percent_101", "fleetClustersNotice", "history_percent is 101, above 100", fleet({ historyPercent: 101 })],
+      ["fleet_clusters.generation_0", "fleetClustersNotice", "roster_generation is 0", fleet({ rosterGeneration: 0n })],
+      ["fleet_clusters.tag_0_retired", "fleetClustersNotice", "tag 0 is marked retired", fleet({ retiredTags: [0] })],
+      ["fleet_clusters.local_missing", "fleetClustersNotice", "the own cluster is neither listed nor retired", fleet({ localTag: 24 })],
+      ["fleet_clusters.no_clusters", "fleetClustersNotice", "no cluster is listed and the own one is not retired", fleet({ count: 0, clusters: [] })],
+      ["fleet_clusters.cluster_tag_0", "fleetClustersNotice", "the first cluster's tag is 0", fleet({ clusters: [[0, 1, 1, 1], own, last] })],
+      ["fleet_clusters.tags_equal", "fleetClustersNotice", "two clusters have the tag 23", fleet({ clusters: [first, own, own] })],
+      ["fleet_clusters.tags_descending", "fleetClustersNotice", "tag 7 follows tag 200", fleet({ clusters: [own, last, first] })],
+      ["fleet_clusters.cluster_retired", "fleetClustersNotice", "cluster 7 is listed and retired", fleet({ retiredTags: [7] })],
+      ["fleet_clusters.state_0", "fleetClustersNotice", "a state is 0, below joining", fleet({ clusters: [first, own, [200, 0, 1, 1]] })],
+      ["fleet_clusters.state_4", "fleetClustersNotice", "a state is 4, above draining", fleet({ clusters: [first, own, [200, 4, 1, 1]] })],
+      ["fleet_clusters.reachable_2", "fleetClustersNotice", "reachable is 2, not 0 or 1", fleet({ clusters: [first, own, [200, 1, 2, 1]] })],
+      ["fleet_clusters.replicates_2", "fleetClustersNotice", "replicates is 2, not 0 or 1", fleet({ clusters: [first, own, [200, 1, 1, 2]] })],
+      ["fleet_clusters.local_replicates", "fleetClustersNotice", "the own cluster replicates with itself", fleet({ clusters: [first, [23, 2, 1, 1], last] })],
+      ["fleet_clusters.removed_listed", "fleetClustersNotice", "the own cluster is retired but listed", encodeFleetNotice({ ...FLEET_NOTICE_REMOVED, count: 2, clusters: [...FLEET_NOTICE_REMOVED.clusters, own] })],
+      ["fleet_clusters.removed_replicates", "fleetClustersNotice", "a cluster replicates although the own one is retired", encodeFleetNotice({ ...FLEET_NOTICE_REMOVED, clusters: [[7, 2, 1, 1]] })]
    ]
 
    fs.rmSync(MALFORMED_DIR, { recursive: true, force: true })
@@ -789,6 +886,7 @@ function decodeMalformed(decoder: MalformedDecoder, bytes: Buffer): unknown
       case "singleHolderNotice": return decodeSingleHolderNotice(bytes)
       case "statefulMemberRetiredNotice": return decodeStatefulMemberRetirementPayload(bytes)
       case "pairingHandoverNotice": return decodePairingHandoverNotice(bytes)
+      case "fleetClustersNotice": return decodeFleetClustersNotice(bytes)
    }
 }
 
@@ -824,6 +922,9 @@ function main(): void
    const singleHolderPayload = encodeSingleHolderPayload()
    const pairingHandoverPayload = encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_REPLACEMENT, 30000)
    const pairingHandoverConfirmPayload = Buffer.from(PAIRING_HANDOVER_RETIRING)
+   const fleetClustersPayload = encodeFleetNotice(FLEET_NOTICE_THREE)
+   const fleetClustersRemovedPayload = encodeFleetNotice(FLEET_NOTICE_REMOVED)
+   const cousinProgressPayload = encodeCousinProgressPayload()
 
    const frames = [
       {
@@ -993,6 +1094,27 @@ function main(): void
          kind: "frame" as const,
          name: "frame.pairing_handover.confirm",
          topic: "pairingHandover"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.FleetClusters, fleetClustersPayload),
+         description: "Fleet notice frame with three clusters",
+         kind: "frame" as const,
+         name: "frame.fleet_clusters.three",
+         topic: "fleetClusters"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.FleetClusters, fleetClustersRemovedPayload),
+         description: "Last fleet notice frame of a container whose own cluster was removed",
+         kind: "frame" as const,
+         name: "frame.fleet_clusters.removed",
+         topic: "fleetClusters"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.CousinProgress, cousinProgressPayload),
+         description: "Cousin progress frame from the sending side of a stream",
+         kind: "frame" as const,
+         name: "frame.cousin_progress.sending",
+         topic: "cousinProgress"
       }
    ]
 
@@ -1015,6 +1137,9 @@ function main(): void
    writeFixture(entries, "payload.credential_failing.api", "payload", "Packed credential failure report: an API credential", credentialFailingPayload, "credentialFailing")
    writeFixture(entries, "payload.pairing_handover.notice", "payload", "Packed pairing handover notice payload with a 30 s deadline", pairingHandoverPayload, "pairingHandover")
    writeFixture(entries, "payload.pairing_handover.confirm", "payload", "Packed pairing handover confirmation payload for the notice fixture", pairingHandoverConfirmPayload, "pairingHandover")
+   writeFixture(entries, "payload.fleet_clusters.three", "payload", "Packed fleet notice payload with three clusters", fleetClustersPayload, "fleetClusters")
+   writeFixture(entries, "payload.fleet_clusters.removed", "payload", "Packed last fleet notice payload after the own cluster was removed", fleetClustersRemovedPayload, "fleetClusters")
+   writeFixture(entries, "payload.cousin_progress.sending", "payload", "Packed cousin progress payload from the sending side of a stream", cousinProgressPayload, "cousinProgress")
    writeFixture(entries, "payload.credentials_refresh.full", "payload", "Credential refresh payload using CredentialDelta bytes", credentialDeltaBytes, "credentialsRefresh")
 
    for (const frame of frames)
@@ -1110,6 +1235,26 @@ function main(): void
       deadlineMs: 30000
    })
    assert.deepEqual(buildPairingHandoverConfirmPayload(new U128(PAIRING_HANDOVER_RETIRING)), pairingHandoverConfirmPayload)
+   for (const [payload, fixture] of [
+      [fleetClustersPayload, FLEET_NOTICE_THREE],
+      [fleetClustersRemovedPayload, FLEET_NOTICE_REMOVED]
+   ] as const)
+   {
+      const notice = decodeFleetClustersNotice(payload)
+      assert.equal(payload.length, 44 + 4 * fixture.count)
+      assert.equal(notice.localTag, fixture.localTag)
+      assert.equal(notice.historyPercent, fixture.historyPercent)
+      assert.equal(notice.rosterGeneration, fixture.rosterGeneration)
+      assert.deepEqual(Array.from({ length: 256 }, (_, tag) => tag).filter((tag) => fleetTagRetired(notice, tag)), fixture.retiredTags)
+      assert.deepEqual(notice.clusters.map((it) => [it.tag, it.state, Number(it.reachable), Number(it.replicates)]), fixture.clusters)
+   }
+   assert.deepEqual(buildCousinProgressPayload({
+      fromTag: 23,
+      toTag: 7,
+      state: CousinStreamState.Streaming,
+      bytesBehind: 0x1112131415161718n,
+      oldestWaitingMs: 1500n
+   }), cousinProgressPayload)
 
    for (const frame of frames)
    {

@@ -40,6 +40,8 @@ pub enum ContainerTopic
    ApplicationMetrics,
    Panel,
    PairingHandover,
+   FleetClusters,
+   CousinProgress,
 }
 
 impl ContainerTopic
@@ -75,6 +77,8 @@ impl ContainerTopic
          ContainerTopic::ApplicationMetrics => 43,
          ContainerTopic::Panel => 44,
          ContainerTopic::PairingHandover => 45,
+         ContainerTopic::FleetClusters => 46,
+         ContainerTopic::CousinProgress => 47,
       }
    }
 
@@ -110,6 +114,8 @@ impl ContainerTopic
          43 => Ok(ContainerTopic::ApplicationMetrics),
          44 => Ok(ContainerTopic::Panel),
          45 => Ok(ContainerTopic::PairingHandover),
+         46 => Ok(ContainerTopic::FleetClusters),
+         47 => Ok(ContainerTopic::CousinProgress),
          _ => Err(WireError::UnknownTopic),
       }
    }

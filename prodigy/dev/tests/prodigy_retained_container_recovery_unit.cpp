@@ -7,6 +7,7 @@
 #include <prodigy/container.contract.h>
 #include <prodigy/retained.container.recovery.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/brain/mesh.node.h>
 
 #include <filesystem>
 #include <fstream>
@@ -233,6 +234,48 @@ static void expectDormantBridgeRecovery()
   assert(bootstrap.plan.applicationName.equals("Inventory"_ctv));
 
   parameters.statefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
+  assert(!recover());
+}
+
+// A store holds a subscription to its own shard groups in another cluster
+// without declaring it. Nothing else may.
+static void expectCousinPairingRecovery()
+{
+  ProdigyPersistentMasterAuthorityPackage authority = {};
+  auto plan = deployment(true);
+  authority.reservedApplicationNamesByID.emplace(plan.config.applicationID, "Inventory"_ctv);
+  authority.reservedApplicationIDsByName.emplace("Inventory"_ctv, plan.config.applicationID);
+  plan.fleet.scope = DeploymentFleetScope::every;
+  plan.fleet.replicate = true;
+  auto parameters = parametersFor(plan);
+  // The copy makes the store advertise to its cousins too.
+  parameters.ownRoles |= roleBit(ProdigySDK::ServiceRole::cousins);
+  addOwnService(parameters, StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).cousin, 12004);
+  const auto address = [&](uint8_t datacenter) {
+    return MeshNode::addressForFragment(container_network_subnet6, datacenter, 9, 4);
+  };
+  const uint64_t service = MeshServices::constrainPrefixToGroup(plan.stateful.cousinPrefix, 3);
+  ProdigyPairingFrame frame = {};
+  assert(ProdigyWire::containerPairingFrameFor(service, 3, 4242, 11, address(datacenterFragment + 1), "Inventory"_ctv, true, frame));
+  parameters.subscriptionPairings.push_back(frame);
+  NeuronContainerBootstrap bootstrap = {};
+  String failure = {};
+  const auto recover = [&] {
+    return prodigyBuildRetainedContainerBootstrap(plan, parameters, machineFragment, datacenterFragment,
+        observedCreatedAtMs, bootstrap, &failure, &authority);
+  };
+  assert(recover());
+  const auto& held = bootstrap.plan.subscriptionPairings.entriesFor(service);
+  assert(held.size() == 1 && held[0].secret == 11 && held[0].port == 4242 && held[0].peerShardGroup == 3);
+
+  assert(ProdigyWire::containerPairingFrameFor(service, 3, 4242, 11, address(datacenterFragment), "Inventory"_ctv, true,
+                                               parameters.subscriptionPairings[0]));
+  assert(!recover());
+  parameters.subscriptionPairings[0] = frame;
+  parameters.subscriptionPairings[0].role = uint8_t(ProdigySDK::ServiceRole::siblings);
+  assert(!recover());
+  parameters.subscriptionPairings[0] = frame;
+  plan.fleet.replicate = false;
   assert(!recover());
 }
 
@@ -683,6 +726,7 @@ static void expectContainerReportFileReadIsBounded(void)
 
 int main(int argc, char **argv)
 {
+  expectCousinPairingRecovery();
   expectNamedPairingRecovery();
   if (argc == 2 && std::strcmp(argv[1], "--named-pairings-only") == 0) return 0;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;

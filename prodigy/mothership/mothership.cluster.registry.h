@@ -22,6 +22,7 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.test.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
+#include <prodigy/mothership/mothership.fleet.types.h>
 #include <prodigy/mothership/mothership.acme.account.types.h>
 #include <prodigy/mothership/mothership.upgrade.contract.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
@@ -711,6 +712,7 @@ private:
   // them as inert orphan families.
   constexpr static auto publicIPv6FleetPoolColumnFamily = "public_ipv6_fleet_pool"_ctv;
   constexpr static auto delegatedPublicIPv6OriginsColumnFamily = "delegated_public_ipv6_origins"_ctv;
+  constexpr static auto fleetColumnFamily = "fleet"_ctv;
   // Holds the same-cluster stateful reseed records.
   constexpr static auto statefulReseedColumnFamily = "stateful_reseed"_ctv;
   constexpr static auto localVMBoundariesColumnFamily = "local_vm_boundaries"_ctv;
@@ -1045,6 +1047,50 @@ private:
     key.assignItoh(clusterUUID);
   }
 
+  // Marks the tags of other clusters of the fleet, also of ones that this
+  // registry does not hold, and those of clusters that left it.
+  bool markFleetTags(uint128_t clusterUUID, bool (&used)[256], bool (&retired)[256], String *failure = nullptr)
+  {
+    MothershipFleetRecord record = {};
+    String readFailure = {};
+    if (!loadFleet(record, &readFailure))
+    {
+      if (readFailure.equal("record not found"_ctv)) return true;
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    for (const ProdigyFleetCluster& member : record.roster.clusters)
+      if (member.clusterUUID != clusterUUID) used[member.tag] = true;
+    for (uint32_t tag = 1; tag < std::size(retired); ++tag) retired[tag] = record.roster.retired(uint8_t(tag));
+    return true;
+  }
+
+  constexpr static auto fleetKey = "company"_ctv;
+
+  // Called with the fleet lock held, inside the section of the change. The
+  // marker comes first and goes last, so it is never missing while there is
+  // work; one that is left behind costs one look.
+  bool writeFleet(const MothershipFleetRecord& record, String *failure)
+  {
+    String marker = {}, encoded = {};
+    fleetWorkMarkerPath(db.path(), marker);
+    const bool unfinished = record.unfinished();
+    if (unfinished)
+    {
+      const int fd = ::open(marker.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd < 0)
+      {
+        if (failure) failure->assign("the fleet's work marker cannot be written"_ctv);
+        return false;
+      }
+      ::close(fd);
+    }
+    const bool ok = mothershipEncodeFleetRecord(record, encoded) && db.write(fleetColumnFamily, fleetKey, encoded, failure);
+    OPENSSL_cleanse(encoded.data(), encoded.size());
+    if (ok && !unfinished) (void)::unlink(marker.c_str());
+    return ok;
+  }
+
   // The datacenter fragment is part of every container-network IPv6 address.
   // Keep its lease in the cluster record rather than introducing a second
   // registry: one TidesDB record set is the authority for test, local, and
@@ -1052,6 +1098,8 @@ private:
   bool allocateDatacenterFragment(MothershipProdigyCluster& cluster, bool preserveExisting, String *failure = nullptr)
   {
     bool used[256] = {};
+    bool retired[256] = {};
+    if (!markFleetTags(cluster.clusterUUID, used, retired, failure)) return false;
     Vector<String> serializedClusters = {};
     if (db.listValues(clustersColumnFamily, serializedClusters, failure) == false)
     {
@@ -1106,6 +1154,10 @@ private:
       return true;
     }
 
+    // A tag stays in the addresses and stored writes of the cluster that had
+    // it, so a new cluster never gets a retired one.
+    for (uint32_t tag = 0; tag < std::size(used); ++tag) used[tag] = used[tag] || retired[tag];
+
     // The serialized field predates an explicit "unset" marker and defaults
     // to one. Treat a colliding one as that legacy/default request so new
     // callers remain source- and wire-compatible; any other colliding value
@@ -1115,7 +1167,9 @@ private:
     {
       if (used[cluster.datacenterFragment])
       {
-        if (failure) failure->assign("cluster datacenter fragment already leased"_ctv);
+        if (failure) failure->assign(retired[cluster.datacenterFragment]
+                                         ? "cluster datacenter fragment belonged to a cluster that left the fleet"
+                                         : "cluster datacenter fragment already leased");
         return false;
       }
       if (failure) failure->clear();
@@ -2031,7 +2085,11 @@ private:
     if (cluster.providerManagedBGP)
     {
       if (mothershipClusterUsesProviderManagedBGP(cluster)) return true;
-      if (failure) failure->assign("invalid provider-managed bgp intent"_ctv);
+      if (failure)
+      {
+        if (mothershipClusterHasNoProvider(cluster)) failure->assign("remote clusters without a provider must not include providerManagedBGP; describe the router in bgp"_ctv);
+        else failure->assign("invalid provider-managed bgp intent"_ctv);
+      }
       return false;
     }
     if (bgp.configured() == false)
@@ -2072,20 +2130,12 @@ private:
       return false;
     }
 
-    if (config.peers.empty())
+    // A test cluster without peers gets its site's router.
+    if (config.peers.empty() && cluster.deploymentMode != MothershipClusterDeploymentMode::test)
     {
       if (failure)
       {
         failure->assign("bgp.enabled requires peers");
-      }
-      return false;
-    }
-
-    if (config.nextHop4.isNull() && config.nextHop6.isNull())
-    {
-      if (failure)
-      {
-        failure->assign("bgp.enabled requires nextHop4 or nextHop6");
       }
       return false;
     }
@@ -2119,16 +2169,8 @@ private:
         return false;
       }
 
-      if (peer.sourceAddress.isNull())
-      {
-        if (failure)
-        {
-          failure->assign("bgp.peers require sourceAddress");
-        }
-        return false;
-      }
-
-      if (peer.peerAddress.is6 != peer.sourceAddress.is6)
+      // Without one, and without next hops, each machine uses its own address.
+      if (!peer.sourceAddress.isNull() && peer.peerAddress.is6 != peer.sourceAddress.is6)
       {
         if (failure)
         {
@@ -2218,6 +2260,29 @@ private:
       }
     }
     return false;
+  }
+
+  // Every machine of such a cluster is declared, reachable over SSH and owned
+  // by somebody. Anything that only a provider could honour is refused here,
+  // by name, instead of being stored and ignored.
+  static bool validateClusterWithoutProvider(const MothershipProdigyCluster& cluster, String *failure)
+  {
+    auto refuse = [&](const char *reason) -> bool {
+      if (failure) failure->assign(reason);
+      return false;
+    };
+
+    if (cluster.providerCredentialName.size() > 0) return refuse("remote clusters without a provider must not include providerCredentialName");
+    if (cluster.providerScope.size() > 0) return refuse("remote clusters without a provider must not include providerScope");
+    if (cluster.propagateProviderCredentialToProdigy) return refuse("remote clusters without a provider must not include propagateProviderCredentialToProdigy");
+    if (cluster.machineSchemas.empty() == false) return refuse("remote clusters without a provider must not include machineSchemas: there is no provider to buy machines from; list the machines that you own in machines, or name a provider");
+    if (cluster.desiredEnvironment != ProdigyEnvironmentKind::unknown && cluster.desiredEnvironment != ProdigyEnvironmentKind::owned)
+      return refuse("remote clusters without a provider must not include a desiredEnvironment other than owned");
+    if (cluster.machines.empty()) return refuse("remote clusters require a provider, or at least one machine that you own in machines");
+    for (const MothershipProdigyClusterMachine& machine : cluster.machines)
+      if (machine.backing != ClusterMachineBacking::owned || machine.lifetime != MachineLifetime::owned)
+        return refuse("remote clusters without a provider accept only machines with backing=owned and lifetime=owned");
+    return true;
   }
 
   static bool normalizeClusterForStorage(MothershipProdigyCluster& cluster, String *failure)
@@ -2741,28 +2806,13 @@ private:
     }
     else
     {
-      if (cluster.bgp.configured())
+      const bool noProvider = mothershipClusterHasNoProvider(cluster);
+      if (noProvider && validateClusterWithoutProvider(cluster, failure) == false)
       {
-        if (mothershipClusterProviderSupportsManagedBGP(cluster.provider) == false)
-        {
-          if (failure)
-          {
-            failure->assign("remote cluster provider does not support bgp");
-          }
-          return false;
-        }
-      }
-
-      if (cluster.provider == MothershipClusterProvider::unknown)
-      {
-        if (failure)
-        {
-          failure->assign("remote clusters require provider");
-        }
         return false;
       }
 
-      if (mothershipClusterProviderIsIaaS(cluster.provider) == false)
+      if (noProvider == false && mothershipClusterProviderIsIaaS(cluster.provider) == false)
       {
         if (failure)
         {
@@ -2780,7 +2830,7 @@ private:
         return false;
       }
 
-      if (cluster.providerCredentialName.size() == 0)
+      if (noProvider == false && cluster.providerCredentialName.size() == 0)
       {
         if (failure)
         {
@@ -2972,6 +3022,18 @@ private:
     {
       cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
     }
+    if (mothershipClusterHasNoProvider(cluster))
+    {
+      cluster.desiredEnvironment = ProdigyEnvironmentKind::owned;
+    }
+    else if (cluster.desiredEnvironment == ProdigyEnvironmentKind::owned)
+    {
+      if (failure)
+      {
+        failure->assign("desiredEnvironment owned is only for a remote cluster without a provider"_ctv);
+      }
+      return false;
+    }
 
     if (cluster.environmentConfigured && cluster.desiredEnvironment == ProdigyEnvironmentKind::unknown)
     {
@@ -3106,6 +3168,7 @@ public:
         remoteRuntimeRecoveryHandoffsColumnFamily,
         publicIPv6FleetPoolColumnFamily,
         delegatedPublicIPv6OriginsColumnFamily,
+        fleetColumnFamily,
         statefulReseedColumnFamily,
         localVMBoundariesColumnFamily,
         localVMFaultsColumnFamily,
@@ -3334,6 +3397,215 @@ public:
         delegation.relayMachineUUID == 0 || !mothershipLinkLocalIPv6(delegation.siteRouterLinkLocalIPv6)) return false;
     if (delegationOut) *delegationOut = delegation;
     return true;
+  }
+
+  // Every change to the fleet record holds this lock, also while it updates
+  // the marker file. It is taken outside any store section.
+  struct FleetLock {
+    int fd = -1;
+    FleetLock() = default;
+    FleetLock(const FleetLock&) = delete;
+    FleetLock& operator=(const FleetLock&) = delete;
+    ~FleetLock() { if (fd >= 0) ::close(fd); }
+  };
+
+  bool lockFleet(FleetLock& lock, String *failure = nullptr) const
+  {
+    if (!fileLockOutsideSection("fleet registry lock", failure)) return false;
+    lock.fd = openRegistryLockFile(".fleet.lock");
+    if (lock.fd >= 0 && ::flock(lock.fd, LOCK_EX) == 0) return true;
+    if (failure) failure->assign("fleet registry lock unavailable"_ctv);
+    return false;
+  }
+
+  // One process at a time goes on with the fleet's unfinished work after its
+  // own command; the others leave it to that one.
+  bool tryLockFleetWork(FleetLock& lock) const
+  {
+    lock.fd = openRegistryLockFile(".fleet-work.lock");
+    return lock.fd >= 0 && ::flock(lock.fd, LOCK_EX | LOCK_NB) == 0;
+  }
+
+  // Where this Mothership's registry is, without opening it.
+  static void defaultDatabasePath(String& path)
+  {
+    resolveDefaultDBPath(path);
+  }
+
+  // Exists while some cluster still has to be told something, so that a
+  // command can see that without opening the store.
+  static void fleetWorkMarkerPath(const String& databasePath, String& path)
+  {
+    path.assign(databasePath);
+    path.append(".fleet-work"_ctv);
+  }
+
+  bool loadFleet(MothershipFleetRecord& record, String *failure = nullptr)
+  {
+    record = {};
+    String encoded = {};
+    if (!db.read(fleetColumnFamily, fleetKey, encoded, failure)) return false;
+    const bool ok = mothershipDecodeFleetRecord(encoded, record, failure);
+    OPENSSL_cleanse(encoded.data(), encoded.size());
+    return ok;
+  }
+
+  // The fleet takes the public pool that clusters already derive their slices
+  // from, or registers it. Repeating it with the same prefixes changes nothing.
+  bool createFleet(const IPPrefix& aggregate, const IPPrefix& sharedIPv4, MothershipFleetRecord& stored, bool& created, String *failure = nullptr)
+  {
+    created = false;
+    MothershipPublicIPv6FleetPool requested = {}, recorded = {};
+    requested.aggregate = aggregate;
+    if (!registerPublicIPv6FleetPool(requested, recorded, failure)) return false;
+    FleetLock lock = {};
+    if (!lockFleet(lock, failure)) return false;
+    auto section = db.section();
+    String readFailure = {};
+    if (loadFleet(stored, &readFailure))
+    {
+      if (sharedIPv4.cidr == 0 || stored.roster.sharedIPv4.equals(sharedIPv4)) return true;
+      if (failure) failure->assign("the fleet already exists with another shared IPv4 prefix; run setFleetSharedIPv4 to change it"_ctv);
+      return false;
+    }
+    if (!readFailure.equal("record not found"_ctv))
+    {
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    if (!mothershipCreateFleetRecord(aggregate, sharedIPv4, stored, failure) || !writeFleet(stored, failure)) return false;
+    created = true;
+    return true;
+  }
+
+  // apply edits the record as it is now. A change to the roster gets the next
+  // generation, and nothing is written that may not follow the current record.
+  bool mutateFleet(const std::function<bool(MothershipFleetRecord& record, String& failure)>& apply, MothershipFleetRecord& stored,
+                   String *failure = nullptr)
+  {
+    FleetLock lock = {};
+    if (!lockFleet(lock, failure)) return false;
+    auto section = db.section();
+    MothershipFleetRecord current = {};
+    if (!loadFleet(current, failure)) return false;
+    stored = current;
+    String reason = {};
+    if (!apply(stored, reason))
+    {
+      if (failure) *failure = reason;
+      return false;
+    }
+    String before = {}, after = {};
+    stored.roster.generation = current.roster.generation;
+    BitseryEngine::serialize(before, current.roster);
+    BitseryEngine::serialize(after, stored.roster);
+    if (!before.equals(after)) ++stored.roster.generation;
+    return mothershipFleetRecordSucceeds(current, stored, failure) && writeFleet(stored, failure);
+  }
+
+  // Puts back a copy of the fleet record. Never an older one, and never
+  // another fleet's: the clusters would refuse everything it signs.
+  bool restoreFleet(const MothershipFleetRecord& record, String *failure = nullptr)
+  {
+    if (!mothershipFleetRecordValid(record, failure)) return false;
+    if (!mothershipFleetSigningKeyMatches(record))
+    {
+      if (failure) failure->assign("the fleet record's signing key does not match"_ctv);
+      return false;
+    }
+    MothershipPublicIPv6FleetPool requested = {}, recorded = {};
+    requested.aggregate = record.roster.aggregate;
+    if (!registerPublicIPv6FleetPool(requested, recorded, failure)) return false;
+    FleetLock lock = {};
+    if (!lockFleet(lock, failure)) return false;
+    auto section = db.section();
+    MothershipFleetRecord current = {};
+    String readFailure = {};
+    if (loadFleet(current, &readFailure))
+    {
+      if (current.roster.fleetUUID != record.roster.fleetUUID || current.roster.generation > record.roster.generation)
+      {
+        if (failure) failure->assign(current.roster.fleetUUID != record.roster.fleetUUID ? "this Mothership already manages another fleet"
+                                                                                        : "this Mothership has a newer roster of the fleet");
+        return false;
+      }
+    }
+    else if (!readFailure.equal("record not found"_ctv))
+    {
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    Vector<MothershipProdigyCluster> clusters = {};
+    if (!listClusters(clusters, failure)) return false;
+    for (const MothershipProdigyCluster& cluster : clusters)
+    {
+      const ProdigyFleetCluster *member = record.roster.find(cluster.datacenterFragment);
+      const ProdigyFleetCluster *same = record.roster.findUUID(cluster.clusterUUID);
+      if ((member == nullptr || member->clusterUUID == cluster.clusterUUID) && (same == nullptr || same->tag == cluster.datacenterFragment)) continue;
+      if (failure) failure->snprintf<"cluster {} has a datacenter tag that the fleet gives to another cluster"_ctv>(cluster.name);
+      return false;
+    }
+    return writeFleet(record, failure);
+  }
+
+  // The last /64 of every slice belongs to the fleet's gateways and links, in
+  // a fleet or not yet in one (prodigy/fleet.h).
+  bool requireOutsideFleetAddresses(const IPPrefix& prefix, String *failure = nullptr)
+  {
+    MothershipPublicIPv6FleetPool pool = {};
+    String readFailure = {};
+    if (!prefix.network.is6 || prefix.cidr < 64) return true;
+    if (!loadPublicIPv6FleetPool(pool, &readFailure))
+    {
+      if (readFailure.equal("record not found"_ctv)) return true;
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    IPPrefix reserved = {};
+    if (!pool.aggregate.containsAddress(prefix.network) || !prodigyFleetReservedSubnet(pool.aggregate, prefix.network.v6[5], reserved) ||
+        !reserved.containsAddress(prefix.network)) return true;
+    if (failure) failure->assign("the address is in the last /64 of a cluster's slice, which is reserved for the fleet's gateway and link"_ctv);
+    return false;
+  }
+
+  // A cluster of the fleet leaves it before it is destroyed, so that its tag
+  // is retired and no other cluster keeps sending to it.
+  bool requireOutsideFleet(const MothershipProdigyCluster& cluster, String *failure = nullptr)
+  {
+    MothershipFleetRecord record = {};
+    String readFailure = {};
+    if (!loadFleet(record, &readFailure))
+    {
+      if (readFailure.equal("record not found"_ctv)) return true;
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    if (record.member(cluster.clusterUUID) == nullptr) return true;
+    if (failure) failure->snprintf<"cluster {} belongs to the fleet; run removeFleetCluster {} first"_ctv>(cluster.name, cluster.name);
+    return false;
+  }
+
+  // Nothing is left to tell a cluster that no longer exists.
+  bool forgetFleetLeaver(uint128_t clusterUUID, String *failure = nullptr)
+  {
+    MothershipFleetRecord record = {};
+    String readFailure = {};
+    if (!loadFleet(record, &readFailure))
+    {
+      if (readFailure.equal("record not found"_ctv)) return true;
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    const bool left = std::any_of(record.leavers.begin(), record.leavers.end(), [&](const auto& leaver) { return leaver.clusterUUID == clusterUUID; });
+    return !left || mutateFleet([&](MothershipFleetRecord& current, String&) {
+      for (auto it = current.leavers.begin(); it != current.leavers.end(); ++it)
+      {
+        if (it->clusterUUID != clusterUUID) continue;
+        current.leavers.erase(it);
+        break;
+      }
+      return true;
+    }, record, failure);
   }
 
   bool loadLocalMembershipCleanup(uint128_t clusterUUID, MothershipLocalMembershipCleanupRecord& record, String *failure = nullptr)
@@ -5985,6 +6257,15 @@ public:
     if (loadPublicIPv6FleetPool(fleetPool, &fleetPoolFailure))
     {
       if (!reconcilePublicIPv6FleetCluster(fleetPool, stored, failure)) return false;
+      if (stored.managementEndpoint.configured() &&
+          (!hadExistingCluster || stored.managementEndpoint.address != existingCluster.managementEndpoint.address))
+      {
+        IPPrefix endpoint = {};
+        endpoint.network.is6 = true;
+        endpoint.cidr = 128;
+        std::memcpy(endpoint.network.v6, stored.managementEndpoint.address.data(), 16);
+        if (!requireOutsideFleetAddresses(endpoint, failure)) return false;
+      }
     }
     else if (!fleetPoolFailure.equal("record not found"_ctv))
     {
@@ -6140,6 +6421,11 @@ public:
                      const BGPOriginPolicyLock *heldPolicyLock = nullptr, bool *mayBeStored = nullptr)
   {
     if (mayBeStored) *mayBeStored = false;
+    if (cluster.name.equal("fleet"_ctv))
+    {
+      if (failure) failure->assign("a cluster cannot be named fleet: commands use that word for all clusters of a fleet"_ctv);
+      return false;
+    }
     BGPOriginPolicyLock ownedPolicyLock = {};
     if (heldPolicyLock == nullptr)
     {
@@ -6498,6 +6784,13 @@ public:
         return false;
       }
     }
+    bool used[256] = {}, retired[256] = {};
+    if (!markFleetTags(cluster.clusterUUID, used, retired, failure)) return false;
+    if (used[cluster.datacenterFragment])
+    {
+      if (failure) failure->assign("the fleet gives this record's datacenter tag to another cluster"_ctv);
+      return false;
+    }
     String bytes = {}, key = {};
     serializeClusterValue(cluster, bytes);
     renderClusterUUIDKey(cluster.clusterUUID, key);
@@ -6618,6 +6911,7 @@ public:
     {
       return false;
     }
+    if (!requireOutsideFleet(cluster, failure)) return false;
 
     // Rows other families keep for this cluster go first, so a failure
     // leaves the cluster registered and a retry finishes the removal; a

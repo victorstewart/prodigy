@@ -24,10 +24,11 @@ __attribute__((noinline)) static bool containerAcceptPTB(struct __sk_buff *skb, 
     return false;
   if (switchboardContainerDestinationIPv6((__u8 *)sent.dstv6))
   {
+    if (sent.proto != IPPROTO_TCP) return false;
+    if (switchboardCrossSiteContainerFlow((__u8 *)sent.srcv6, (__u8 *)sent.dstv6))
+      return containerCrossClusterTCPAllowed(&sent, false, false);
     struct container_tcp_flow *flow = bpf_map_lookup_elem(&ct_tcp_flows, &sent);
-    return sent.proto == IPPROTO_TCP && flow && flow->expiresAtNs > bpf_ktime_get_ns() &&
-        (!switchboardCrossSiteContainerFlow((__u8 *)sent.srcv6, (__u8 *)sent.dstv6) ||
-         containerTCPFlowHasBoundAuthorization(&sent));
+    return flow && flow->expiresAtNs > bpf_ktime_get_ns();
   }
   struct switchboard_wormhole_egress_key key = {};
   if (!switchboardWormholeExposureKeyIPv6((__u8 *)sent.srcv6, sent.port16[0], sent.proto, &key))

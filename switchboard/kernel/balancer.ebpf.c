@@ -4,6 +4,7 @@
 #include <asm/byteorder.h> // __constant_htonl
 
 #include <ebpf/kernel/includes.h>
+#include <ebpf/kernel/containersubnet.h>
 
 #include <switchboard/common/constants.h>
 #include <switchboard/common/balancer.policy.h>
@@ -19,6 +20,7 @@
 #include <switchboard/kernel/overlay.egress.device.h>
 #include <switchboard/kernel/layer4.h>
 #include <switchboard/kernel/encap.h>
+#include <switchboard/kernel/fleet.xdp.h>
 #include <switchboard/kernel/quic.h>
 #include <switchboard/kernel/portal.routing.h>
 #include <switchboard/kernel/whitehole.routing.h>
@@ -220,7 +222,7 @@ __attribute__((__always_inline__)) static inline int process_l3_headers(struct p
   return XDP_CONTINUE;
 }
 
-__attribute__((__always_inline__)) static inline int process_packet(struct xdp_md *xdp, __u64 off, bool is_ipv6, __u8 policy)
+__attribute__((__always_inline__)) static inline int process_packet(struct xdp_md *xdp, __u64 off, bool is_ipv6, __u8 policy, bool forwarded)
 {
   void *data = (void *)(long)xdp->data;
   void *data_end = (void *)(long)xdp->data_end;
@@ -291,6 +293,13 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
     portal_meta = bpf_map_lookup_elem(&ext_portals, &portal); // check if this is an open portal
   }
 
+  // Another cluster forwards only packets of QUIC connections, by their ID.
+  if (forwarded && (portal_meta == NULL || (portal_meta->flags & F_QUIC_PORTAL) == 0))
+  {
+    switchboardFleetCount(SWITCHBOARD_FLEET_NOT_OURS);
+    return XDP_DROP;
+  }
+
   // An exact dedicated address has no native TCP/UDP fallback. A shared
   // address still belongs to the host on a miss, including management ports.
   if (!portal_meta && !whitehole_bound && policy == SWITCHBOARD_OWNED_WORMHOLE_ONLY)
@@ -346,7 +355,20 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
 
       if (containerID.hasID)
       {
-        // no action here
+        // Another cluster of the fleet serves this connection. Host ingress
+        // forwards the packet there, but never one that was forwarded already.
+        const struct switchboard_fleet_config *fleet = switchboardFleetConfig();
+        if (fleet != NULL && containerID.value[0] != fleet->tag)
+        {
+          if (forwarded == false) return XDP_PASS;
+          switchboardFleetCount(SWITCHBOARD_FLEET_NOT_OURS);
+          return XDP_DROP;
+        }
+      }
+      else if (forwarded)
+      {
+        switchboardFleetCount(SWITCHBOARD_FLEET_NOT_OURS);
+        return XDP_DROP;
       }
       else if (quic_route.fallback_allowed == false) // only Initial may fall back to tuple hashing
       {
@@ -463,6 +485,13 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
 SEC("xdp")
 int bal_ingress(struct xdp_md *xdp)
 {
+  const int fleetAction = switchboardFleetIngressXDP(xdp);
+  if (fleetAction != SWITCHBOARD_FLEET_XDP_NONE && fleetAction != SWITCHBOARD_FLEET_XDP_CLIENT)
+  {
+    return fleetAction;
+  }
+  const bool forwarded = fleetAction == SWITCHBOARD_FLEET_XDP_CLIENT;
+
   void *data = (void *)(long)xdp->data;
   void *data_end = (void *)(long)xdp->data_end;
 
@@ -486,7 +515,7 @@ int bal_ingress(struct xdp_md *xdp)
     const __u8 policy = ownedRoutablePolicyIPv4(iph->daddr);
     if (policy)
     {
-      return process_packet(xdp, sizeof(struct ethhdr), false, policy);
+      return process_packet(xdp, sizeof(struct ethhdr), false, policy, forwarded);
     }
   }
   else if (eth_proto == BE_ETH_P_IPV6)
@@ -502,9 +531,14 @@ int bal_ingress(struct xdp_md *xdp)
     const __u8 policy = container ? 0 : ownedRoutablePolicyIPv6(ip6h->daddr.s6_addr32);
     if (container || policy)
     {
-      return process_packet(xdp, sizeof(struct ethhdr), true, policy);
+      return process_packet(xdp, sizeof(struct ethhdr), true, policy, forwarded);
     }
   }
 
+  if (forwarded)
+  {
+    switchboardFleetCount(SWITCHBOARD_FLEET_NOT_OURS);
+    return XDP_DROP;
+  }
   return XDP_PASS;
 }

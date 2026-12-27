@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstring>
+#include <fstream>
 #include <services/debug.h>
 #include <chrono>
 #include <deque>
@@ -50,7 +52,7 @@
 #include <prodigy/debug.h>
 #include <prodigy/brain/base.h>
 #include <prodigy/brain/timing.knobs.h>
-#include <prodigy/neuron/bgp.runtime.h>
+#include <prodigy/neuron/fleet.announce.h>
 #include <prodigy/neuron/containers.h>
 #include <prodigy/neuron/primary.balancer.handoff.h>
 #include <prodigy/neuron/runtime.bpf.upgrade.h>
@@ -62,6 +64,7 @@
 #include <prodigy/storage.usage.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/machine.hardware.h>
+#include <prodigy/disk.wear.reader.h>
 #include <prodigy/machine.load.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/transport.artifact.h>
@@ -280,6 +283,13 @@ protected:
   SwitchboardManagementEndpointDelivery managementEndpointDelivery;
   SwitchboardManagementEndpointDelivery installedManagementEndpointAddress;
   ProdigyOverlayPresenceMirror<switchboard_host_management6_key> installedHostManagementKeys;
+  // The fleet link address, held on lo by the master's machine only.
+  IPAddress installedFleetLink = {};
+  IPAddress absentFleetLink = {}; // the address lo is known not to hold
+  uint64_t unconfirmedFleetRouting = 0;
+  // What the BGP runtime was last told: whether the gateway's programs hold
+  // the present routing. Empty when a routing arrived since.
+  std::optional<bool> announcedFleetForwarding;
   ProdigyOverlayEgressDeviceMirror installedIngressOverlayEgressDevices;
   ProdigyOverlayEgressDeviceMirror installedEgressOverlayEgressDevices;
   ProdigyOverlayEgressDeviceMirror installedBalancerOverlayEgressDevices;
@@ -401,6 +411,13 @@ protected:
   };
   std::unique_ptr<BGPConfigurationRefreshOperation> bgpConfigurationRefresh;
   uint64_t runtimeEnvironmentGeneration = 0;
+  NeuronFleetAnnouncer fleetAnnouncer;
+  TimeoutPacket fleetAnnounceTick;
+  bool fleetAnnounceTickQueued = false;
+  static constexpr uint32_t bgpAddressTickMs = 5'000;
+  TimeoutPacket bgpAddressTick;
+  bool bgpAddressTickQueued = false;
+  bool bgpFollowsOwnAddresses = false;
   TimeoutPacket bgpIPv6ReadinessRetryTick;
   bool bgpIPv6ReadinessRetryQueued = false;
   uint32_t bgpIPv6ReadinessRetryAttempts = 0;
@@ -868,6 +885,53 @@ protected:
     container->singleHolderMissed = false;
     if (queued && streamIsActive(container)) Ring::queueSend(container);
   }
+
+  // The body of the last fleetClusters for each container, kept and dropped
+  // by the same rules.
+  bytell_hash_map<uint128_t, String> fleetClustersNotices;
+  // The Brain connection that sent one, which therefore reads cousinProgress.
+  const void *fleetBrain = nullptr;
+  uint64_t fleetBrainIOGeneration = 0;
+
+  void recordFleetClusters(uint128_t containerUUID, const String& body)
+  {
+    String& kept = fleetClustersNotices[containerUUID];
+    kept.clear();
+    kept.append(body.data(), body.size());
+  }
+
+  void keepFleetClustersForLaunch(uint128_t containerUUID, const String& body)
+  {
+    if (isContainerLaunchRetired(containerUUID)) return;
+    if (framesBehindRestart.empty())
+    {
+      for (auto it = fleetClustersNotices.begin(); it != fleetClustersNotices.end();)
+      {
+        if (containers.contains(it->first) || isPendingContainerLaunch(it->first)) ++it;
+        else it = fleetClustersNotices.erase(it);
+      }
+      if (!isPendingContainerLaunch(containerUUID)) return;
+    }
+    recordFleetClusters(containerUUID, body);
+  }
+
+  void replayFleetClusters(Container *container)
+  {
+    if (container == nullptr) return;
+    container->fleetClustersMissed = false;
+    const auto it = fleetClustersNotices.find(container->plan.uuid);
+    if (it == fleetClustersNotices.end()) return;
+    if (ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::fleetClusters, it->second) && streamIsActive(container))
+      Ring::queueSend(container);
+  }
+
+  void queueCousinProgressToBrain(uint128_t containerUUID, const String& body)
+  {
+    if (brain == nullptr || !streamIsActive(brain) || fleetBrain != brain || fleetBrainIOGeneration != brain->ioGeneration) return;
+    Message::construct(brain->wBuffer, NeuronTopic::cousinProgress, containerUUID, body);
+    Ring::queueSend(brain);
+  }
+
   bytell_hash_map<uint128_t, TaskAttemptJournalRecord> taskAttemptJournal;
   // Each direction's queue must hold every pairing the plan may hold
   // (seedDynamicData defers all of them until forwarding is ready) plus one
@@ -997,6 +1061,48 @@ protected:
     }
   };
   GatewayMACRefresh *gatewayMACRefresh = nullptr;
+
+  // Wrapper keys follow the clock and the outer source address follows the
+  // machine's routes, so look at both for as long as this Neuron runs.
+  class FleetRoutingRefresh final : public TimeoutDispatcher {
+    static constexpr uint32_t intervalMs = 15'000;
+
+    Neuron *owner;
+    TimeoutPacket tick;
+
+    void arm(void)
+    {
+      tick.clear();
+      tick.dispatcher = this;
+      tick.setTimeoutMs(intervalMs);
+      Ring::queueTimeout(&tick);
+    }
+
+  public:
+    explicit FleetRoutingRefresh(Neuron *neuron) : owner(neuron)
+    {
+      arm();
+    }
+
+    void stop(void)
+    {
+      owner = nullptr;
+      Ring::queueCancelTimeout(&tick);
+    }
+
+    void dispatchTimeout(TimeoutPacket *packet) override
+    {
+      if (packet != &tick) return;
+      if (owner == nullptr)
+      {
+        delete this;
+        return;
+      }
+      (void)owner->syncFleetRouting();
+      arm();
+    }
+  };
+  FleetRoutingRefresh *fleetRoutingRefresh = nullptr;
   TimeoutPacket failedContainerArtifactGCTick;
   bool failedContainerArtifactGCTickQueued = false;
   bool failedContainerArtifactGCInFlight = false;
@@ -1039,12 +1145,28 @@ protected:
   // a speedtest on its own.
   bool internetBenchmarkTimersEnabled = false;
   std::shared_ptr<InternetBenchmarkHandoff> internetBenchmarkHandoff;
-  class BackgroundWake;
-  BackgroundWake *internetBenchmarkWake = nullptr;
+  class NeuronWake;
+  NeuronWake *internetBenchmarkWake = nullptr;
+
+  // How worn the drives are, read off the boot path like the benchmark and
+  // published in hardwareProfile.disks. The worker owns only this handoff.
+  struct DiskWearHandoff {
+
+    std::mutex mutex;
+    bool ready = false;
+    std::vector<ProdigyDiskWearReading> disks;
+  };
+
+  // Only boot() enables it: a test's Neuron must not open the host's drives.
+  bool diskWearEnabled = false;
+  std::shared_ptr<DiskWearHandoff> diskWearHandoff;
+  // Only the worker uses it, and there is one at a time.
+  std::shared_ptr<ProdigyDiskWearReader> diskWearReader = std::make_shared<ProdigyDiskWearReader>();
+  NeuronWake *diskWearWake = nullptr;
 
   // Container storage is checked off the ring, because a failing disk can
   // block whoever touches it.
-  BackgroundWake *storageCheckWake = nullptr;
+  NeuronWake *storageCheckWake = nullptr;
   std::shared_ptr<ProdigyStorageCheckHandoff> storageCheckHandoff;
   int64_t storageCheckStartedMs = 0;
   bool storageCheckHangLogged = false;
@@ -1781,6 +1903,13 @@ protected:
       key.port = htons(managementEndpointDelivery.port);
       keys.push_back(key);
     }
+    if (const IPAddress& link = fleetDatapath.routing().link; !link.isNull())
+    {
+      switchboard_host_management6_key key = {};
+      std::memcpy(key.address, link.v6, sizeof(key.address));
+      key.port = htons(uint16_t(ReservedPorts::fleet));
+      keys.push_back(key);
+    }
     bool converged = prodigySyncOverlayPresenceMap(tcx_ingress_program, "host_mgmt6"_ctv, installedHostManagementKeys,
                                                    keys, hostManagementKeyLess);
     if ((installedManagementEndpointAddress == managementEndpointDelivery) == false)
@@ -1813,6 +1942,96 @@ protected:
                  unsigned(managementEndpointDelivery.port), int(removed), int(installed));
     }
     return converged;
+  }
+
+  // The master's machine holds the fleet link address on lo, as it holds the
+  // management endpoint. A machine that is not told to hold it makes sure that
+  // it does not: a former master's address survives a restart of the Neuron.
+  bool syncFleetLinkAddress(void)
+  {
+    const ProdigyFleetRouting& routing = fleetDatapath.routing();
+    auto prefixOf = [](const IPAddress& address) -> IPPrefix {
+      IPPrefix prefix = {};
+      prefix.network = address;
+      prefix.cidr = 128;
+      return prefix;
+    };
+    if (!installedFleetLink.isNull() && !installedFleetLink.equals(routing.link))
+    {
+      if (!removeManagementEndpointLoopbackAddress(prefixOf(installedFleetLink))) return false;
+      absentFleetLink = installedFleetLink;
+      installedFleetLink = {};
+    }
+    if (!routing.link.isNull())
+    {
+      if (installedFleetLink.equals(routing.link)) return true;
+      if (!installManagementEndpointLoopbackAddress(prefixOf(routing.link))) return false;
+      installedFleetLink = routing.link;
+      absentFleetLink = {};
+      return true;
+    }
+    if (routing.tag == 0) return true;
+    IPAddress link = routing.gateway; // the two differ in the last byte (prodigyFleetLinkAddress)
+    link.v6[15] = 2;
+    if (!absentFleetLink.equals(link))
+    {
+      if (!removeManagementEndpointLoopbackAddress(prefixOf(link))) return false;
+      absentFleetLink = link;
+    }
+    return true;
+  }
+
+  // Brings every program in line with the fleet routing the Brain gave, the
+  // clock and the machine's routes. The Brain hears of a routing once, when the
+  // host programs first hold it.
+  bool syncFleetRouting(void)
+  {
+    if (!fleetDatapath.received()) return false;
+    fleetDatapath.refresh(Time::now<TimeResolution::ms>());
+    const bool host = fleetDatapath.syncHost(tcx_ingress_program, switchboard ? switchboard->boundaryRouterProgram() : nullptr);
+    if (announcedFleetForwarding != host)
+    {
+      announcedFleetForwarding = host;
+      applyFleetRoutingToBGP(fleetDatapath.routing(), host);
+    }
+    const bool link = syncFleetLinkAddress();
+    const bool delivery = syncManagementEndpointDelivery();
+    bool converged = host && link && delivery;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->pendingDestroy || container->plan.useHostNetworkNamespace || container->peer_program == nullptr) continue;
+      if (container->fleetGrantsUnsettled) converged = container->syncFleetGrants() && converged;
+      const bool routed = container->syncFleetRoutes();
+      converged = routed && converged;
+      if (routed && hasPendingStartupPairings(uuid)) applyPendingPairings(container);
+    }
+    if (host && unconfirmedFleetRouting != 0 && brain != nullptr && streamIsActive(brain))
+    {
+      Message::construct(brain->wBuffer, NeuronTopic::fleetRouting, unconfirmedFleetRouting);
+      Ring::queueSend(brain);
+      unconfirmedFleetRouting = 0;
+    }
+    return converged;
+  }
+
+  void configureFleetRouting(const String& serialized)
+  {
+    ProdigyFleetRouting routing = {};
+    String copy = serialized;
+    if (!BitseryEngine::deserializeSafe(copy, routing) || !fleetDatapath.adopt(routing, lcsubnet6.dpfx))
+    {
+      basics_log("neuron refused a fleet routing localTag=%u\n", unsigned(lcsubnet6.dpfx));
+      return;
+    }
+    unconfirmedFleetRouting = routing.generation;
+    announcedFleetForwarding.reset();
+    basics_log("neuron fleet routing generation=%llu tag=%u clusters=%u link=%d\n", (unsigned long long)routing.generation,
+               unsigned(routing.tag), unsigned(routing.routes.size()), int(!routing.link.isNull()));
+    (void)syncFleetRouting();
+    if (fleetDatapath.unreachable() != 0)
+      basics_log("neuron has no route with a global source address to %u clusters of its fleet\n", fleetDatapath.unreachable());
+    if (fleetRoutingRefresh == nullptr && Ring::getRingFD() > 0) fleetRoutingRefresh = new FleetRoutingRefresh(this);
   }
 
   bool syncOverlayRoutingPrograms(void)
@@ -1853,6 +2072,7 @@ protected:
     converged = syncSwitchboardBalancerOverlayRoutingProgram() && converged;
     converged = syncContainerOverlayRoutingPrograms() && converged;
     converged = syncManagementEndpointDelivery() && converged;
+    (void)syncFleetRouting(); // a program loaded since then starts with empty maps
     publishOrdinaryPublicForwardingPrefixes();
     return converged;
   }
@@ -2623,6 +2843,7 @@ protected:
       resetContainerLaunchControlForBrainReplacement();
       brain = nullptr;
       resumeHeldContainerReads();
+      fleetAnnouncer.controlLost();
     }
 
     // Keep replaced brain-control stream objects alive until their own close CQE
@@ -2981,16 +3202,16 @@ protected:
 
   // Heap-owned like DeferredHardwareInventoryRetryWake: a canceled timeout may
   // complete after the Neuron is gone, so the packet must outlive it.
-  class BackgroundWake final : public TimeoutDispatcher {
+  class NeuronWake final : public TimeoutDispatcher {
   private:
     Neuron *owner = nullptr;
-    BackgroundWake *Neuron::*slot = nullptr;
-    void (Neuron::*drive)(int64_t nowMs) = nullptr;
+    NeuronWake *Neuron::*slot = nullptr;
+    void (Neuron::*woken)(void) = nullptr;
     TimeoutPacket packet = {};
 
   public:
-    BackgroundWake(Neuron& requestedOwner, BackgroundWake *Neuron::*requestedSlot, void (Neuron::*requestedDrive)(int64_t), uint32_t delayMs)
-        : owner(&requestedOwner), slot(requestedSlot), drive(requestedDrive)
+    NeuronWake(Neuron& requestedOwner, NeuronWake *Neuron::*requestedSlot, void (Neuron::*requestedWoken)(void), uint32_t delayMs)
+        : owner(&requestedOwner), slot(requestedSlot), woken(requestedWoken)
     {
       packet.dispatcher = this;
       packet.setTimeoutMs(delayMs);
@@ -3014,23 +3235,23 @@ protected:
       if (completedOwner != nullptr)
       {
         completedOwner->*slot = nullptr;
-        (completedOwner->*drive)(internetBenchmarkClockMs());
+        (completedOwner->*woken)();
       }
       delete this;
     }
   };
 
+  void abandonNeuronWake(NeuronWake *Neuron::*slot)
+  {
+    if (NeuronWake *wake = std::exchange(this->*slot, nullptr); wake != nullptr)
+    {
+      wake->abandon();
+    }
+  }
+
   static int64_t internetBenchmarkClockMs(void)
   {
     return prodigyMonotonicNs() / 1'000'000LL;
-  }
-
-  void abandonBackgroundWakes(void)
-  {
-    for (BackgroundWake **slot : {&internetBenchmarkWake, &storageCheckWake})
-    {
-      if (BackgroundWake *wake = std::exchange(*slot, nullptr)) wake->abandon();
-    }
   }
 
   void armInternetBenchmarkWake(int64_t delayMs)
@@ -3041,14 +3262,15 @@ protected:
     }
 
     constexpr int64_t maximumDelayMs = 7LL * 24LL * 60LL * 60LL * 1000LL;
-    internetBenchmarkWake = new BackgroundWake(*this, &Neuron::internetBenchmarkWake, &Neuron::driveInternetBenchmark,
-                                               uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
+    internetBenchmarkWake = new NeuronWake(*this, &Neuron::internetBenchmarkWake, &Neuron::driveInternetBenchmarkNow,
+                                           uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
   }
 
   // Take the last check's results, start the next one, and report a failure
   // that stands. A check that hangs holds up only the next one.
-  void driveStorageCheck(int64_t nowMs)
+  void driveStorageCheck(void)
   {
+    const int64_t nowMs = internetBenchmarkClockMs();
     bool running = storageCheckHandoff != nullptr;
     if (running)
     {
@@ -3075,7 +3297,7 @@ protected:
     reportStorageFailure(nowMs);
     if (storageCheckWake == nullptr && Ring::getRingFD() > 0)
     {
-      storageCheckWake = new BackgroundWake(*this, &Neuron::storageCheckWake, &Neuron::driveStorageCheck, prodigyStorageCheckIntervalMs);
+      storageCheckWake = new NeuronWake(*this, &Neuron::storageCheckWake, &Neuron::driveStorageCheck, prodigyStorageCheckIntervalMs);
     }
   }
 
@@ -3142,6 +3364,11 @@ protected:
     const int64_t nowMs = internetBenchmarkClockMs();
     internetBenchmarkSchedule.noteJoined(nowMs);
     driveInternetBenchmark(nowMs);
+  }
+
+  void driveInternetBenchmarkNow(void)
+  {
+    driveInternetBenchmark(internetBenchmarkClockMs());
   }
 
   void driveInternetBenchmark(int64_t nowMs)
@@ -3264,6 +3491,11 @@ protected:
     }
 
     hardwareProfile.network.internet = std::move(benchmark);
+    republishMachineHardwareProfile("internet-benchmark");
+  }
+
+  void republishMachineHardwareProfile(const char *reason)
+  {
     serializeMachineHardwareProfileForBrainTransport(hardwareProfile, serializedHardwareProfile);
     if (thisBrain != nullptr)
     {
@@ -3274,7 +3506,93 @@ protected:
       // The profile frame is the one channel every Brain version accepts.
       brain->initialMachineHardwareProfileQueued = false;
     }
-    (void)queueMachineHardwareProfileToBrainIfReady("internet-benchmark");
+    (void)queueMachineHardwareProfileToBrainIfReady(reason);
+  }
+
+  // Takes a finished reading, or starts one, and sets the next wake.
+  void driveDiskWear(void)
+  {
+    static constexpr uint32_t everyMs = 6 * 60 * 60 * 1000, pollMs = 1'000;
+    if (diskWearEnabled == false || diskWearWake != nullptr)
+    {
+      return;
+    }
+    uint32_t delayMs = pollMs;
+    if (diskWearHandoff == nullptr)
+    {
+      startDiskWearWorker();
+    }
+    else
+    {
+      std::unique_lock<std::mutex> lock(diskWearHandoff->mutex);
+      if (diskWearHandoff->ready)
+      {
+        const std::vector<ProdigyDiskWearReading> disks = std::move(diskWearHandoff->disks);
+        lock.unlock();
+        diskWearHandoff.reset();
+        completeDiskWear(disks);
+        delayMs = everyMs;
+      }
+    }
+    if (Ring::getRingFD() > 0)
+    {
+      diskWearWake = new NeuronWake(*this, &Neuron::diskWearWake, &Neuron::driveDiskWear, delayMs);
+    }
+  }
+
+  virtual void startDiskWearWorker(void)
+  {
+    diskWearHandoff = std::make_shared<DiskWearHandoff>();
+    std::vector<ProdigyDiskWearReading> disks;
+    for (const MachineDiskHardwareProfile& disk : hardwareProfile.disks)
+    {
+      // The others are filesystems on these.
+      if (ProdigyDiskWearReading reading = ProdigyDiskWearReading::of(disk); reading.path.starts_with("/dev/")) disks.push_back(std::move(reading));
+    }
+    std::thread([handoff = diskWearHandoff, reader = diskWearReader, disks = std::move(disks)]() mutable {
+      static constexpr auto directory = "/var/lib/prodigy"_ctv;
+      String path = {}, text = {}, failure = {};
+      path.snprintf<"{}/disk-wear"_ctv>(directory);
+      ProdigyDiskWearHistory history = {};
+      std::ifstream file(path.c_str());
+      history.load(file);
+      if (prodigyReadDiskWear(disks, *reader, history, Time::now<TimeResolution::ms>()))
+      {
+        text.assign(history.text());
+        if (!ContainerStore::ensureDirectoryTree(directory, 0755, &failure) || !ContainerStore::atomicWriteRuntimeFile(path, text, &failure))
+          std::fprintf(stderr, "could not keep the disk wear history: %s\n", failure.c_str());
+      }
+      std::lock_guard<std::mutex> lock(handoff->mutex);
+      handoff->disks = std::move(disks);
+      handoff->ready = true;
+    }).detach();
+  }
+
+  // Publishes what is new. The counters move with every write, so those alone
+  // go out once a day.
+  void completeDiskWear(const std::vector<ProdigyDiskWearReading>& disks)
+  {
+    static constexpr int64_t dayMs = 24LL * 60 * 60 * 1000;
+    bool changed = false;
+    for (const ProdigyDiskWearReading& read : disks)
+    {
+      basics_log("neuron disk wear %s model=%s %s\n", read.name.c_str(), read.model.c_str(), prodigyDescribeDiskWear(read.wear).c_str());
+      for (MachineDiskHardwareProfile& disk : hardwareProfile.disks)
+      {
+        // The inventory can have changed while the worker read.
+        if (!read.isOf(disk)) continue;
+        if (MachineDiskWear known = {}; prodigyDiskWear(disk, known))
+        {
+          if (known.outlasts(read.wear) || (known.sameFinding(read.wear) && read.wear.readAtMs - known.readAtMs < dayMs)) continue;
+        }
+        prodigySetDiskWear(disk, read.wear);
+        changed = true;
+      }
+    }
+    if (changed)
+    {
+      republishMachineHardwareProfile("disk-wear");
+    }
   }
 
   void armDeferredHardwareInventoryWakePoll(void)
@@ -3668,6 +3986,8 @@ protected:
     {
       measuredInternet = std::move(hardwareProfile.network.internet);
     }
+    // The inventory does not read the drives' wear either.
+    const bool keepDiskWear = prodigyCopyDiskWear(hardwareProfile, result.hardware, false);
     hardwareProfile = std::move(result.hardware);
     if (prodigyMachineHardwareInventoryReady(hardwareProfile))
       prodigyTraceMachineStage("neuron-inventory-ready", uuid);
@@ -3678,6 +3998,9 @@ protected:
     {
       // A later inventory pass does not re-measure; keep the last result.
       hardwareProfile.network.internet = std::move(measuredInternet);
+    }
+    if (keepMeasuredInternet || keepDiskWear)
+    {
       serializeMachineHardwareProfileForBrainTransport(hardwareProfile, serializedHardwareProfile);
     }
     resetDeferredHardwareInventoryRetry();
@@ -3726,6 +4049,7 @@ protected:
       // The boot-path inventory deliberately skips benchmarks. The machine
       // has joined: schedule its Internet measurement off that path.
       noteInternetBenchmarkJoined();
+      driveDiskWear();
     }
     PRODIGY_DEBUG_LOG(
                  "neuron deferred hardware adopt-end brainPresent=%d brainActive=%d queued=%d serializedBytes=%llu fd=%d fslot=%d pendingSend=%d pendingRecv=%d tlsNegotiated=%d peerVerified=%d\n",
@@ -4981,6 +5305,7 @@ protected:
   void deliverMissedContainerState(Container *container)
   {
     if (container->singleHolderMissed) replaySingleHolderNotices(container);
+    if (container->fleetClustersMissed) replayFleetClusters(container);
     applyPendingPairings(container);
     applyPendingCredentialRefreshes(container);
     for (const String& notice : container->statefulShardGroupsMissed)
@@ -5000,11 +5325,17 @@ protected:
       if (!knowsSingleHolderNotice(container->plan.uuid, notice)) recordSingleHolderNotice(container->plan.uuid, notice);
       container->singleHolderMissed = true;
     }
+    if (left.fleetClusters.size() > 0)
+    {
+      if (!fleetClustersNotices.contains(container->plan.uuid)) recordFleetClusters(container->plan.uuid, left.fleetClusters);
+      container->fleetClustersMissed = true;
+    }
     Vector<String> since = std::move(container->statefulShardGroupsMissed);
     container->statefulShardGroupsMissed = std::move(left.shardGroups);
     for (String& notice : since) prodigyKeepStatefulShardGroupsNotice(container->statefulShardGroupsMissed, std::move(notice));
 
     if (container->singleHolderMissed) replaySingleHolderNotices(container);
+    if (container->fleetClustersMissed) replayFleetClusters(container);
     container->wBuffer.append(left.changes);
     if (left.resize.size() > 0 && containerHoldsResizeGrant(container, left.resizeRequest)) container->wBuffer.append(left.resize);
     if (container->wormholesMissed == false) container->wBuffer.append(left.wormholes);
@@ -5577,6 +5908,19 @@ protected:
     switchboard->syncContainerProgramRuntimeState(container->peer_program, container->primary_program);
   }
 
+  // Keeps a BGP configuration that uses this machine's own addresses in step
+  // with them. Applying an unchanged one does nothing.
+  void followBGPAddresses(NeuronBGPConfigurationRetry retry)
+  {
+    bgpFollowsOwnAddresses = retry == NeuronBGPConfigurationRetry::followOwnAddresses;
+    if (!bgpFollowsOwnAddresses || bgpAddressTickQueued) return;
+    bgpAddressTick.clear();
+    bgpAddressTick.originator = this;
+    bgpAddressTick.setTimeoutMs(bgpAddressTickMs);
+    bgpAddressTickQueued = true;
+    Ring::queueTimeout(&bgpAddressTick);
+  }
+
   NeuronBGPRuntime *ensureBGP(void)
   {
     if (!bgp)
@@ -5584,8 +5928,9 @@ protected:
       bgp = std::make_unique<NeuronBGPRuntime>();
 
       NeuronBGPConfig config = {};
-      (void)iaas->gatherBGPConfig(config, eth, private4);
+      const NeuronBGPConfigurationRetry retry = iaas->gatherBGPConfig(config, eth, private4);
       bgp->configure(config);
+      followBGPAddresses(retry);
     }
 
     return bgp.get();
@@ -6190,6 +6535,51 @@ protected:
     Vector<IPPrefix> confirmed;
     if (switchboard) switchboard->confirmedOrdinaryRoutableSubnets(confirmed);
     bgp->setOrdinaryPublicForwardingPrefixes(confirmed);
+  }
+
+  void armFleetAnnounceTick(void)
+  {
+    if (fleetAnnounceTickQueued || !fleetAnnouncer.active(bgp.get())) return;
+    fleetAnnounceTick.clear();
+    fleetAnnounceTick.originator = this;
+    fleetAnnounceTick.setTimeoutMs(NeuronFleetAnnouncer::tickMs);
+    fleetAnnounceTickQueued = true;
+    Ring::queueTimeout(&fleetAnnounceTick);
+  }
+
+  // Tells the master what this machine announces once that changed.
+  void reportFleetAnnouncing(void)
+  {
+    ProdigyFleetAnnouncing announcing = {};
+    if (brain == nullptr || !streamIsActive(brain) || !fleetAnnouncer.report(bgp.get(), announcing)) return;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, announcing);
+    Message::construct(brain->wBuffer, NeuronTopic::fleetAnnouncing, serialized);
+    Ring::queueSend(brain);
+  }
+
+  // The master's fleet state, once the gateway programs follow it.
+  // `gatewayForwarding`: they do, and unwrap for the cluster's own slice.
+  void applyFleetRoutingToBGP(const ProdigyFleetRouting& routing, bool gatewayForwarding)
+  {
+    ensureBGP()->setFleetRouting(routing, gatewayForwarding);
+    fleetAnnouncer.routingReceived();
+    reportFleetAnnouncing();
+    armFleetAnnounceTick();
+  }
+
+  uint32_t withdrawFleetSharedForRestart(void) override
+  {
+    const uint32_t waitMs = fleetAnnouncer.prepareRestart(bgp.get(), int64_t(monotonicNowNs() / 1'000'000ULL));
+    reportFleetAnnouncing();
+    armFleetAnnounceTick();
+    return waitMs;
+  }
+
+  void announceFleetSharedAgain(void) override
+  {
+    fleetAnnouncer.restartCancelled(bgp.get());
+    reportFleetAnnouncing();
   }
 
   bool ensurePrivateOverlayHostRoutingReady(String *failureReport = nullptr)
@@ -7248,7 +7638,9 @@ public:
   {
     stopStorageTelemetry.store(true, std::memory_order_relaxed);
     resetDeferredHardwareInventoryRetry();
-    abandonBackgroundWakes();
+    abandonNeuronWake(&Neuron::internetBenchmarkWake);
+    abandonNeuronWake(&Neuron::diskWearWake);
+    abandonNeuronWake(&Neuron::storageCheckWake);
     asyncOperationLifetime.reset();
     bgpConfigurationRefresh.reset();
     // Cancel HostTask awaiters before their retained containers or this Ring
@@ -7267,6 +7659,12 @@ public:
     {
       GatewayMACRefresh *refresh = gatewayMACRefresh;
       gatewayMACRefresh = nullptr;
+      refresh->stop();
+    }
+    if (fleetRoutingRefresh)
+    {
+      FleetRoutingRefresh *refresh = fleetRoutingRefresh;
+      fleetRoutingRefresh = nullptr;
       refresh->stop();
     }
     detachAdditionalIngressForShutdown();
@@ -7760,8 +8158,11 @@ public:
     ensureFailedContainerArtifactGCTickQueued();
     prodigyLoadInternetBenchmarkPolicyFromEnvironment(internetBenchmarkSchedule.policy);
     internetBenchmarkTimersEnabled = true;
+    // Test machines share their host's drives.
+    const char *devMode = std::getenv("PRODIGY_DEV_MODE");
+    diskWearEnabled = devMode == nullptr || std::strcmp(devMode, "1") != 0;
     beginDeferredHardwareInventoryCollection();
-    driveStorageCheck(internetBenchmarkClockMs());
+    driveStorageCheck();
   }
 
   void sendOrQueue(NeuronTopic topic, const String& payload)
@@ -8779,6 +9180,14 @@ public:
           else queuePairingHandoverAnswerToBrain(container->plan.uuid, prodigyReadPairingHandoverField<uint128_t>(args), true);
           break;
         }
+      case ContainerTopic::cousinProgress:
+        {
+          // Validated above. The container repeats it, so nothing is kept.
+          String body = {};
+          body.setInvariant(args, uint64_t(terminal - args));
+          queueCousinProgressToBrain(container->plan.uuid, body);
+          break;
+        }
       case ContainerTopic::panel:
         {
           // Validated above: requestID(8) and a well-formed answer.
@@ -9502,7 +9911,7 @@ public:
     return true;
   }
 
-  void queueBundleExecRetry(void)
+  void queueBundleExecRetry(uint32_t delayMs = 10)
   {
     if (bundleExecRetryTickQueued)
     {
@@ -9510,7 +9919,7 @@ public:
     }
     bundleExecRetryTick.clear();
     bundleExecRetryTick.originator = this;
-    bundleExecRetryTick.setTimeoutMs(10);
+    bundleExecRetryTick.setTimeoutMs(delayMs);
     Ring::queueTimeout(&bundleExecRetryTick);
     bundleExecRetryTickQueued = true;
   }
@@ -9863,6 +10272,7 @@ public:
       // The private overlay's links stay attached, and nothing before the next
       // container launch would prove them again: it remains ready.
       if (bgp) bgp->resetPublicRoutablePrefixes();
+      armFleetAnnounceTick();
       // The overlay config is not part of the reset. Only the master's next
       // configureSwitchboardOverlayRoutes replaces it: a promoted master
       // withholds that until it has accounted for every machine, and serving
@@ -10200,6 +10610,7 @@ public:
     acceptedWorkerBundleTransitionOperationID = 0;
     validatedWorkerBundleTransition = {};
     validatedWorkerBundleTransitionIOGeneration = 0;
+    announceFleetSharedAgain();
     std::fprintf(stderr, "neuron protected bundle exec refused before quiescence: %s\n", reason);
   }
 
@@ -10429,6 +10840,11 @@ public:
       }
       if (!workerExecInstall)
       {
+        if (const uint32_t waitMs = withdrawFleetSharedForRestart(); waitMs > 0)
+        {
+          queueBundleExecRetry(waitMs);
+          return;
+        }
         prepareProtectedWorkerExec();
         return;
       }
@@ -11264,7 +11680,7 @@ protected:
     if (streamIsActive(brain)) Ring::queueSend(brain);
     // A master drops an earlier storage report when it reads this inventory.
     storageFailureReportedOn = 0;
-    reportStorageFailure(Time::now<TimeResolution::ms>());
+    reportStorageFailure(internetBenchmarkClockMs());
   }
 
   // The container may still use a generation that this Neuron has replaced,
@@ -11990,6 +12406,7 @@ protected:
         bgp = std::make_unique<NeuronBGPRuntime>();
       }
       bgp->configure(bgpConfig);
+      followBGPAddresses(configurationRetry);
 
       if (bgpConfig.enabled)
       {
@@ -13260,6 +13677,9 @@ public:
                 {
                   osUpdateProcess.requestStream = requestStream;
                   osUpdateProcess.requestGeneration = requestGeneration;
+                  fleetAnnouncer.updateStarted(bgp.get(), int64_t(monotonicNowNs() / 1'000'000ULL));
+                  reportFleetAnnouncing();
+                  armFleetAnnounceTick();
                   return;
                 }
                 if (failure.empty()) failure.assign("OS update persistence failed"_ctv);
@@ -13627,6 +14047,29 @@ public:
           else if (sendSingleHolderNotice(container, notice)) Ring::queueSend(container);
           break;
         }
+      case NeuronTopic::fleetClusters:
+        {
+          // containerUUID(16) body{4}: relayed unchanged to that container.
+          if (!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, args, terminal)) break;
+          uint128_t containerUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          String body;
+          Message::extractToStringView(args, body);
+          fleetBrain = brain;
+          fleetBrainIOGeneration = brain == nullptr ? 0 : brain->ioGeneration;
+          auto live = containers.find(containerUUID);
+          if (live == containers.end())
+          {
+            keepFleetClustersForLaunch(containerUUID, body);
+            break;
+          }
+          Container *container = live->second;
+          if (container == nullptr || container->pendingDestroy) break;
+          recordFleetClusters(containerUUID, body);
+          if (streamIsActive(container)) replayFleetClusters(container);
+          else container->fleetClustersMissed = true;
+          break;
+        }
       case NeuronTopic::updateContainerInPlace:
         {
           // containerUUID(16) bootstrap{4}
@@ -13842,6 +14285,13 @@ public:
           }
           managementEndpointDelivery = delivery;
           (void)syncManagementEndpointDelivery();
+          break;
+        }
+      case NeuronTopic::fleetRouting:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          configureFleetRouting(serialized);
           break;
         }
       case NeuronTopic::openSwitchboardWormholes:
@@ -14945,6 +15395,7 @@ public:
       if (infop.si_code == CLD_EXITED && infop.si_status == osUpdateLauncherForkFailedStatus)
       {
         operatingSystemUpdateLaunchFailed();
+        announceFleetSharedAgain();
         reportOSUpdateNotStarted(requestStream, requestGeneration, "OS update command could not be forked"_ctv);
       }
       return;
@@ -15422,6 +15873,29 @@ public:
       return;
     }
 
+    if (packet == &fleetAnnounceTick)
+    {
+      fleetAnnounceTickQueued = false;
+      if (result == -ECANCELED) return;
+      const int64_t nowMs = int64_t(monotonicNowNs() / 1'000'000ULL);
+      if (fleetAnnouncer.awaitsUpdate() && operatingSystemUpdateRunning()) fleetAnnouncer.updateRunning(nowMs);
+      fleetAnnouncer.tick(bgp.get(), nowMs);
+      reportFleetAnnouncing();
+      armFleetAnnounceTick();
+      return;
+    }
+
+    if (packet == &bgpAddressTick)
+    {
+      bgpAddressTickQueued = false;
+      if (result == -ECANCELED || !bgpFollowsOwnAddresses || !bgp) return;
+      NeuronBGPConfig bgpConfig = {};
+      const NeuronBGPConfigurationRetry retry = iaas->gatherBGPConfig(bgpConfig, eth, private4);
+      bgp->configure(bgpConfig);
+      followBGPAddresses(retry);
+      return;
+    }
+
     if (packet == &bgpIPv6ReadinessRetryTick)
     {
       bgpIPv6ReadinessRetryQueued = false;
@@ -15848,6 +16322,7 @@ public:
     adoptContainerControl(container);
 
     replaySingleHolderNotices(container);
+    replayFleetClusters(container);
     applyPendingPairings(container);
     applyPendingCredentialRefreshes(container);
     ensureMetricsTickQueued();
@@ -15862,6 +16337,7 @@ public:
     refreshLocalIngressAdmission(container);
     forgetContainerProcessIDs(container);
     singleHolderNotices.erase(container->plan.uuid);
+    fleetClustersNotices.erase(container->plan.uuid);
     dropPendingContainerPayloads(container->plan.uuid);
     metricSampleStateByContainer.erase(container->plan.uuid);
     if (storageTelemetryCursorSet && storageTelemetryCursor == container->plan.uuid)

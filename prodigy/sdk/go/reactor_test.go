@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"reflect"
 	"runtime"
 	"syscall"
 	"testing"
@@ -209,6 +210,62 @@ func TestReactorHandleSendsRuntimeReadyOnce(t *testing.T) {
 		t.Fatalf("unexpected close event: err=%v event=%+v", err, event)
 	}
 	_ = hub.Close()
+}
+
+type fleetDispatch struct {
+	DispatchBase
+	notices chan<- FleetClusters
+}
+
+func (dispatch fleetDispatch) FleetClusters(_ *NeuronHub, notice FleetClusters) {
+	dispatch.notices <- notice
+}
+
+func TestReactorHandleFleetClusters(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	notices := make(chan FleetClusters, 1)
+	hub, err := NewNeuronHubFromParameters(fleetDispatch{notices: notices}, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	defer hub.Close()
+	reactor := NewReactor[reactorEvent]()
+	handle, err := reactor.AttachNeuron(hub)
+	if err != nil {
+		t.Fatalf("attach neuron: %v", err)
+	}
+
+	// The report before the notice sends nothing, so the first bytes are those
+	// of the one after it.
+	early := sendingProgress
+	early.State = CousinStreamWaiting
+	if err := handle.ReportCousinProgress(early); err != nil {
+		t.Fatalf("report before the notice: %v", err)
+	}
+	if _, err := syscall.Write(peer, fixtureBytes(t, "frame.fleet_clusters.three.bin")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	notice := <-notices
+	if latest, known := handle.FleetClusters(); !known || !reflect.DeepEqual(latest, notice) || latest.LocalTag != 23 {
+		t.Fatalf("latest = %#v, notice = %#v", latest, notice)
+	}
+	if err := handle.ReportCousinProgress(sendingProgress); err != nil {
+		t.Fatalf("report: %v", err)
+	}
+	expected := fixtureBytes(t, "frame.cousin_progress.sending.bin")
+	got := make([]byte, len(expected))
+	if _, err := io.ReadFull(fdReader(peer), got); err != nil || string(got) != string(expected) {
+		t.Fatalf("read %x, %v, want %x", got, err, expected)
+	}
+
+	_ = syscall.Close(peer)
+	if event, err := reactor.Wait(); err != nil || event.Neuron == nil || *event.Neuron != NeuronEventClosed {
+		t.Fatalf("unexpected close event: err=%v event=%+v", err, event)
+	}
 }
 
 type handoverDispatch struct {

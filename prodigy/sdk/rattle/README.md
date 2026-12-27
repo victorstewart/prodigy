@@ -4,7 +4,7 @@ A container's side of the Prodigy control protocol, and paired-service AEGIS-128
 
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `8`
+- Wire protocol version: `9`
 
 **Experimental.** Rattle is a research preview that its own README says not to use in production. It runs on x86-64 Linux with AVX2 alone, and this SDK is not published anywhere.
 
@@ -41,11 +41,12 @@ Your own module needs the same `local_path_override` for `rattle`, one for `prod
 - **All four crates are safe:** they have no undefined behavior, if their C functions keep what [`aegis/src/ffi.rt`](aegis/src/ffi.rt) and [`cpu/src/affinity.rt`](cpu/src/affinity.rt) say.
 - **`prodigy_wire` is total:** no input makes a decoder panic or loop. That leaves out running out of stack or heap.
 - **Sizes are checked first:** an array has at most 16,384 items, and no more than the bytes that are left could hold. A frame has at most 256 MiB.
-- **A decoder doesn't misread:** what it returns has exactly the bytes that it read as its encoding, and the encoder writes those bytes. [`wire/specs/Lib.antt`](wire/specs/Lib.antt) gives the encodings. This covers frames, also as `FrameDecoder` cuts them from a stream (a frame's padding bytes may hold anything), pairings, resizes, retirements, single-holder notices, pairing handovers, TLS identities and resumption snapshots, and what credential failures and statistics are written as.
+- **A decoder doesn't misread:** what it returns has exactly the bytes that it read as its encoding, and the encoder writes those bytes. [`wire/specs/Lib.antt`](wire/specs/Lib.antt) gives the encodings. This covers frames, also as `FrameDecoder` cuts them from a stream (a frame's padding bytes may hold anything), pairings, resizes, retirements, single-holder notices, pairing handovers, TLS identities and resumption snapshots, and what credential failures, cousin progress and statistics are written as.
 
 These are only tested, by the shared fixtures and `//conformance`:
 
 - The encodings of `ApiCredential`, whose metadata is an unordered map, and so of `CredentialBundle`, `CredentialDelta` and `ContainerParameters`. Reading them is still total.
+- What a fleet notice decodes to. Reading it is still total.
 - That a decoder accepts every valid encoding.
 - What the hub does, and everything that the C code computes, the cipher included.
 
@@ -83,6 +84,7 @@ fn main() -> std::io::Result<()>
 - The hub is blocking and has no reactor. To drive your own, use `NeuronHub::without_transport`, `handle_bytes` and `drain_outbound_bytes`, and write `reattach_frames` first on each new connection.
 - Addresses, secrets and UUIDs are `[u8; 16]`, in wire order.
 - An application can take part in [pairing handovers](../INTERFACES.md#pairing-handover), which let Prodigy move it to another advertiser without cutting off requests in flight. Call `declare_pairing_handover()` once. When `Dispatch::pairing_handover(hub, handover)` is called, send new work on the replacement, finish what is in flight on the retiring pairing, close that connection, then call `confirm_pairing_handover(&handover.retiring)`. Inside a callback, use `queue_pairing_handover_declaration()` and `queue_pairing_handover_confirmation(&retiring)`. `PairingBook::apply_pairing_handover(&retiring, &replacement)` records the notice, and `PairingBook::is_retiring(&secret)` is then true until either pairing is revoked. This is optional.
+- An application whose plan has a `fleet` section learns the clusters it runs in from the [fleet notice](../INTERFACES.md#fleet-clusters). `Dispatch::fleet_clusters(hub, notice)` reports every change, and `NeuronHub::fleet_clusters()` returns the latest one, or `None` before the first. A store reports how far each stream to or from another cluster has got with `report_cousin_progress(&progress)`; inside a callback, use `queue_cousin_progress(&progress)`. Nothing is sent until the connection has carried a notice.
 
 [`examples/mesh_pingpong`](examples/mesh_pingpong/src/main.rt) is the runtime-integrated example, and needs a deployment. [`examples/aegis_roundtrip`](examples/aegis_roundtrip/src/main.rt) runs alone.
 

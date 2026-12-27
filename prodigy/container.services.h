@@ -4,6 +4,7 @@
 // retained-container recovery.  Callers still own port allocation, mesh
 // activation, and any mutable deployment bookkeeping.
 
+#include <algorithm>
 #include <cstring>
 
 #include <prodigy/types.h>
@@ -213,9 +214,14 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   else if (context.advertiseClient && prodigyStatefulGreenClientReservation(
                deployment.stateful.writerMode == StatefulWriterMode::allMasters, context.topology))
     addAdvertisement(context.roles.client, ContainerState::none);
+  // Members in other clusters take the writes from there
+  // (prodigy/brain/fleet.pairing.h).
+  const bool cousins = !deployment.stateful.neverShard || deployment.fleet.replicate;
+  const bool declaredCousin = std::any_of(definitions.advertisements.begin(), definitions.advertisements.end(),
+      [&](const Advertisement& advertisement) { return advertisement.service == context.roles.cousin; });
+  if (cousins && context.roles.cousin != 0 && !materializedProtectedCousin && !(deployment.stateful.neverShard && declaredCousin))
+    addAdvertisement(context.roles.cousin, ContainerState::scheduled);
   if (!deployment.stateful.neverShard) {
-    if (context.roles.cousin != 0 && !materializedProtectedCousin)
-      addAdvertisement(context.roles.cousin, ContainerState::scheduled);
     if (context.roles.sharding != 0)
       addAdvertisement(context.roles.sharding, ContainerState::healthy);
   }

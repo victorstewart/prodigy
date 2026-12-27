@@ -878,6 +878,119 @@ static void test_direct_calls_wait_behind_queued_frames(void)
   expect_true(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0, "pipe close failed");
 }
 
+static void step_reactor(prodigy_io_uring_reactor *reactor, int readable_fd, const char *message)
+{
+  prodigy_io_uring_reactor_event event;
+
+  usleep(20000);
+  expect_true(prodigy_io_uring_reactor_once_readable(reactor, readable_fd, 5u) == PRODIGY_RESULT_OK, "watch failed");
+  expect_true(prodigy_io_uring_reactor_next(reactor, &event) == PRODIGY_RESULT_OK, message);
+}
+
+/* Cousin progress goes out only once this connection has carried a fleet
+ * notice, and never while the reactor waits for a restarted Neuron. */
+static void test_cousin_progress(void)
+{
+  const prodigy_cousin_progress progress = {
+      .from_tag = 23u,
+      .to_tag = 7u,
+      .state = PRODIGY_COUSIN_STREAM_STREAMING,
+      .bytes_behind = UINT64_C(0x1112131415161718),
+      .oldest_waiting_ms = 1500u};
+  prodigy_cousin_progress stray = progress;
+  prodigy_cousin_progress invalid = progress;
+  reactor_thread_state state;
+  prodigy_io_uring_neuron_handle handle;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_bytes stream;
+  struct sockaddr_un address;
+  char directory[] = "/tmp/prodigy-c-reactor-fleet-XXXXXX";
+  char fd_text[32];
+  pthread_t thread;
+  uint8_t byte = 1u;
+  int sockets[2] = {-1, -1};
+  int pipe_fds[2] = {-1, -1};
+  int listener = -1;
+  int neuron = -1;
+  int round = 0;
+
+  stray.state = PRODIGY_COUSIN_STREAM_WAITING;
+  invalid.to_tag = invalid.from_tag;
+  memset(&state, 0, sizeof(state));
+  memset(&stream, 0, sizeof(stream));
+  expect_true(mkdtemp(directory) != NULL, "mkdtemp failed");
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "%s/neuron.sock", directory);
+  listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(listener >= 0 && bind(listener, (const struct sockaddr *)&address, sizeof(address)) == 0 && listen(listener, 4) == 0, "listener failed");
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+  expect_true(pipe(pipe_fds) == 0, "pipe failed");
+  write_all(pipe_fds[1], &byte, 1u);
+
+  snprintf(fd_text, sizeof(fd_text), "%d", listener);
+  expect_true(setenv("PRODIGY_NEURON_LISTENER_FD", fd_text, 1) == 0, "listener setenv failed");
+  hub = create_hub(sockets[0]);
+  expect_true(unsetenv("PRODIGY_NEURON_LISTENER_FD") == 0, "listener unsetenv failed");
+  state.reactor = prodigy_io_uring_reactor_create();
+  expect_true(state.reactor != NULL, "reactor creation failed");
+  expect_true(prodigy_io_uring_reactor_attach_neuron(state.reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "attach failed");
+
+  expect_true(
+      prodigy_io_uring_neuron_report_cousin_progress(NULL, &progress) == PRODIGY_RESULT_ARGUMENT &&
+          prodigy_io_uring_neuron_report_cousin_progress(&handle, &invalid) == PRODIGY_RESULT_ARGUMENT,
+      "malformed cousin progress accepted");
+  expect_true(prodigy_io_uring_neuron_report_cousin_progress(&handle, &stray) == PRODIGY_RESULT_OK, "early cousin progress failed");
+  write_fixture(sockets[1], "frame.fleet_clusters.three.bin");
+  for (round = 0; round < 20 && prodigy_neuron_hub_fleet_clusters(hub) == NULL; round += 1)
+  {
+    step_reactor(state.reactor, pipe_fds[0], "next while reading the fleet notice failed");
+  }
+  expect_true(prodigy_neuron_hub_fleet_clusters(hub) != NULL, "fleet notice not kept");
+  expect_true(prodigy_io_uring_neuron_report_cousin_progress(&handle, &progress) == PRODIGY_RESULT_OK, "cousin progress failed");
+  for (round = 0; round < 3; round += 1)
+  {
+    step_reactor(state.reactor, pipe_fds[0], "next while reporting failed");
+  }
+  expect_fixture(sockets[1], "frame.cousin_progress.sending.bin", "cousin progress mismatch");
+
+  expect_true(close(sockets[1]) == 0, "close neuron stream failed");
+  sockets[1] = -1;
+  for (round = 0; round < 20 && state.reactor->neurons[0]->accepting == 0u; round += 1)
+  {
+    step_reactor(state.reactor, pipe_fds[0], "next while disconnecting failed");
+  }
+  expect_true(state.reactor->neurons[0]->accepting == 1u, "reactor did not wait on the listener");
+  expect_true(
+      prodigy_io_uring_neuron_report_cousin_progress(&handle, &stray) == PRODIGY_RESULT_OK &&
+          state.reactor->neurons[0]->held_bytes == 0u && prodigy_neuron_hub_fleet_clusters(hub) != NULL,
+      "cousin progress held while disconnected");
+
+  neuron = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(neuron >= 0 && connect(neuron, (const struct sockaddr *)&address, sizeof(address)) == 0, "reconnect failed");
+  for (round = 0; round < 20 && state.reactor->neurons[0]->accepting != 0u; round += 1)
+  {
+    step_reactor(state.reactor, pipe_fds[0], "next while reconnecting failed");
+  }
+  expect_true(prodigy_io_uring_neuron_report_cousin_progress(&handle, &stray) == PRODIGY_RESULT_OK, "early cousin progress failed");
+  append_frame(&stream, PRODIGY_CONTAINER_TOPIC_PING);
+  write_all(neuron, stream.data, stream.size);
+  prodigy_bytes_free(&stream);
+  append_frame(&stream, PRODIGY_CONTAINER_TOPIC_STOP);
+  expect_true(pthread_create(&thread, NULL, run_reactor, &state) == 0, "reactor thread failed");
+  expect_fixture(neuron, "frame.ping.empty.bin", "a restarted neuron heard cousin progress first");
+  write_all(neuron, stream.data, stream.size);
+  prodigy_bytes_free(&stream);
+  expect_true(pthread_join(thread, NULL) == 0, "reactor thread join failed");
+  expect_true(state.result == PRODIGY_RESULT_OK && state.shutdown_events == 1, "stop not reported");
+
+  prodigy_io_uring_reactor_destroy(state.reactor);
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(neuron) == 0 && close(sockets[0]) == 0 && close(listener) == 0, "close failed");
+  expect_true(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0, "pipe close failed");
+  expect_true(unlink(address.sun_path) == 0 && rmdir(directory) == 0, "path cleanup failed");
+}
+
 int main(void)
 {
   test_watch_slots();
@@ -888,6 +1001,7 @@ int main(void)
   test_signals_while_disconnected_are_not_duplicated();
   test_pairing_handover();
   test_direct_calls_wait_behind_queued_frames();
+  test_cousin_progress();
   puts("c io_uring reactor self-test passed");
   return 0;
 }

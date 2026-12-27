@@ -949,8 +949,9 @@ static std::vector<uint8_t> makeIPv6L4EthernetFrame(const uint8_t source[16],
 }
 
 // This loads the actual host egress program but does not attach or pin it.
-// A local low-8 alias must never route a remote full identity after its exact
-// and datacenter route entries have been withdrawn.
+// An exact route carries a container's packet inside its own cluster only. For
+// another cluster the sending container's program wraps the packet, so here no
+// route of any kind may let one out, and neither may a local low-8 alias.
 static int runOverlayRemoteWithdrawalOnly(void)
 {
   TestSuite suite = {};
@@ -1023,12 +1024,19 @@ static int runOverlayRemoteWithdrawalOnly(void)
 
   uint32_t action = 0;
   uint32_t outputBytes = 0;
+  local_container_subnet6 subnet = {};
+  subnet.dpfx = 2;
+  egress.setArrayElement("lc_subnet"_ctv, 0, subnet);
   suite.expect(updateProgramMapElement(egress,
                                        "ovl_mach_full"_ctv,
                                        switchboardMakeOverlayMachineRouteKey(remoteIdentity),
                                        localAlias) &&
                    run(action, outputBytes) && action == TC_ACT_OK && outputBytes > frame.size(),
-               "switchboard_overlay_remote_withdrawal_exact_remote_identity_forwards");
+               "switchboard_overlay_remote_withdrawal_exact_identity_forwards_inside_its_cluster");
+  subnet.dpfx = 1;
+  egress.setArrayElement("lc_subnet"_ctv, 0, subnet);
+  suite.expect(run(action, outputBytes) && action == TC_ACT_SHOT && outputBytes == frame.size(),
+               "switchboard_overlay_remote_withdrawal_exact_remote_identity_never_leaves_unwrapped");
   suite.expect(erase("ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(remoteIdentity)),
                "switchboard_overlay_remote_withdrawal_removes_remote_exact_identity");
 
@@ -1040,8 +1048,8 @@ static int runOverlayRemoteWithdrawalOnly(void)
                                        "ovl_site_rts_v2"_ctv,
                                        switchboardMakeOverlayMachineRouteKey(remoteSite),
                                        siteRoutes) &&
-                   run(action, outputBytes) && action == TC_ACT_OK && outputBytes > frame.size(),
-               "switchboard_overlay_remote_withdrawal_remote_site_route_forwards");
+                   run(action, outputBytes) && action == TC_ACT_SHOT && outputBytes == frame.size(),
+               "switchboard_overlay_remote_withdrawal_remote_site_route_never_leaves_unwrapped");
   suite.expect(erase("ovl_site_rts_v2"_ctv, switchboardMakeOverlayMachineRouteKey(remoteSite)),
                "switchboard_overlay_remote_withdrawal_removes_remote_site_route");
 
@@ -9412,6 +9420,7 @@ static void exerciseContainerIngressHasNoGatewayBypass(TestSuite& suite)
   container_tcp_authorization grant = {UINT64_MAX, 1, 0};
   suite.expect(updateProgramMapElement(ingress, "ct_tcp_flows"_ctv, key, active) &&
                runIngress(ptb, 0, output) == NETKIT_DROP, "ptb_cross_site_requires_live_grant");
+  key.port16[0] = 0; // the grant of a subscriber covers each of its own ports
   suite.expect(updateProgramMapElement(ingress, "ct_tcp_grants"_ctv, key, grant) &&
                runIngress(ptb, 0, output) == NETKIT_PASS, "ptb_allows_minimal_quote_for_granted_flow");
   icmp->icmp6_type = ICMP6_ECHO_REQUEST;

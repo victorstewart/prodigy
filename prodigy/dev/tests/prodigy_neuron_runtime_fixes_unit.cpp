@@ -180,6 +180,7 @@ static bool runRingUntil(const std::function<bool()>& done, uint64_t guardMs)
 // whose network restore outcome the test chooses. Nothing touches the host.
 class RetainedRestoreNeuron final : public Neuron {
 public:
+  using Neuron::internetBenchmarkClockMs;
   using Neuron::queueNeuronStateUpload;
   using Neuron::reportStorageFailure;
   using Neuron::storageHealth;
@@ -1374,6 +1375,9 @@ static void testFailedContainerStorageIsReported(TestSuite& suite)
   const String upload = neuron.brainOutput();
   suite.expect(std::string_view(reinterpret_cast<const char *>(upload.data()), upload.size()).find("container storage failed: ") != std::string_view::npos,
                "a storage failure follows every inventory");
+  neuron.brain->wBuffer.clear();
+  neuron.reportStorageFailure(neuron.internetBenchmarkClockMs() + prodigyStorageFailureRepeatMs);
+  suite.expect(!neuron.brainOutput().empty(), "a storage failure is still repeated after an inventory");
   neuron.detachBrain();
 
   char root[] = "/tmp/prodigy-storage-check-XXXXXX";

@@ -13,6 +13,7 @@
 #include <prodigy/mothership/mothership.cluster.test.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
 #include <prodigy/mothership/mothership.acme.accounts.h>
+#include <prodigy/mothership/mothership.fleet.releases.h>
 #include <prodigy/mothership/mothership.daemon.h>
 
 // Reads at most 64 KiB of a small file; errno-style failure in error.
@@ -113,6 +114,7 @@ static inline MothershipDaemon::Hooks mothershipDaemonHooks(MothershipDaemonWork
     { MothershipClusterRegistry registry(at("clusters")); (void)registry.openStore(&failure); }
     { MothershipProviderCredentialRegistry credentials(at("provider_credentials")); (void)credentials.openStore(&failure); }
     { MothershipACMEAccountRegistry accounts(at("acme_accounts")); (void)accounts.openStore(&failure); }
+    { MothershipFleetReleaseRegistry releases(at("fleet_releases")); if (releases.used()) (void)releases.openStore(&failure); }
   };
   hooks.ownsLiveResources = [workspaceOf = std::move(workspaceOf)](const std::string& state) {
     return mothershipDaemonOwnsLiveTestCluster(state, workspaceOf);
