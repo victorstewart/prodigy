@@ -2982,12 +2982,15 @@ struct ProdigyMachineDeployableCapacity {
 };
 
 // Kinds 0 and 1 keep their original bytes when no capacity is supplied.
-// A tagged kind carries a complete net shape, never a partially known one.
+// Bit 7 carries a complete net shape. Bit 6 marks a stored schema retiring.
+// Older readers and schema patches keep bit 6 in the kind and reject it.
 template <typename S>
 static void prodigySerializeManagedMachineKind(S& serializer, MachineConfig::MachineKind& kind,
-                                              ProdigyMachineDeployableCapacity& deployable)
+                                              ProdigyMachineDeployableCapacity& deployable,
+                                              bool *retiring = nullptr)
 {
   uint8_t encoded = uint8_t(kind) | (deployable.empty() ? 0 : 0x80);
+  if (retiring && *retiring) encoded |= 0x40;
   serializer.value1b(encoded);
   if (encoded & 0x80)
   {
@@ -2998,7 +3001,8 @@ static void prodigySerializeManagedMachineKind(S& serializer, MachineConfig::Mac
   }
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
   {
-    kind = MachineConfig::MachineKind(encoded & 0x7f);
+    if (retiring) *retiring = (encoded & 0x40) != 0;
+    kind = MachineConfig::MachineKind(encoded & (retiring ? 0x3f : 0x7f));
     if (!(encoded & 0x80)) deployable = {};
     if ((kind != MachineConfig::MachineKind::bareMetal && kind != MachineConfig::MachineKind::vm) ||
         ((encoded & 0x80) && !deployable.valid()))
@@ -3023,10 +3027,11 @@ public:
   MachineSchemaCpuCapability cpu;
   uint32_t budget = 0;
   ProdigyMachineDeployableCapacity deployable = {};
+  bool retiring = false;
 
   bool operator==(const ProdigyManagedMachineSchema& other) const
   {
-    return schema.equals(other.schema) && kind == other.kind && lifetime == other.lifetime && ipxeScriptURL.equals(other.ipxeScriptURL) && vmImageURI.equals(other.vmImageURI) && gcpInstanceTemplate.equals(other.gcpInstanceTemplate) && gcpInstanceTemplateSpot.equals(other.gcpInstanceTemplateSpot) && providerMachineType.equals(other.providerMachineType) && providerReservationID.equals(other.providerReservationID) && region.equals(other.region) && zone.equals(other.zone) && cpu == other.cpu && budget == other.budget && deployable == other.deployable;
+    return schema.equals(other.schema) && kind == other.kind && lifetime == other.lifetime && ipxeScriptURL.equals(other.ipxeScriptURL) && vmImageURI.equals(other.vmImageURI) && gcpInstanceTemplate.equals(other.gcpInstanceTemplate) && gcpInstanceTemplateSpot.equals(other.gcpInstanceTemplateSpot) && providerMachineType.equals(other.providerMachineType) && providerReservationID.equals(other.providerReservationID) && region.equals(other.region) && zone.equals(other.zone) && cpu == other.cpu && budget == other.budget && deployable == other.deployable && retiring == other.retiring;
   }
 
   bool operator!=(const ProdigyManagedMachineSchema& other) const
@@ -3039,7 +3044,7 @@ template <typename S>
 static void serialize(S&& serializer, ProdigyManagedMachineSchema& schema)
 {
   serializer.text1b(schema.schema, UINT32_MAX);
-  prodigySerializeManagedMachineKind(serializer, schema.kind, schema.deployable);
+  prodigySerializeManagedMachineKind(serializer, schema.kind, schema.deployable, &schema.retiring);
   serializer.value1b(schema.lifetime);
   serializer.text1b(schema.ipxeScriptURL, UINT32_MAX);
   serializer.text1b(schema.vmImageURI, UINT32_MAX);
@@ -3161,6 +3166,12 @@ static inline bool prodigyUpsertManagedMachineSchema(
     {
       failure->assign("schema required"_ctv);
     }
+    return false;
+  }
+
+  if (patch.hasKind && patch.kind != MachineConfig::MachineKind::bareMetal && patch.kind != MachineConfig::MachineKind::vm)
+  {
+    if (failure) failure->assign("invalid managed machine kind"_ctv);
     return false;
   }
 

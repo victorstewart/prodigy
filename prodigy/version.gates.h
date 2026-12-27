@@ -32,5 +32,6 @@ PRODIGY_VERSION_GATE_REACHABLE(ProdigyPairingForwardingMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigyFleetMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigySharedWormholeTargetMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigyMachineLeaveMinimumVersion);
+PRODIGY_VERSION_GATE_REACHABLE(ProdigyRetireMachineTypeMinimumVersion);
 
 #undef PRODIGY_VERSION_GATE_REACHABLE

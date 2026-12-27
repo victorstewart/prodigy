@@ -20,7 +20,8 @@
 // Version 78 lets a Neuron accept the list of the containers whose wormholes
 // the master still knows, and confirm that a container can send to a peer.
 // Version 79 can belong to a fleet of clusters.
-constexpr inline uint64_t ProdigyBinaryVersion = 79;
+// Version 83 reads retiring machine types in replicated authority state.
+constexpr inline uint64_t ProdigyBinaryVersion = 83;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
@@ -45,6 +46,7 @@ constexpr inline uint64_t ProdigyPairingForwardingMinimumVersion = 78;
 constexpr inline uint64_t ProdigyFleetMinimumVersion = 79;
 // An older Brain does not know the drainMachines topic.
 constexpr inline uint64_t ProdigyMachineLeaveMinimumVersion = 79;
+constexpr inline uint64_t ProdigyRetireMachineTypeMinimumVersion = 83;
 // An older Brain or Neuron refuses an IPv4 and an IPv6 wormhole of one port.
 constexpr inline uint64_t ProdigySharedWormholeTargetMinimumVersion = 79;
 
