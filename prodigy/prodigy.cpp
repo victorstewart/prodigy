@@ -5,6 +5,7 @@
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/dns.providers.h>
 #include <prodigy/host.control.network.h>
+#include <prodigy/kernel.version.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/startup.inputs.h>
@@ -139,13 +140,9 @@ static bool prodigyEnforceSupportedKernel(String& failure)
     return false;
   }
 
-  errno = 0;
-  char *terminal = nullptr;
-  unsigned long major = std::strtoul(kernel.release, &terminal, 10);
-  if (errno != 0 || terminal == kernel.release || terminal == nullptr ||
-      (terminal[0] != '.' && terminal[0] != '\0') || major < 7)
+  if (prodigyKernelReleaseSupported(kernel.release) == false)
   {
-    failure.snprintf<"Prodigy requires Linux kernel 7.0 or newer; found {}"_ctv>(String(kernel.release));
+    failure.snprintf<"Prodigy requires " PRODIGY_SUPPORTED_KERNELS "; found {}"_ctv>(String(kernel.release));
     return false;
   }
 

@@ -9,7 +9,7 @@ This runbook creates a cheap 3-machine / 3-brain Prodigy cluster on GCP, polls i
 
 Validated cheap shape: `e2-medium`
 Validated zone: `us-central1-a`
-Required image contract: Linux kernel 7.0 or newer
+Required image contract: a [supported Linux kernel](../build.md)
 Validated auth mode: local `gcloud` bootstrap auth, then attached service account for runtime auth
 
 Keep early test runs short. Instances, disks, static IPs, templates, and VPC resources can continue to bill depending on provider behavior.
@@ -21,7 +21,7 @@ Keep early test runs short. Instances, disks, static IPs, templates, and VPC res
 - Authenticated GCP project.
 - Runtime service account.
 - Bootstrap SSH private key.
-- Machine image that boots Linux kernel 7.0 or newer.
+- Machine image that boots a [supported Linux kernel](../build.md).
 - TCP Fast Open enabled on target hosts.
 
 ## Required GCP permissions

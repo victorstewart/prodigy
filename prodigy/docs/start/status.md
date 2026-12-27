@@ -44,7 +44,7 @@ clean-machine installation, production readiness, or installation speed. No
 
 ## Environment
 
-Runtime evaluation requires Linux 7.0 or newer and the documented disposable
+Runtime evaluation requires Linux 7.1, 7.2.14 or later in 7.2, 7.3.2 or later in 7.3, or 7.4 and newer, and the documented disposable
 boundary. Apple Silicon uses the pinned Apple Containers environment; ordinary
 Linux workstations require a KVM guest. A dedicated sacrificial Linux runner may
 use the administrator-provisioned marker. The launcher rejects an unsupported

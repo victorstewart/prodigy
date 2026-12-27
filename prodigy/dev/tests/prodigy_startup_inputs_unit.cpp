@@ -1,3 +1,4 @@
+#include <prodigy/kernel.version.h>
 #include <prodigy/startup.inputs.h>
 #include <services/debug.h>
 
@@ -130,10 +131,23 @@ static void testPrivateInputFile(TestSuite& suite, const std::string& root)
   }
 }
 
+static void testSupportedKernels(TestSuite& suite)
+{
+  for (const char *release : {"7.1.0", "7.1.3-appledev", "7.1.8-arch1-1", "7.2.14", "7.2.15-arch1-1", "7.3.2", "7.3.11-arch1-1", "7.4.0-rc1", "7.4-rc1", "7.10.0", "8.0.0"})
+  {
+    suite.expect(prodigyKernelReleaseSupported(release), release);
+  }
+  for (const char *release : {"", "7", "seven", "7.", "6.18.9", "7.0.12", "7.2.0", "7.2.13-arch1-1", "7.2-rc3", "7.3.0", "7.3.1-arch1-1"})
+  {
+    suite.expect(prodigyKernelReleaseSupported(release) == false, release);
+  }
+}
+
 int main(void)
 {
   TestSuite suite;
   testBootJSONArgumentRejected(suite);
+  testSupportedKernels(suite);
 
   std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-startup-inputs-XXXXXX");
   char *scratch = scratchTemplate.data();

@@ -54,7 +54,7 @@ The 4,096-segment limit still applies to retained data-bearing or damaged files.
 Mothership leaves segment cleanup to TidesDB and keeps its descriptor policy
 separate from that storage limit.
 
-Prodigy runtime and test-cluster paths require Linux kernel 7.0 or newer. Hosts that run Prodigy need TCP Fast Open enabled:
+Prodigy runtime and test-cluster paths require Linux kernel 7.1, 7.2.14 or later in 7.2, 7.3.2 or later in 7.3, or 7.4 and newer. Linux 7.2.0 to 7.2.13 and 7.3.0 to 7.3.1 can leave an io_uring event loop asleep with work waiting. Hosts that run Prodigy need TCP Fast Open enabled:
 
 ```bash
 sudo sysctl -w net.ipv4.tcp_fastopen=3
