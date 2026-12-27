@@ -11,6 +11,7 @@ applicationReport [target] [application]
 containerLogs [target] [application] [optional maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
+growMachines [name|clusterUUID] [schema] [count]
 listMachinePurchases [name|clusterUUID] [--provisioning]
 confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]
 unfreezeProvisioning [name|clusterUUID]
@@ -46,6 +47,14 @@ A compressed container blob may be at most 256 MiB. It travels to the cluster in
 - `--wait` waits for an outcome for up to 1,800 seconds after acceptance. Use `--wait=<seconds>` for a limit of 1 to 86,400 seconds. A rejected deployment fails the command with Brain’s reason. A timeout reports the deployment ID and last progress. A timeout or an early stream closure fails the command without cancelling the deployment.
 
 An already accepted duplicate can return `duplicate=1 ready=unverified` even with `--wait`. Check `applicationReport` for the current state.
+
+## Adding machines
+
+Prodigy rents machines by itself when a deployment has no room. Raising a budget with `deltaMachineBudget` only allows it to rent more; it rents nothing. Use `growMachines` to have machines ready before anything needs them.
+
+`growMachines prod vbm-8c-132gb-v2 7` makes the cluster own 7 machines of that type. The count is a total and includes Brains, adopted cloud machines, machines that run and machines on their way. Prodigy orders only what is missing, so repeating the command never orders twice, and it never removes a machine.
+
+The command returns once the order is recorded, before the provider has delivered. Installing a bare metal server can take about an hour. Follow it with `listMachinePurchases`, which also shows an order that failed or could not be sent, and with `clusterReport`, which lists each machine that joined. The command orders nothing and names the reason when the type's budget is too small, when an earlier order for the type is still open or waits for your decision, when the cluster still has to replace a Brain, during a Prodigy update, and while a removal of the cluster holds all orders.
 
 ## Machines that left without a record
 

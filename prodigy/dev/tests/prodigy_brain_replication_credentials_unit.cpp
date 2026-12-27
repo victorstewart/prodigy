@@ -24399,6 +24399,132 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
                    fresh.authoritativeTopology.machines[2].cloud.cloudID == "recovered-worker-17-1"_ctv,
                "fresh_addmachines_create_persists_exact_machines");
 
+  // An operator orders machines while no deployment asks for room.
+  {
+    ResumableAddMachinesBrain grown;
+    AutoProvisionBrainIaaS provider;
+    ApplicationDeployment none;
+    prepareFresh(grown, provider, none);
+    grown.deployments.clear();
+    grown.deploymentsByApp.clear();
+    auto& state = grown.masterAuthorityRuntimeState;
+    state.machineSchemas.front().budget = 3;
+    const auto grow = [&](uint32_t count, const String& type) {
+      Mothership stream;
+      stream.fslot = 31;
+      stream.isFixedFile = true;
+      grown.activeMotherships.insert(&stream);
+      GrowMachines request = {}, reply = {};
+      request.clusterUUID = grown.brainConfig.clusterUUID;
+      request.schema = type;
+      request.count = count;
+      String body = {}, frame = {};
+      BitseryEngine::serialize(body, request);
+      grown.mothershipHandler(&stream, buildMothershipMessage(frame, MothershipTopic::growMachines, body));
+      bool replied = false;
+      forEachMessageInBuffer(stream.wBuffer, [&](Message *message) {
+        String bytes = {};
+        uint8_t *args = message->args;
+        Message::extractToStringView(args, bytes);
+        replied = MothershipTopic(message->topic) == MothershipTopic::growMachines &&
+            BitseryEngine::deserializeSafe(bytes, reply) && prodigyGrowMachinesResponseValid(request, reply);
+      });
+      suite.expect(replied && grown.pendingMachineGrowthReplies.empty(), "grow_machines_answers_each_command");
+      grown.activeMotherships.erase(&stream);
+      return reply;
+    };
+    const auto says = [](const GrowMachines& reply, std::string_view text) {
+      return !reply.success && std::string_view(reinterpret_cast<const char *>(reply.failure.data()), reply.failure.size()).find(text) != std::string_view::npos;
+    };
+    const auto nothingOrdered = [&](uint32_t calls) {
+      return provider.spinCalls == calls && !provider.destroyCalls && grown.pendingProvisioningAcknowledgements.empty() &&
+          state.nextPendingAddMachinesOperationID == operation.operationID + calls;
+    };
+
+    suite.expect(says(grow(4, workerConfig.slug), "4 more machines are needed, but the budget of 3 leaves room for 3") && nothingOrdered(0),
+                 "grow_machines_stays_within_the_budget");
+    suite.expect(says(grow(1, "other-type"_ctv), "no machine type named other-type") && nothingOrdered(0),
+                 "grow_machines_names_an_unknown_type");
+    state.provisioningFreeze.removalID = 0x77;
+    suite.expect(says(grow(1, workerConfig.slug), "unfreezeProvisioning") && nothingOrdered(0), "grow_machines_respects_a_freeze");
+    state.provisioningFreeze = {};
+    grown.providerConfiguredForElection = false;
+    suite.expect(says(grow(1, workerConfig.slug), "provider is not ready") && nothingOrdered(0), "grow_machines_waits_for_the_provider");
+    grown.providerConfiguredForElection = true;
+
+    provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.20"_ctv, "grown-A"_ctv, 0x9903));
+    provider.snapshotsToReturn.push_back(makeMachineSnapshot(workerConfig.slug, "10.9.0.21"_ctv, "grown-B"_ctv, 0x9904));
+    auto reply = grow(2, workerConfig.slug);
+    suite.expect(reply.success && !reply.owned && reply.ordered == 2 && reply.budget == 3 && reply.operationID == operation.operationID,
+                 "grow_machines_orders_what_is_missing");
+    suite.expect(nothingOrdered(1) && provider.purchasePermits == 1 && provider.spinCounts.size() == 1 && provider.spinCounts.front() == 2 &&
+                     state.pendingAddMachinesOperations.empty() && state.pendingAddMachinesProvisioningIntents.empty() &&
+                     grown.authoritativeTopology.machines.size() == 3 && !grown.authoritativeTopology.machines[1].isBrain &&
+                     !grown.authoritativeTopology.machines[2].isBrain,
+                 "grow_machines_adds_workers_with_one_purchase");
+    reply = grow(2, workerConfig.slug);
+    suite.expect(reply.success && reply.owned == 2 && !reply.ordered && !reply.operationID && nothingOrdered(1), "grow_machines_never_orders_twice");
+    reply = grow(1, workerConfig.slug);
+    suite.expect(reply.success && reply.owned == 2 && !reply.ordered && grown.authoritativeTopology.machines.size() == 3 && nothingOrdered(1),
+                 "grow_machines_never_removes_a_machine");
+
+    // One of them was retired, and the provider still bills for it.
+    ResumableAddMachinesBrain::RetiredMachineIdentity leaving = {};
+    leaving.id = 1;
+    leaving.machine = grown.authoritativeTopology.machines[2];
+    leaving.destroyRequired = true;
+    grown.retiredMachineIdentities.insert_or_assign(leaving.id, leaving);
+    grown.authoritativeTopology.machines.pop_back();
+    suite.expect(says(grow(3, workerConfig.slug), "2 more machines are needed, but the budget of 3 leaves room for 1") &&
+                     says(grow(3, workerConfig.slug), "Retired machines that the provider has not deleted yet use 1 of it") && nothingOrdered(1),
+                 "grow_machines_counts_a_retired_machine_until_it_is_deleted");
+
+    // An adopted machine of the type is one of the total, outside the budget.
+    ClusterMachine adopted = grown.authoritativeTopology.machines[1];
+    adopted.source = ClusterMachineSource::adopted;
+    adopted.uuid = 0x9905;
+    adopted.cloud.cloudID.assign("adopted-worker"_ctv);
+    grown.authoritativeTopology.machines.push_back(adopted);
+    reply = grow(2, workerConfig.slug);
+    suite.expect(reply.success && reply.owned == 2 && !reply.ordered && nothingOrdered(1), "grow_machines_counts_an_adopted_machine");
+    grown.authoritativeTopology.machines.pop_back();
+
+    // Nothing asks again for an order that could not be sent, so it stays.
+    provider.beforePurchasePermit = [&] { state.machineSchemas.front().providerMachineType.assign("other-vm"_ctv); };
+    const String providerMachineType = state.machineSchemas.front().providerMachineType;
+    reply = grow(2, workerConfig.slug);
+    provider.beforePurchasePermit = {};
+    state.machineSchemas.front().providerMachineType = providerMachineType;
+    suite.expect(reply.success && reply.ordered == 1 && provider.purchasePermits == 1 && provider.purchaseRefusals == 1 &&
+                     state.pendingAddMachinesProvisioningIntents.size() == 1 &&
+                     state.pendingAddMachinesProvisioningIntents.front().purchaseAttempts.empty() &&
+                     !state.pendingAddMachinesOperations.front().lastFailure.empty(),
+                 "grow_machines_keeps_an_order_that_was_not_sent");
+    suite.expect(says(grow(2, workerConfig.slug), "waits for your decision") && nothingOrdered(2), "grow_machines_names_an_order_that_was_not_sent");
+    reply = grow(1, workerConfig.slug);
+    suite.expect(reply.success && reply.owned == 1 && !reply.ordered, "grow_machines_does_not_need_the_held_order");
+    grown.erasePendingAddMachinesProvisioningIntent(state.pendingAddMachinesOperations.front().operationID);
+    grown.erasePendingAddMachinesOperation(state.pendingAddMachinesOperations.front().operationID, false, false);
+    grown.commitMasterAuthorityStateChangeAsync({});
+
+    // While an order is with the provider, its machines are on their way.
+    provider.suspendSpinForResult = true;
+    provider.provisioningSettled = false;
+    reply = grow(2, workerConfig.slug);
+    suite.expect(reply.success && reply.owned == 1 && reply.ordered == 1 && provider.spinCalls == 3 &&
+                     state.pendingAddMachinesProvisioningIntents.size() == 1,
+                 "grow_machines_replaces_a_retired_machine");
+    reply = grow(2, workerConfig.slug);
+    suite.expect(reply.success && reply.owned == 2 && !reply.ordered && nothingOrdered(3), "grow_machines_counts_a_machine_on_its_way");
+    state.machineSchemas.front().budget = 4;
+    suite.expect(says(grow(3, workerConfig.slug), "still open; see listMachinePurchases") && nothingOrdered(3),
+                 "grow_machines_waits_for_an_open_order");
+    // Its outcome stays unknown, so the machine may never come.
+    provider.finishSuspendedSpinFailure();
+    suite.expect(says(grow(2, workerConfig.slug), "waits for your decision") && nothingOrdered(3), "grow_machines_does_not_count_a_held_order");
+    releaseFresh(grown);
+  }
+
   thisNeuron = savedNeuron;
   ResumableAddMachinesBrain legacy = {};
   legacy.iaas = &iaas;
