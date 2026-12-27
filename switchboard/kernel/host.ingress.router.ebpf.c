@@ -28,7 +28,7 @@
 // primary netkit path for that container
 // otherwise passed to the kernel
 
-__attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_binding_ipv4(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
+__attribute__((noinline)) static bool lookup_whitehole_reply_binding_ipv4(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
 {
   if (bound == NULL)
   {
@@ -63,7 +63,7 @@ __attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_bin
   return whitehole_reply_binding_lookup(&flow, &current, binding);
 }
 
-__attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_binding_ipv6(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
+__attribute__((noinline)) static bool lookup_whitehole_reply_binding_ipv6(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
 {
   if (bound == NULL)
   {
@@ -699,7 +699,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET);
   }
-  if (switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  if (switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort, portalMeta) == false)
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
   }
@@ -775,7 +775,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv6_portal_
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET);
   }
-  if (switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  if (switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort, portalMeta) == false)
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
   }
@@ -835,8 +835,8 @@ __attribute__((__always_inline__)) static inline int switchboardRedirectSelected
   // An IPv4 flow that a live local owner already holds stays with it, so
   // selectedContainer may name that owner after the call.
   bool rewritten = isIPv6
-                       ? switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &selectedContainer, targetPort, meta->slot)
-                       : switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &selectedContainer, targetPort, meta->slot);
+                       ? switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &selectedContainer, targetPort, meta)
+                       : switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &selectedContainer, targetPort, meta);
   if (rewritten == false)
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);

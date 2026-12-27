@@ -2846,6 +2846,11 @@ private:
         return false;
       }
 
+      if (mothershipResolveVultrSchemaRegions(cluster, failure) == false)
+      {
+        return false;
+      }
+
       for (uint32_t index = 0; index < cluster.machineSchemas.size(); ++index)
       {
         MothershipProdigyClusterMachineSchema& schema = cluster.machineSchemas[index];

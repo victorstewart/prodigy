@@ -38,16 +38,16 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowMat
 // is gone the owner is retired and can no longer hold the flow against the
 // slot's live target.
 __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowOwnerRetired(__u32 ownerSlot,
-                                                                                           const struct switchboard_wormhole_flow *state)
+                                                                                           const __u8 owner[5])
 {
-  if (ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT || state == NULL)
+  if (ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT || owner == NULL)
   {
     return false;
   }
   struct switchboard_wormhole_target_key key = {
       .slot = ownerSlot,
   };
-  bpf_memcpy(key.container, state->container, sizeof(key.container));
+  bpf_memcpy(key.container, owner, sizeof(key.container));
   // A retired target has no row. Switchboard never publishes a zero port.
   return bpf_map_lookup_elem(&wh_targets, &key) == NULL;
 }
@@ -74,7 +74,7 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowOwn
   {
     return bpf_memcmp(&state->binding, binding, sizeof(*binding)) != 0;
   }
-  return switchboardWormholeFlowOwnerRetired(ownerSlot, state);
+  return switchboardWormholeFlowOwnerRetired(ownerSlot, state->container);
 }
 
 __attribute__((__always_inline__)) static inline __u64 switchboardWormholeFlowAtomicTransition(const struct switchboard_wormhole_flow *state)
@@ -231,8 +231,145 @@ __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablis
 enum {
   SWITCHBOARD_WORMHOLE_OWNER_ABSENT = 0,
   SWITCHBOARD_WORMHOLE_OWNER_MATCH = 1,
+  SWITCHBOARD_WORMHOLE_OWNER_UNMARKED = 2, // wh_quic only: the row matches, but its container's programs may not see it
   SWITCHBOARD_WORMHOLE_OWNER_CONFLICT = -1,
 };
+
+// The live wh_quic row under this key, or NULL. As for the other tables, an
+// expired row is the collector's: packet paths neither revive nor replace it.
+__attribute__((__always_inline__)) static inline struct switchboard_quic_flow *switchboardLiveQuicFlow(
+    const struct switchboard_wormhole_flow_key *ownerKey, __u64 now)
+{
+  struct switchboard_quic_flow *row = bpf_map_lookup_elem(&wh_quic, ownerKey);
+  return row != NULL && *(volatile __u64 *)&row->expiresAtNs > now ? row : NULL;
+}
+
+__attribute__((__always_inline__)) static inline __u64 switchboardQuicFlowEndpoint(const struct switchboard_wormhole_egress_binding *binding)
+{
+  return binding->is_ipv6 ? 0 : binding->flow4.endpoint_generation;
+}
+
+__attribute__((__always_inline__)) static inline bool switchboardQuicFlowMatches(const struct switchboard_quic_flow *row,
+                                                                                 const struct switchboard_wormhole_egress_binding *binding,
+                                                                                 const __u8 container[5])
+{
+  return row->endpoint_generation == switchboardQuicFlowEndpoint(binding) &&
+         bpf_memcmp(row->container, container, sizeof(row->container)) == 0;
+}
+
+__attribute__((__always_inline__)) static inline bool switchboardExtendQuicFlow(struct switchboard_quic_flow *row, __u64 now)
+{
+  const __u64 expiresAtNs = now + WORMHOLE_FLOW_UDP_IDLE_NS;
+  if (*(volatile __u64 *)&row->expiresAtNs >= expiresAtNs - WORMHOLE_QUIC_FLOW_REFRESH_NS)
+  {
+    return false;
+  }
+  *(volatile __u64 *)&row->expiresAtNs = expiresAtNs;
+  return true;
+}
+
+// A program of the phone's container used the row. Marks are plain writes: one
+// lost to a race is written again by the next packet, and until then host
+// ingress keeps the pending row as well.
+__attribute__((__always_inline__)) static inline void switchboardMarkQuicFlow(struct switchboard_quic_flow *row, __u8 program)
+{
+  if ((row->programs & program) == 0)
+  {
+    row->programs |= program;
+  }
+}
+
+// The owner's datagram toward its connected phone. It extends the row once per
+// packet from the phone, so a new row keeps its short first life and a phone
+// that is gone keeps none for long.
+__attribute__((__always_inline__)) static inline void switchboardAnswerQuicPhone(struct switchboard_quic_flow *row, __u64 now)
+{
+  if ((row->programs & SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS) && switchboardExtendQuicFlow(row, now))
+  {
+    row->programs = SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS;
+    return;
+  }
+  switchboardMarkQuicFlow(row, SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS);
+}
+
+// A datagram toward a connected phone's owner. MATCH: nothing else needs to
+// know this flow. UNMARKED: the row stands, but the container's programs may
+// still need a pending row. ABSENT: the pending table decides, because the
+// phone has no row or because the client uses a connection ID of another
+// container than the row's owner.
+__attribute__((__always_inline__)) static inline int switchboardRefreshQuicFlow(const struct switchboard_wormhole_flow_key *ownerKey,
+                                                                                const struct switchboard_wormhole_egress_binding *binding,
+                                                                                const __u8 container[5],
+                                                                                __u32 ownerSlot,
+                                                                                bool serverChoseContainer)
+{
+  const __u64 now = bpf_ktime_get_ns();
+  struct switchboard_quic_flow *row = switchboardLiveQuicFlow(ownerKey, now);
+  if (row == NULL)
+  {
+    return SWITCHBOARD_WORMHOLE_OWNER_ABSENT;
+  }
+  if (switchboardQuicFlowMatches(row, binding, container))
+  {
+    // The marks must be earned again after each extension. A change of release
+    // that is taken back can leave the container with programs that hold other
+    // instances of this table. They never mark this one, so the packet after
+    // the next extension, WORMHOLE_QUIC_FLOW_REFRESH_NS after the last at the
+    // earliest, brings back the pending row they need.
+    const __u8 programs = row->programs;
+    if (switchboardExtendQuicFlow(row, now))
+    {
+      row->programs = 0;
+    }
+    return programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS ? SWITCHBOARD_WORMHOLE_OWNER_MATCH
+                                                               : SWITCHBOARD_WORMHOLE_OWNER_UNMARKED;
+  }
+  // As with a pending row, a live owner keeps the address from a client that
+  // selection sends elsewhere. A connection ID proves which container a packet
+  // is for but not who sent it, so the row passes to that container only when
+  // it answers (switchboardRememberQuicPhone).
+  if (bpf_memcmp(row->container, container, sizeof(row->container)) != 0 &&
+      switchboardWormholeFlowOwnerRetired(ownerSlot, row->container) == false)
+  {
+    return serverChoseContainer ? SWITCHBOARD_WORMHOLE_OWNER_ABSENT : SWITCHBOARD_WORMHOLE_OWNER_CONFLICT;
+  }
+  return bpf_map_delete_elem(&wh_quic, ownerKey) == 0 || bpf_map_lookup_elem(&wh_quic, ownerKey) == NULL
+             ? SWITCHBOARD_WORMHOLE_OWNER_ABSENT
+             : SWITCHBOARD_WORMHOLE_OWNER_CONFLICT;
+}
+
+// The owner of a pending row has answered a client that uses its connection
+// ID: remember that client in the table that never evicts. The row of another
+// container that held the address passes to this one.
+//
+// One ID can name any number of client addresses, so the row lasts for only
+// WORMHOLE_QUIC_FLOW_FIRST_LIFE_NS until a packet from this one follows.
+__attribute__((__always_inline__)) static inline void switchboardRememberQuicPhone(struct switchboard_wormhole_flow *pending,
+                                                                                   const struct switchboard_wormhole_flow_key *ownerKey,
+                                                                                   const struct switchboard_wormhole_egress_binding *binding,
+                                                                                   const __u8 container[5])
+{
+  // The reply path has no stack left for a row.
+  __u32 scratchKey = 0;
+  struct switchboard_quic_flow *row = bpf_map_lookup_elem(&wh_flow_scratch, &scratchKey);
+  if (row != NULL)
+  {
+    row->expiresAtNs = bpf_ktime_get_ns() + WORMHOLE_QUIC_FLOW_FIRST_LIFE_NS;
+    row->endpoint_generation = switchboardQuicFlowEndpoint(binding);
+    bpf_memcpy(row->container, container, sizeof(row->container));
+    row->programs = SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS;
+    row->reserved = 0;
+    if (bpf_map_update_elem(&wh_quic, ownerKey, row, BPF_NOEXIST) != 0 &&
+        (switchboardLiveQuicFlow(ownerKey, bpf_ktime_get_ns()) == NULL ||
+         bpf_map_update_elem(&wh_quic, ownerKey, row, BPF_EXIST) != 0))
+    {
+      // The table is full, or the collector still has to take an expired row.
+      // Try again after the client's next packet, not for every reply: the
+      // kernel counts a full table's rows under one lock.
+      pending->reserved = 0;
+    }
+  }
+}
 
 __attribute__((__always_inline__)) static inline int switchboardRefreshEstablishedWormholeFlow(const struct flow_key *key,
                                                                                                 const struct switchboard_wormhole_egress_binding *binding,
@@ -259,20 +396,19 @@ __attribute__((__always_inline__)) static inline int switchboardRefreshEstablish
   return matches ? SWITCHBOARD_WORMHOLE_OWNER_MATCH : SWITCHBOARD_WORMHOLE_OWNER_CONFLICT;
 }
 
-__attribute__((__always_inline__)) static inline bool switchboardClaimPendingWormholeFlow(const struct flow_key *key,
+__attribute__((__always_inline__)) static inline bool switchboardClaimPendingWormholeFlow(const struct switchboard_wormhole_flow_key *ownerKey,
                                                                                            const struct switchboard_wormhole_flow *desired,
                                                                                            __u32 ownerSlot)
 {
-  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, desired->binding.owner_generation);
-  struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_pending, &ownerKey);
+  struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_pending, ownerKey);
   __u64 now = bpf_ktime_get_ns();
-  if (state == NULL && bpf_map_update_elem(&wh_pending, &ownerKey, desired, BPF_NOEXIST) == 0)
+  if (state == NULL && bpf_map_update_elem(&wh_pending, ownerKey, desired, BPF_NOEXIST) == 0)
   {
     return true;
   }
   if (state == NULL)
   {
-    state = bpf_map_lookup_elem(&wh_pending, &ownerKey);
+    state = bpf_map_lookup_elem(&wh_pending, ownerKey);
     if (state == NULL)
     {
       return false;
@@ -288,26 +424,32 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimPendingWor
     // A datagram toward the owner keeps a UDP row as a reply does, so a stream
     // nobody answers is not cut off whenever the row would run out. A TCP
     // handshake keeps its deadline.
-    if (key->proto == IPPROTO_UDP)
+    if (ownerKey->flow.proto == IPPROTO_UDP)
     {
       (void)switchboardExtendWormholeFlow(state, desired->expiresAtNs);
+      if (desired->reserved != 0 && state->reserved == 0)
+      {
+        state->reserved = desired->reserved;
+      }
     }
     return true;
   }
 
   // The recorded owner left the slot's targets, or is an earlier incarnation
-  // of the selected container: the flow passes to the target that selection
+  // of the selected container, or the client uses a connection ID that the
+  // selected container gave it: the flow passes to the target that selection
   // chose now. A late reply from the superseded owner no longer matches and
   // is dropped; it cannot claim, as only ingress claims. An expired row is
   // never replaced: the expiry collector deletes only rows it read as
   // expired, so packet paths leave those keys to it.
   if (switchboardWormholeFlowAtomicExpiry(state) <= now ||
-      switchboardWormholeFlowOwnerSuperseded(ownerSlot, state, &desired->binding, desired->container) == false ||
-      bpf_map_update_elem(&wh_pending, &ownerKey, desired, BPF_EXIST) != 0)
+      ((desired->reserved != SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED || state->disposition != desired->disposition) &&
+       switchboardWormholeFlowOwnerSuperseded(ownerSlot, state, &desired->binding, desired->container) == false) ||
+      bpf_map_update_elem(&wh_pending, ownerKey, desired, BPF_EXIST) != 0)
   {
     return false;
   }
-  state = bpf_map_lookup_elem(&wh_pending, &ownerKey);
+  state = bpf_map_lookup_elem(&wh_pending, ownerKey);
   return state != NULL && switchboardWormholeFlowMatches(state, &desired->binding, desired->container, desired->disposition);
 }
 
@@ -355,6 +497,51 @@ __attribute__((__always_inline__)) static inline bool switchboardRetireEstablish
   return bpf_map_delete_elem(&wh_flows, &ownerKey) == 0 || bpf_map_lookup_elem(&wh_flows, &ownerKey) == NULL;
 }
 
+// The pending row a new flow claims, in this CPU's scratch.
+__attribute__((__always_inline__)) static inline struct switchboard_wormhole_flow *switchboardDesiredWormholeFlow(
+    const struct switchboard_wormhole_egress_binding *binding, const __u8 container[5], __u8 disposition, __u8 proto, __u64 now)
+{
+  __u32 scratchKey = 0;
+  struct switchboard_wormhole_flow *desired = bpf_map_lookup_elem(&wh_flow_scratch, &scratchKey);
+  if (desired == NULL)
+  {
+    return NULL;
+  }
+  bpf_memset(desired, 0, sizeof(*desired));
+  bpf_memcpy(&desired->binding, binding, sizeof(desired->binding));
+  bpf_memcpy(desired->container, container, sizeof(desired->container));
+  desired->disposition = disposition;
+  desired->phase = SWITCHBOARD_WORMHOLE_FLOW_PENDING;
+  desired->expiresAtNs = now + switchboardWormholeInitialFlowLifetimeNs(proto);
+  return desired;
+}
+
+// A public datagram toward `container`. Only TCP rows are ever promoted into
+// wh_flows, so a datagram's owner is in wh_quic or wh_pending.
+__attribute__((__always_inline__)) static inline bool switchboardClaimPublicDatagram(const struct flow_key *key,
+                                                                                     const struct switchboard_wormhole_egress_binding *binding,
+                                                                                     const __u8 container[5],
+                                                                                     __u32 ownerSlot,
+                                                                                     bool serverChoseContainer)
+{
+  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
+  const int phone = switchboardRefreshQuicFlow(&ownerKey, binding, container, ownerSlot, serverChoseContainer);
+  if (phone == SWITCHBOARD_WORMHOLE_OWNER_MATCH || phone == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT)
+  {
+    return phone == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
+  }
+  struct switchboard_wormhole_flow *desired = switchboardDesiredWormholeFlow(
+      binding, container, SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, IPPROTO_UDP, bpf_ktime_get_ns());
+  if (desired == NULL)
+  {
+    return false;
+  }
+  desired->reserved = serverChoseContainer ? SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED : 0;
+  // A pending row can be expired, or name another container, while the phone's
+  // own row proves the owner.
+  return switchboardClaimPendingWormholeFlow(&ownerKey, desired, ownerSlot) || phone == SWITCHBOARD_WORMHOLE_OWNER_UNMARKED;
+}
+
 __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFlow(const struct flow_key *key,
                                                                                    const struct switchboard_wormhole_egress_binding *binding,
                                                                                    const __u8 container[5],
@@ -371,18 +558,18 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
   }
 
   __u64 now = bpf_ktime_get_ns();
-  __u32 scratchKey = 0;
-  struct switchboard_wormhole_flow *desired = bpf_map_lookup_elem(&wh_flow_scratch, &scratchKey);
+  struct switchboard_wormhole_flow *desired = switchboardDesiredWormholeFlow(binding, container, disposition, proto, now);
   if (desired == NULL)
   {
     return false;
   }
-  bpf_memset(desired, 0, sizeof(*desired));
-  bpf_memcpy(&desired->binding, binding, sizeof(desired->binding));
-  bpf_memcpy(desired->container, container, sizeof(desired->container));
-  desired->disposition = disposition;
-  desired->phase = SWITCHBOARD_WORMHOLE_FLOW_PENDING;
-  desired->expiresAtNs = now + switchboardWormholeInitialFlowLifetimeNs(proto);
+
+  if (proto == IPPROTO_UDP)
+  {
+    // A private flow must not take over a connected phone's address.
+    struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
+    return switchboardLiveQuicFlow(&ownerKey, now) == NULL && switchboardClaimPendingWormholeFlow(&ownerKey, desired, ownerSlot);
+  }
 
   int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, signals);
   if (established == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT &&
@@ -394,7 +581,8 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
   {
     return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
   }
-  return switchboardClaimPendingWormholeFlow(key, desired, ownerSlot);
+  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
+  return switchboardClaimPendingWormholeFlow(&ownerKey, desired, ownerSlot);
 }
 
 __attribute__((__always_inline__)) static inline bool switchboardAuthorizePendingWormholeFlow(const struct flow_key *key,
@@ -491,12 +679,26 @@ __attribute__((__always_inline__)) static inline bool switchboardAuthorizeWormho
                                                                                            bool acknowledgesSyn,
                                                                                            __be32 acknowledgedSequence)
 {
+  if (proto == IPPROTO_UDP)
+  {
+    if (disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC)
+    {
+      struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
+      struct switchboard_quic_flow *row = switchboardLiveQuicFlow(&ownerKey, bpf_ktime_get_ns());
+      if (row != NULL && switchboardQuicFlowMatches(row, binding, container))
+      {
+        switchboardMarkQuicFlow(row, SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS);
+        return true;
+      }
+    }
+    return switchboardAuthorizePendingWormholeFlow(key, binding, container, disposition);
+  }
   int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, signals);
   if (established != SWITCHBOARD_WORMHOLE_OWNER_ABSENT)
   {
     return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
   }
-  if (proto == IPPROTO_TCP && acknowledgesSyn)
+  if (acknowledgesSyn)
   {
     int promotion = switchboardPromoteTCPWormholeFlow(key,
                                                       binding,
@@ -609,13 +811,15 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowKey
   return true;
 }
 
-__attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(const struct packet_description *packet,
+// This function and the two below are not static: the verifier then proves each
+// once, apart from its callers, instead of once for every path that reaches it.
+__attribute__((noinline)) bool switchboardLearnPublicWormholeFlowIPv6(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
                                                                                              const struct portal_definition *portal,
                                                                                              __u32 ownerSlot)
 {
-  if (packet == NULL || portal == NULL ||
+  if (packet == NULL || containerID == NULL || portal == NULL ||
       portal->port != packet->flow.port16[1] || portal->proto != packet->flow.proto ||
       bpf_memcmp(portal->addr6, packet->flow.dstv6, sizeof(portal->addr6)) != 0)
   {
@@ -641,10 +845,20 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
     return false;
   }
 
+  if (packet->flow.proto == IPPROTO_UDP)
+  {
+    return switchboardClaimPublicDatagram(&reply, binding, containerID->value, ownerSlot,
+                                          (packet->flags & F_QUIC_SERVER_ID) != 0);
+  }
+  if (packet->flow.proto != IPPROTO_TCP)
+  {
+    return false;
+  }
+
   // The socket boundary records FIN and RST. Only a new connection matters here.
   __u32 signals = (packet->flags & (F_SYN_SET | F_ACK_SET)) == F_SYN_SET ? SWITCHBOARD_WORMHOLE_TCP_BARE_SYN : 0;
   int established = switchboardRefreshEstablishedWormholeFlow(&reply, binding, containerID->value,
-                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals);
+                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, IPPROTO_TCP, signals);
   if (established == SWITCHBOARD_WORMHOLE_OWNER_MATCH)
   {
     return true;
@@ -655,10 +869,10 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
   }
 
   return switchboardClaimWormholeFlow(&reply, binding, containerID->value,
-                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals, ownerSlot);
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, IPPROTO_TCP, signals, ownerSlot);
 }
 
-__attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(const struct packet_description *packet,
+__attribute__((noinline)) bool switchboardLearnPublicWormholeFlowIPv4(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
                                                                                              const struct portal_definition *portal,
@@ -699,10 +913,20 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
   struct flow_key reply = {};
   reverse_flow_key(&translated, &reply);
 
+  if (packet->flow.proto == IPPROTO_UDP)
+  {
+    return switchboardClaimPublicDatagram(&reply, flowBinding, containerID->value, ownerSlot,
+                                          (packet->flags & F_QUIC_SERVER_ID) != 0);
+  }
+  if (packet->flow.proto != IPPROTO_TCP)
+  {
+    return false;
+  }
+
   // The socket boundary records FIN and RST. Only a new connection matters here.
   __u32 signals = (packet->flags & (F_SYN_SET | F_ACK_SET)) == F_SYN_SET ? SWITCHBOARD_WORMHOLE_TCP_BARE_SYN : 0;
   int established = switchboardRefreshEstablishedWormholeFlow(&reply, flowBinding, containerID->value,
-                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals);
+                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, IPPROTO_TCP, signals);
   if (established == SWITCHBOARD_WORMHOLE_OWNER_MATCH)
   {
     return true;
@@ -713,7 +937,7 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
   }
 
   return switchboardClaimWormholeFlow(&reply, flowBinding, containerID->value,
-                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals, ownerSlot);
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, IPPROTO_TCP, signals, ownerSlot);
 }
 
 // Every target of an IPv4 portal shares one flow row per external tuple, so
@@ -737,25 +961,46 @@ __attribute__((__always_inline__)) static inline bool switchboardPublicWormholeR
     return false;
   }
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(reply, published->owner_generation);
-  struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_flows, &ownerKey);
-  if (state == NULL)
+  struct container_id recorded = {};
+  struct switchboard_quic_flow *phone = NULL;
+  struct switchboard_wormhole_flow *state = NULL;
+  if (reply->proto == IPPROTO_UDP)
   {
-    state = bpf_map_lookup_elem(&wh_pending, &ownerKey);
+    phone = switchboardLiveQuicFlow(&ownerKey, bpf_ktime_get_ns());
   }
-  if (state == NULL || switchboardWormholeFlowAtomicExpiry(state) <= bpf_ktime_get_ns() ||
-      switchboardWormholeFlowReservedAdmissionClear(state) == false ||
-      state->disposition != SWITCHBOARD_WORMHOLE_FLOW_PUBLIC ||
-      bpf_memcmp(state->container, selected->value, sizeof(state->container)) == 0 ||
-      switchboardWormholeFlowOwnerRetired(ownerSlot, state))
+  else
+  {
+    state = bpf_map_lookup_elem(&wh_flows, &ownerKey);
+  }
+  if (phone != NULL)
+  {
+    bpf_memcpy(recorded.value, phone->container, sizeof(recorded.value));
+  }
+  else
+  {
+    if (state == NULL)
+    {
+      state = bpf_map_lookup_elem(&wh_pending, &ownerKey);
+    }
+    if (state == NULL || switchboardWormholeFlowAtomicExpiry(state) <= bpf_ktime_get_ns() ||
+        switchboardWormholeFlowReservedAdmissionClear(state) == false ||
+        state->disposition != SWITCHBOARD_WORMHOLE_FLOW_PUBLIC)
+    {
+      return false;
+    }
+    bpf_memcpy(recorded.value, state->container, sizeof(recorded.value));
+  }
+  if (bpf_memcmp(recorded.value, selected->value, sizeof(recorded.value)) == 0 ||
+      switchboardWormholeFlowOwnerRetired(ownerSlot, recorded.value))
   {
     return false;
   }
-  owner->hasID = true;
-  bpf_memcpy(owner->value, state->container, sizeof(owner->value));
+  recorded.hasID = true;
+  *owner = recorded;
   return true;
 }
 
-__attribute__((noinline)) static bool switchboardPublicWormholeFlowLiveOwnerIPv4(const struct packet_description *packet,
+__attribute__((noinline)) bool switchboardPublicWormholeFlowLiveOwnerIPv4(const struct packet_description *packet,
                                                                                  __be16 targetPort,
                                                                                  const struct container_id *selected,
                                                                                  __u32 ownerSlot,
@@ -981,6 +1226,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(str
 
 __attribute__((__always_inline__)) static inline int switchboardResolveWormholeReplyOwnership(struct switchboard_wormhole_flow *established,
                                                                                                struct switchboard_wormhole_flow *pending,
+                                                                                               const struct switchboard_wormhole_flow_key *ownerKey,
                                                                                                const struct switchboard_wormhole_egress_binding *configured,
                                                                                                const __u8 container[5],
                                                                                                __u8 proto,
@@ -1048,6 +1294,11 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
       (void)switchboardExtendWormholeFlow(pending, now + WORMHOLE_FLOW_CLOSE_NS);
     }
     valid = valid && switchboardRetainCurrentWormholeFlow(pending, bpf_ktime_get_ns());
+    if (valid && proto == IPPROTO_UDP && disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC &&
+        pending->reserved == SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED)
+    {
+      switchboardRememberQuicPhone(pending, ownerKey, configured, container);
+    }
     if (valid && disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC)
     {
       *binding = pending->binding;
@@ -1179,8 +1430,25 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   reply.port16[1] = destPort;
   reply.proto = ip6h->nexthdr;
 
+  // From here on the container is read from `exposed`, which the lookup above
+  // keeps in memory: five more spilled bytes would not fit the stack.
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(&reply, configured->owner_generation);
-  struct switchboard_wormhole_flow *established = bpf_map_lookup_elem(&wh_flows, &ownerKey);
+  struct switchboard_wormhole_flow *established = NULL;
+  if (ip6h->nexthdr == IPPROTO_UDP)
+  {
+    struct switchboard_quic_flow *phone = switchboardLiveQuicFlow(&ownerKey, bpf_ktime_get_ns());
+    if (phone != NULL && configured->is_ipv6 && configured->reserved_admission_profile == 0 &&
+        switchboardQuicFlowMatches(phone, configured, exposed.container))
+    {
+      switchboardAnswerQuicPhone(phone, bpf_ktime_get_ns());
+      *binding = *configured;
+      return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
+    }
+  }
+  else
+  {
+    established = bpf_map_lookup_elem(&wh_flows, &ownerKey);
+  }
   struct switchboard_wormhole_flow *pending = established == NULL ? bpf_map_lookup_elem(&wh_pending, &ownerKey) : NULL;
   // The portal address family constrains public source rewriting, not private IPv6 mesh ownership.
   struct switchboard_wormhole_flow *owner = established == NULL ? pending : established;
@@ -1190,8 +1458,9 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   }
   return switchboardResolveWormholeReplyOwnership(established,
                                                   pending,
+                                                  &ownerKey,
                                                   configured,
-                                                  container,
+                                                  exposed.container,
                                                   ip6h->nexthdr,
                                                   signals,
                                                   tcpSynAck,
@@ -1284,7 +1553,26 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   }
   configured = binding;
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(&reply, configured->owner_generation);
-  struct switchboard_wormhole_flow *established = bpf_map_lookup_elem(&wh_flows, &ownerKey);
+  struct switchboard_wormhole_flow *established = NULL;
+  bool anothersPhone = false;
+  if (iph->protocol == IPPROTO_UDP)
+  {
+    const __u64 now = bpf_ktime_get_ns();
+    struct switchboard_quic_flow *phone = switchboardLiveQuicFlow(&ownerKey, now);
+    if (phone != NULL)
+    {
+      if (switchboardQuicFlowMatches(phone, configured, container))
+      {
+        switchboardAnswerQuicPhone(phone, now);
+        return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
+      }
+      anothersPhone = bpf_memcmp(phone->container, container, sizeof(phone->container)) != 0;
+    }
+  }
+  else
+  {
+    established = bpf_map_lookup_elem(&wh_flows, &ownerKey);
+  }
   struct switchboard_wormhole_flow *pending = established == NULL ? bpf_map_lookup_elem(&wh_pending, &ownerKey) : NULL;
   // Reply rule (iv): every member of an IPv4 portal shares one row per
   // external tuple, so when a flow passes to a successor the row names the
@@ -1294,7 +1582,18 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   // container's own binding: the portal's own external address and port,
   // never anything else. It neither claims, refreshes nor extends the row.
   // TCP stays strict.
+  //
+  // A connected phone's row names one container while the pending row can name
+  // another, whose connection ID the client used last. That one takes the row
+  // over with its answer; any other container's reply only passes.
   struct switchboard_wormhole_flow *owner = established != NULL ? established : pending;
+  if (anothersPhone &&
+      (pending == NULL || pending->reserved != SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED ||
+       switchboardWormholeFlowAtomicExpiry(pending) <= bpf_ktime_get_ns() ||
+       switchboardWormholeFlowMatches(pending, configured, container, SWITCHBOARD_WORMHOLE_FLOW_PUBLIC) == false))
+  {
+    return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
+  }
   if (iph->protocol == IPPROTO_UDP && owner != NULL &&
       owner->disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC &&
       bpf_memcmp(owner->container, container, sizeof(owner->container)) != 0 &&
@@ -1305,6 +1604,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   }
   return switchboardResolveWormholeReplyOwnership(established,
                                                   pending,
+                                                  &ownerKey,
                                                   configured,
                                                   container,
                                                   iph->protocol,

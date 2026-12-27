@@ -141,9 +141,9 @@ inline uint32_t hostInterface(const Journal& journal)
   return 0;
 }
 
-// The kernel map id of a pinned program's host affinity table, 0 when the
-// program has none. False when the program cannot be read.
-inline bool hostAffinityID(uint128_t operation, uint32_t program, uint32_t& id)
+// The kernel map id of a pinned program's map of this name, 0 when the program
+// has none. False when the program cannot be read.
+inline bool programMapID(uint128_t operation, uint32_t program, const char *name, uint32_t& id)
 {
   id = 0;
   ProdigyBundleArtifactFD fd;
@@ -158,29 +158,37 @@ inline bool hostAffinityID(uint128_t operation, uint32_t program, uint32_t& id)
     bpf_map_info info = {};
     __u32 bytes = sizeof(info);
     if (mapFD < 0 || bpf_map_get_info_by_fd(mapFD, &info, &bytes) != 0) return false;
-    if (std::strncmp(info.name, switchboardHostAffinityMapName, BPF_OBJ_NAME_LEN) == 0) id = info.id;
+    if (std::strncmp(info.name, name, BPF_OBJ_NAME_LEN) == 0) id = info.id;
   }
   return true;
 }
 
-// A source runtime older than the shared table prepares each host successor
-// with an empty table of its own. The balancer and both TCX programs would then
-// choose different targets for one connection.
-inline bool hostAffinitySplit(const Journal& journal, bool& split, String& failure)
+// A source runtime older than a shared table prepares each host successor with
+// an empty one of its own. With separate affinity tables the balancer and both
+// TCX programs would choose different targets for one connection. With separate
+// tables of QUIC phones nothing breaks, but the machine would forget quiet
+// phones as before: containers join the pinned table as they are replaced, and
+// the host programs must hold it by then.
+inline bool hostMapsSplit(const Journal& journal, bool& split, String& failure)
 {
   split = false;
-  String path;
-  switchboardHostAffinityPinPath(path, hostInterface(journal));
-  const int pin = bpf_obj_get(path.c_str());
-  const uint32_t shared = switchboardKernelMapID(pin);
-  if (pin >= 0) ::close(pin);
-  for (const auto& hook : journal.hooks)
+  using PinPath = void (*)(String&, uint32_t);
+  for (const auto& [name, pinPath] : {std::pair<const char *, PinPath> {switchboardHostAffinityMapName, switchboardHostAffinityPinPath},
+                                      std::pair<const char *, PinPath> {switchboardQuicFlowMapName, switchboardQuicFlowPinPath}})
   {
-    if (hook.containerUUID) continue;
-    uint32_t id = 0;
-    if (!hostAffinityID(journal.operationID, hook.successorProgramID, id))
-      return refuse(failure, "cannot read a successor's host affinity table");
-    split = split || (id && id != shared);
+    String path;
+    pinPath(path, hostInterface(journal));
+    const int pin = bpf_obj_get(path.c_str());
+    const uint32_t shared = switchboardKernelMapID(pin);
+    if (pin >= 0) ::close(pin);
+    for (const auto& hook : journal.hooks)
+    {
+      if (hook.containerUUID) continue;
+      uint32_t id = 0;
+      if (!programMapID(journal.operationID, hook.successorProgramID, name, id))
+        return refuse(failure, std::string("cannot read a successor's ") + name + " table");
+      split = split || (id && id != shared);
+    }
   }
   return true;
 }
@@ -195,7 +203,7 @@ inline bool refreshPrepared(Journal& journal, Resolve resolve, String& failure)
 {
   if (journal.phase != Phase::prepared) return true;
   bool split = false;
-  if (!hostAffinitySplit(journal, split, failure)) return false;
+  if (!hostMapsSplit(journal, split, failure)) return false;
   std::array<bool, ProdigyRuntimeBPFHandoffMaximumObjects> refresh = {};
   for (const auto& obj : journal.objects) refresh[obj.object] = obj.convertsState;
   std::map<uint32_t, uint32_t> refreshed;
@@ -251,14 +259,14 @@ inline bool matchesInstalled(const Journal& journal, bool& target, String& root,
 }
 
 // The source runtime may already have exchanged every hook before the exec. If
-// it gave the host hooks separate affinity tables, return to the predecessors,
+// it gave the host hooks separate shared tables, return to the predecessors,
 // which still carry traffic with every shared map, and prepare again. Each step
 // is a journalled exchange, so an interrupted repair resumes here.
 template<class Resolve, typename Backend>
-inline bool shareHostAffinity(Journal& journal, Resolve resolve, Backend& kernel, String& failure)
+inline bool shareHostMaps(Journal& journal, Resolve resolve, Backend& kernel, String& failure)
 {
   bool split = false;
-  if (!hostAffinitySplit(journal, split, failure)) return false;
+  if (!hostMapsSplit(journal, split, failure)) return false;
   if (!split || journal.phase == Phase::prepared) return refreshPrepared(journal, resolve, failure);
   if (!prodigyReconcileRuntimeBPFHandoff(journal, ProdigyRuntimeBPFHandoffDirection::predecessor, kernel, failure)) return false;
   journal.phase = Phase::prepared;
@@ -288,7 +296,7 @@ inline bool recover(uint128_t cluster, bool legacyActive, Owner owner, String& f
   String root;
   if (!matchesInstalled(journal, target, root, failure) || !pinsCurrent(journal, failure)) return false;
   auto kernel = backend();
-  if (target && !shareHostAffinity(journal, [&](uint8_t object) { return installedObject(root, object); }, kernel, failure))
+  if (target && !shareHostMaps(journal, [&](uint8_t object) { return installedObject(root, object); }, kernel, failure))
     return false;
   const auto result = prodigyRecoverRuntimeBPFHandoff(journal, target, kernel, failure);
   if (result != (target ? Outcome::successor : Outcome::predecessor)) return false;

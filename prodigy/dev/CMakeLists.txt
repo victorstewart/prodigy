@@ -1399,11 +1399,13 @@ add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures
    container_ingress_router container_ingress_declared_router container_egress_router container_egress_declared_router)
 add_dependencies(prodigy_runtime_bpf_delta_unit runtime_bpf_layout_fixtures)
 set(HOST_AFFINITY_FIXTURES)
-foreach(AFFINITY_RELEASE before after)
+foreach(AFFINITY_RELEASE before affinity after)
    set(AFFINITY_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/host_affinity_fixture.${AFFINITY_RELEASE}.ebpf.o")
    set(AFFINITY_FLAG)
-   if(AFFINITY_RELEASE STREQUAL "after")
+   if(AFFINITY_RELEASE STREQUAL "affinity")
       set(AFFINITY_FLAG -DSHARED_AFFINITY=1)
+   elseif(AFFINITY_RELEASE STREQUAL "after")
+      set(AFFINITY_FLAG -DSHARED_AFFINITY=1 -DSHARED_PHONES=1)
    endif()
    add_custom_command(OUTPUT "${AFFINITY_FIXTURE}"
                       COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures"
@@ -2653,6 +2655,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit --split-receive
    )
    set_tests_properties(prodigy_container_storage_btrfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
+      NAME prodigy_bare_metal_disk_fixture
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_disk_fixture.sh
+   )
+   set_tests_properties(prodigy_bare_metal_disk_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
    add_test(
       NAME prodigy_container_storage_xfs_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit --xfs

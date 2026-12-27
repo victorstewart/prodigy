@@ -186,7 +186,13 @@ enum class MothershipTopic : uint16_t {
   // The operator states that a machine that left the cluster will never
   // return, so its credentials end. One shared payload for request and reply.
   // Appended so an older Brain rejects the request.
-  confirmMachineGone
+  confirmMachineGone,
+  // The operator states how many machines of one managed type the cluster
+  // should own, and the master orders the missing ones within that type's
+  // budget. Master only; one shared payload for request and reply. Appended so
+  // an older Brain rejects the request. The branch for several clusters, not
+  // merged yet, uses 91 to 96.
+  growMachines = 97
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -281,6 +287,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "resolveMachinePurchase";
     case MothershipTopic::confirmMachineGone:
       return "confirmMachineGone";
+    case MothershipTopic::growMachines:
+      return "growMachines";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:
@@ -748,7 +756,8 @@ enum class PulseTopic : uint16_t {
   percentile_matrix,
   percentile_row,
   settle = 8,
-  sum_groups
+  sum_groups,
+  push_rows
 };
 
 enum class ApplicationType : uint64_t {

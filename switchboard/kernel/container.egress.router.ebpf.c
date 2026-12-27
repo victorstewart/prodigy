@@ -452,7 +452,7 @@ int ct_egress(struct __sk_buff *skb)
         struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
         if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet))
         {
-          if (!switchboardLearnAndRewriteLocalWormholeIPv4(skb, &pckt, &containerID, targetPort, portalMeta->slot))
+          if (!switchboardLearnAndRewriteLocalWormholeIPv4(skb, &pckt, &containerID, targetPort, portalMeta))
           {
             return NETKIT_DROP;
           }
@@ -542,7 +542,7 @@ int ct_egress(struct __sk_buff *skb)
       struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
       if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet))
       {
-        if (!switchboardLearnAndRewriteLocalWormholeIPv6(skb, &pckt, &containerID, targetPort, portalMeta->slot))
+        if (!switchboardLearnAndRewriteLocalWormholeIPv6(skb, &pckt, &containerID, targetPort, portalMeta))
         {
           return NETKIT_DROP;
         }

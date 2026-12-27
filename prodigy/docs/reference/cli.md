@@ -11,6 +11,7 @@ applicationReport [target] [application]
 containerLogs [target] [application] [optional maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
+growMachines [name|clusterUUID] [schema] [count]
 listMachinePurchases [name|clusterUUID] [--provisioning]
 confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]
 unfreezeProvisioning [name|clusterUUID]
@@ -47,11 +48,19 @@ A compressed container blob may be at most 256 MiB. It travels to the cluster in
 
 An already accepted duplicate can return `duplicate=1 ready=unverified` even with `--wait`. Check `applicationReport` for the current state.
 
+## Adding machines
+
+Prodigy rents machines by itself when a deployment has no room. Raising a budget with `deltaMachineBudget` only allows it to rent more; it rents nothing. Use `growMachines` to have machines ready before anything needs them.
+
+`growMachines prod vbm-8c-132gb-v2 7` makes the cluster own 7 machines of that type. The count is a total and includes Brains, adopted cloud machines, machines that run and machines on their way. Prodigy orders only what is missing, so repeating the command never orders twice, and it never removes a machine.
+
+The command returns once the order is recorded, before the provider has delivered. Installing a bare metal server can take about an hour. Follow it with `listMachinePurchases`, which also shows an order that failed or could not be sent, and with `clusterReport`, which lists each machine that joined. The command orders nothing and names the reason when the type's budget is too small, when an earlier order for the type is still open or waits for your decision, when the cluster still has to replace a Brain, during a Prodigy update, and while a removal of the cluster holds all orders.
+
 ## Machines that left without a record
 
 A retired machine loses its internal credentials, and a retired Brain its vote on credential changes. The cluster does this by itself as long as the retirement is on record. A cluster that ran an older version can have lost that record. The Brain log then names the machine and asks for `confirmMachineGone`.
 
-Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command never deletes a machine at the provider.
+Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command deletes no machine at the provider, with one exception: a retired server that is kept because it may hold the last copy of a database. For such a server the command gives up that data, needs no last argument, and lets the deletion go on. See [Servers that Prodigy keeps](../iaas-adapters.md#servers-that-prodigy-keeps).
 
 ### Machines removed from a local cluster
 

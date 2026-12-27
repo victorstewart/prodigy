@@ -407,6 +407,7 @@ public:
   bool failFetchSeedTopology = false;
   bool failApplyAddMachines = false;
   bool failUpsertMachineSchemas = false;
+  bool buysEveryBrain = true;
   bool failDestroyCreatedSeed = false;
   bool failPrepareProviderBootstrapArtifacts = false;
 
@@ -693,10 +694,11 @@ public:
 
   bool upsertMachineSchemas(const MothershipProdigyCluster& cluster, const Vector<ProdigyManagedMachineSchemaPatch>& patches, ClusterTopology& topology, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) override
   {
-    (void)cluster;
     (void)timingAttribution;
     upsertMachineSchemasCalls += 1;
     lastMachineSchemaPatches = patches;
+    while (buysEveryBrain && clusterTopologyBrainCount(finalTopology) < cluster.nBrains)
+      finalTopology.machines.emplace_back().isBrain = true;
     topology = finalTopology;
     callSequence.push_back(ClusterCreateCall::upsertMachineSchemas);
     if (timingAttribution != nullptr)
@@ -973,6 +975,66 @@ static void testNewCloudBrainSchema(TestSuite& suite)
 
 int main(void)
 {
+  {
+    // Creation deletes every server when it runs out of time, so it waits as
+    // long as a bare metal server may take, and no longer for cloud servers.
+    using Kind = MachineConfig::MachineKind;
+    const auto seconds = [](Kind kind) { return std::chrono::duration_cast<std::chrono::seconds>(mothershipSeedProvisioningJobTimeout(kind)).count(); };
+    if (seconds(Kind::vm) != 900 || seconds(Kind::bareMetal) != 6900) return 1;
+    MothershipProdigyCluster cluster = {};
+    cluster.nBrains = 3;
+    MothershipProdigyClusterMachineSchema schema = {};
+    schema.budget = 3;
+    schema.kind = Kind::vm;
+    cluster.machineSchemas.push_back(schema);
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 0) return 1;
+    cluster.machineSchemas[0].kind = Kind::bareMetal;
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 130 * 60'000) return 1;
+    cluster.machineSchemas[0].budget = 1; // The seed buys the first server.
+    schema.kind = Kind::bareMetal;
+    schema.budget = 1;
+    cluster.machineSchemas.push_back(schema);
+    cluster.machineSchemas.push_back(schema);
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 190 * 60'000) return 1;
+
+    // The cluster refuses a purchase in a region that its schema does not
+    // name, after the seed was paid for.
+    String regionFailure = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.providerScope = "dfw"_ctv;
+    cluster.machineSchemas[1].region = "dfw"_ctv;
+    if (!mothershipResolveVultrSchemaRegions(cluster, &regionFailure) || cluster.machineSchemas[0].region != "dfw"_ctv ||
+        cluster.machineSchemas[2].region != "dfw"_ctv) return 1;
+    cluster.machineSchemas[1].region = "ewr"_ctv;
+    if (mothershipResolveVultrSchemaRegions(cluster, &regionFailure) || regionFailure.empty()) return 1;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.machineSchemas[0].region.clear();
+    if (!mothershipResolveVultrSchemaRegions(cluster, &regionFailure) || !cluster.machineSchemas[0].region.empty()) return 1;
+    cluster.machineSchemas.resize(1);
+    cluster.nBrains = 1;
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 0) return 1;
+
+    // A cluster that lost its connection during the purchase is asked how it
+    // stands with that purchase, not told to buy again.
+    using State = MothershipBrainPurchase;
+    cluster.nBrains = 3;
+    FreezeProvisioning report = {};
+    report.topology.machines.resize(1);
+    report.topology.machines[0].isBrain = true;
+    if (mothershipBrainPurchaseState(cluster, report) != State::ended) return 1;
+    report.pendingMachines.resize(1);
+    if (mothershipBrainPurchaseState(cluster, report) != State::running) return 1;
+    report.pendingMachines.clear();
+    report.purchases.resize(2);
+    report.purchases[0].reason = report.purchases[1].reason = ListMachinePurchases::pending;
+    if (mothershipBrainPurchaseState(cluster, report) != State::running) return 1;
+    report.purchases[1].reason = ListMachinePurchases::unresolvedPurchase;
+    if (mothershipBrainPurchaseState(cluster, report) != State::held) return 1;
+    report.topology.machines.resize(4);
+    for (uint32_t index = 1; index < 3; ++index) report.topology.machines[index].isBrain = true;
+    if (mothershipBrainPurchaseState(cluster, report) != State::complete) return 1;
+  }
   {
     MothershipProdigyCluster cluster = {};
     cluster.clusterUUID = 123;
@@ -3226,6 +3288,17 @@ int main(void)
         "c7i.large"_ctv);
     hooks.fetchedTopology.machines.push_back(hooks.createdSeedMachine);
     hooks.failUpsertMachineSchemas = true;
+
+    // Nor does an answer without an error make a cluster that lacks Brains.
+    MothershipProdigyCluster unfinished = cluster;
+    FakeClusterCreateHooks shortHooks;
+    shortHooks.createdSeedMachine = hooks.createdSeedMachine;
+    shortHooks.fetchedTopology = shortHooks.finalTopology = hooks.fetchedTopology;
+    shortHooks.buysEveryBrain = false;
+    String shortFailure;
+    suite.expect(!mothershipStandUpCluster(unfinished, &credential, shortHooks, nullptr, &shortFailure) &&
+                     shortFailure.equals("cluster has 1 of its 3 Brains"_ctv) && shortHooks.destroyCreatedSeedCalls == 1,
+                 "create_remote_managed_with_too_few_brains_is_rejected");
 
     String failure;
     bool ok = mothershipStandUpCluster(cluster, &credential, hooks, nullptr, &failure);

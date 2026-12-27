@@ -180,7 +180,7 @@ private:
     {
       Vector<ClusterMachinePeerAddress> localAddresses;
       collectLocalCandidateAddresses(localAddresses);
-      if (prodigyResolvePreferredLocalSourceAddress(localAddresses, peer.addresses[0], sourceAddress))
+      if (prodigyResolveConnectionSourceAddress(localAddresses, peer.addresses[0], sourceAddress))
       {
         neuron.setSaddr(sourceAddress);
       }

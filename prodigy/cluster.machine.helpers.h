@@ -429,7 +429,8 @@ static inline void prodigyConfigureMachineNeuronEndpoint(
   if (localNeuron != nullptr && remoteCandidate.address.size() > 0)
   {
     IPAddress sourceAddress = {};
-    if (localCandidates != nullptr && prodigyResolvePreferredLocalSourceAddress(*localCandidates, remoteCandidate, sourceAddress))
+    machine.neuron.saddrLen = 0;
+    if (localCandidates != nullptr && prodigyResolveConnectionSourceAddress(*localCandidates, remoteCandidate, sourceAddress))
     {
       machine.neuron.setSaddr(sourceAddress);
     }
@@ -803,6 +804,7 @@ static inline Machine prodigyBuildMachineSnapshotFromClusterMachine(const Cluste
   machine.lifetime = clusterMachine.lifetime;
   machine.isBrain = clusterMachine.isBrain;
   machine.topologySource = uint8_t(clusterMachine.source);
+  machine.bareMetal = clusterMachine.kind == MachineConfig::MachineKind::bareMetal;
   machine.ownershipMode = uint8_t(clusterMachine.ownership.mode);
   machine.ownershipLogicalCoresCap = clusterMachine.ownership.nLogicalCoresCap;
   machine.ownershipMemoryMBCap = clusterMachine.ownership.nMemoryMBCap;

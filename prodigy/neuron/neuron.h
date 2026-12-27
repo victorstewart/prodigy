@@ -5904,6 +5904,7 @@ protected:
                                            [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
                                              switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
                                              affinityReused = switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds);
+                                             switchboardProvideQuicFlowMap(obj, eth.ifidx, inner_map_fds);
                                              if (reuseWhiteholeReplyMap)
                                                whiteholeMapReused = switchboardReusePinnedWhiteholeReplyFlowMap(obj, eth.ifidx, inner_map_fds);
                                              if (reuseWormholeFlowMaps)
@@ -6024,6 +6025,7 @@ protected:
                                               [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
                                                 switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
                                                 (void)switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds);
+                                                switchboardProvideQuicFlowMap(obj, eth.ifidx, inner_map_fds);
                                                 (void)switchboardReusePinnedWhiteholeReplyFlowMap(obj, eth.ifidx, inner_map_fds);
                                                 (void)switchboardReusePinnedWormholeFlowMaps(obj, eth.ifidx, inner_map_fds);
                                               });
@@ -6047,6 +6049,7 @@ protected:
           {
             basics_log("setupNetworking attached host ingress path=%s ifidx=%d\n",
                        hostIngressPath.c_str(), eth.ifidx);
+            (void)switchboardPinQuicFlowMap(tcx_ingress_program, eth.ifidx);
             tcx_ingress_program->setArrayElement("lc_subnet"_ctv, 0, lcsubnet6);
           }
           else

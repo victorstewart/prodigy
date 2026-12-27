@@ -288,3 +288,22 @@ static inline bool prodigyResolvePreferredLocalSourceAddress(
 
   return bestScore >= 0;
 }
+
+// The source to bind for a connection to `remoteCandidate`, or false when the
+// kernel must choose it. A private IPv4 peer is reached through the NIC on its
+// network. A host that knows only its public address, because that network has
+// a NIC of its own, must not bind it: the answers would leave the peer through
+// another NIC with a private source and be dropped.
+static inline bool prodigyResolveConnectionSourceAddress(
+    const Vector<ClusterMachinePeerAddress>& localCandidates,
+    const ClusterMachinePeerAddress& remoteCandidate,
+    IPAddress& sourceAddress)
+{
+  String sourceText = {};
+  if (prodigyResolvePreferredLocalSourceAddress(localCandidates, remoteCandidate, sourceAddress, &sourceText) == false)
+  {
+    return false;
+  }
+  return sourceAddress.is6 || prodigyClusterMachinePeerAddressIsPrivate(remoteCandidate) == false ||
+         prodigyClusterMachinePeerAddressIsPrivate(ClusterMachinePeerAddress {sourceText, 0});
+}

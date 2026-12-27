@@ -2704,6 +2704,8 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
         deleted.push_back(request.url);
         return {204, {}};
       }
+      for (const String& url : deleted)
+        if (request.url.equals(url)) return {404, {}};
       if (stringContains(request.url, "/vpcs?")) return {200, String(vultrScopedVPCPage)};
       if (stringContains(request.url, "/bare-metals?"))
         return {200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv};
@@ -3025,6 +3027,239 @@ static void testVultrCreateRejection(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- Vultr bare metal install
+
+// SSH answers as the scripted server does.
+class ScriptedBootVultr : public VultrBrainIaaS {
+public:
+
+  std::function<bool()> accepts;
+
+protected:
+
+  ProdigyHostTask<bool> machineAcceptsSSH(CoroutineStack *, const Machine&, uint32_t) override
+  {
+    co_return accepts();
+  }
+};
+
+static void testVultrBareMetalInstall(TestSuite& suite)
+{
+  enum class Cut { slow, createSkipsVPC, attachRefused, attachAnswerLost, stuckRestart, lockedDelete };
+  for (const Cut cut : {Cut::slow, Cut::createSkipsVPC, Cut::attachRefused, Cut::attachAnswerLost, Cut::stuckRestart, Cut::lockedDelete})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    ScriptedBootVultr provider = {};
+    configureVultr(provider, http, &delay);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "metal"_ctv;
+    config.providerMachineType = "vbm-6c-32gb"_ctv;
+    config.vmImageURI = "os:2760"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    String create = {};
+    uint32_t details = 0, attaches = 0, reboots = 0, deletes = 0, earlyVPCReads = 0;
+    bool active = false, attached = false, gone = false, restarted = false;
+    uint32_t downPolls = 0;
+    int32_t lostPacketAfter = -1;
+    provider.accepts = [&] {
+      // One unanswered probe before the restart begins proves nothing.
+      if (lostPacketAfter >= 0 && lostPacketAfter-- == 0) return false;
+      if (lostPacketAfter >= 0 || downPolls == 0) return active;
+      downPolls -= 1;
+      restarted = true;
+      return false;
+    };
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      const bool posts = request.method == MultiCurlClient::Method::post;
+      if (posts && request.url.equals("https://api.vultr.com/v2/bare-metals"_ctv))
+      {
+        create = request.body;
+        attached = cut == Cut::slow;
+        return {202, R"json({"bare_metal":{"id":"bm-1","status":"pending"}})json"_ctv};
+      }
+      if (posts && stringContains(request.url, "/bare-metals/bm-1/vpcs/attach"))
+      {
+        attaches += 1;
+        if (cut == Cut::attachRefused || cut == Cut::lockedDelete) return {400, R"json({"error":"no"})json"_ctv};
+        // The request can take effect although its answer never arrives.
+        if (cut == Cut::attachAnswerLost)
+        {
+          attached = true;
+          return {502, {}};
+        }
+        // A server that is still busy refuses for a while.
+        if (attaches == 1) return {429, {}};
+        if (attaches == 2) return {409, {}};
+        attached = true;
+        return {204, {}};
+      }
+      if (posts && request.url.equals("https://api.vultr.com/v2/bare-metals/reboot"_ctv))
+      {
+        reboots += 1;
+        // The first accepted restart does nothing in one case.
+        if (cut != Cut::stuckRestart || reboots > 1) downPolls = 40, lostPacketAfter = 5;
+        return {204, {}};
+      }
+      if (request.method == MultiCurlClient::Method::delete_)
+      {
+        deletes += 1;
+        if (cut == Cut::lockedDelete && deletes < 4) return {400, R"json({"error":"server is locked"})json"_ctv};
+        gone = true;
+        return {204, {}};
+      }
+      if (stringContains(request.url, "/vpcs?")) return {200, String(vultrScopedVPCPage)};
+      if (stringContains(request.url, "/bare-metals?"))
+        return {200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv};
+      if (stringContains(request.url, "/bare-metals/bm-1/vpcs"))
+      {
+        earlyVPCReads += active == false;
+        if (attached) return {200, R"json({"vpcs":[{"id":"scoped","ip_address":"10.214.32.5","mac_address":"5a:00:00:00:00:01"}],"meta":{"total":1,"links":{"next":""}}})json"_ctv};
+        return {200, R"json({"vpcs":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv};
+      }
+      if (stringContains(request.url, "/bare-metals/bm-1"))
+      {
+        if (gone) return {404, {}};
+        // 25 minutes of polls before the installed server is active.
+        active = ++details > 300;
+        if (active == false) return {200, R"json({"bare_metal":{"id":"bm-1","status":"pending","region":"ewr","plan":"vbm-6c-32gb"}})json"_ctv};
+        return {200, R"json({"bare_metal":{"id":"bm-1","status":"active","region":"ewr","plan":"vbm-6c-32gb","cpu_count":6,"ram":"32768 MB","main_ip":"192.0.2.11","gateway_v4":"192.0.2.1"}})json"_ctv};
+      }
+      std::fprintf(stderr, "unscripted vultr request %s\n", String(request.url).c_str());
+      return {404, {}};
+    }, 5000);
+    if (cut == Cut::slow)
+      suite.expect(stringContains(create, "\"mdisk_mode\":\"none\"") && stringContains(create, "\"enable_vpc\":true,\"attach_vpc\":[\"scoped\"]"),
+                   "vultr_bare_metal_create_asks_for_separate_disks_and_its_private_network");
+    if (cut == Cut::attachRefused || cut == Cut::lockedDelete)
+    {
+      suite.expect(!stack.hasSuspendedCoroutines() && machines.empty() && stringContains(failure, "vpc attach failed id=bm-1") &&
+                       attaches == vultrBareMetalVPCAttachMaxRefusals && reboots == 0,
+                   "vultr_bare_metal_attach_refusals_are_bounded");
+      suite.expect(gone && deletes == (cut == Cut::lockedDelete ? 4u : 1u) && !stringContains(failure, "may still exist"),
+                   "vultr_bare_metal_rollback_repeats_a_refused_delete");
+    }
+    else
+    {
+      suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() && machines.size() == 1 && call.settled() && deletes == 0 &&
+                       restarted == (cut != Cut::slow) && downPolls == 0,
+                   "vultr_bare_metal_install_is_waited_for");
+      suite.expect(earlyVPCReads == 0, "vultr_bare_metal_install_asks_for_the_private_address_once_active");
+      suite.expect(attaches == (cut == Cut::slow ? 0u : cut == Cut::attachAnswerLost ? 1u : 3u) && reboots == (cut == Cut::slow ? 0u : cut == Cut::stuckRestart ? 2u : 1u),
+                   "vultr_bare_metal_restarts_only_for_a_network_attached_after_its_install");
+      for (Machine *machine : machines)
+        suite.expect(machine->bareMetal && machine->privateAddress == "10.214.32.5"_ctv && machine->sshAddress == "192.0.2.11"_ctv &&
+                         machine->totalLogicalCores == 6 && machine->totalMemoryMB == 32768,
+                     "vultr_bare_metal_machine_reports_its_kind_network_and_size");
+    }
+    for (Machine *machine : machines) delete machine;
+    stack.reset();
+  }
+}
+
+// Vultr can refuse to delete a bare metal server for a while, and a deleted
+// one stays listed for minutes.
+static void testVultrBareMetalDeletion(TestSuite& suite)
+{
+  enum class Cut { sweep, sweepFindsLater, roster, rosterRefused, single };
+  for (const Cut cut : {Cut::sweep, Cut::sweepFindsLater, Cut::roster, Cut::rosterRefused, Cut::single})
+  {
+    const bool sweep = cut == Cut::sweep || cut == Cut::sweepFindsLater;
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http, &delay);
+    struct Server { const char *id; uint32_t refusals, deletes, pollsLeft; };
+    Vector<Server> servers = {};
+    servers.push_back({"bm-1", cut == Cut::sweep || cut == Cut::rosterRefused || cut == Cut::single ? 3u : 0u, 0, 100});
+    if (cut != Cut::single) servers.push_back({"bm-2", 0, 0, 100});
+    uint32_t earlyPolls = 0, vpcDeletes = 0, lists = 0, reads = 0;
+    const auto everyDeletionAsked = [&] {
+      return std::all_of(servers.begin(), servers.end(), [](const Server& server) { return server.deletes > 0; });
+    };
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    Vector<String> cloudIDs = {};
+    for (const Server& server : servers) cloudIDs.push_back(String(server.id));
+    if (cut == Cut::single) provider.destroyMachine(&stack, cloudIDs[0], failure);
+    else if (sweep) provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    else provider.destroyMachines(&stack, cloudIDs, failure);
+    serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      const bool deletes = request.method == MultiCurlClient::Method::delete_;
+      if (stringContains(request.url, "/instances?")) return {200, R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv};
+      if (stringContains(request.url, "/blocks?")) return {200, R"json({"blocks":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv};
+      if (stringContains(request.url, "/vpcs?")) return {200, String(vultrScopedVPCPage)};
+      if (deletes && stringContains(request.url, "/vpcs/"))
+      {
+        vpcDeletes += 1;
+        return {204, {}};
+      }
+      if (stringContains(request.url, "/bare-metals?"))
+      {
+        String page = {};
+        page.append(R"json({"bare_metals":[)json"_ctv);
+        bool first = true;
+        lists += 1;
+        for (Server& server : servers)
+        {
+          if (server.pollsLeft == 0) continue;
+          // A purchase in flight when the sweep began.
+          if (cut == Cut::sweepFindsLater && lists < 3 && &server == &servers[1]) continue;
+          if (server.deletes > server.refusals) server.pollsLeft -= 1;
+          if (!first) page.append(',');
+          first = false;
+          page.snprintf_add<R"json({"id":"{}","status":"active","tags":["prodigy","prodigy-cluster-0x1234"]})json"_ctv>(String(server.id));
+        }
+        page.append(R"json(],"meta":{"total":2,"links":{"next":""}}})json"_ctv);
+        return {200, std::move(page)};
+      }
+      for (Server& server : servers)
+      {
+        if (!stringContains(request.url, server.id)) continue;
+        if (stringContains(request.url, "/instances/") || server.pollsLeft == 0) return {404, {}};
+        if (deletes) return {++server.deletes > server.refusals ? 204 : 400, {}};
+        if (server.deletes > server.refusals)
+        {
+          earlyPolls += everyDeletionAsked() == false;
+          server.pollsLeft -= 1;
+          // Some answers are lost in the minutes that this takes.
+          if (++reads % 7 == 0) return {reads % 2 ? 503 : 0, {}};
+        }
+        String detail = {};
+        detail.snprintf<R"json({"bare_metal":{"id":"{}","status":"active"}})json"_ctv>(String(server.id));
+        return {200, std::move(detail)};
+      }
+      std::fprintf(stderr, "unscripted vultr request %s\n", String(request.url).c_str());
+      return {404, {}};
+    }, 5000);
+    if (cut == Cut::single)
+    {
+      // The Brain repeats this call itself, and one deletion must not hold up
+      // the others that wait behind it.
+      suite.expect(!stack.hasSuspendedCoroutines() && failure == "vultr machine deletion failed"_ctv && servers[0].deletes == 1,
+                   "vultr_single_bare_metal_delete_reports_a_refusal_at_once");
+      stack.reset();
+      continue;
+    }
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() && servers[0].pollsLeft == 0 && servers[1].pollsLeft == 0,
+                 sweep ? "vultr_sweep_waits_for_bare_metal_servers_to_disappear" : "vultr_roster_waits_for_bare_metal_servers_to_disappear");
+    if (sweep)
+      suite.expect(servers[0].deletes == (cut == Cut::sweep ? 4u : 1u) && servers[1].deletes == 1 && destroyed == 2 && vpcDeletes == 1,
+                   cut == Cut::sweep ? "vultr_sweep_repeats_only_a_refused_bare_metal_delete" : "vultr_sweep_deletes_a_bare_metal_server_that_appears_later");
+    else if (cut == Cut::rosterRefused)
+      suite.expect(servers[0].deletes == 4 && servers[1].deletes == 1, "vultr_roster_repeats_a_refused_bare_metal_delete");
+    else
+      suite.expect(servers[0].deletes == 1 && servers[1].deletes == 1 && earlyPolls == 0, "vultr_roster_asks_for_every_bare_metal_deletion_once_before_it_waits");
+    stack.reset();
+  }
+}
+
 // ---------------------------------------------------------------- Azure token refresh
 
 class AzureWaitProbe : public AzureBrainIaaS {
@@ -3318,6 +3553,8 @@ int main(void)
   testAzureRollbackReportsSurvivingVM(suite);
   testAzureSharedNetworkIsOnlyCreated(suite);
   testVultrCreateRejection(suite);
+  testVultrBareMetalInstall(suite);
+  testVultrBareMetalDeletion(suite);
   testAzureMachineIdentityIgnoresIDCase(suite);
   testAzureTokenRefresh(suite);
   testAzureSpotTerminations(suite);
