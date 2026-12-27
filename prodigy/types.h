@@ -15699,6 +15699,8 @@ static inline DeploymentIdentityStoreKind prodigyDeploymentStoreKind(const Deplo
   return DeploymentIdentityStoreKind::unknown;
 }
 
+// Part of the releases that clusters of different versions send each other: see
+// "Formats that clusters of a fleet share" in AGENTS.md before you add to it.
 template <typename S>
 static void serialize(S&& serializer, DeploymentPlan& plan)
 {

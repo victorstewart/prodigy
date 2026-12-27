@@ -101,6 +101,7 @@ static void serialize(S&& serializer, ProdigyFleetCluster& cluster)
 class ProdigyFleetRoster {
 public:
 
+  // To raise it: "Formats that clusters of a fleet share" in AGENTS.md.
   static constexpr uint32_t currentVersion = 1;
 
   uint32_t version = currentVersion;
