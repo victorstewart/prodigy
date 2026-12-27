@@ -4,13 +4,19 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <memory>
+#include <mntent.h>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 #include <types/types.containers.h>
+#include <prodigy/neuron/container.storage.layout.h>
 
 // Notices container storage that has failed for good, which the machine
 // itself survives: a failed disk makes XFS shut down and Btrfs read-only.
@@ -26,7 +32,45 @@ public:
 
   String path;
   int error = 0;
+  bool managedVolume = false;
 };
+
+// Only the two LVM devices the installer mounts here must be writable
+// from boot. A mount point alone says nothing about its owner.
+static inline bool prodigyStorageVolumeMatches(const String& path, std::string_view name, std::string_view uuid)
+{
+  return uuid.starts_with("LVM-") &&
+         ((path.equal(ContainerStoreRoot::productionContainers) && name == "prodigy-containers") ||
+          (path.equal(prodigyDataVolumeMountPath) && name == "prodigy-data"));
+}
+
+// Called on the probe worker only after EROFS. Resolve mapper aliases by
+// block device number. Ambiguous or unavailable inventory proves nothing.
+static inline bool prodigyManagedStorageVolume(const String& path)
+{
+  if (!path.equal(ContainerStoreRoot::productionContainers) && !path.equal(prodigyDataVolumeMountPath)) return false;
+  FILE *mounts = setmntent("/proc/thread-self/mounts", "r");
+  if (!mounts) return false;
+  struct mntent entry = {};
+  char buffer[8192];
+  std::string source;
+  unsigned matches = 0;
+  while (getmntent_r(mounts, &entry, buffer, sizeof(buffer)))
+  {
+    if (path.size() != strlen(entry.mnt_dir) || memcmp(path.data(), entry.mnt_dir, path.size()) != 0) continue;
+    ++matches;
+    source = entry.mnt_fsname;
+  }
+  const bool complete = feof(mounts) && !ferror(mounts);
+  endmntent(mounts);
+  struct stat device = {};
+  if (!complete || matches != 1 || ::stat(source.c_str(), &device) != 0 || !S_ISBLK(device.st_mode)) return false;
+  const auto dm = "/sys/dev/block/" + std::to_string(major(device.st_rdev)) + ":" +
+                  std::to_string(minor(device.st_rdev)) + "/dm/";
+  std::ifstream nameFile(dm + "name"), uuidFile(dm + "uuid");
+  std::string name, uuid;
+  return std::getline(nameFile, name) && std::getline(uuidFile, uuid) && prodigyStorageVolumeMatches(path, name, uuid);
+}
 
 // 0, or the error of using the filesystem at `path`. A data mount that holds
 // container storage is also written and flushed, as its databases do.
@@ -97,8 +141,9 @@ public:
     }
     it->error = result.error;
     it->worked = it->worked || result.error == 0;
-    // An operator can mount a filesystem read-only.
-    const bool failed = prodigyStorageErrorIsFailure(result.error) && (result.error != EROFS || it->worked);
+    // Other filesystems can be intentionally read-only.
+    const bool failed = prodigyStorageErrorIsFailure(result.error) &&
+                        (result.error != EROFS || it->worked || result.managedVolume);
     it->failures = failed ? it->failures + 1 : 0;
   }
 

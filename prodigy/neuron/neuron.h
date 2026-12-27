@@ -3315,6 +3315,7 @@ protected:
         ProdigyStorageCheckResult& result = results.emplace_back();
         result.path.assign(path);
         result.error = prodigyCheckStorage(path);
+        if (result.error == EROFS) result.managedVolume = prodigyManagedStorageVolume(path);
       }
       std::lock_guard<std::mutex> lock(handoff->mutex);
       handoff->results = std::move(results);
