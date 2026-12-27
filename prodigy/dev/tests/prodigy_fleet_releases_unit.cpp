@@ -261,7 +261,10 @@ static void scopes(void)
   world.connect(2);
   world.run(2, [&] { world[1].wrote(2, 0); });
   expect(world[1].stops == 0 && !world[1].servesClients, "an_old_report_does_not_cover_the_last_writes");
-  world.run(15, [&] { world[1].wrote(2, 0); });
+  world.run(20, [&] { world[1].wrote(2, 500, 60'000); });
+  expect(world[1].stops == 0, "nor_does_a_backlog_that_is_older");
+  // Clients of other clusters go on writing, so something is always on its way.
+  world.run(20, [&] { world[1].wrote(2, 500, 3'000); });
   expect(world[1].stops == 1 && !world[1].releases->progress.contains(app), "it_stops_once_the_new_one_has_all_writes");
   expect(world[2].healthy(20) && world[2].stops == 0, "the_new_cluster_runs_on");
 

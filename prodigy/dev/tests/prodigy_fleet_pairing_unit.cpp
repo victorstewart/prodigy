@@ -102,7 +102,7 @@ struct Cluster final : FleetPairingHost, ProdigyFleetLinks {
     for (auto& [uuid, container] : containers) container.member.settledShardGroups = groups;
   }
 
-  void say(uint32_t group, uint8_t toTag, uint64_t bytesBehind);
+  void say(uint32_t group, uint8_t toTag, uint64_t bytesBehind, uint64_t oldestMs = 0);
 
   StoreMember *at(uint128_t address)
   {
@@ -367,12 +367,13 @@ bool Cluster::sendFleetBody(uint8_t other, ProdigyFleetTopic topic, const String
   return true;
 }
 
-void Cluster::say(uint32_t group, uint8_t toTag, uint64_t bytesBehind)
+void Cluster::say(uint32_t group, uint8_t toTag, uint64_t bytesBehind, uint64_t oldestMs)
 {
   ProdigyFleetReportedProgress& said = progress[{group, toTag}];
   said.reportedAtMs = world.nowMs;
   said.progress.state = ProdigyCousinStreamState::streaming;
   said.progress.bytesBehind = bytesBehind;
+  said.progress.oldestWaitingMs = oldestMs;
 }
 
 bool Cluster::subscription(const FleetPairingMember& member, const FleetHeldPairing& pairing, bool activate)
@@ -709,7 +710,13 @@ static void growth(void)
   expect(pairsOf(world) == during && world.withdrawn() == 0, "a_new_master_knows_that_growth_had_not_been_settled");
   world.run(3);
   world[1].say(0, 2, 0);
-  world[1].say(1, 2, 0);
+  world[1].say(1, 2, 77, 60'000);
+  world.run(1);
+  expect(pairsOf(world) == during, "a_write_from_before_holds_them");
+  // Clients go on writing, so something is always on its way.
+  world.run(10);
+  world[1].say(0, 2, 0);
+  world[1].say(1, 2, 77, 1'000);
   world.run(1);
   const Pairs after = pairsOf(world);
   expect(world.settledExactly() && !after.contains({1, 0, 2, 2}) && !after.contains({2, 2, 1, 1}) && after.contains({1, 2, 2, 2}) &&

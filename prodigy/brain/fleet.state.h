@@ -438,7 +438,12 @@ public:
       for (ProdigyFleetLinkUser *user : distinctUsers()) user->fleetPeerStatus(peer);
       status.peers.push_back(peer);
     }
-    for (const auto& [_, entry] : progress) status.progress.push_back(entry.progress);
+    for (const auto& [_, entry] : progress)
+    {
+      status.progress.push_back(entry.progress);
+      // What waited when it was reported may still wait.
+      if (uint64_t& oldestMs = status.progress.back().oldestWaitingMs; oldestMs != 0) oldestMs += uint64_t(std::max<int64_t>(nowMs - entry.reportedAtMs, 0));
+    }
   }
 
   // ---- time ----

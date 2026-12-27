@@ -295,6 +295,11 @@ public:
   // Every store repeats its progress at least every 30 seconds, so this long a
   // look leaves none out, also after a change of master.
   static constexpr int64_t drainedHoldMs = 35 * 1000;
+  // While clients write in the other clusters, a write of theirs is always on
+  // its way through the one that leaves. So no write may have waited longer
+  // than this through all of the time above: then the others have everything
+  // it held when it stopped taking clients.
+  static constexpr uint64_t drainedWaitMs = 30 * 1000;
   static constexpr int64_t removalLookMs = 3 * 1000;
 
   explicit MothershipFleet(MothershipFleetHooks& hooks)
@@ -601,7 +606,7 @@ public:
       for (const ProdigyFleetReplicationProgress& progress : own.progress)
       {
         if (progress.fromTag != cluster.tag || progress.toTag != other.cluster.tag) continue;
-        if (progress.state == ProdigyCousinStreamState::streaming && progress.bytesBehind == 0) continue;
+        if (progress.confirmedUntil(drainedWaitMs)) continue;
         ++streams;
         bytes += progress.bytesBehind;
       }

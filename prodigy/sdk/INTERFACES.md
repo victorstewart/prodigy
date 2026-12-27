@@ -468,6 +468,7 @@ A store reports each of its streams to and from another cluster with `reportCous
 - `fromTag` and `toTag` name the direction of the writes; exactly one of them is `localTag`
 - `state` is waiting (no cousin there is connected), copying (a full copy is under way), streaming (following writes) or behind (past its history, so the cousin must take a fresh copy)
 - `bytesBehind` and `oldestWaitingMs` are known only to the sending side; a receiving store leaves them `0`
+- `oldestWaitingMs` says how long ago the store held nothing that the other cluster still lacks. Count every write it holds, also those that came from other clusters. While clients write, `bytesBehind` may never be `0`, so Prodigy goes by this age when a cluster leaves, when shard groups were added and when an application moves away. An age of `0` beside a backlog means unknown
 - report each stream at most once a second while it changes, and every 30 seconds while it does not; the SDK does not limit the rate
 
 Rules of every SDK:

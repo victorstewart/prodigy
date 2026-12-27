@@ -381,6 +381,11 @@ static void containers(World& world)
   const ProdigyFleetReportedProgress *told = world.lead(1).fleetProgress(5, 2, 1, 3);
   expect(told != nullptr && told->progress.bytesBehind == 10 && told->containerUUID == 77, "progress_is_kept");
   expect(world.lead(1).fleetProgress(5, 2, 2, 3) == nullptr, "progress_between_other_clusters_is_not");
+  const int64_t reportedAtMs = told->reportedAtMs;
+  expect(world.until([&] { return prodigyManagementSteadyMs() >= reportedAtMs + 50; }), "time_passes");
+  ProdigyFleetStatus status = {};
+  world.lead(1).status(status);
+  expect(status.progress.size() == 1 && status.progress[0].oldestWaitingMs >= 20 + 50, "what_waited_goes_on_ageing");
 }
 
 static void leaving(World& world)

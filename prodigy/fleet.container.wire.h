@@ -30,7 +30,8 @@
 //   2   toTag             u8
 //   3   state             u8   ProdigyCousinStreamState
 //   4   bytesBehind       u64  only the sending side knows it; otherwise 0
-//   12  oldestWaitingMs   u64  the same
+//   12  oldestWaitingMs   u64  the same: the other cluster has confirmed every
+//                              write that this store held so long ago
 
 #include <array>
 #include <cstdint>
@@ -157,12 +158,6 @@ struct ProdigyCousinProgress {
   {
     return fromTag != 0 && toTag != 0 && fromTag != toTag && state >= ProdigyCousinStreamState::waiting &&
            state <= ProdigyCousinStreamState::behind;
-  }
-
-  // The other cluster has everything this side has to give.
-  bool caughtUp(void) const
-  {
-    return state == ProdigyCousinStreamState::streaming && bytesBehind == 0;
   }
 };
 

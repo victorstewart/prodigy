@@ -487,12 +487,13 @@ private:
     }
   }
 
-  // Whether that cluster had every write of this group at some time since then.
+  // Whether that cluster has every write that this group held at that time.
   bool caughtUp(uint16_t applicationID, uint32_t group, uint8_t tag, int64_t sinceMs) const
   {
     const ProdigyFleetReportedProgress *said = links->fleetProgress(applicationID, group, localTag, tag);
-    return said != nullptr && said->reportedAtMs >= sinceMs + prodigyFleetPairingReportDelayMs &&
-           said->progress.state == ProdigyCousinStreamState::streaming && said->progress.bytesBehind == 0;
+    if (said == nullptr) return false;
+    const int64_t agoMs = said->reportedAtMs - sinceMs - prodigyFleetPairingReportDelayMs;
+    return agoMs >= 0 && said->progress.confirmedUntil(uint64_t(agoMs));
   }
 
   bool routed(const FleetPairingMember& member, uint8_t tag) const

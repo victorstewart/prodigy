@@ -410,8 +410,8 @@ private:
       for (uint32_t shardGroup = 0; all && shardGroup < shardGroups; ++shardGroup)
       {
         const ProdigyFleetReportedProgress *reported = links.fleetProgress(applicationID, shardGroup, localTag, peer.tag);
-        all = reported != nullptr && reported->progress.state == ProdigyCousinStreamState::streaming && reported->progress.bytesBehind == 0 &&
-              reported->reportedAtMs >= refusedAtMs + lastWritesMs;
+        const int64_t agoMs = reported == nullptr ? -1 : reported->reportedAtMs - refusedAtMs - lastWritesMs;
+        all = agoMs >= 0 && reported->progress.confirmedUntil(uint64_t(agoMs));
       }
       if (all) return true;
     }
