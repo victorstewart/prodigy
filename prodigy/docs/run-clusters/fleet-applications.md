@@ -61,7 +61,7 @@ mothership upsertTlsVaultFactory fleet @authority.json
 
 Every cluster that runs the application gets the same material with the same generation, and no other cluster gets any. Run the command again to rotate. A cluster that is away gets the new material when it returns. Keep the previous generation valid until `applicationReport fleet` shows that every cluster has the new one.
 
-A cluster refuses to change on its own what belongs to the fleet.
+A cluster refuses to change on its own what belongs to the fleet. The one exception is importing a new certificate authority with `dropOldAuthority`, which ends trust in a stolen one at once. Do it in every cluster, then give the same authority to the fleet.
 
 ## See what runs where
 

@@ -64,6 +64,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/machine.hardware.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/fleet.applications.h>
+#include <prodigy/fleet.release.h>
 #include <prodigy/routable.address.helpers.h>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/brain/timing.knobs.h>
@@ -1970,6 +1971,7 @@ public:
   void pullFleetReleases(Mothership *stream, const String& serialized);
   // Why a plan may not be deployed by whoever sent it. Empty when it may.
   String fleetAdmissionRefusal(const DeploymentPlan& plan, const Mothership *stream) const;
+  String fleetMaterialRefusal(ProdigyFleetEntryKind kind, uint16_t applicationID, const Mothership *stream) const;
   // The clusters that share the application now, which a later release than the
   // plan's may have changed.
   DeploymentFleet currentFleet(const DeploymentPlan& plan) const override;
@@ -68664,6 +68666,13 @@ public:
           {
             response.failure.assign("mode invalid"_ctv);
           }
+          else if (const String refusal = request.mode == prodigyTlsVaultImportAtOnce ? String() :
+                       fleetMaterialRefusal(ProdigyFleetEntryKind::authority, request.applicationID, mothership);
+                   !refusal.empty())
+          {
+            response.applicationID = request.applicationID;
+            response.failure = refusal;
+          }
           else if (tlsVaultFactoryPending(request.applicationID))
           {
             response.applicationID = request.applicationID;
@@ -68882,6 +68891,12 @@ public:
           else if (request.applicationID == 0)
           {
             response.failure.assign("applicationID required"_ctv);
+          }
+          else if (const String refusal = fleetMaterialRefusal(ProdigyFleetEntryKind::credentials, request.applicationID, mothership);
+                   !refusal.empty())
+          {
+            response.applicationID = request.applicationID;
+            response.failure = refusal;
           }
           else if (pendingApiCredentialApplications.contains(request.applicationID))
           {
