@@ -180,6 +180,7 @@ static bool runRingUntil(const std::function<bool()>& done, uint64_t guardMs)
 // whose network restore outcome the test chooses. Nothing touches the host.
 class RetainedRestoreNeuron final : public Neuron {
 public:
+  using Neuron::queueNeuronStateUpload;
   using Neuron::reportStorageFailure;
   using Neuron::storageHealth;
   String root = {};
