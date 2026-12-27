@@ -45121,9 +45121,10 @@ public:
   // runtime-ready and not held or being changed, and together they must be a
   // majority.  A constructive plan keeps the member until its copy is ready,
   // so it needs no majority without it.  `starting` also refuses while
-  // another member's machine is itself not in service, because that member
-  // may leave next.  Without `copies` the member leaves before any plan could
-  // copy it.  Forced losses (spot termination, hardware failure) never ask.
+  // another member's machine is itself not in service or reported failed
+  // hardware, because that member may leave next.  Without `copies` the
+  // member leaves before any plan could copy it.  Forced losses (spot
+  // termination, hardware failure) never ask.
   String statefulMemberMoveRefusal(const ContainerView *member, bool starting, bool copies = true) const
   {
     String reason = {};
@@ -45156,7 +45157,8 @@ public:
             : !other->runtimeReady ? "is not runtime-ready"
             : !copies && (other->machine == nullptr || other->machine->state != MachineState::healthy ||
                           other->machine->hardwareFailureReport.size() > 0) ? "is on a machine that may be lost too"
-            : starting && (other->machine == nullptr || other->machine->state != MachineState::healthy) ? "is on a machine that is not in service"
+            : starting && (other->machine == nullptr || other->machine->state != MachineState::healthy ||
+                           other->machine->hardwareFailureReport.size() > 0) ? "is on a machine that is not in service"
             : nullptr;
         if (weak == nullptr) ++whole;
         else if (blocker == nullptr) { blocker = other; why = weak; }

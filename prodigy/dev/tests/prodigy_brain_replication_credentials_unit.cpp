@@ -13910,6 +13910,9 @@ static void testFailedStorageRetiresOneSpareMachineAtATime(TestSuite& suite)
     suite.expect(fx.machines[1].state == MachineState::healthy && iaas.reportHardwareFailureCalls == 0 &&
                      fx.says(fx.machines[1].hardwareFailureReport, "may be lost too"),
                  "failed_storage_does_not_count_a_copy_on_another_failed_machine");
+    suite.expect(fx.says(fx.brain.statefulDrainRefusal(&fx.machines[2], true), "not in service") &&
+                     fx.brain.statefulDrainRefusal(&fx.machines[2], false).empty(),
+                 "no_move_starts_beside_a_copy_on_a_failed_machine");
     fx.brain.iaas = nullptr;
   }
   {

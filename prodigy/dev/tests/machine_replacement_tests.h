@@ -723,6 +723,41 @@ static void testReplacementThatIsNoUse(TestSuite& suite)
     f.finish(5);
     expect(f.destroyed({"i-new-1"}) && f.record().setbacks == 1 && f.member(f.thirdUUID), "new_machine_with_failing_drives_is_given_back");
   }
+  // It can't store anything. It is retired like any other, and until then
+  // nothing goes there.
+  for (const Step when : {Step::check, Step::move})
+  {
+    WornMachineFixture f;
+    const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
+    const uint32_t fresh = f.reach(f.thirdUUID, when);
+    f.wear(fresh, 1);
+    f.at(f.thirdUUID)->leavingUntilMs = 0;
+    f.at(fresh)->hardwareFailureReport.assign("container storage failed: Input/output error"_ctv);
+    f.look();
+    expect(f.record().step == when && f.waits("the new machine reported failed hardware") && f.at(f.thirdUUID)->leavingUntilMs == 0,
+           "nothing_moves_to_a_new_machine_with_failed_storage");
+    f.lose(fresh);
+    for (int again = 0; again < 3; ++again) f.look();
+    expect(f.record().step == Step::order && f.record().setbacks == 1 && f.member(f.thirdUUID) && f.destroyed({"i-new-1"}),
+           "new_machine_with_failed_storage_is_replaced");
+  }
+  // The install could not add one of its disks.
+  for (const bool enough : {true, false})
+  {
+    WornMachineFixture f;
+    const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
+    const uint32_t fresh = f.reach(f.thirdUUID, Step::check);
+    f.wear(fresh, 1);
+    f.equip(fresh, 4);
+    f.at(f.thirdUUID)->storageReserved.dataMB = f.at(fresh)->storageCapacity.dataMB + (enough ? 0 : 1);
+    f.look();
+    expect(f.at(fresh)->storageCapacity.dataMB > 0 && f.record().step == (enough ? Step::move : Step::giveBack) &&
+               textContains(f.record().setback, "too little storage") == !enough,
+           "new_machine_with_too_little_storage_is_not_kept");
+    f.at(f.thirdUUID)->storageReserved.dataMB = 0;
+    f.finish(5);
+    expect(f.member(fresh) == enough && f.member(f.thirdUUID) == !enough, "new_machine_with_too_little_storage_is_given_back");
+  }
   // Prodigy can't be installed on it.
   for (const bool writes : {true, false})
   {
@@ -1097,6 +1132,11 @@ static void testReplacementWaitsForTheCluster(TestSuite& suite)
        }},
       {"replacement_waits_for_the_operators_removal", "machine 10.6.1.14 is about to leave", [](Fixture& f, bool held) {
          f.at(f.workerUUID)->leavingUntilMs = held ? Time::msSinceBoot() + 60'000 : 0;
+       }},
+      {"replacement_waits_for_a_machine_with_failed_storage", "machine 10.6.1.14 reported failed hardware", [](Fixture& f, bool held) {
+         String& report = f.at(f.workerUUID)->hardwareFailureReport;
+         report.clear();
+         if (held) report.assign("container storage failed: Input/output error"_ctv);
        }},
       {"replacement_waits_for_the_recovery", "still recovers from a change of its master", [](Fixture& f, bool held) { f.brain.recoveringPersistedNeuronInventory = held; }},
   };

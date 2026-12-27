@@ -59,7 +59,7 @@ The master Brain keeps these readings in memory only. After a change of master t
 When a drive has used 90% of its rated writes, the master Brain replaces the whole machine. It doesn't ask first, and it replaces one machine at a time:
 
 1. It rents a machine of the same type. If the worn machine runs a Brain, the new one gets a Brain too.
-2. It keeps the new machine empty until its own drives are read. If a drive has already used 80%, is failing or runs out of spare blocks, the new machine goes back to the provider and another one is ordered a day later. That pause doubles each time, up to eight days. Drives that can't be read don't hold the replacement up.
+2. It keeps the new machine empty until its own drives are read. If a drive has already used 80%, is failing or runs out of spare blocks, or the machine has less storage than the worn one's databases need, it goes back to the provider and another one is ordered a day later. That pause doubles each time, up to eight days. Drives that can't be read don't hold the replacement up.
 3. It moves everything off the worn machine, which keeps serving meanwhile. The new machine keeps room for all of it. If the worn machine runs the master, another Brain takes over.
 4. It returns the worn machine once every stateful shard group has all three copies on other machines and, for a Brain, every other Brain holds all application images. The provider deletes the drives with the machine.
 

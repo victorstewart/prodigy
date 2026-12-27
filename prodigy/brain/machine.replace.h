@@ -283,6 +283,8 @@ private:
       const Machine *machine = brain.findMachineByUUID(member.uuid);
       if (!prodigyMachineServes(machine) || machine->inventoryAcceptedEpoch != brain.masterAuthorityEpoch)
         why.snprintf<"machine {} is not in service"_ctv>(nameOf(member));
+      // It is retired once the rest of the cluster can spare it.
+      else if (machine->hardwareFailureReport.size() > 0) why.snprintf<"machine {} reported failed hardware"_ctv>(nameOf(member));
       else if (machine->leavingUntilMs != 0) why.snprintf<"machine {} is about to leave the cluster"_ctv>(nameOf(member));
       else if (member.isBrain && !brain.clusterMachineMatchesThisBrain(member) && !brain.masterHandoffPeerReady(brain.brainPeerForTopologyMember(member)))
         why.snprintf<"the Brain on machine {} is not connected"_ctv>(nameOf(member));
@@ -592,6 +594,7 @@ private:
       return save("returns the new machine", record);
     }
     if (watch.servesSinceMs == 0) watch.servesSinceMs = Time::msSinceBoot();
+    if (machine->hardwareFailureReport.size() > 0) return waits("the new machine reported failed hardware"_ctv);
 
     MachineDiskWear wear = {};
     for (const MachineDiskHardwareProfile& disk : machine->hardware.disks)
@@ -601,6 +604,13 @@ private:
       String why = {};
       why.snprintf<"its drive {} has {}"_ctv>(disk.name, prodigyDescribeDiskWear(wear));
       goTo(Step::giveBack, record, why);
+      return save("returns the new machine", record);
+    }
+    // An install goes on without a disk that it could not add.
+    if (const Machine *worn = brain.findMachineByUUID(record.wornUUID); worn != nullptr && machine->hasCurrentStorageInventory() &&
+        machine->storageCapacity.dataMB < worn->storageReserved.dataMB)
+    {
+      goTo(Step::giveBack, record, "it has too little storage for what the worn machine holds"_ctv);
       return save("returns the new machine", record);
     }
     // Drives that do not tell would not tell on the next machine either.
@@ -622,7 +632,10 @@ private:
     if (!retiring(record.wornCloudID))
     {
       if (retiring(record.newCloudID)) return waits("the new machine failed and is being removed"_ctv);
-      if (find(topology, record.newCloudID) == nullptr) return orderAgain(record, "the new machine failed"_ctv, true);
+      const ClusterMachine *member = find(topology, record.newCloudID);
+      if (member == nullptr) return orderAgain(record, "the new machine failed"_ctv, true);
+      if (const Machine *machine = brain.findMachineByUUID(member->uuid); machine != nullptr && machine->hardwareFailureReport.size() > 0)
+        return waits("the new machine reported failed hardware"_ctv);
     }
     sendBack(record, topology, record.wornCloudID);
   }
