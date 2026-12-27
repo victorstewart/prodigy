@@ -11,7 +11,9 @@
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/brain/growth.watch.h>
+#include <prodigy/user.capacity.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1368,7 +1370,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   failedVersionTakeover,
   failedVersionMemberStall,
   shardGroupReadyRecheck,
-  compactionsReleased
+  compactionsReleased,
+  connectedPeople
 };
 
 enum class LifecycleOp {
@@ -1831,12 +1834,32 @@ private:
     autoscaleTimer.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
     Ring::queueTimeout(&autoscaleTimer);
     autoscaleTimerArmed = true;
+    armPeopleTimer();
   }
 
   void cancelAutoscaleTimer(void)
   {
     Ring::queueCancelTimeout(&autoscaleTimer);
     autoscaleTimerArmed = false;
+    if (peopleTimerArmed) Ring::queueCancelTimeout(&peopleTimer);
+    peopleTimerArmed = false;
+  }
+
+  // People arrive faster than the scaling rules are read, so their number has
+  // a shorter timer. It runs only while the autoscale timer does, and only for
+  // a plan that they can scale.
+  constexpr static uint32_t peoplePeriodSeconds = 15;
+  TimeoutPacket peopleTimer;
+  bool peopleTimerArmed = false;
+
+  void armPeopleTimer(void)
+  {
+    if (peopleTimerArmed || scaledPeoplePerCopy() == 0) return;
+    peopleTimer.setTimeoutSeconds(peoplePeriodSeconds);
+    peopleTimer.dispatcher = this;
+    peopleTimer.flags = uint64_t(DeploymentTimeoutFlags::connectedPeople);
+    Ring::queueTimeout(&peopleTimer);
+    peopleTimerArmed = true;
   }
 
   // A deployment that regains control after its successor fails or its
@@ -11590,6 +11613,8 @@ public:
     Ring::abandonTimeout(&shardTimer);
     Ring::abandonTimeout(&autoscaleTimer);
     autoscaleTimerArmed = false;
+    Ring::abandonTimeout(&peopleTimer);
+    peopleTimerArmed = false;
     Ring::abandonTimeout(&statefulWorkerTopologyRollbackTimer);
     Ring::abandonTimeout(&statefulWorkerTopologyGreenBootstrapTimer);
     Ring::abandonTimeout(&inPlaceUpdateOutcomeTimer);
@@ -11715,6 +11740,12 @@ public:
   // promoted to base on durable capacity. Base above plan.stateless.nBase is
   // demoted to surge only after the downscale signal held for a whole window.
   // The targets and both clocks replicate in the master-authority state.
+  //
+  // The people connected to an application need memory and idle work that no
+  // queue wait shows. If its copies report them (runtime.users.connected) and
+  // a wormhole of its plan says how many one copy may hold, they add copies
+  // (prodigy/user.capacity.h), and the rules remove one only while everyone
+  // still fits.
   // ---------------------------------------------------------------------------
 
   static constexpr int64_t statelessSurgePromotionDefaultWindowMs = 24LL * 60LL * 60LL * 1000LL;
@@ -11791,11 +11822,133 @@ public:
     return std::max<int64_t>(statelessPromotionWindowMs() / int64_t(ProdigyStatelessAutoscaleSurgeBuckets), 1);
   }
 
+  // The people that one copy may hold, or zero if people do not scale this
+  // deployment: without horizontal scalers its targets would not survive a
+  // failover.
+  uint32_t scaledPeoplePerCopy(void) const
+  {
+    if (plan.isStateful || plan.config.type == ApplicationType::task || plan.horizontalScalers.empty()) return 0;
+    return plan.usersPerCopy();
+  }
+
+  // A copy that missed three reports in a row says nothing about now.
+  constexpr static int64_t peopleFreshMs = 35'000;
+
+  // What a copy reported last, or infinity if it never did. The plan's maximum
+  // is not a hard limit in the process, so a copy can hold more; four times as
+  // many is the most that is believed.
+  double peopleOn(const ContainerView& copy, int64_t nowMs, bool& fresh) const
+  {
+    fresh = false;
+    int64_t measuredAtMs = 0;
+    float people = 0;
+    const uint32_t perCopy = scaledPeoplePerCopy();
+    // The Brain takes samples up to 10 s ahead of its own clock.
+    if (perCopy == 0 || thisBrain == nullptr ||
+        thisBrain->metrics.latestMeasured(copy.deploymentID, copy.uuid, ProdigyMetrics::runtimeUsersConnectedKey(),
+                                          nowMs + 10'000, measuredAtMs, people) == false)
+      return std::numeric_limits<double>::infinity();
+    fresh = nowMs - measuredAtMs <= peopleFreshMs;
+    return std::min(double(people), 4.0 * perCopy);
+  }
+
+  struct ConnectedPeople {
+    double count = 0;
+    uint32_t serving = 0;  // healthy copies that stay
+    bool reported = false; // a live copy has reported; without it people decide nothing
+    bool fresh = true;     // every serving copy has, recently
+    bool leaving = false;  // a copy is on its way out
+  };
+
+  // Reads the live copies only: the history keeps a dead copy for hours, and
+  // the people of a copy whose process is gone connect to the others.
+  ConnectedPeople connectedPeople(int64_t nowMs) const
+  {
+    ConnectedPeople all = {};
+    if (scaledPeoplePerCopy() == 0) return all;
+    auto read = [&](const ApplicationDeployment& version) {
+      for (const ContainerView *copy : version.containers)
+      {
+        if (copy == nullptr || copy->processLost) continue;
+        const bool serves = copy->state == ContainerState::healthy;
+        const bool leaves = copy->state == ContainerState::aboutToDestroy;
+        if (!serves && !leaves) continue;
+        bool fresh = false;
+        const double people = peopleOn(*copy, nowMs, fresh);
+        const bool reported = std::isfinite(people);
+        // A copy that has not reported yet counts as empty. Any guess would
+        // keep the average up right after a growth and grow again.
+        if (reported) all.count += people;
+        all.reported |= reported;
+        all.serving += serves;
+        all.fresh &= fresh || leaves;
+        all.leaving |= leaves;
+      }
+      for (const auto& [copy, awaited] : version.waitingOnContainers) all.leaving |= awaited == ContainerState::destroyed;
+    };
+    read(*this);
+    // Their replicas fill slots of this version's targets.
+    for (const ApplicationDeployment *failed = failedVersionsBeside(); failed != nullptr; failed = failed->failedRemnant) read(*failed);
+    return all;
+  }
+
+  // Raises the target to what the people need. It is an absolute number, and
+  // copies that still start count towards it, so asking again adds nothing.
+  bool raiseTargetForPeople(const ConnectedPeople& people, int64_t nowMs)
+  {
+    if (people.reported == false) return false;
+    const uint64_t copies = uint64_t(nTargetBase) + nTargetSurge;
+    uint64_t wanted = ProdigyUserCapacity::grownTo(people.count, scaledPeoplePerCopy(), copies);
+    // However wrong a report is, one look at most doubles the serving copies.
+    wanted = std::min(wanted, std::max<uint64_t>(copies, uint64_t(people.serving) * 2));
+    const uint32_t maximum = plan.horizontalMaximum();
+    const bool held = maximum != 0 && wanted > maximum && wanted > copies;
+    if (held)
+    {
+      growthWatch.holdAtMaximum(ProdigyGrowthWatch::Target::copies, true);
+      wanted = std::max<uint64_t>(copies, maximum);
+    }
+    if (wanted > copies)
+    {
+      nTargetSurge += uint32_t(wanted - copies);
+      advanceStatelessBaseDemotion(nowMs, false);
+    }
+    if (held || wanted > copies)
+    {
+      autoscaleTrace("autoscale stateless people deploymentID=%llu people=%.0f serving=%u copies=%llu->%llu held=%d\n",
+                     (unsigned long long)plan.config.deploymentID(), people.count, unsigned(people.serving),
+                     (unsigned long long)copies, (unsigned long long)wanted, int(held));
+      observeGrowth(nowMs);
+    }
+    return wanted > copies;
+  }
+
+  void scaleOnConnectedPeople(int64_t nowMs)
+  {
+    if (state != DeploymentState::running || isDecommissioning()) return;
+    if (raiseTargetForPeople(connectedPeople(nowMs), nowMs) == false) return;
+    persistStatelessAutoscaleState();
+    reconcileStatelessInstancesToTargets();
+  }
+
   void applyStatelessAutoscaleDecision(bool baseUp, bool baseDown, bool surgeUp, bool surgeDown, bool downscaleCooling)
   {
     const int64_t nowMs = statelessAutoscaleNowMs();
     const uint32_t beforeBase = nTargetBase;
     const uint32_t beforeSurge = nTargetSurge;
+
+    // Copies full of quiet people have short queues, so a low reading alone
+    // may not remove one. If everyone would not fit into the rest, the reading
+    // counts as ended. A copy that still leaves, or one that has not reported,
+    // only delays it.
+    const ConnectedPeople people = connectedPeople(nowMs);
+    if (people.reported && (baseDown || surgeDown))
+    {
+      const bool fits = ProdigyUserCapacity::oneCanGo(people.count, scaledPeoplePerCopy(),
+          std::min<uint64_t>(uint64_t(nTargetBase) + nTargetSurge, people.serving));
+      if (!fits || people.leaving || !people.fresh) baseDown = surgeDown = false;
+      downscaleCooling |= fits && (people.leaving || !people.fresh);
+    }
 
     // An upscale step the cluster has not placed yet still stands. Stepping
     // again would grow a target nothing can realize, one instance per
@@ -11845,6 +11998,10 @@ public:
     {
       nTargetBase = plan.stateless.nBase;
     }
+
+    // Before the reconciliation below can find a surplus: a new master may
+    // have restored a target that is older than the copies.
+    (void)raiseTargetForPeople(people, nowMs);
 
     // Base never shrinks on one tick's signal: it is demoted to surge only
     // after the downscale signal held for a whole window.
@@ -11978,8 +12135,10 @@ public:
 
     // Construction is queued before destruction, so a replacement (for
     // example a promoted base instance on durable capacity) is built before
-    // the surplus it replaces is drained.
-    retireSurplusStatelessInstances();
+    // the surplus it replaces is drained. While a copy's people are unknown,
+    // as under a new master, no copy is a surplus.
+    if (const ConnectedPeople people = connectedPeople(statelessAutoscaleNowMs()); !people.reported || people.fresh)
+      retireSurplusStatelessInstances();
 
     if (toSchedule.empty() == false)
     {
@@ -12083,6 +12242,7 @@ public:
       }
     }
 
+    const int64_t nowMs = statelessAutoscaleNowMs();
     uint32_t retired = 0;
     auto retireLifetime = [&](ApplicationLifetime lifetime, uint32_t& deployed, uint32_t target) -> void {
       while (deployed > target && serving > nTarget())
@@ -12104,7 +12264,8 @@ public:
             continue;
           }
 
-          // Prefer releasing spot capacity, then the newest identity.
+          // Prefer releasing spot capacity, then the copy with the fewest
+          // people to move, then the newest identity.
           const bool onSpot = (container->machine->lifetime == MachineLifetime::spot);
           const bool victimOnSpot = (victim->machine->lifetime == MachineLifetime::spot);
           if (onSpot != victimOnSpot)
@@ -12116,7 +12277,10 @@ public:
             continue;
           }
 
-          if (container->uuid > victim->uuid)
+          bool fresh = false;
+          const double people = peopleOn(*container, nowMs, fresh);
+          const double victimPeople = peopleOn(*victim, nowMs, fresh);
+          if (people != victimPeople ? people < victimPeople : container->uuid > victim->uuid)
           {
             victim = container;
           }
@@ -12202,6 +12366,7 @@ public:
     // it lives in this coroutine's frame.
     Vector<ContainerView *> noRedeploys;
     bool waited = false;
+    const uint32_t targetBefore = nTarget();
 
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           spinStateless(coro, noRedeploys, false);
@@ -12239,6 +12404,11 @@ public:
       schedule(nullptr);
     }
     if (alive.expired() == false) resumeRecoveryAfterMachineWait();
+    // People raise the target without waiting for the last step to be placed.
+    // What they added during a wait for machines is placed now, not at the
+    // next autoscale tick.
+    if (alive.expired() == false && waited && state == DeploymentState::running && isDecommissioning() == false &&
+        nTarget() > targetBefore && nUnplaced() > 0) spinStatelessForAutoscale();
   }
 
   bool captureStatelessAutoscaleState(ProdigyStatelessAutoscaleState& autoscale) const
@@ -12379,17 +12549,23 @@ public:
         next->previous == this && next->state == DeploymentState::failed && next->plan.config.type == ApplicationType::stateless;
   }
 
+  // The failed versions whose replicas serve beside this one, linked by
+  // failedRemnant.
+  const ApplicationDeployment *failedVersionsBeside(void) const
+  {
+    if (plan.config.type != ApplicationType::stateless || next == nullptr || next->previous != this ||
+        next->plan.config.type != ApplicationType::stateless) return nullptr;
+    return next->state == DeploymentState::failed ? next : next->failedRemnant;
+  }
+
   // Replicas of a failed successor that serve, or were launched and have not
   // failed yet, stand in for as many of this version's. A restarting one does
   // not: the version that failed may never serve with it again. The same goes
   // for the failed versions that a successor was taking over.
   uint32_t slotsHeldByFailedSuccessor(ApplicationLifetime lifetime) const
   {
-    if (plan.config.type != ApplicationType::stateless || next == nullptr || next->previous != this ||
-        next->plan.config.type != ApplicationType::stateless) return 0;
     uint32_t held = 0;
-    for (const ApplicationDeployment *holder = next->state == DeploymentState::failed ? next : next->failedRemnant;
-         holder != nullptr; holder = holder->failedRemnant)
+    for (const ApplicationDeployment *holder = failedVersionsBeside(); holder != nullptr; holder = holder->failedRemnant)
       for (const ContainerView *container : holder->containers)
         held += container != nullptr && container->lifetime == lifetime && container->processLost == false &&
             (container->state == ContainerState::healthy || container->state == ContainerState::scheduled);
@@ -15597,6 +15773,14 @@ public:
         {
           autoscaleTimerArmed = false;
           loadStress(wallNowMs());
+          break;
+        }
+      case DeploymentTimeoutFlags::connectedPeople:
+        {
+          peopleTimerArmed = false;
+          if (autoscaleTimerArmed == false) break;
+          armPeopleTimer();
+          scaleOnConnectedPeople(wallNowMs());
           break;
         }
       case DeploymentTimeoutFlags::statefulTopologyRollbackWindow:
