@@ -64113,6 +64113,45 @@ static void testGrowthMaximumNeedsEveryBrainReader(TestSuite& suite)
 
 // An older Brain or Neuron refuses a plan that allows nested namespaces, so
 // none is admitted, or placed on a machine, while one takes part.
+static void testMachineTypeAdmission(TestSuite& suite)
+{
+  ScopedRing ring;
+  StreamingTestBrain brain = {};
+  BrainView peer = {};
+  peer.version = ProdigyMachineTypesMinimumVersion - 1;
+  peer.registrationFresh = true;
+  brain.brains.insert(&peer);
+  String failure, warning;
+  ApplicationDeployment running;
+  seedDeployRequestPlan(running.plan, 0x3815);
+  running.plan.config.containerBlobSHA256.assign("fixture"_ctv);
+  running.state = DeploymentState::running;
+  auto candidate = running.plan;
+  candidate.config.versionID += 1;
+  auto& policy = candidate.machineTypes;
+  suite.expect(brain.validateMachineTypes(policy, failure), "old_brain_accepts_unrestricted_placement");
+  policy.allowed.emplace_back("general"_ctv);
+  suite.expect(!brain.validateMachineTypes(policy, failure) && textContains(failure, "connected Brain"),
+               "machine_types_need_current_brain_readers");
+  peer.version = ProdigyMachineTypesMinimumVersion;
+  suite.expect(!brain.validateMachineTypes(policy, failure) && textContains(failure, "none of the allowed"),
+               "machine_types_need_one_approved_type");
+  brain.masterAuthorityRuntimeState.machineSchemas.emplace_back().schema.assign("general"_ctv);
+  policy.allowed.emplace_back("future"_ctv);
+  brain.appendMachineTypeWarning(policy, warning);
+  suite.expect(brain.validateMachineTypes(policy, failure) && textContains(warning, "future") && !textContains(warning, "general"),
+               "machine_types_accept_and_name_future_types");
+  brain.deploymentsByApp.insert_or_assign(running.plan.config.applicationID, &running);
+  suite.expect(brain.changesOnlyMachineTypes(candidate, running.plan.config.containerBlobSHA256) &&
+                   !brain.changesOnlyMachineTypes(candidate, "different"_ctv),
+               "machine_type_only_change_does_not_start_a_rollout");
+  candidate.config.memoryMB += 1;
+  suite.expect(!brain.changesOnlyMachineTypes(candidate, running.plan.config.containerBlobSHA256),
+               "machine_types_do_not_hide_a_resource_update");
+  brain.deploymentsByApp.clear();
+  brain.brains.erase(&peer);
+}
+
 static void testNestedNamespacesNeedEveryReader(TestSuite& suite)
 {
   ScopedRing ring;
@@ -70347,6 +70386,7 @@ int main(void)
     testProvisioningFreezeReceipts(suite);
     testProvisioningFreezeNeedsEveryBrainReader(suite);
     testGrowthMaximumNeedsEveryBrainReader(suite);
+    testMachineTypeAdmission(suite);
     testNestedNamespacesNeedEveryReader(suite);
     std::printf("MACHINE_PURCHASE_STATUS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -71955,6 +71995,7 @@ int main(void)
   testProvisioningFreezeReceipts(suite);
   testProvisioningFreezeNeedsEveryBrainReader(suite);
   testGrowthMaximumNeedsEveryBrainReader(suite);
+  testMachineTypeAdmission(suite);
   testNestedNamespacesNeedEveryReader(suite);
   testMachinePurchaseStatus(suite);
   testConcurrentPurchasesBothPermitted(suite);

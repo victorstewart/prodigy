@@ -22790,12 +22790,75 @@ public:
     return unpairedSubscriptions;
   }
 
+  bool validateMachineTypes(const MachineTypePolicy& policy, String& failure) const
+  {
+    if (policy.empty()) return true;
+    if (!policy.valid())
+    {
+      failure.assign("invalid machineTypes lists"_ctv);
+      return false;
+    }
+    for (const BrainView *peer : brains)
+      if (peer && (peer->registrationFresh || peer->connected) && peer->version < ProdigyMachineTypesMinimumVersion)
+      {
+        failure.assign("a connected Brain cannot read machineTypes, update Prodigy on every Brain first"_ctv);
+        return false;
+      }
+    if (policy.allowed.empty()) return true;
+    for (const String& slug : policy.allowed)
+      if (prodigyFindManagedMachineSchema(masterAuthorityRuntimeState.machineSchemas, slug)) return true;
+    failure.assign("none of the allowed machine types is approved in this cluster"_ctv);
+    return false;
+  }
+
+  void appendMachineTypeWarning(const MachineTypePolicy& policy, String& warning) const
+  {
+    // A nonempty allow list already includes every preference.
+    const auto& names = policy.allowed.empty() ? policy.preferred : policy.allowed;
+    for (const auto& name : names)
+    {
+      if (prodigyFindManagedMachineSchema(masterAuthorityRuntimeState.machineSchemas, name)) continue;
+      if (!warning.empty()) warning.append("; "_ctv);
+      warning.snprintf_add<"machine type '{}' is not yet approved here"_ctv>(name);
+    }
+  }
+
+  // A new release runs the rollout machinery even with an identical image.
+  // Do not start a rollout just to change a scheduling preference. The
+  // immutable deployment ID cannot be reused for a different retained plan.
+  bool changesOnlyMachineTypes(const DeploymentPlan& proposed, const String& artifact) const
+  {
+    const auto head = deploymentsByApp.find(proposed.config.applicationID);
+    if (head == deploymentsByApp.end() || !head->second || head->second->state != DeploymentState::running ||
+        proposed.config.type == ApplicationType::task) return false;
+    const auto& live = head->second->plan;
+    if (live.machineTypes == proposed.machineTypes || artifact.empty() ||
+        !live.config.containerBlobSHA256.equals(artifact)) return false;
+    auto sameRelease = [](DeploymentPlan plan) {
+      plan.machineTypes = {};
+      if (plan.verticalFloor.recorded())
+      {
+        applicationApplyCPUCoreTarget(plan.config, plan.verticalFloor.nLogicalCores);
+        plan.config.memoryMB = plan.verticalFloor.memoryMB;
+        plan.config.storageMB = plan.verticalFloor.storageMB;
+      }
+      plan.verticalFloor = {};
+      String digest;
+      if (!mothershipDeploymentPlanReleaseSHA256(plan, digest)) digest.clear();
+      return digest;
+    };
+    const auto expected = sameRelease(live);
+    const auto actual = sameRelease(proposed);
+    return expected.empty() || actual.empty() || expected.equals(actual);
+  }
+
   // The plan-only part of spinApplication admission (deployment.plan.admission.h).
   // Cluster-state checks (reservation, deployment ID, retained recovery) follow it.
   bool validateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure) const
   {
     return prodigyValidateDeploymentPlanAdmission(plan, failure) && prodigyValidateDeploymentPlanRequiredFields(plan, failure) &&
            validateDeploymentApplicationIdentity(plan, failure) &&
+           validateMachineTypes(plan.machineTypes, failure) &&
            (!plan.hasGrowthMaximum() || growthMaximumReadersCurrent(failure)) &&
            (plan.panels.empty() || panelReadersCurrent(failure)) &&
            (!plan.config.allowNestedNamespaces || nestedNamespacesReadersCurrent(failure));
@@ -60345,6 +60408,7 @@ public:
   {
     String warning = {};
     appendFailingApiCredentialWarning(plan, warning);
+    appendMachineTypeWarning(plan.machineTypes, warning);
     if (warning.size() > 0)
       Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay), warning);
     else
@@ -68566,7 +68630,8 @@ public:
             break;
           }
           String identityFailure;
-          if (!validateDeploymentApplicationIdentity(deployment->plan, identityFailure)) {
+          if (!validateDeploymentApplicationIdentity(deployment->plan, identityFailure) ||
+              !validateMachineTypes(deployment->plan.machineTypes, identityFailure)) {
             Message::construct(mothership->wBuffer, MothershipTopic::measureApplication,
                 uint32_t(0), uint32_t(0), uint32_t(0), identityFailure);
             delete deployment;
@@ -69298,6 +69363,11 @@ public:
           String trustedContainerBlobSHA256 = {};
           trustedContainerBlobSHA256.assign(pending->expectedDigest);
           uint64_t trustedContainerBlobBytes = pending->expectedBytes;
+          if (changesOnlyMachineTypes(deployment->plan, trustedContainerBlobSHA256))
+          {
+            rejectInvalidPlan("changing only machineTypes on a live release is unsupported, no rollout started"_ctv);
+            return;
+          }
 
           String taskFingerprint = {};
           if (deployment->plan.config.type == ApplicationType::task)
