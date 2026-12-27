@@ -5661,7 +5661,7 @@ static constexpr uint64_t ProdigyShardGrowthCapability = uint64_t(1) << 49;
 // The peer decodes a v53 authority snapshot, which says how long minted client certificates need a vault's root.
 static constexpr uint64_t ProdigyClientTrustCapability = uint64_t(1) << 50;
 // The peer decodes the fleet state and a plan that carries a fleet section.
-static constexpr uint64_t ProdigyFleetCapability = uint64_t(1) << 51;
+static constexpr uint64_t ProdigyFleetCapability = uint64_t(1) << 52;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |

@@ -2,6 +2,7 @@
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
 #include <prodigy/neuron/containers.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <cstdio>
 #include <deque>
@@ -614,6 +615,7 @@ static void linked(void)
 
 int main(void)
 {
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   // Control streams count as active only while a ring exists.
   Ring::createRing(8, 8, 32, 32, -1, -1, 0);
   definitions();

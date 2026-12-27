@@ -1588,9 +1588,7 @@ add_dependencies(prodigy_fleet_neuron_unit
 add_dependencies(prodigy_fleet_netns_unit
    balancer_router
    container_egress_declared_router
-   container_egress_router
    container_ingress_declared_router
-   container_ingress_router
    host_egress_router
    host_ingress_router)
 
