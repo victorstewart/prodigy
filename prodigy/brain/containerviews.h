@@ -97,6 +97,7 @@ public:
   ContainerState recordedState = ContainerState::none;
   bool recordedRuntimeReady = false;
   bool seenByRuntimeStateRecord = false;
+  bool runtimeRecordDeferredByUpdate = false;
   // The latest recovery progress its Neuron relayed (not durable; the Neuron
   // replays it to a new master), and the Neuron-observed time of its last
   // advance. recoveryProgressReported is false until a frame arrives.

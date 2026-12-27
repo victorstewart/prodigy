@@ -1888,7 +1888,13 @@ static void testMasterRecordsLostHealthOfItsContainers(TestSuite& suite)
   brain.statefulInPlaceUpdateRuntimeState.push_back(update);
   crashing->state = ContainerState::healthy;
   suite.expect(beat() == 1 && sent().empty(), "container_records_leave_an_update_in_place_to_its_own_record");
+  suite.expect(beat() == 0 && sent().empty(), "container_records_do_not_repeat_an_intermediate_version");
   brain.statefulInPlaceUpdateRuntimeState.clear();
+  const uint32_t finalSave = beat();
+  records = sent();
+  suite.expect(finalSave == 1 && records.size() == 1 && records[0].plan.uuid == crashing->uuid &&
+                   records[0].plan.state == ContainerState::healthy && beat() == 0,
+               "container_records_publish_the_final_version_after_an_update");
 
   // A member that is gone has no record; the list of the others says so.
   uint32_t lists = 0;
@@ -1898,12 +1904,38 @@ static void testMasterRecordsLostHealthOfItsContainers(TestSuite& suite)
   machine.removeContainerIndexEntry(leaving->deploymentID, leaving);
   brain.containers.erase(gone);
   delete leaving;
+  ContainerView *arrival = fixture.add(fixture.deployment, 0x62665, 164);
   suite.expect(beat() == 1, "container_records_save_a_removal");
   brain.sendRetainedContainersWhereDue();
   const Vector<uint128_t> named = retainedContainersNamed(peer.wBuffer, lists);
-  suite.expect(lists == 1 && named.size() == 2 && std::find(named.begin(), named.end(), gone) == named.end(),
-               "container_records_tell_followers_of_a_removal");
+  suite.expect(lists == 1 && named.size() == 3 && std::find(named.begin(), named.end(), gone) == named.end() &&
+                   std::find(named.begin(), named.end(), arrival->uuid) != named.end(),
+               "container_records_tell_followers_of_a_removal_despite_a_simultaneous_arrival");
   brain.brains.erase(&peer);
+
+  // An old receipt must neither ask a follower to retry nor clear the next
+  // master's pending write. Hold an actual completion across both transitions.
+  brain.holdRuntimePersistence = true;
+  arrival->runtimeReady = false;
+  const uint32_t started = beat();
+  arrival->runtimeReady = true;
+  brain.recordContainerRuntimeStateChanges();
+  brain.advanceMasterAuthorityEpoch();
+  brain.weAreMaster = false;
+  const uint32_t before = brain.persistCalls;
+  brain.saveContainerRuntimeStatesWhereDue();
+  suite.expect(started == 1 && brain.persistCalls == before && !brain.containerRuntimeStateSaveDue &&
+                   !brain.containerRuntimeStateSavePending, "container_records_drop_deferred_work_on_step_down");
+  brain.advanceMasterAuthorityEpoch();
+  brain.weAreMaster = true;
+  arrival->runtimeReady = false;
+  const uint32_t promoted = beat();
+  brain.finishRuntimePersistence(false);
+  suite.expect(promoted == 1 && brain.containerRuntimeStateSavePending && !brain.containerRuntimeStateSaveDue,
+               "container_records_ignore_a_failed_receipt_from_a_previous_epoch");
+  brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  suite.expect(!brain.containerRuntimeStateSavePending && beat() == 0, "container_records_settle_under_the_new_master");
 }
 
 // An advertiser and a subscriber on two machines that can confirm forwarding.

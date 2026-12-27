@@ -10555,6 +10555,23 @@ static void testTlsResumptionRotationAckCoverage(TestSuite& suite)
                "resumption_reconcile_successful_ack_suppresses_future_retry");
 }
 
+static void testIdleFollowerTrimsUnknownDeploymentMetrics(TestSuite& suite)
+{
+  TestBrain brain;
+  NoopBrainIaaS iaas;
+  brain.iaas = &iaas;
+  brain.weAreMaster = false;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  // Simulate history aging without another append or an autoscaling pass.
+  brain.metrics.record(101, 1, 7, nowMs - BrainBase::metricRetentionMs - 1, 0);
+  brain.metrics.record(102, 2, 8, nowMs, 0);
+  brain.runBrainMaintenanceTick();
+  Vector<ProdigyMetricSample> samples;
+  brain.metrics.exportSamples(samples);
+  suite.expect(samples.size() == 1 && samples.front().deploymentID == 102 && samples.front().value == 0,
+               "idle_follower_expires_unknown_deployment_history_and_keeps_recent_zero");
+}
+
 static void testBrainHandlerReplicationPaths(TestSuite& suite)
 {
   TestBrain brain;
@@ -70800,6 +70817,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "credential-fixture-repairs") == 0)
   {
     ScopedRing ring = {};
+    testIdleFollowerTrimsUnknownDeploymentMetrics(suite);
     testBrainHandlerReplicationPaths(suite);
     testLegacyAuthorityOrdersRequireCurrentMaster(suite);
     testReconcileStateReplicatesCredentialAndTlsState(suite);
@@ -71863,6 +71881,7 @@ int main(void)
   testTlsResumptionRotationAckCoverage(suite);
   testTlsResumptionWindowsAfterClockStep(suite);
   testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutBrainStream(suite);
+  testIdleFollowerTrimsUnknownDeploymentMetrics(suite);
   testBrainHandlerReplicationPaths(suite);
   testLegacyAuthorityOrdersRequireCurrentMaster(suite);
   testReconcileStateReplicatesCredentialAndTlsState(suite);

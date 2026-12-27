@@ -21632,6 +21632,7 @@ public:
   {
     container->recordedState = container->state;
     container->recordedRuntimeReady = container->runtimeReady;
+    container->runtimeRecordDeferredByUpdate = false;
   }
 
   void replicateContainerRuntimeStateToFollowers(ContainerView *container) override
@@ -21663,9 +21664,10 @@ public:
   // this one after a restart, must not count on a member that was lost.
   void recordContainerRuntimeStateChange(ContainerView *container)
   {
-    if (weAreMaster == false || container == nullptr ||
-        (container->recordedState == container->state && container->recordedRuntimeReady == container->runtimeReady)) return;
-    const bool served = container->recordedState == ContainerState::healthy || container->recordedRuntimeReady ||
+    if (weAreMaster == false || container == nullptr) return;
+    const bool changed = container->recordedState != container->state || container->recordedRuntimeReady != container->runtimeReady;
+    if (!changed && !container->runtimeRecordDeferredByUpdate) return;
+    const bool served = container->runtimeRecordDeferredByUpdate || container->recordedState == ContainerState::healthy || container->recordedRuntimeReady ||
                         container->state == ContainerState::healthy || container->runtimeReady;
     // A retirement has its own records, and so does an update in place: a
     // record of the member between its two versions would precede theirs.
@@ -21673,7 +21675,17 @@ public:
                       container->state == ContainerState::crashedRestarting;
     const bool updating = std::any_of(statefulInPlaceUpdateRuntimeState.begin(), statefulInPlaceUpdateRuntimeState.end(),
                                       [&](const auto& update) { return update.containerUUID == container->uuid; });
-    if (served && runs && updating == false)
+    if (served && runs && updating)
+    {
+      if (changed)
+      {
+        noteContainerRuntimeStateRecorded(container);
+        container->runtimeRecordDeferredByUpdate = true;
+        containerRuntimeStateSaveDue = true;
+      }
+      return;
+    }
+    if (served && runs)
     {
       replicateContainerRuntimeStateToFollowers(container);
       return;
@@ -21686,12 +21698,13 @@ public:
   {
     if (weAreMaster == false) return;
     uint64_t expected = recordedContainers;
+    Vector<uint128_t> changed;
     for (const auto& [uuid, container] : containers)
     {
-      (void)uuid;
       if (container == nullptr) continue;
       if (std::exchange(container->seenByRuntimeStateRecord, true) == false) ++expected;
-      recordContainerRuntimeStateChange(container);
+      if (container->recordedState != container->state || container->recordedRuntimeReady != container->runtimeReady ||
+          container->runtimeRecordDeferredByUpdate) changed.push_back(uuid);
     }
     if (expected > containers.size())
     {
@@ -21702,18 +21715,24 @@ public:
         if (peer != nullptr) peer->retainedContainersDue = true;
     }
     recordedContainers = containers.size();
+    // Queueing a send may run other work. Keep no iterator or borrowed
+    // container across those calls.
+    for (uint128_t uuid : changed)
+      if (auto live = containers.find(uuid); live != containers.end()) recordContainerRuntimeStateChange(live->second);
   }
 
   void saveContainerRuntimeStatesWhereDue(void)
   {
-    if (containerRuntimeStateSaveDue == false || containerRuntimeStateSavePending) return;
+    if (!weAreMaster || !containerRuntimeStateSaveDue || containerRuntimeStateSavePending) return;
     containerRuntimeStateSaveDue = false;
     containerRuntimeStateSavePending = true;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
-    persistLocalRuntimeStateAsync([this, lifetime](bool durable) {
-      if (lifetime.expired()) return;
+    // The tick owns retries. A capacity waiter could otherwise resubmit
+    // after step-down, independently of this authority epoch.
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch = masterAuthorityEpoch](RuntimePersistenceResult result) {
+      if (lifetime.expired() || epoch != masterAuthorityEpoch) return;
       containerRuntimeStateSavePending = false;
-      if (durable == false) containerRuntimeStateSaveDue = true;
+      if (result != RuntimePersistenceResult::durable) containerRuntimeStateSaveDue = true;
     });
   }
 
@@ -32469,6 +32488,8 @@ public:
     recoverPersistenceWriterAfterFailure();
     driveNonDurableStepDownRecovery(Time::msSinceBoot());
     renewLocalTransportCertificateIfDue(Time::now<TimeResolution::ms>());
+    // An idle follower no longer has incoming samples to drive eviction.
+    trimContainerMetrics(Time::now<TimeResolution::ms>());
     recordContainerRuntimeStateChanges();
     saveContainerRuntimeStatesWhereDue();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
@@ -40873,6 +40894,8 @@ public:
       masterAuthorityEpoch = 1;
     }
     promotionPending = false;
+    containerRuntimeStateSavePending = false;
+    containerRuntimeStateSaveDue = false;
     committedAuthorityGeneration = 0;
     observingAuthorityCommits = false;
     // The writes that could still refuse these cancellations belong to the
