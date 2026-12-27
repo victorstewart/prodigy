@@ -32,3 +32,9 @@ macOS arm64. `container list --quiet | wc -l` printed `1` before editing. The on
 Recommended feature description — Move one healthy replica at a time to unblock vertical growth, retain constructive serving guarantees, price feasible moves, and keep other stores' changes from postponing capacity indefinitely.
 
 No further design decision identified. Run the combined scaler cases on the base and branch before integration. No unrelated defects observed.
+
+## Second reading
+
+The independent reviewer found a direct relocation refusal that skipped supply, an admission gap for drain and resize callers, and a cooldown that could expire during a slow seed. Last implementation commit 422f6180 addresses these f9d60773 (2026-12-27) paths and extends direct refusal and slow-seed coverage. The common admission check also protects pre-feature callers. `git diff --check` exited 0 with no output.
+
+One conflict remains on a fixed fleet. Where a move demonstrably fits but the only move slot never frees, growing a shard after the deadline would contradict the rule requiring proof no vertical step fits. I kept the proof requirement. Recommend explicitly deciding whether an occupied slot may be treated as permanent after the deadline. The bounded growth tests for fixed fleets cover actual shortfalls, not this case.
