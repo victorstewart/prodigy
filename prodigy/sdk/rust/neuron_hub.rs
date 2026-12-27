@@ -1912,7 +1912,17 @@ impl<D: Dispatch> NeuronHub<D> {
 
       for outbound in self.handle_message_frame(&frame)?
       {
-         self.send_message_frame(&outbound)?;
+         if let Err(error) = self.send_message_frame(&outbound)
+         {
+            // A Neuron that has closed the stream no longer hears the answer,
+            // but what it sent before is still there to read. The read that
+            // finds the end of the stream reports the loss.
+            if neuron_connection_lost(&error)
+            {
+               break;
+            }
+            return Err(error);
+         }
       }
       Ok(true)
    }
@@ -2245,9 +2255,15 @@ impl<D: Dispatch> NeuronHub<D> {
       self.publish_statistics(&[metric])
    }
 
+   /// Splits more pairs than one frame may carry into several frames, in
+   /// order.
    pub fn publish_statistics(&mut self, metrics: &[MetricPair]) -> io::Result<()>
    {
-      self.send_frame(ContainerTopic::Statistics, &encode_metric_pairs(metrics))
+      for frame in statistics_frames(metrics)
+      {
+         self.send_frame(frame.topic, &frame.payload)?;
+      }
+      Ok(())
    }
 
    pub fn acknowledge_credentials_refresh(&mut self) -> io::Result<()>
@@ -2386,12 +2402,13 @@ impl<D: Dispatch> NeuronHub<D> {
       Ok(())
    }
 
+   /// Splits like `publish_statistics`.
    pub fn queue_statistics(&mut self, metrics: &[MetricPair])
    {
-      self.queue_message_frame(MessageFrame {
-         topic: ContainerTopic::Statistics,
-         payload: encode_metric_pairs(metrics),
-      });
+      for frame in statistics_frames(metrics)
+      {
+         self.queue_message_frame(frame);
+      }
    }
 
    pub fn queue_credentials_refresh_ack(&mut self)
@@ -2729,6 +2746,11 @@ pub fn build_runtime_ready_frame() -> io::Result<Vec<u8>>
    build_message_frame(ContainerTopic::RuntimeReady, &[])
 }
 
+/// The most pairs the Neuron takes in one statistics frame; it closes the
+/// stream on a larger one.
+pub const MAX_METRIC_PAIRS_PER_FRAME: usize = 1024;
+
+/// Builds one frame and does not split it.
 pub fn build_statistics_frame(metrics: &[MetricPair]) -> io::Result<Vec<u8>>
 {
    build_message_frame(ContainerTopic::Statistics, &encode_metric_pairs(metrics))
@@ -2807,6 +2829,20 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Option<MessageFrame>>
       topic: header.topic,
       payload: payload_and_padding,
    }))
+}
+
+// No metrics make one empty frame.
+fn statistics_frames(metrics: &[MetricPair]) -> Vec<MessageFrame>
+{
+   let frame = |metrics: &[MetricPair]| MessageFrame {
+      topic: ContainerTopic::Statistics,
+      payload: encode_metric_pairs(metrics),
+   };
+   if metrics.is_empty()
+   {
+      return vec![frame(metrics)];
+   }
+   metrics.chunks(MAX_METRIC_PAIRS_PER_FRAME).map(frame).collect()
 }
 
 fn encode_metric_pairs(metrics: &[MetricPair]) -> Vec<u8>
@@ -4524,6 +4560,32 @@ mod tests {
       );
    }
 
+   // The Neuron closes the stream on a frame of more than 1024 pairs.
+   #[test]
+   fn statistics_split_into_frames()
+   {
+      let metrics: Vec<MetricPair> = (0..2 * 1024 + 1).map(|index| MetricPair { key: index, value: index * 3 }).collect();
+      let expected: Vec<u8> = [&metrics[..1024], &metrics[1024..2048], &metrics[2048..], &[]]
+         .iter()
+         .flat_map(|metrics| build_statistics_frame(metrics).unwrap())
+         .collect();
+
+      let (container_end, mut neuron_end) = std::os::unix::net::UnixStream::pair().unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: std::os::fd::IntoRawFd::into_raw_fd(container_end),
+         ..ContainerParameters::default()
+      };
+      let mut hub = NeuronHub::new(parameters, DefaultDispatch).unwrap();
+      hub.queue_statistics(&metrics);
+      hub.queue_statistics(&[]);
+      assert_eq!(hub.drain_outbound_bytes().unwrap().concat(), expected);
+      let size = expected.len();
+      let reader = std::thread::spawn(move || read_exactly(&mut neuron_end, size));
+      hub.publish_statistics(&metrics).unwrap();
+      hub.publish_statistics(&[]).unwrap();
+      assert_eq!(reader.join().unwrap(), expected);
+   }
+
    #[test]
    fn fixture_frames_parse()
    {
@@ -5344,6 +5406,27 @@ mod tests {
          panic!("the ping after stop was answered ({count} bytes)");
       }
       drop(neuron_end);
+   }
+
+   #[test]
+   fn run_forever_reads_what_the_neuron_sent_before_it_closed()
+   {
+      use std::os::fd::IntoRawFd;
+      use std::os::unix::net::UnixStream;
+
+      let (container_end, mut neuron_end) = UnixStream::pair().unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+      let mut hub = NeuronHub::new(parameters, DefaultDispatch).unwrap();
+      // The answer to the ping cannot be written; stop is still there to read.
+      let mut frames = build_message_frame(ContainerTopic::Ping, &[]).unwrap();
+      frames.extend(build_message_frame(ContainerTopic::Stop, &[]).unwrap());
+      neuron_end.write_all(&frames).unwrap();
+      drop(neuron_end);
+      hub.run_forever().unwrap();
+      assert!(hub.shutdown_requested());
    }
 
    #[test]

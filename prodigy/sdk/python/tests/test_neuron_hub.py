@@ -857,19 +857,21 @@ async def test_reactor_writes_survive_backpressure(params: prodigy.ContainerPara
       async_neuron = prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach())
       reactor.attach_neuron(async_neuron)
       batches = 8
-      metrics_per_batch = 64 * 1024  # 1 MiB of metric pairs per frame
+      metrics_per_batch = 64 * 1024  # 1 MiB of metric pairs
       for batch in range(batches):
          async_neuron.hub.publish_statistics(
             prodigy.MetricPair(batch, index) for index in range(metrics_per_batch)
          )
       neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
-      frames = await _recv_frames(neuron_b, batches + 1, timeout=10.0)
-      for batch, frame in enumerate(frames[:batches]):
+      limit = prodigy.MAX_METRIC_PAIRS_PER_FRAME
+      frames = await _recv_frames(neuron_b, batches * metrics_per_batch // limit + 1, timeout=10.0)
+      assert frames.pop().topic == prodigy.ContainerTopic.PING
+      for index, frame in enumerate(frames):
          assert frame.topic == prodigy.ContainerTopic.STATISTICS
-         pairs = prodigy._decode_metric_pairs(frame.payload)
-         assert len(pairs) == metrics_per_batch and pairs[0] == prodigy.MetricPair(batch, 0)
-         assert pairs[-1] == prodigy.MetricPair(batch, metrics_per_batch - 1)
-      assert frames[batches].topic == prodigy.ContainerTopic.PING
+         batch, first = divmod(index * limit, metrics_per_batch)
+         assert prodigy._decode_metric_pairs(frame.payload) == [
+            prodigy.MetricPair(batch, first + offset) for offset in range(limit)
+         ]
       neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
       event = await reactor.next()
       assert event.neuron == prodigy.NeuronEvent.SHUTDOWN
@@ -1203,6 +1205,21 @@ def test_pairing_handover(params: prodigy.ContainerParameters) -> None:
    assert [frame.topic for frame in hub.handle_frame(capable)] == [topic.CREDENTIAL_FAILING, topic.PAIRING_HANDOVER]
 
 
+# The Neuron closes the stream on a frame of more than 1024 pairs.
+def test_publish_statistics_splits(params: prodigy.ContainerParameters) -> None:
+   sent: list[bytes] = []
+   hub = prodigy.NeuronHub(prodigy.DefaultDispatch(), params, env={})
+   hub._frame_sink = sent.append
+   metrics = [prodigy.MetricPair(index, index * 3) for index in range(2 * 1024 + 1)]
+   hub.publish_statistics(iter(metrics))
+   assert b"".join(sent) == b"".join(
+      prodigy.build_statistics_frame(part) for part in (metrics[:1024], metrics[1024:2048], metrics[2048:])
+   )
+   sent.clear()
+   hub.publish_statistics([])
+   assert b"".join(sent) == prodigy.build_statistics_frame([])
+
+
 # Without a listener, stop also ends run_forever without waiting for EOF.
 def test_blocking_run_forever_returns_at_stop(params: prodigy.ContainerParameters) -> None:
    hub_end, neuron_end = socket.socketpair()
@@ -1227,6 +1244,53 @@ def test_blocking_run_forever_returns_at_stop(params: prodigy.ContainerParameter
    thread.join(5.0)
    assert outcome == [None], outcome
    hub.close()
+
+
+# A Neuron sends frames and closes the stream. The answer to the first cannot
+# be written, but the ones behind it are still there to read.
+def test_frames_before_a_closed_stream(params: prodigy.ContainerParameters) -> None:
+   class Refused(prodigy.DefaultDispatch):
+      def message_from_prodigy(self, hub: prodigy.NeuronHub, payload: bytes) -> None:
+         hub.publish_statistic(prodigy.MetricPair(1, 2))
+
+   hub_end, neuron_end = socket.socketpair()
+   hub = prodigy.NeuronHub(Refused(), params, fd=hub_end.detach(), env={})
+   for topic in (prodigy.ContainerTopic.PING, prodigy.ContainerTopic.MESSAGE, prodigy.ContainerTopic.STOP):
+      neuron_end.sendall(prodigy.build_message_frame(topic))
+   neuron_end.close()
+   hub.run_forever()
+   assert hub.stop_received
+   hub.close()
+
+   # An error that is not the stream's is still the application's.
+   class Failing(prodigy.DefaultDispatch):
+      def begin_shutdown(self, hub: prodigy.NeuronHub) -> None:
+         raise PermissionError("not the stream's")
+
+   hub_end, neuron_end = socket.socketpair()
+   hub = prodigy.NeuronHub(Failing(), params, fd=hub_end.detach(), env={})
+   neuron_end.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+   try:
+      hub.run_forever()
+      raise AssertionError("the callback's error was lost")
+   except PermissionError:
+      pass
+   hub.close()
+   neuron_end.close()
+
+
+async def test_reactor_frames_before_a_closed_stream(params: prodigy.ContainerParameters) -> None:
+   reactor = prodigy.AsyncioReactor()
+   hub_end, neuron_end = socket.socketpair()
+   neuron = prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=hub_end.detach(), env={})
+   # More than one read, so the answer fails before stop is read.
+   neuron_end.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+   neuron_end.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.MESSAGE, bytes(6000)))
+   neuron_end.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+   neuron_end.close()
+   reactor.attach_neuron(neuron)
+   event = await asyncio.wait_for(reactor.next(), timeout=2.0)
+   assert event.neuron == prodigy.NeuronEvent.SHUTDOWN, event
 
 
 async def test_reactor_reattach(params: prodigy.ContainerParameters) -> None:
@@ -1752,7 +1816,10 @@ def main() -> None:
    test_blocking_reattach(params)
    test_credential_failing(params)
    test_pairing_handover(params)
+   test_publish_statistics_splits(params)
    test_blocking_run_forever_returns_at_stop(params)
+   test_frames_before_a_closed_stream(params)
+   asyncio.run(test_reactor_frames_before_a_closed_stream(params))
    asyncio.run(test_reactor_reattach(params))
    asyncio.run(test_reactor_send_fails_once_the_stream_is_final(params))
    asyncio.run(test_reactor_held_frames_skip_what_the_replay_carries(params))

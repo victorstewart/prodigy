@@ -414,6 +414,36 @@ fn flat_bundle_fails_clearly_when_needed_library_cannot_be_resolved() {
     assert!(!output.exists());
 }
 
+#[test]
+fn flat_bundle_leaves_the_file_of_another_build_alone() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path();
+    let build_dir = project.join("build");
+    fs::create_dir_all(&build_dir).unwrap();
+    let source = build_dir.join("hello.c");
+    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let binary = build_dir.join("hello");
+    run_checked(
+        Command::new("clang").arg(&source).arg("-o").arg(&binary),
+        "compile hello bundle binary",
+    );
+
+    let out_dir = project.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let output = out_dir.join("prodigy.bundle.tar.zst");
+    let other = output.with_extension("tmp");
+    fs::write(&other, "written by another build").unwrap();
+    run_checked(
+        &mut bundle_command(&binary, &build_dir, &output),
+        "build flat bundle beside another build",
+    );
+
+    assert_eq!(fs::read(&other).unwrap(), b"written by another build");
+    assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 2);
+    extract_bundle(&output, &project.join("inspect"));
+    assert!(project.join("inspect/hello").is_file());
+}
+
 fn bundle_command(binary: &Path, build_dir: &Path, output: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_discombobulator"));
     command

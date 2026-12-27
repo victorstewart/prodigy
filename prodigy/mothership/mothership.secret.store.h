@@ -540,6 +540,16 @@ public:
       if (entry.deleting) deleting.push_back(key);
     for (const std::string& key : deleting)
     {
+      Entry& entry = entries[key];
+      const auto remote = remotes.find(key);
+      const bool stays = remote != remotes.end() && remote->second.id == entry.id &&
+                         std::any_of(records.begin(), records.end(), [&](const auto& record) { return record.key == key && record.digest == entry.digest; });
+      if (stays)
+      {
+        entry.deleting = false; // the removal did not happen
+        if (!save(failure)) return false;
+        continue;
+      }
       Outcome outcome = {key, "deleted", {}};
       bool kept = false;
       if (!erase(key, remotes, kept, outcome.failure)) complete = false;
@@ -599,16 +609,17 @@ public:
     std::map<std::string, Remote> remotes;
     // Durable first, so that the next command deletes the item if this one
     // stops at any point below. If the record is still there then, that
-    // command stores it again.
-    const auto known = entries.find(key);
-    const bool existed = known != entries.end(), deletingBefore = existed && known->second.deleting;
+    // command keeps the item.
+    const bool existed = entries.contains(key);
     entries[key].deleting = true;
     const bool marked = save(failure);
     if (removeRecord() == false)
     {
-      if (existed) entries[key].deleting = deletingBefore;
-      else entries.erase(key);
+      // The record can be gone although its removal was not confirmed, so a
+      // known item stays marked until a sync has read the registry.
       failure = "the record was not removed";
+      if (existed) return false;
+      entries.erase(key);
       std::string ignored;
       (void)save(ignored);
       return false;

@@ -1542,6 +1542,31 @@ function testNeuronListenerDiscovery(dir: string, parameters: sdk.ContainerParam
    })
 }
 
+// A Neuron sends a ping and stop and closes the stream. The answer to the ping
+// cannot be written, but stop is still there to read.
+async function testFramesBeforeAClosedStream(dir: string): Promise<void>
+{
+   const socketPath = path.join(dir, "closed-stream.sock")
+   const server = await listenUnix(socketPath, true)
+   const connected = new Promise<net.Socket>((resolve) => { server.once("connection", resolve) })
+   const neuron = await connectUnix(socketPath)
+   const container = await connected
+   neuron.write(Buffer.concat([
+      sdk.buildMessageFrame(sdk.ContainerTopic.Ping),
+      sdk.buildMessageFrame(sdk.ContainerTopic.Stop)
+   ]))
+   await new Promise<void>((resolve) => {
+      neuron.once("close", () => { resolve() })
+      neuron.destroySoon()
+   })
+   const parameters = sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin"))
+   const hub = new sdk.NeuronHub(new sdk.DefaultDispatch(), parameters, handleFD(container), false, { listenerFD: null })
+   hub.runForever()
+   assert.equal(hub.stopReceived, true)
+   container.destroy()
+   server.close()
+}
+
 async function testAsyncNeuron(): Promise<void>
 {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
@@ -1554,6 +1579,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronCredentialsAckOrder(dir)
       await testAsyncNeuronRuntimeReady(dir)
       await testNeuronListenerDiscovery(dir, sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin")))
+      await testFramesBeforeAClosedStream(dir)
       await testAsyncNeuronReattach(dir)
       await testAsyncNeuronReattachQueued(dir)
       await testAsyncNeuronPairingHandover(dir)
@@ -1649,6 +1675,18 @@ async function main(): Promise<void>
    assert.equal(runtimeReady.payload.length, 0)
    assert.deepEqual(sdk.buildStatisticsFrame([{ key: 1n, value: 2n }, { key: 3n, value: 4n }]), fixtureBytes("frame.statistics.demo.bin"))
    assert.deepEqual(sdk.buildCredentialsRefreshAckFrame(), fixtureBytes("frame.credentials_refresh_ack.empty.bin"))
+
+   // The Neuron closes the stream on a frame of more than 1024 pairs.
+   const published: Buffer[] = []
+   const publisher = new sdk.NeuronHub(new sdk.DefaultDispatch(), sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin")), 0, false, {
+      listenerFD: null,
+      write: (bytes) => { published.push(bytes) },
+   })
+   const metrics = Array.from({ length: 2 * 1024 + 1 }, (_, index) => ({ key: BigInt(index), value: BigInt(index) * 3n }))
+   publisher.publishStatistics(metrics)
+   publisher.publishStatistics([])
+   assert.deepEqual(Buffer.concat(published), Buffer.concat(
+      [metrics.slice(0, 1024), metrics.slice(1024, 2048), metrics.slice(2048), []].map(sdk.buildStatisticsFrame)))
    const credentialAck = sdk.parseMessageFrame(sdk.buildCredentialsRefreshAckFrame(Buffer.from("PRDCAC01payload")))
    assert.equal(credentialAck.topic, sdk.ContainerTopic.CredentialsRefresh)
    assert.deepEqual(credentialAck.payload, Buffer.from("PRDCAC01payload"))

@@ -611,7 +611,11 @@ fn is_stale_entry(path: &Path, now: SystemTime) -> bool {
 // Leftovers cost space, not correctness, so failing to remove them does not
 // fail the build that found them. The next build tries again.
 fn warn_unless_removed(path: &Path) {
-    if let Err(error) = remove_abandoned_tree(path) {
+    warn_unless(remove_abandoned_tree(path), path);
+}
+
+fn warn_unless(removed: Result<()>, path: &Path) {
+    if let Err(error) = removed {
         eprintln!(
             "discombobulator: warning: {} was not cleaned up: {error:#}",
             path.display()
@@ -742,7 +746,7 @@ fn remove_stale_unreachable_steps(storage: &StorageRoot) -> Result<()> {
             reachable.insert(path);
         }
     }
-    remove_stale_unreferenced_leaf_entries(&root, &reachable)
+    remove_stale_unreferenced_leaf_entries(storage, &root, &reachable)
 }
 
 fn remove_stale_unreferenced_artifacts(
@@ -751,7 +755,7 @@ fn remove_stale_unreferenced_artifacts(
 ) -> Result<()> {
     for kind in ["apps", "bases"] {
         let kind_root = storage.root().join("artifacts").join(kind);
-        remove_stale_unreferenced_leaf_entries(&kind_root, referenced_artifacts)?;
+        remove_stale_unreferenced_leaf_entries(storage, &kind_root, referenced_artifacts)?;
     }
     Ok(())
 }
@@ -760,10 +764,22 @@ fn remove_stale_unreferenced_imports(
     storage: &StorageRoot,
     referenced_imports: &BTreeSet<PathBuf>,
 ) -> Result<()> {
-    remove_stale_unreferenced_leaf_entries(&storage.imports_dir(), referenced_imports)
+    remove_stale_unreferenced_leaf_entries(storage, &storage.imports_dir(), referenced_imports)
+}
+
+// Whatever stands under a name in a cache is used as whole. An entry leaves its
+// name in one step, before anything in it is deleted, so that a removal that is
+// stopped or fails half way leaves nothing that a build could take for it.
+fn remove_cache_entry(storage: &StorageRoot, path: &Path) -> Result<()> {
+    let name = path.file_name().context("cache entry has no name")?;
+    let removed = TempDir::new_in(storage.tmp_dir())?.keep();
+    fs::rename(path, removed.join(name))
+        .with_context(|| format!("failed to take {} out of its cache", path.display()))?;
+    remove_abandoned_tree(&removed)
 }
 
 fn remove_stale_unreferenced_leaf_entries(
+    storage: &StorageRoot,
     root: &Path,
     referenced_paths: &BTreeSet<PathBuf>,
 ) -> Result<()> {
@@ -788,7 +804,7 @@ fn remove_stale_unreferenced_leaf_entries(
                 continue;
             }
             if is_stale_entry(&path, now) {
-                warn_unless_removed(&path);
+                warn_unless(remove_cache_entry(storage, &path), &path);
             }
         }
     }
@@ -1175,12 +1191,12 @@ fn copy_bundle_ebpf_objects(
 }
 
 fn emit_flat_bundle(stage_root: &Path, output_path: &Path) -> Result<()> {
-    let output_parent = output_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(std::env::current_dir()?);
-    fs::create_dir_all(&output_parent)?;
-    let output_temp = output_path.with_extension("tmp");
+    replace_output(output_path, |staged| {
+        archive_flat_bundle(stage_root, staged)
+    })
+}
+
+fn archive_flat_bundle(stage_root: &Path, archive: &Path) -> Result<()> {
     let mut command = Command::new("tar");
     command
         .arg("--zstd")
@@ -1191,13 +1207,11 @@ fn emit_flat_bundle(stage_root: &Path, output_path: &Path) -> Result<()> {
         .arg("--numeric-owner")
         .arg("--pax-option=delete=atime,delete=ctime")
         .arg("-cf")
-        .arg(&output_temp)
+        .arg(archive)
         .arg("-C")
         .arg(stage_root)
         .arg(".");
-    run_command(&mut command, "flat bundle archive creation")?;
-    fs::rename(&output_temp, output_path)?;
-    Ok(())
+    run_command(&mut command, "flat bundle archive creation")
 }
 
 fn parse_build_args(raw_build_args: &[String]) -> Result<BTreeMap<String, String>> {
@@ -1308,7 +1322,9 @@ fn execute_steps(
         {
             let _umask = ImageUmask::enter();
             match step {
-                ResolvedBuildStep::Copy(copy) => apply_copy(&ctx, copy)?,
+                ResolvedBuildStep::Copy(copy) => {
+                    apply_copy(&ctx, copy, step, &parent_key, &step_key)?
+                }
                 ResolvedBuildStep::Run(run) => {
                     execute_run_step(ctx.workspace_root, ctx.host_arch, ctx.target_arch, run)?
                 }
@@ -2964,6 +2980,28 @@ mod janitor_tests {
     }
 
     #[test]
+    fn an_import_that_could_not_be_removed_whole_is_not_found_again() {
+        let project = TempDir::new().unwrap();
+        let storage = storage(&project);
+        let import = storage.import_root("arm64", "sha256:expired");
+        let stuck = import.join("rootfs/stuck");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(import.join("metadata.json"), "{}").unwrap();
+        fs::write(stuck.join("file"), "left\n").unwrap();
+        // Only root can delete what is in it.
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0)).unwrap();
+        make_old(&import);
+
+        reap_stale_builder_state(&storage).unwrap();
+        assert!(!import.exists());
+        for entry in WalkDir::new(storage.tmp_dir()).into_iter().flatten() {
+            if entry.file_name() == "stuck" {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn removing_a_session_never_follows_a_link_out_of_it() {
         let project = TempDir::new().unwrap();
         let storage = storage(&project);
@@ -3838,7 +3876,13 @@ fn remove_existing_path(path: &Path) -> Result<()> {
     }
 }
 
-fn apply_copy(ctx: &BuildCtx, copy: &crate::plan::ResolvedCopy) -> Result<()> {
+fn apply_copy(
+    ctx: &BuildCtx,
+    copy: &crate::plan::ResolvedCopy,
+    step: &ResolvedBuildStep,
+    parent_key: &str,
+    step_key: &str,
+) -> Result<()> {
     let (context_root, matches) =
         resolve_context_matches_for_copy(ctx.contexts, Some(&ctx.copy_match_cache), copy)?;
     copy_context_matches(
@@ -3846,7 +3890,18 @@ fn apply_copy(ctx: &BuildCtx, copy: &crate::plan::ResolvedCopy) -> Result<()> {
         &context_root,
         &matches,
         &copy.destination,
-    )
+    )?;
+    // The key was computed before the copy, and restoring a large workspace can
+    // lie in between. A source edited meanwhile must not be cached under the key
+    // of its earlier content: every later build of that content would reuse it.
+    if compute_step_cache_key(parent_key, ctx.target_arch, step, ctx.contexts, None)? != step_key {
+        bail!(
+            "COPY source {} in context {} changed while it was copied; build again",
+            copy.source,
+            copy.context
+        );
+    }
+    Ok(())
 }
 
 // COPY runs on the builder host as root, so every destination is resolved in
@@ -4463,6 +4518,22 @@ fn materialize_output_blob(
         return Ok(());
     }
 
+    replace_output(output_path, |staged| {
+        if let Some(prefix_bytes) = prefix {
+            let mut output = fs::File::create(staged)?;
+            output.write_all(prefix_bytes)?;
+            let mut input = fs::File::open(cached_artifact)?;
+            std::io::copy(&mut input, &mut output)?;
+            Ok(())
+        } else {
+            copy_blob_file(cached_artifact, staged)
+        }
+    })
+}
+
+// Two builds may write the same output at once. Each writes under a name of its
+// own, so the output is always the whole file of one of them.
+fn replace_output(output_path: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let output_parent = output_path
         .parent()
         .map(Path::to_path_buf)
@@ -4474,16 +4545,8 @@ fn materialize_output_blob(
             .file_name()
             .unwrap_or_else(|| OsStr::new("artifact.zst")),
     );
-    if let Some(prefix_bytes) = prefix {
-        let mut output = fs::File::create(&staged_output)?;
-        output.write_all(prefix_bytes)?;
-        let mut input = fs::File::open(cached_artifact)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.sync_all()?;
-    } else {
-        copy_blob_file(cached_artifact, &staged_output)?;
-        fs::File::open(&staged_output)?.sync_all()?;
-    }
+    write(&staged_output)?;
+    fs::File::open(&staged_output)?.sync_all()?;
     fs::rename(&staged_output, output_path)?;
     sync_parent(output_path)
 }
@@ -5191,6 +5254,24 @@ fn runtime_relative_link_target(from_parent: &Path, target: &Path) -> PathBuf {
 #[cfg(test)]
 mod runtime_closure_tests {
     use super::*;
+
+    #[test]
+    fn two_writers_of_one_output_do_not_share_a_file() {
+        let temp = TempDir::new().unwrap();
+        let output = temp.path().join("out/prodigy.bundle.tar.zst");
+        replace_output(&output, |outer| {
+            fs::write(outer, "outer")?;
+            replace_output(&output, |inner| Ok(fs::write(inner, "inner")?))?;
+            assert_eq!(fs::read(&output)?, b"inner");
+            assert_eq!(fs::read(outer)?, b"outer");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"outer");
+        replace_output(&output, |_| bail!("stopped")).unwrap_err();
+        assert_eq!(fs::read(&output).unwrap(), b"outer");
+        assert_eq!(fs::read_dir(output.parent().unwrap()).unwrap().count(), 1);
+    }
 
     #[test]
     fn literal_directory_projects_descendants_without_following_links() {
@@ -5970,6 +6051,49 @@ mod workspace_confinement_tests {
 
     // `COPY {src} . /app/` puts the context's contents in `/app`, so what the
     // host calls the context directory reaches neither the image nor the key.
+    #[test]
+    fn copy_refuses_a_source_that_changed_after_its_key_was_computed() {
+        let project = TempDir::new().unwrap();
+        let storage = StorageRoot::discover(project.path().to_path_buf());
+        storage.ensure_layout().unwrap();
+        let session = BuildSession::start(&storage).unwrap();
+        let context = project.path().join("context");
+        let workspace = project.path().join("workspace");
+        fs::create_dir_all(context.join("app")).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fs::write(context.join("app/config"), b"before").unwrap();
+        let contexts = BTreeMap::from([("src".to_string(), context.clone())]);
+        let ctx = BuildCtx::new(
+            &storage,
+            &session,
+            &workspace,
+            Architecture::X86_64,
+            &contexts,
+        )
+        .unwrap();
+        let copy = crate::plan::ResolvedCopy {
+            context: "src".to_string(),
+            source: "app/*".to_string(),
+            destination: "/app/".to_string(),
+        };
+        let step = ResolvedBuildStep::Copy(copy.clone());
+        let key = |cache| {
+            compute_step_cache_key("parent", ctx.target_arch, &step, &contexts, cache).unwrap()
+        };
+
+        let before = key(Some(&ctx.copy_match_cache));
+        apply_copy(&ctx, &copy, &step, "parent", &before).unwrap();
+        for (name, content) in [("config", "after"), ("added", "new")] {
+            let keyed = key(None);
+            fs::write(context.join("app").join(name), content).unwrap();
+            let error = apply_copy(&ctx, &copy, &step, "parent", &keyed).unwrap_err();
+            assert!(format!("{error:#}").contains("changed while it was copied"));
+        }
+        ctx.copy_match_cache.borrow_mut().clear();
+        apply_copy(&ctx, &copy, &step, "parent", &key(None)).unwrap();
+        assert_eq!(fs::read(workspace.join("app/config")).unwrap(), b"after");
+    }
+
     #[test]
     fn context_root_copy_ignores_the_host_directory_name() {
         let fixture = fixture();

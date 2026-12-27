@@ -13,7 +13,7 @@ mod listener;
 mod pairings;
 mod process;
 
-pub use hub::{neuron_connection_lost, DefaultDispatch, Dispatch, NeuronHub, SingleHolderState};
+pub use hub::{neuron_connection_lost, DefaultDispatch, Dispatch, NeuronHub, SingleHolderState, MAX_METRIC_PAIRS_PER_FRAME};
 pub use listener::{listener_from_environment, listener_from_value, NEURON_LISTENER_FD_ENV};
 pub use pairings::{Activation, PairingBook};
 pub use process::{invalid, parameters_from_process};

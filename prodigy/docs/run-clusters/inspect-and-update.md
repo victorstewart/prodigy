@@ -32,6 +32,8 @@ An OS update drains its machine only when every other member of each stateful sh
 
 The first OS update that fails stops the rollout, and no other machine starts one. An update has failed when its command did not reboot the machine within five minutes, or when the machine came back on a version other than the policy's `targetVersionID`, which must equal the new system's `VERSION_ID` exactly. Such a machine still answers, so it returns to service on the system it runs. A machine that does not come back after its reboot is handled as failed hardware, and it stops the rollout too. `mothership listIssues` names the machine and the reason. Correct the cause, then run `mothership resumeOSUpdates "$CLUSTER_NAME"`. The stop outlives a change of master. If the master changes during an update, the new master waits for the machine too, for up to the same times again. A command that is only slow can still reboot its machine later; Prodigy treats that as an ordinary restart.
 
+The master Brain checks the size and the digest of a stored application image each time it sends it to a machine or to another Brain. If the image is missing or damaged, the master replaces it with a copy from another Brain, and launches wait for that copy. If no Brain sends a good one in time, the launches fail. Until the image is replaced, `rolloutHold` of the deployment names the damage. The cause is usually the disk of the master's machine.
+
 Runtime update safeguards, OS-update policies, and majority requirements are documented in [Runtime and operations](../runtime.md). Bundle approval is covered by [Security](../security.md).
 
 The merged development line rejects ambiguous master-authority persistence

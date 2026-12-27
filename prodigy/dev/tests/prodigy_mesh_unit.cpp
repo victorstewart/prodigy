@@ -500,6 +500,48 @@ static void testExclusiveSomePeersHearOfSilentChanges(TestSuite& suite)
   suite.expect(running.subscribedTo.countEntriesFor(meshService) == 4 && running.subscriptionActivateCalls == 6, "mesh_some_recipient_told_of_pairings_a_destroyed_subscriber_left");
 }
 
+// Subscribers that come after their advertisers share them out as well, and one
+// that its machine reports again keeps its share.
+static void testExclusiveSomeSubscribersThatArriveLater(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode advertisers[4];
+  TestMeshNode subscribers[3];
+  for (uint32_t index = 0; index < 4; ++index)
+  {
+    initNode(advertisers[index], uint16_t(41 + index), 0x41 + index);
+    configureAdvertisement(advertisers[index], meshService, meshPort);
+    mesh.advertise(meshService, &advertisers[index], meshPort, true);
+  }
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    initNode(subscribers[index], uint16_t(51 + index), 0x51 + index);
+    configureSubscription(subscribers[index], meshService, SubscriptionNature::exclusiveSome);
+  }
+  const auto eachHeldOnce = [&]() -> bool {
+    bool once = true;
+    for (TestMeshNode& advertiser : advertisers) once &= advertiser.advertisingTo.countEntriesFor(meshService) == 1;
+    return once;
+  };
+
+  mesh.subscribe(meshService, &subscribers[0], SubscriptionNature::exclusiveSome, true);
+  suite.expect(subscribers[0].subscribedTo.countEntriesFor(meshService) == 4 && subscribers[0].subscriptionActivateCalls == 4 && eachHeldOnce(),
+               "mesh_some_first_subscriber_takes_advertisers_already_there");
+  mesh.subscribe(meshService, &subscribers[1], SubscriptionNature::exclusiveSome, true);
+  suite.expect(subscribers[0].subscribedTo.countEntriesFor(meshService) == 2 && subscribers[1].subscribedTo.countEntriesFor(meshService) == 2 && eachHeldOnce(),
+               "mesh_some_second_subscriber_takes_half");
+
+  mesh.logSubscription(&subscribers[1], meshService, SubscriptionNature::exclusiveSome);
+  suite.expect(subscribers[0].subscribedTo.countEntriesFor(meshService) == 2 && subscribers[1].subscribedTo.countEntriesFor(meshService) == 2 && eachHeldOnce(),
+               "mesh_some_subscriber_reported_again_keeps_its_share");
+
+  mesh.stopSubscription(meshService, &subscribers[0], SubscriptionNature::exclusiveSome, true);
+  mesh.stopSubscription(meshService, &subscribers[1], SubscriptionNature::exclusiveSome, true);
+  mesh.subscribe(meshService, &subscribers[2], SubscriptionNature::exclusiveSome, true);
+  suite.expect(subscribers[2].subscribedTo.countEntriesFor(meshService) == 4 && eachHeldOnce(),
+               "mesh_some_subscriber_after_the_last_one_takes_every_advertiser");
+}
+
 static void testAllAndStopAllPaths(TestSuite& suite)
 {
   Mesh mesh;
@@ -1415,6 +1457,7 @@ int main(void)
   testStopAdvertisementPreservesSubscriberDeactivatePort(suite);
   testExclusiveSomePaths(suite);
   testExclusiveSomePeersHearOfSilentChanges(suite);
+  testExclusiveSomeSubscribersThatArriveLater(suite);
   testAllAndStopAllPaths(suite);
   testAllSubscriptionSkipsSelfPairing(suite);
   testAllStatefulStartupSequencePairsEveryReplica(suite);

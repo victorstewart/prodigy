@@ -573,9 +573,17 @@ class OverlayTestNeuron final : public Neuron {
 public:
 
   using Neuron::adoptGatewayMAC;
+  using Neuron::readyPrivateOverlayInterfaceIndex;
 
   NoopNeuronIaaS localIaaS = {};
   uint32_t privateOverlayMTUForTest = 0;
+  uint32_t prefixPublicationsForTest = 0;
+
+  void publishOrdinaryPublicForwardingPrefixes(void) override
+  {
+    prefixPublicationsForTest += 1;
+    Neuron::publishOrdinaryPublicForwardingPrefixes();
+  }
 
   uint32_t readyPrivateOverlayMTU() const override
   {
@@ -676,6 +684,13 @@ public:
     switchboard->setHostIngressRouter(nullptr);
     switchboard->setHostEgressRouter(nullptr);
     switchboard.reset();
+  }
+
+  void attachPrivateOverlayForTest(uint32_t ifindex)
+  {
+    privateOverlayEth = std::make_unique<EthDevice>();
+    privateOverlayEth->ifidx = ifindex;
+    privateOverlayHostRoutingReady = true;
   }
 
   void dropSwitchboardForTest(void)
@@ -2644,6 +2659,25 @@ static void testDeclaredNetworkIdleTCPFlowReauthorization(TestSuite& suite)
   egress.close();
 }
 
+// Every new control stream starts with a Switchboard reset. It leaves the
+// private overlay's links attached, and a pairing whose peer is reached through
+// them waits for as long as the overlay is not ready.
+static void testSwitchboardResetKeepsPrivateOverlayReady(TestSuite& suite)
+{
+  ScopedRuntimeSyncRing ring = {};
+  OverlayTestNeuron neuron;
+  auto *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  neuron.attachPrivateOverlayForTest(77);
+  String reset = {};
+  Message::appendEcho(reset, static_cast<uint16_t>(NeuronTopic::resetSwitchboardState));
+  neuron.neuronHandler(reinterpret_cast<Message *>(reset.data()));
+  suite.expect(neuron.readyPrivateOverlayInterfaceIndex() == 77,
+               "switchboard_reset_keeps_private_overlay_ready");
+  neuron.dropSwitchboardForTest();
+  thisNeuron = previousNeuron;
+}
+
 static void testPairingForwardingTables(TestSuite& suite)
 {
   OverlayTestNeuron neuron;
@@ -2818,7 +2852,11 @@ static void testDeclaredWhiteholeReachesOwnWormholeMachine(TestSuite& suite)
 
   suite.expect(client.syncPeerOverlayRoutingProgram() && plain.syncPeerOverlayRoutingProgram() && routes(false, false),
                "whitehole_wormhole_route_absent_without_a_wormhole");
+  // The boundary router attaches with the first wormhole, after the master
+  // configured the prefixes: their announcement is decided again then.
+  const uint32_t publications = neuron.prefixPublicationsForTest;
   neuron.openWormholesForTest(onFirst, wormholes);
+  suite.expect(neuron.prefixPublicationsForTest > publications, "opening_a_wormhole_reconsiders_announced_prefixes");
   suite.expect(routes(true, false), "whitehole_wormhole_route_follows_open_on_an_unpaired_machine");
 
   // Send through the container's own egress program.
@@ -3647,6 +3685,7 @@ static int runOverlaySyncUnit(void)
   }
   testDeclaredWhiteholeReachesOwnWormholeMachine(suite);
   testGatewayMACChangeReachesEveryProgram(suite);
+  testSwitchboardResetKeepsPrivateOverlayReady(suite);
   testPairingForwardingTables(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "pairing-forwarding-tables") == 0) {
     testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(suite);

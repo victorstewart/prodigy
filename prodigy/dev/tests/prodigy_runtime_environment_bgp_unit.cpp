@@ -3,14 +3,15 @@
 #include <networking/bgp.h>
 #include <services/debug.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 #include <vector>
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <sys/mman.h>
-#include <unistd.h>
 #endif
 
 class TestNeuron final : public NeuronBase {
@@ -754,13 +755,6 @@ int main(void)
                        true, vultrCloud,
                        NeuronBGPConfigurationRetry::none, 0) == false,
                "bgp_ipv6_readiness_retry_rejects_exhausted_unready_and_enabled_configs");
-  suite.expect(prodigyBGPProviderRefreshRetryEligible(false, 0) &&
-                   prodigyBGPProviderRefreshRetryEligible(
-                       false, prodigyBGPIPv6ReadinessRetryMaximumAttempts - 1) &&
-                   prodigyBGPProviderRefreshRetryEligible(
-                       false, prodigyBGPIPv6ReadinessRetryMaximumAttempts) == false &&
-                   prodigyBGPProviderRefreshRetryEligible(true, 0) == false,
-               "bgp_failed_provider_refresh_retries_on_the_same_finite_schedule");
 
   {
     FakeVultrBGPHttp http = {};
@@ -800,6 +794,26 @@ int main(void)
     vultr.configureRuntimeEnvironment(runtime);
 
     VultrBGPRefreshProbe probe(vultr);
+    // One line for every change of the account's state, none for a repeat.
+    std::fflush(stderr);
+    const int savedStderr = ::dup(STDERR_FILENO);
+    std::FILE *log = std::tmpfile();
+    ::dup2(::fileno(log), STDERR_FILENO);
+    for (const char *answer : {"no json", "no json", "{}", "{}", "no json"})
+    {
+      VultrBGPRefreshProbe failing(vultr);
+      failing.refresh();
+      http.complete(String(answer));
+    }
+    std::fflush(stderr);
+    ::dup2(savedStderr, STDERR_FILENO);
+    ::close(savedStderr);
+    char written[4096];
+    const ssize_t size = ::pread(::fileno(log), written, sizeof(written), 0);
+    std::fclose(log);
+    suite.expect(size > 0 && std::count(written, written + size, '\n') == 3,
+                 "vultr_bgp_refresh_logs_each_account_state_once");
+
     probe.refresh();
     http.complete(R"json({"enabled":true,"asn":35870})json"_ctv);
     suite.expect(probe.complete && probe.ready == false,

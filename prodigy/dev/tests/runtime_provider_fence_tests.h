@@ -83,7 +83,7 @@ static void testRuntimeProviderFences(TestSuite& suite)
     const auto before = f.iaas->machineInventoryBinding();
     f.iaas->setProviderReconfigurationFenceActive(true);
     f.iaas->configureRuntimeEnvironment(Fixture::environment("ewr"_ctv, "old-key"_ctv));
-    suite.expect(f.applied("ewr", "old-key") && f.iaas->machineInventoryBinding() != before,
+    suite.expect(f.applied("ewr", "old-key") && f.iaas->machineInventoryBinding() == before,
                  "provider_fence_election_during_a_retirement_keeps_the_provider_usable");
     f.iaas->setProviderReconfigurationFenceActive(false);
     suite.expect(f.applied("ewr", "old-key"), "provider_fence_retirement_end_keeps_the_provider_usable");
@@ -130,6 +130,42 @@ static void testRuntimeProviderFences(TestSuite& suite)
     stack.co_consume();
     suite.expect(kept && waited && resumed && !destroyed && f.iaas->machineInventoryBinding() == bound,
                  "provider_fence_unchanged_configuration_keeps_a_purchase_bound");
+  }
+  {
+    // A credential rotated during a purchase. The purchase keeps its binding
+    // only where the scope proves that the account is the same one.
+    struct Case { ProdigyEnvironmentKind kind; const char *scope, *requestedScope; bool same; const char *name; };
+    const Case cases[] = {
+        {ProdigyEnvironmentKind::vultr, "ewr", "ewr", false, "provider_fence_rotation_of_an_unnamed_vultr_account_unbinds"},
+        {ProdigyEnvironmentKind::aws, "us-east-1", "us-east-1", false, "provider_fence_rotation_of_an_unnamed_aws_account_unbinds"},
+        {ProdigyEnvironmentKind::aws, "acct-1234567/us-east-1", "acct-1234567/us-east-1", false, "provider_fence_rotation_of_an_aws_alias_unbinds"},
+        {ProdigyEnvironmentKind::aws, "123456789012/us-east-1", "123456789012/us-east-1", true, "provider_fence_rotation_in_a_named_aws_account_keeps_the_purchase"},
+        {ProdigyEnvironmentKind::aws, "123456789012/us-east-1", "210987654321/us-east-1", false, "provider_fence_other_aws_account_unbinds"},
+        {ProdigyEnvironmentKind::aws, "123456789012/us-east-1", "123456789012/us-west-2", false, "provider_fence_other_aws_region_unbinds"},
+    };
+    for (const Case& test : cases)
+    {
+      Fixture f;
+      auto environment = Fixture::environment(String(test.scope), "old-key"_ctv);
+      environment.kind = test.kind;
+      f.iaas->configureRuntimeEnvironment(environment);
+      bool destroyed = false, entered = false, resumed = false;
+      f.iaas->installProviderDelegateForTest(std::make_unique<SuspendedRuntimeBrainIaaS>(destroyed, entered, resumed));
+      const auto bound = f.iaas->machineInventoryBinding();
+      CoroutineStack stack;
+      bytell_hash_set<Machine *> machines;
+      String error;
+      f.iaas->spinMachines(&stack, MachineLifetime::ondemand, {}, 1, machines, error);
+      environment.providerScope.assign(String(test.requestedScope));
+      environment.providerCredentialMaterial.assign("new-key"_ctv);
+      f.iaas->configureRuntimeEnvironment(environment);
+      const auto during = f.iaas->machineInventoryBinding();
+      stack.co_consume();
+      const auto after = f.iaas->machineInventoryBinding();
+      suite.expect(entered && resumed && destroyed && bound.cloud && !during.cloud && after.cloud &&
+                       (during == bound) == test.same && (after == bound) == test.same,
+                   test.name);
+    }
   }
   {
     Fixture f;

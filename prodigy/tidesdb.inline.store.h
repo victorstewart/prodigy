@@ -890,10 +890,16 @@ inline bool prepare(const std::string& path, const std::vector<std::string>& dec
   return true;
 }
 
+// The engine's wrapper names a code only in its failure.
+inline bool lockedFailure(const String& why)
+{
+  return text(why).find(std::string(": ") + describe(TDB_ERR_LOCKED) + " (") != std::string::npos;
+}
+
 // A reader can lose its source to a compaction, or find every reader
 // descriptor taken, for a moment. The engine calls that locked, and asking
-// again is the remedy. The wrapper's listing does so itself. Its single read
-// does not, and names the code only in its failure.
+// again is the remedy. The wrapper's listing does so itself, its single read
+// does not.
 template <typename Read>
 inline bool readPastContention(Read&& read, String *failure)
 {
@@ -902,8 +908,7 @@ inline bool readPastContention(Read&& read, String *failure)
   {
     String why = {};
     if (read(&why)) return true;
-    if (text(why).find(std::string(": ") + describe(TDB_ERR_LOCKED) + " (") == std::string::npos ||
-        std::chrono::steady_clock::now() >= deadline)
+    if (!lockedFailure(why) || std::chrono::steady_clock::now() >= deadline)
     {
       if (failure) failure->assign(why);
       return false;

@@ -300,12 +300,34 @@ other while some already have new certificates and others do not. First every
 container receives certificates of the old authority with both roots in
 `chain_pem`. Once all have acknowledged them, or theirs have expired, the new
 authority signs. The old root stays trusted for another `defaultLeafValidityDays`,
-for clients from `mintClientTlsIdentity` that were minted earlier; mint clients
-with a longer validity again within that time. An application has to trust every
+for clients from `mintClientTlsIdentity` that were minted earlier. For clients
+minted with a `validityDays` above that default, or under a higher default than
+the current one, it stays trusted until the last of them ends, but never longer than the old authority itself is valid (see
+below). An application has to trust every
 self-signed certificate in `chain_pem`, not only one, and to send the whole chain
 with its own certificate. While containers still hold certificates of the old
 authority after the switch, another replacement is refused. An authority that has
 expired is replaced at once.
+
+The cluster records, for each root, when the last client minted for longer than
+the default ends. When `defaultLeafValidityDays` is lowered, it records when the
+last client that could have been minted under the higher default ends. Because only two authorities can overlap, a second `"rotate"`,
+or an import with a new root, is refused while recorded clients still need the
+oldest root. The error names the date. `dropOldAuthority` goes ahead anyway and
+ends the trust in these clients. The automatic renewal of a managed authority
+waits for them too, but only until the authority is halfway from its renewal
+deadline to its end; then it goes ahead, and the clients of the oldest root have
+to be minted again. A record is removed once its date has passed.
+
+`mintClientTlsIdentity` answers such a request, and `upsertTlsVaultFactory` one
+that lowers the default, only once the record is stored on this Brain and on a
+majority of Brains. Both are refused while a Brain is unreachable or runs a
+release that cannot store the record. Then only a validity up to the default is
+possible, and the default cannot be lowered, except together with
+`dropOldAuthority`. While there are records, the cluster
+cannot go back to such a release either. What an earlier release did is not recorded: neither the clients that it minted
+for longer than the default, nor that it lowered the default. Mint such clients
+again within the default after a rotation.
 
 If a key of the authority may be stolen, add `"dropOldAuthority": true` to
 `"mode": "rotate"`, or to `"mode": "import"` with a new authority. It installs the

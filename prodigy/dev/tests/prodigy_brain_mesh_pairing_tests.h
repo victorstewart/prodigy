@@ -396,6 +396,68 @@ static void testMissedPairingWithdrawalIsRetriedOnTheNextInventory(TestSuite& su
   cluster.forget(&subscriber, false);
 }
 
+// The mesh can pair a member while its machine's stream is down. The edge then
+// exists, so nothing repeats the notice; the next inventory must deliver it to
+// whichever end missed it, whatever its deployment is doing meanwhile.
+static void testMissedPairingActivationIsDeliveredWithTheNextInventory(TestSuite& suite)
+{
+  const auto service = meshPairingTestService;
+  for (bool advertiserAway : {false, true})
+  {
+    ScopedRing scopedRing = {};
+    MeshPairingTestCluster cluster(true);
+    cluster.deployment.state = DeploymentState::deploying;
+    cluster.machine.neuron.ioGeneration = 1;
+    Machine peerMachine = {};
+    peerMachine.uuid = uint128_t(0x62441);
+    peerMachine.state = MachineState::healthy;
+    peerMachine.runtimeReady = true;
+    peerMachine.fragment = 0x1262;
+    peerMachine.rack = &cluster.rack;
+    peerMachine.neuron.machine = &peerMachine;
+    peerMachine.neuron.isFixedFile = true;
+    peerMachine.neuron.fslot = 62;
+    peerMachine.neuron.ioGeneration = 1;
+    ContainerView advertiser = {}, subscriber = {};
+    cluster.seed(advertiser, uint128_t(0x62442), 41, advertiserAway ? nullptr : &peerMachine);
+    cluster.seed(subscriber, uint128_t(0x62443), 42, advertiserAway ? &peerMachine : nullptr);
+    advertiser.subscriptions.clear();
+    subscriber.advertisements.clear();
+    advertiser.remainingSubscriberCapacity = 4;
+    for (ContainerView *member : {&advertiser, &subscriber})
+    {
+      cluster.deployment.containers.insert(member);
+      cluster.brain.containers.insert_or_assign(member->uuid, member);
+    }
+    ContainerView& away = advertiserAway ? advertiser : subscriber;
+    const NeuronTopic topic = advertiserAway ? NeuronTopic::advertisementPairing : NeuronTopic::subscriptionPairing;
+    ContainerPlan report = away.generatePlan(cluster.deployment.plan);
+
+    cluster.machine.neuron.fslot = -1;
+    cluster.brain.mesh->logAdvertisement(&advertiser, service);
+    cluster.brain.mesh->logSubscription(&subscriber, service, SubscriptionNature::any);
+    const uint128_t secret = cluster.brain.mesh->pairingSecretFor(&advertiser, &subscriber, service);
+    suite.require(secret != 0 && cluster.machine.neuron.wBuffer.empty(), "mesh_missed_activation_fixture_pairs_unheard");
+
+    cluster.machine.neuron.fslot = 61;
+    cluster.machine.neuron.ioGeneration = 2;
+    cluster.upload(report);
+    auto told = cluster.queuedPairings(topic, away.uuid);
+    suite.expect(told.size() == 1 && told[0].activate && told[0].secret == secret && told[0].service == service,
+                 advertiserAway ? "mesh_missed_advertisement_activation_is_delivered" :
+                                  "mesh_missed_subscription_activation_is_delivered");
+    if (advertiserAway)
+      report.advertisementPairings.emplace(service, secret, subscriber.pairingAddress(), service);
+    else
+      report.subscriptionPairings.emplace(service, secret, advertiser.pairingAddress(), service, meshPairingTestPort);
+    cluster.upload(report);
+    suite.expect(cluster.queuedPairings(topic, away.uuid).size() == 1,
+                 "mesh_delivered_activation_is_not_repeated_once_reported");
+    cluster.forget(&advertiser, false);
+    cluster.forget(&subscriber, false);
+  }
+}
+
 static void testLatePairingInventories(TestSuite& suite, ContainerState subscriberState)
 {
   ScopedRing scopedRing = {};
@@ -1701,8 +1763,327 @@ static void testMasterNamesItsContainersToAReconciledPeer(TestSuite& suite)
   brain.brains.erase(&peer);
 }
 
+// An advertiser and a subscriber on two machines that can confirm forwarding.
+struct ForwardingConfirmationFixture {
+  MeshPairingTestCluster cluster;
+  Machine far = {};
+  ContainerView advertiser = {}, subscriber = {};
+
+  explicit ForwardingConfirmationFixture(bool sameMachine = false) : cluster(true)
+  {
+    // A rollout under way plans nothing of its own for these members.
+    cluster.deployment.state = DeploymentState::deploying;
+    far.uuid = uint128_t(0x62601);
+    far.state = MachineState::healthy;
+    far.runtimeReady = true;
+    far.fragment = 0x1263;
+    far.rack = &cluster.rack;
+    far.neuron.machine = &far;
+    far.neuron.isFixedFile = true;
+    far.neuron.fslot = 63;
+    far.neuron.connected = true;
+    for (Machine *machine : {&cluster.machine, &far})
+    {
+      machine->neuron.ioGeneration = 1;
+      machine->neuron.reportedBinaryVersion = ProdigyPairingForwardingMinimumVersion;
+      machine->neuron.reportedBinaryVersionIOGeneration = 1;
+      machine->pairingOverlayStreamGeneration = 1;
+    }
+    brain().machines.insert(&far);
+    brain().machinesByUUID.insert_or_assign(far.uuid, &far);
+    brain().neurons.insert(&far.neuron);
+    cluster.seed(advertiser, uint128_t(0x62602), 91, sameMachine ? nullptr : &far);
+    cluster.seed(subscriber, uint128_t(0x62603), 92);
+    advertiser.subscriptions.clear();
+    subscriber.advertisements.clear();
+    advertiser.remainingSubscriberCapacity = 4;
+    for (ContainerView *member : {&advertiser, &subscriber})
+    {
+      cluster.deployment.containers.insert(member);
+      brain().containers.insert_or_assign(member->uuid, member);
+      member->machine->upsertContainerIndexEntry(member->deploymentID, member);
+    }
+  }
+
+  ~ForwardingConfirmationFixture()
+  {
+    cluster.forget(&advertiser, false);
+    cluster.forget(&subscriber, false);
+    brain().neurons.erase(&far.neuron);
+    brain().machinesByUUID.erase(far.uuid);
+    brain().machines.erase(&far);
+  }
+
+  TestBrain& brain(void) { return cluster.brain; }
+
+  uint128_t pair(void)
+  {
+    brain().mesh->logAdvertisement(&advertiser, meshPairingTestService);
+    brain().mesh->logSubscription(&subscriber, meshPairingTestService, SubscriptionNature::any);
+    return secret();
+  }
+
+  uint128_t secret(void) { return brain().mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService); }
+
+  uint32_t questions(void)
+  {
+    uint32_t count = 0;
+    forEachMessageInBuffer(far.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::pairingForwarding ||
+          !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal())) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0, address = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, address);
+      count += uuid == advertiser.uuid && address == subscriber.pairingAddress();
+    });
+    return count;
+  }
+
+  bool questionFollowsTheAdvertisement(void)
+  {
+    bool told = false, ordered = false;
+    forEachMessageInBuffer(far.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) == NeuronTopic::advertisementPairing) told = true;
+      if (NeuronTopic(message->topic) == NeuronTopic::pairingForwarding) ordered = told;
+    });
+    return ordered;
+  }
+
+  void answer(Machine& from)
+  {
+    String frame = {};
+    brain().neuronHandler(&from.neuron, buildNeuronMessage(frame, NeuronTopic::pairingForwarding, advertiser.uuid, subscriber.pairingAddress()));
+  }
+
+  Vector<ProdigyWire::NeuronPairingControl> told(void)
+  {
+    return cluster.queuedPairings(NeuronTopic::subscriptionPairing, subscriber.uuid);
+  }
+
+  bool toldOnce(void)
+  {
+    const auto controls = told();
+    return controls.size() == 1 && controls[0].activate && controls[0].secret == secret() && controls[0].port == meshPairingTestPort;
+  }
+
+  void clearFrames(void)
+  {
+    cluster.machine.neuron.wBuffer.clear();
+    far.neuron.wBuffer.clear();
+  }
+
+  // The stream of the machine closes and a new one takes its place.
+  void reconnect(Machine& machine, int slot)
+  {
+    brain().closeHandler(&machine.neuron);
+    machine.neuron.wBuffer.clear();
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = slot;
+    machine.neuron.connected = true;
+    machine.runtimeReady = true;
+    machine.neuron.reportedBinaryVersion = ProdigyPairingForwardingMinimumVersion;
+    machine.neuron.reportedBinaryVersionIOGeneration = machine.neuron.ioGeneration;
+    machine.pairingOverlayStreamGeneration = machine.neuron.ioGeneration;
+  }
+};
+
+// A subscriber dials as soon as it is told of its pairing, so the advertiser's
+// machine must be able to send back by then.
+static void testSubscriberIsToldOnceTheAdvertiserCanAnswer(TestSuite& suite)
+{
+  {
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture;
+    suite.require(fixture.pair() != 0, "forwarding_fixture_pairs");
+    suite.expect(fixture.questions() == 1 && fixture.questionFollowsTheAdvertisement() && fixture.told().empty(),
+                 "forwarding_is_asked_for_before_the_subscriber_is_told");
+    fixture.subscriber.replayRuntimeReadyPairings();
+    suite.expect(fixture.questions() == 1 && fixture.told().empty(), "forwarding_is_asked_for_once_on_one_stream");
+    fixture.answer(fixture.cluster.machine);
+    suite.expect(fixture.told().empty(), "forwarding_answer_of_another_machine_is_ignored");
+    fixture.answer(fixture.far);
+    suite.expect(fixture.toldOnce(), "forwarding_answer_tells_the_subscriber");
+    fixture.answer(fixture.far);
+    suite.expect(fixture.toldOnce(), "forwarding_answer_counts_once");
+    fixture.clearFrames();
+    fixture.subscriber.replayRuntimeReadyPairings();
+    suite.expect(fixture.questions() == 0 && fixture.toldOnce(), "forwarding_of_a_pairing_in_use_is_not_asked_again");
+  }
+  for (bool subscriberIsOlder : {false, true})
+  {
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture;
+    (subscriberIsOlder ? fixture.cluster.machine : fixture.far).neuron.reportedBinaryVersion = ProdigyPairingForwardingMinimumVersion - 1;
+    (void)fixture.pair();
+    suite.expect(fixture.questions() == 0 && fixture.toldOnce(),
+                 subscriberIsOlder ? "forwarding_older_subscriber_neuron_is_told_at_once" : "forwarding_older_advertiser_neuron_is_not_asked");
+  }
+  {
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture(true);
+    (void)fixture.pair();
+    suite.expect(fixture.questions() == 0 && fixture.toldOnce(), "forwarding_on_one_machine_needs_no_question");
+  }
+  {
+    // The answer is lost with the advertiser's stream.
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture;
+    (void)fixture.pair();
+    fixture.reconnect(fixture.far, 63);
+    suite.expect(fixture.toldOnce() && fixture.subscriber.awaitedSubscriptions.empty(),
+                 "forwarding_question_lost_with_its_stream_releases_the_subscriber");
+    fixture.answer(fixture.far);
+    suite.expect(fixture.toldOnce(), "forwarding_late_answer_changes_nothing");
+  }
+  {
+    // The answer finds the subscriber's own stream down.
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture;
+    (void)fixture.pair();
+    ContainerPlan report = fixture.subscriber.generatePlan(fixture.cluster.deployment.plan);
+    report.subscriptionPairings.clear();
+    fixture.cluster.machine.neuron.fslot = -1;
+    fixture.answer(fixture.far);
+    suite.expect(fixture.told().empty() && fixture.subscriber.heldSubscriptionPairings.empty(), "forwarding_answer_waits_for_no_dead_stream");
+    fixture.reconnect(fixture.cluster.machine, 61);
+    fixture.clearFrames();
+    fixture.cluster.upload(report);
+    suite.expect(fixture.questions() == 1 && fixture.told().empty(), "forwarding_is_asked_for_again_after_a_reconnect");
+    fixture.answer(fixture.far);
+    suite.expect(fixture.toldOnce(), "forwarding_answer_after_a_reconnect_tells_the_subscriber");
+  }
+  {
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture;
+    (void)fixture.pair();
+    fixture.brain().mesh->stopAllAdvertisments(&fixture.advertiser);
+    fixture.answer(fixture.far);
+    suite.expect(fixture.told().empty() && fixture.subscriber.awaitedSubscriptions.empty(), "forwarding_answer_for_a_withdrawn_pairing_tells_nothing");
+  }
+  {
+    // A client in a handover hears of it only with its new pairing.
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture;
+    ContainerView old = {};
+    fixture.cluster.seed(old, uint128_t(0x62604), 93);
+    old.subscriptions.clear();
+    old.remainingSubscriberCapacity = 4;
+    fixture.brain().containers.insert_or_assign(old.uuid, &old);
+    fixture.cluster.machine.neuron.answersMonitoring = true;
+    Mesh& mesh = *fixture.brain().mesh;
+    mesh.logAdvertisement(&old, meshPairingTestService);
+    mesh.logSubscription(&fixture.subscriber, meshPairingTestService, SubscriptionNature::any);
+    mesh.logAdvertisement(&fixture.advertiser, meshPairingTestService);
+    const auto notices = [&] {
+      uint32_t count = 0;
+      forEachMessageInBuffer(fixture.cluster.machine.neuron.wBuffer, [&](Message *message) {
+        count += NeuronTopic(message->topic) == NeuronTopic::pairingHandover;
+      });
+      return count;
+    };
+    const auto start = [&] {
+      return fixture.brain().startPairingSwap(&old, &fixture.advertiser, &fixture.subscriber, meshPairingTestService, Time::msSinceBoot());
+    };
+    suite.require(start() && fixture.secret() != 0, "forwarding_handover_fixture_starts");
+    suite.expect(notices() == 0, "forwarding_handover_is_not_announced_before_its_pairing");
+    fixture.brain().drivePairingHandovers(Time::msSinceBoot() + prodigyPairingHandoverDeadlineMs + 1);
+    suite.expect(fixture.secret() == 0 && mesh.pairingSecretFor(&old, &fixture.subscriber, meshPairingTestService) != 0,
+                 "forwarding_unconfirmed_handover_leaves_the_client_where_it_was");
+    suite.require(start(), "forwarding_handover_fixture_starts_again");
+    fixture.answer(fixture.far);
+    suite.expect(notices() == 1 && fixture.brain().pairingSwaps.size() == 1 && fixture.brain().pairingSwaps[0].announced,
+                 "forwarding_answer_announces_the_handover");
+    fixture.brain().pairingSwaps.clear();
+    fixture.cluster.forget(&old, false);
+  }
+  for (bool subscriberWasTold : {false, true})
+  {
+    // A new master knows only what the Neurons report.
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture;
+    TestBrain& brain = fixture.brain();
+    ScopedSoleBrainTopology topology(fixture.cluster.brain, fixture.cluster.machine.uuid);
+    const uint128_t old = uint128_t(0x6260'0001);
+    ContainerPlan offer = fixture.advertiser.generatePlan(fixture.cluster.deployment.plan);
+    ContainerPlan request = fixture.subscriber.generatePlan(fixture.cluster.deployment.plan);
+    offer.advertisementPairings.map[meshPairingTestService].push_back(
+        AdvertisementPairing(old, fixture.subscriber.meshAddress, meshPairingTestService));
+    if (subscriberWasTold)
+      request.subscriptionPairings.map[meshPairingTestService].push_back(
+          SubscriptionPairing(old, fixture.advertiser.meshAddress, meshPairingTestService, meshPairingTestPort));
+    brain.ignited = false;
+    brain.persistedMachineInventoryEnumerated = true;
+    brain.recoveringPersistedNeuronInventory = true;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    fixture.cluster.uploadFrom(fixture.far, {offer});
+    // A machine out of reach has reported nothing: its containers may run.
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    fixture.cluster.machine.state = MachineState::missing;
+    suite.expect(!brain.finalizePersistedNeuronInventoryRecovery() && !brain.knowsEveryWormholeContainer(),
+                 "recovery_does_not_name_containers_while_a_machine_is_out_of_reach");
+    fixture.cluster.machine.state = MachineState::healthy;
+    fixture.cluster.upload(request);
+    for (uint32_t round = 0; round < 4 && brain.recoveringPersistedNeuronInventory; ++round)
+    {
+      brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+      (void)brain.finalizePersistedNeuronInventoryRecovery();
+    }
+    // The last router acknowledges the public routes of both.
+    for (ContainerView *member : {&fixture.advertiser, &fixture.subscriber})
+    {
+      member->wormholeRuntimePendingMachines.clear();
+      brain.restoreWormholeRuntimeReadiness(member);
+    }
+    suite.expect(brain.knowsEveryWormholeContainer() && fixture.secret() != 0, "forwarding_new_master_recovers_the_pairing");
+    if (subscriberWasTold)
+    {
+      suite.expect(fixture.secret() == old && fixture.questions() == 0 &&
+                       fixture.cluster.queuedWithdrawals(NeuronTopic::subscriptionPairing, fixture.subscriber.uuid).empty(),
+                   "forwarding_new_master_keeps_a_pairing_in_use");
+      continue;
+    }
+    suite.expect(fixture.told().empty() && fixture.questions() == 1, "forwarding_new_master_asks_again");
+    fixture.answer(fixture.far);
+    suite.expect(fixture.toldOnce(), "forwarding_new_master_tells_the_subscriber");
+  }
+}
+
+// A planned retirement can wait for a whole rollout, or for a successor that
+// never comes. Until it runs the member serves, so its pairings stay current.
+static void testPlannedRetirementKeepsPairingsCurrent(TestSuite& suite)
+{
+  for (bool subscriberRetires : {false, true})
+  {
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture(true);
+    ApplicationDeployment::planRetirement(subscriberRetires ? &fixture.subscriber : &fixture.advertiser);
+    (void)fixture.pair();
+    suite.expect(fixture.toldOnce(), subscriberRetires ? "planned_retirement_subscriber_is_told_of_a_new_pairing"
+                                                       : "planned_retirement_sole_advertiser_is_announced");
+    (subscriberRetires ? fixture.subscriber : fixture.advertiser).state = ContainerState::destroying;
+    suite.expect(!fixture.brain().mesh->ensureExactPairing(&fixture.advertiser, &fixture.subscriber, meshPairingTestService),
+                 subscriberRetires ? "running_retirement_subscriber_is_not_paired" : "running_retirement_advertiser_is_not_paired");
+  }
+  {
+    ScopedRing ring = {};
+    ForwardingConfirmationFixture fixture(true);
+    ContainerView retiring = {};
+    fixture.cluster.seed(retiring, uint128_t(0x62605), 94);
+    retiring.subscriptions.clear();
+    retiring.remainingSubscriberCapacity = 40;
+    fixture.brain().containers.insert_or_assign(retiring.uuid, &retiring);
+    ApplicationDeployment::planRetirement(&retiring);
+    fixture.brain().mesh->logAdvertisement(&retiring, meshPairingTestService);
+    suite.expect(fixture.pair() != 0, "planned_retirement_client_goes_to_an_advertiser_that_stays");
+    fixture.cluster.forget(&retiring, false);
+  }
+}
+
 static void runMeshPairingAuthorityTests(TestSuite& suite)
 {
+  testPlannedRetirementKeepsPairingsCurrent(suite);
+  testSubscriberIsToldOnceTheAdvertiserCanAnswer(suite);
   testRestartedInventoryRecoveryChargesPairingsOnce(suite);
   testNeuronFramesAreDroppedWithoutTheRole(suite);
   testPairingHandover(suite);
@@ -1717,6 +2098,7 @@ static void runMeshPairingAuthorityTests(TestSuite& suite)
   testMeshPairingHalvesAreGatheredOnlyDuringRecovery(suite);
   testFollowerPairingsDoNotSurvivePromotion(suite);
   testMissedPairingWithdrawalIsRetriedOnTheNextInventory(suite);
+  testMissedPairingActivationIsDeliveredWithTheNextInventory(suite);
   testRecoveryForgetsMembersRetiredElsewhere(suite);
   testRecoveryResumesASchedulerWithNothingLeftToAwait(suite);
   testCullDropsAFormerMastersDeployment(suite);

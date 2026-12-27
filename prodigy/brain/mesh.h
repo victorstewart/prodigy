@@ -1287,6 +1287,13 @@ public:
         }
       case SubscriptionNature::exclusiveSome:
         {
+          if (deferPairing == false)
+          {
+            // A subscriber reported again keeps its share and takes no
+            // advertiser that another one holds.
+            subscribe(service, subscriber, nature, true /* notifySubscriber */);
+            break;
+          }
           if (someHasSubscriber(service, subscriber) == false)
           {
             someSubscribers.insert(service, subscriber);
@@ -1300,16 +1307,6 @@ public:
           }
           pushSomeEntry(service, subscriber, cnt);
           enforceSomeHeapBudget(service);
-          if (deferPairing)
-          {
-            break;
-          }
-          uint64_t matchedService = 0;
-          MeshNode *bestAdvertiser = nullptr;
-          if (pickBestAnyAdvertiser(service, subscriber, matchedService, bestAdvertiser))
-          {
-            createPairing(bestAdvertiser, subscriber, matchedService, true /* notifyAdvertiser */, true /* notifySubscriber */);
-          }
           break;
         }
       case SubscriptionNature::all:
@@ -1517,7 +1514,15 @@ public:
 
             enforceSomeHeapBudget(service);
           }
-          else if (trackedSubscriber && subscriber->subscribedTo.countEntriesFor(service) == 0 && advertisers.size() > 0)
+          else if (trackedSubscriber == false)
+          {
+            // The first subscriber, or the one that follows the last, finds
+            // advertisers that nobody holds.
+            forEachAdvertiserForSubscription(service, subscriber, [&](uint64_t matchedService, MeshNode *advertiser) -> void {
+              createPairing(advertiser, subscriber, matchedService, true /* notifyAdvertiser */, notifySubscriber);
+            });
+          }
+          else if (subscriber->subscribedTo.countEntriesFor(service) == 0 && advertisers.size() > 0)
           {
             uint64_t matchedService = 0;
             MeshNode *advertiser = nullptr;

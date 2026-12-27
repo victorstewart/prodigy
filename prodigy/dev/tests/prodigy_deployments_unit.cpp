@@ -10344,6 +10344,18 @@ static void testRoutineStatefulInPlaceStartsWithCurrentPairings(TestSuite& suite
   fixture.source = nullptr;
 }
 
+// Every Neuron asked so far answers that its container can reach the peer.
+static void answerPairingForwarding(BrainBase& brain)
+{
+  Vector<std::pair<ContainerView *, uint128_t>> asked = {};
+  for (const auto& [uuid, subscriber] : brain.containers)
+    if (subscriber != nullptr)
+      for (const auto& awaited : subscriber->awaitedSubscriptions) asked.push_back({subscriber, awaited.advertiser});
+  for (const auto& [subscriber, advertiserUUID] : asked)
+    if (auto advertiser = brain.containers.find(advertiserUUID); advertiser != brain.containers.end())
+      brain.notePairingForwarding(advertiser->second->machine, advertiserUUID, subscriber->pairingAddress());
+}
+
 // The subscription pairings each member's process holds, as its Neuron hands
 // them over: those it started with, then every activation and withdrawal the
 // Brain sent its machine, in order.  A withdrawal must name exactly a pairing
@@ -10385,6 +10397,7 @@ struct RoutineStatefulHeldSubscriptions {
 
   void consume(RoutineStatefulVersionFixture& fixture)
   {
+    answerPairingForwarding(fixture.brain);
     for (uint32_t index = 0; index < 3; ++index)
     {
       Machine& machine = fixture.machines[index];
@@ -13463,6 +13476,8 @@ static void testClientsLeaveBeforeInPlaceUpdate(TestSuite& suite)
     suite.expect(updates() == 0 && fixture.brain.pairingDrains.size() == 1 && servedElsewhere(current) &&
                      current->advertisingTo.countEntriesFor(service) == 2,
                  "client_drain_pairs_clients_with_other_members_before_the_update_is_sent");
+    answerPairingForwarding(fixture.brain);
+    fixture.brain.drivePairingHandovers(Time::msSinceBoot());
     fixture.brain.drivePairingHandovers(Time::msSinceBoot() + prodigyPairingHandoverOverlapMs);
     suite.expect(updates() == 1 && fixture.brain.pairingDrains.empty() && servedElsewhere(current) &&
                      current->advertisingTo.countEntriesFor(service) == 0,
@@ -14342,6 +14357,7 @@ static void singleHolderDeclareSiblings(SingleHolderFixture& fx)
     ++port;
   }
   for (ContainerView *member : fx.f.members) fx.f.brain.mesh->subscribe(sibling, member, SubscriptionNature::all, true);
+  answerPairingForwarding(fx.f.brain);
 }
 
 static std::vector<uint64_t> singleHolderWireMarks(SingleHolderFixture& fx)
@@ -14612,6 +14628,7 @@ static void testSingleHolderStreamLossDemotionRevokesSiblingPairings(TestSuite& 
   holder->holdPlanPairings(uploaded);
   brain.revokeSingleHolderStreamDemotedUpload(holder);
   brain.noteSingleHolderMachineStateUploaded(partitioned);
+  answerPairingForwarding(brain);
 
   // On its Neuron: every stale pairing revoked, then its notice, then the
   // fresh sibling pairings in both directions.
@@ -18977,6 +18994,31 @@ static void testDrainWaitsForTheProofOfARestoredMember(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A stopping container still holds its fragment's network device and address
+// on its Neuron. A launch beside it takes another fragment while there is one.
+static void testLaunchAvoidsAStoppingContainersFragment(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'166);
+  Machine *machine = h.addMachine(MachineLifetime::owned, 3);
+  ContainerView *stopping = h.seedHealthy(machine, ApplicationLifetime::base);
+  stopping->fragment = 100;
+  for (uint32_t fragment = 1; fragment <= UINT8_MAX; ++fragment)
+    if (fragment != 101) machine->usedContainerFragments.insert(fragment);
+  stopping->state = ContainerState::aboutToDestroy;
+  h.deployment.destructContainer(stopping, false);
+  suite.expect(h.ready && stopping->state == ContainerState::destroying && machine->containerFragmentAvailable(100) &&
+                   machine->containerFragmentAvailable(101) && h.brain.containers.contains(stopping->uuid),
+               "stopping_fragment_fixture_leaves_two_fragments");
+  ContainerView *beside = std::get<StatelessWork>(*h.deployment.planStatelessConstruction(machine, ApplicationLifetime::base)).container;
+  h.deployment.toSchedule.push_back(beside->plannedWork);
+  h.deployment.schedule(nullptr);
+  suite.expect(beside->state == ContainerState::scheduled && beside->fragment == 101,
+               "launch_takes_a_fragment_no_stopping_container_holds");
+  suite.expect(ApplicationDeployment::takeContainerFragment(machine) == 100, "launch_takes_a_returned_fragment_when_no_other_is_left");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A refused launch fails the rollout and cancels its work, but its planned
 // replicas keep their reservations. The loss or the drain of a machine returns
 // the one it held; a replica that never launched is not placed elsewhere.
@@ -21194,8 +21236,50 @@ static void testCorrectedStatelessVersionTakesOverAFailedOne(TestSuite& suite, C
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A machine whose disk is full for a while cannot finish a failure bundle.
+// Those are of no use to anyone and must not push out the finished ones.
+static void testUnfinishedFailureBundlesGoFirst(TestSuite& suite)
+{
+  TemporaryDirectory retentionRoot;
+  suite.expect(retentionRoot.create(), "unfinished_failure_bundles_fixture_created");
+  if (retentionRoot.path.size() == 0) return;
+  const std::filesystem::path bundles = filesystemPathFromString(retentionRoot.path) / "79" / "15947919734958006185";
+  Container container = {};
+  container.plan.uuid = uint128_t(0x7125);
+  container.plan.config.applicationID = 79;
+  container.name.assign("15947919734958006185"_ctv);
+  container.pid = 4244;
+  container.artifactRootPath.assign(stringFromFilesystemPath(bundles.parent_path() / "gone"));
+  container.rootfsPath.assign(container.artifactRootPath);
+  siginfo_t info = {};
+  info.si_code = CLD_DUMPED;
+  info.si_status = SIGSEGV;
+  info.si_pid = container.pid;
+
+  bool made = true;
+  for (uint32_t index = 1; index <= containerLogsMaximumEntries; index += 1)
+  {
+    made = made && createDirectoryFixture(bundles / std::to_string(1000 + index)) &&
+           writeFileFixture(bundles / std::to_string(1000 + index) / "complete", "complete\n") &&
+           createDirectoryFixture(bundles / std::to_string(2000 + index));
+  }
+  suite.expect(made, "unfinished_failure_bundles_written");
+  String retained = {}, failure = {};
+  suite.expect(ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
+                   retentionRoot.path, &container, info, 3000, SIGSEGV, &retained, &failure) && failure.empty() &&
+                   std::filesystem::exists(bundles / "3000" / "complete"),
+               "unfinished_failure_bundles_do_not_stop_the_next_one");
+  uint32_t finished = 0, unfinished = 0;
+  for (const auto& bundle : std::filesystem::directory_iterator(bundles))
+    (std::filesystem::exists(bundle.path() / "complete") ? finished : unfinished) += 1;
+  suite.expect(finished == containerLogsMaximumEntries && unfinished == 0 &&
+                   std::filesystem::exists(bundles / "1001") == false && std::filesystem::exists(bundles / "1002"),
+               "unfinished_failure_bundles_go_before_finished_ones");
+}
+
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  testUnfinishedFailureBundlesGoFirst(suite);
   testGrownShardGroupCountWaitsForDurability(suite);
   testShardGroupCullRechecksAfterLostHealth(suite);
   testFailedStatefulRolloutRecoversWithACorrectedPlan(suite, false);
@@ -21283,6 +21367,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "successor_lost_after_a_master_change", testServingSuccessorLostAfterAMasterChange);
   expectChildScenario(suite, "restored_constructive_rollout_starts_over", testRestoredConstructiveRolloutStartsOver);
   expectChildScenario(suite, "drain_waits_for_the_proof_of_a_restored_member", testDrainWaitsForTheProofOfARestoredMember);
+  expectChildScenario(suite, "launch_avoids_a_stopping_containers_fragment", testLaunchAvoidsAStoppingContainersFragment);
   expectChildScenario(suite, "refused_launch_leaves_with_its_machine", testRefusedLaunchLeavesWithItsMachine);
   expectChildScenario(suite, "refused_rollout_returns_its_capacity", testRefusedRolloutReturnsItsCapacity);
   for (RolloutStop stop : {RolloutStop::refused, RolloutStop::refusedAtLaunch, RolloutStop::refusedWhileWaiting, RolloutStop::crashedWhileWaiting})
@@ -25239,6 +25324,24 @@ int main(void)
       suite.expect(std::filesystem::symlink_status(linkedBundle / "crashreport.txt", linkError).type() == std::filesystem::file_type::not_found &&
                        std::filesystem::exists(linkedBundle / "logs" / "stdout.log") && std::filesystem::exists(linkedBundle / "complete"),
                    "failed_container_retention_bound_refuses_a_linked_report");
+
+      // A socket and a file in place of the log directory are left out too.
+      std::filesystem::remove(rootfsPath / "crashreport.txt");
+      std::filesystem::remove_all(rootfsPath / "logs");
+      const bool socketMade = ::mknod((rootfsPath / "crashreport.txt").c_str(), S_IFSOCK | 0600, 0) == 0;
+      suite.expect(socketMade && writeFileFixture(rootfsPath / "logs", "no directory") &&
+                       writeFileFixture(rootfsPath / "bootstage.txt", "boot=ready\n"),
+                   "failed_container_retention_odd_files_written");
+      failure.clear();
+      retainedBundlePath.clear();
+      const bool oddPreserved = ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
+          retentionRoot.path, &container, info, Time::now<TimeResolution::ms>() + 2, SIGSEGV, &retainedBundlePath, &failure);
+      const std::filesystem::path oddBundle = filesystemPathFromString(retainedBundlePath);
+      suite.expect(oddPreserved && failure.empty() && std::filesystem::exists(oddBundle / "complete") &&
+                       std::filesystem::exists(oddBundle / "bootstage.txt") &&
+                       std::filesystem::exists(oddBundle / "crashreport.txt") == false &&
+                       std::filesystem::exists(oddBundle / "logs") == false,
+                   "failed_container_retention_keeps_the_rest_beside_a_socket_and_a_file_named_logs");
     }
   }
 

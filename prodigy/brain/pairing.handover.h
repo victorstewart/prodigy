@@ -74,6 +74,19 @@ inline bool BrainBase::startPairingSwap(ContainerView *from, ContainerView *to, 
   swap.from = from->uuid;
   swap.to = to->uuid;
   swap.service = service;
+  swap.dueMs = nowMs + prodigyPairingHandoverDeadlineMs;
+  if (subscriber->holdsSubscriptionPairing(swap.replacement)) announcePairingSwap(swap, subscriber, nowMs);
+  basics_log("pairing handover started service=%llu subscriberApp=%u subscriber=%llu from=%llu to=%llu\n",
+             (unsigned long long)service, unsigned(subscriber->applicationID), (unsigned long long)subscriber->uuid,
+             (unsigned long long)from->uuid, (unsigned long long)to->uuid);
+  pairingSwaps.push_back(swap);
+  return true;
+}
+
+// The subscriber has its new pairing: it may leave the retiring one.
+inline void BrainBase::announcePairingSwap(PairingSwap& swap, ContainerView *subscriber, int64_t nowMs)
+{
+  swap.announced = true;
   swap.overlapEndsMs = nowMs + prodigyPairingHandoverOverlapMs;
   swap.dueMs = swap.overlapEndsMs;
   // The same proof as for monitoring: the Neuron runs this Brain's bundle.
@@ -83,15 +96,10 @@ inline bool BrainBase::startPairingSwap(ContainerView *from, ContainerView *to, 
                                    uint32_t(prodigyPairingHandoverDeadlineMs));
     swap.dueMs = nowMs + prodigyPairingHandoverDeadlineMs;
   }
-  basics_log("pairing handover started service=%llu subscriberApp=%u subscriber=%llu from=%llu to=%llu\n",
-             (unsigned long long)service, unsigned(subscriber->applicationID), (unsigned long long)subscriber->uuid,
-             (unsigned long long)from->uuid, (unsigned long long)to->uuid);
-  pairingSwaps.push_back(swap);
-  return true;
 }
 
 // True when the move needs no more attention.
-inline bool BrainBase::settlePairingSwap(const PairingSwap& swap, int64_t nowMs)
+inline bool BrainBase::settlePairingSwap(PairingSwap& swap, int64_t nowMs)
 {
   ContainerView *subscriber = pairingContainer(swap.subscriber);
   ContainerView *from = pairingContainer(swap.from);
@@ -99,8 +107,10 @@ inline bool BrainBase::settlePairingSwap(const PairingSwap& swap, int64_t nowMs)
   if (subscriber == nullptr || from == nullptr || to == nullptr ||
       mesh->pairingSecretFor(from, subscriber, swap.service) != swap.retiring ||
       mesh->pairingSecretFor(to, subscriber, swap.service) != swap.replacement) return true;
+  if (!swap.announced && subscriber->holdsSubscriptionPairing(swap.replacement)) announcePairingSwap(swap, subscriber, nowMs);
   if (nowMs < swap.dueMs) return false;
-  const bool serving = to->state == ContainerState::healthy && to->readyForPairingNotifications();
+  // A subscriber that was never told of the replacement stays where it is.
+  const bool serving = swap.announced && to->state == ContainerState::healthy && to->readyForPairingNotifications();
   mesh->withdrawPairing(serving ? "handover" : "handover-cancelled", serving ? from : to, subscriber, swap.service);
   return true;
 }
@@ -108,7 +118,7 @@ inline bool BrainBase::settlePairingSwap(const PairingSwap& swap, int64_t nowMs)
 inline void BrainBase::settlePairingSwaps(int64_t nowMs)
 {
   Vector<PairingSwap> waiting = {};
-  for (const PairingSwap& swap : pairingSwaps)
+  for (PairingSwap& swap : pairingSwaps)
     if (settlePairingSwap(swap, nowMs) == false) waiting.push_back(swap);
   pairingSwaps = std::move(waiting);
 }

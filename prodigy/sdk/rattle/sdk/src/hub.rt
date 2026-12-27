@@ -195,7 +195,16 @@ impl<D: Dispatch> NeuronHub<D>
       };
       for outbound in self.handle_frame(&frame)?
       {
-         self.send_frame(&outbound)?;
+         if let Err(error) = self.send_frame(&outbound)
+         {
+            // A Neuron that has closed the stream no longer hears the answer, but what it sent before is still there
+            // to read. The read that finds the end of the stream reports the loss.
+            if neuron_connection_lost(&error)
+            {
+               break;
+            }
+            return Err(error);
+         }
       }
       Ok(true)
    }
@@ -379,7 +388,9 @@ impl<D: Dispatch> NeuronHub<D>
          | ContainerTopic::StatefulStoreProofRecovery
          | ContainerTopic::StatefulShardGroups
          | ContainerTopic::ConditionalHandoff
-         | ContainerTopic::CredentialFailing => {}
+         | ContainerTopic::CredentialFailing
+         | ContainerTopic::ApplicationMetrics
+         | ContainerTopic::Panel => {}
       }
       Ok(self.drain_outbound())
    }
@@ -564,15 +575,21 @@ impl<D: Dispatch> NeuronHub<D>
 
    // ---- Statistics, credentials and members
 
+   /// Splits more pairs than one frame may carry into several frames, in order.
    #[unconfined]
    pub fn publish_statistics(&mut self, metrics: &[MetricPair]) -> io::Result<()>
    {
-      self.send_frame(&MessageFrame { topic: ContainerTopic::Statistics, payload: statistics_payload(metrics) })
+      for frame in statistics_frames(metrics)
+      {
+         self.send_frame(&frame)?;
+      }
+      Ok(())
    }
 
+   /// Splits like [`NeuronHub::publish_statistics`].
    pub fn queue_statistics(&mut self, metrics: &[MetricPair])
    {
-      self.queued.push(MessageFrame { topic: ContainerTopic::Statistics, payload: statistics_payload(metrics) });
+      self.queued.extend(statistics_frames(metrics));
    }
 
    #[unconfined]
@@ -740,6 +757,24 @@ impl<D: Dispatch> NeuronHub<D>
       self.queued.push(frame);
       Ok(())
    }
+}
+
+/// The most pairs the Neuron takes in one statistics frame. It closes the stream on a larger one.
+pub const MAX_METRIC_PAIRS_PER_FRAME: usize = 1024;
+
+/// No metrics make one empty frame.
+fn statistics_frames(metrics: &[MetricPair]) -> Vec<MessageFrame>
+{
+   let mut frames = Vec::new();
+   for pairs in metrics.chunks(MAX_METRIC_PAIRS_PER_FRAME)
+   {
+      frames.push(MessageFrame { topic: ContainerTopic::Statistics, payload: statistics_payload(pairs) });
+   }
+   if frames.is_empty()
+   {
+      frames.push(empty(ContainerTopic::Statistics));
+   }
+   frames
 }
 
 fn empty(topic: ContainerTopic) -> MessageFrame

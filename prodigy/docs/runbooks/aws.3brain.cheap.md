@@ -44,7 +44,7 @@ iam:PassRole
 
 A read-only EC2 role is not sufficient. `iam:GetInstanceProfile` lets Mothership reject a missing runtime profile before it creates resources. `iam:PassRole` is required because every created AWS brain must boot with an EC2 instance profile; local AWS CLI credentials are only the bootstrap identity, not the long-lived runtime identity.
 
-Before cluster creation is admitted, Mothership preflights the configured AWS credential by resolving the instance profile, describing the target EC2 environment, and issuing EC2 dry-run checks for the create/launch/terminate/template/security-group actions above. Failure here rejects `createCluster` before the cluster record is persisted or any VM is created. After prerequisite discovery succeeds, failed dry-run actions are reported together in one error.
+Before cluster creation is admitted, Mothership preflights the configured AWS credential by resolving the instance profile, describing the target EC2 environment, and issuing EC2 dry-run checks for the create/launch/terminate/template/security-group actions above. Failure here rejects `createCluster` before the cluster record is persisted or any VM is created. After prerequisite discovery succeeds, failed dry-run actions are reported together in one error. The terminate check needs an instance with the tag `app=prodigy` in the region. Without one, `createCluster` prints a warning that this permission was not checked.
 
 ## Authenticate locally
 

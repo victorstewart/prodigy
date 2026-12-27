@@ -3589,6 +3589,31 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     }
   }
 
+  // v53 appends how long client certificates need a root, only while any
+  // does. It carries the tails before it.
+  for (const auto *earlier : {&v36State, &budget})
+  for (const bool grows : {false, true})
+  {
+    auto state = *earlier;
+    if (grows) state.shardGrowths = {{0x51, 1, false}};
+    const auto before = encode(state);
+    ProdigyMasterAuthorityRuntimeState restored = {};
+    state.clientTrusts = {{7, 0x61, 1'700'000'000'000}, {7, 0x62, 5}, {9, 0x01, 6}};
+    const auto bytes = encode(state);
+    suite.expect(masterAuthorityRecordVersion(bytes) == 53 && decodes(bytes, &state) && BitseryEngine::deserializeSafe(bytes, restored) &&
+                     restored.clientTrusts == state.clientTrusts && restored.shardGrowths == state.shardGrowths && restored == state, "client_trust_v53_round_trips");
+    suite.expect(!decodes(withVersion(bytes, 52)) && !decodes(withVersion(bytes, 51)), "client_trust_requires_its_version");
+    suite.expect(BitseryEngine::deserializeSafe(before, restored) && restored.clientTrusts.empty() && masterAuthorityRecordVersion(before) < 53, "client_trust_earlier_decode_clears_a_reused_list");
+    for (const Vector<ProdigyClientTrust>& invalid : {Vector<ProdigyClientTrust> {{9, 0x01, 6}, {7, 0x61, 5}}, Vector<ProdigyClientTrust> {{7, 0x61, 5}, {7, 0x61, 6}},
+                                                      Vector<ProdigyClientTrust> {{0, 0x61, 5}}, Vector<ProdigyClientTrust> {{7, 0, 5}}, Vector<ProdigyClientTrust> {{7, 0x61, 0}}})
+    {
+      state.clientTrusts = invalid;
+      suite.expect(!decodes(encode(state)), "client_trust_rejects_an_invalid_list");
+    }
+    state.clientTrusts.clear();
+    suite.expect(encode(state).equals(before), "client_trust_ended_writes_the_prior_bytes");
+  }
+
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&

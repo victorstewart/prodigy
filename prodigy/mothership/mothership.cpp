@@ -3094,164 +3094,6 @@ static bool mothershipWaitForSSHSessionIO(LIBSSH2_SESSION *session, int fd, int 
   return true;
 }
 
-static bool mothershipRunSSHCommandCaptureOutput(LIBSSH2_SESSION *session, int fd, const String& command, String& output, String *failure = nullptr, int timeoutMs = 25'000)
-{
-  output.clear();
-
-  String commandText = {};
-  commandText.assign(command);
-  LIBSSH2_CHANNEL *channel = libssh2_channel_open_session(session);
-  if (channel == nullptr)
-  {
-    if (failure)
-    {
-      failure->assign("failed to open ssh exec channel");
-    }
-    return false;
-  }
-
-  if (libssh2_channel_exec(channel, commandText.c_str()) != 0)
-  {
-    if (failure)
-    {
-      failure->snprintf<"failed to execute remote command {}"_ctv>(command);
-    }
-    libssh2_channel_free(channel);
-    return false;
-  }
-
-  libssh2_session_set_blocking(session, 0);
-
-  char scratch[2048];
-  int64_t deadlineMs = Time::now<TimeResolution::ms>() + int64_t(timeoutMs);
-  for (;;)
-  {
-    bool progressed = false;
-
-    for (;;)
-    {
-      ssize_t rc = libssh2_channel_read(channel, scratch, sizeof(scratch));
-      if (rc > 0)
-      {
-        output.append(reinterpret_cast<uint8_t *>(scratch), uint64_t(rc));
-        progressed = true;
-        continue;
-      }
-
-      if (rc == LIBSSH2_ERROR_EAGAIN)
-      {
-        break;
-      }
-
-      if (rc < 0)
-      {
-        if (failure)
-        {
-          failure->assign("failed to read remote command stdout: "_ctv);
-          mothershipAppendSSHSessionLastError(session, *failure);
-        }
-
-        libssh2_session_set_blocking(session, 1);
-        (void)libssh2_channel_close(channel);
-        libssh2_channel_free(channel);
-        return false;
-      }
-
-      break;
-    }
-
-    for (;;)
-    {
-      ssize_t rc = libssh2_channel_read_stderr(channel, scratch, sizeof(scratch));
-      if (rc > 0)
-      {
-        output.append(reinterpret_cast<uint8_t *>(scratch), uint64_t(rc));
-        progressed = true;
-        continue;
-      }
-
-      if (rc == LIBSSH2_ERROR_EAGAIN)
-      {
-        break;
-      }
-
-      if (rc < 0)
-      {
-        if (failure)
-        {
-          failure->assign("failed to read remote command stderr: "_ctv);
-          mothershipAppendSSHSessionLastError(session, *failure);
-        }
-
-        libssh2_session_set_blocking(session, 1);
-        (void)libssh2_channel_close(channel);
-        libssh2_channel_free(channel);
-        return false;
-      }
-
-      break;
-    }
-
-    if (libssh2_channel_eof(channel))
-    {
-      break;
-    }
-
-    if (progressed)
-    {
-      continue;
-    }
-
-    int64_t nowMs = Time::now<TimeResolution::ms>();
-    if (nowMs >= deadlineMs)
-    {
-      if (failure)
-      {
-        failure->snprintf<"remote command timed out after {itoa}ms: {}"_ctv>(uint64_t(timeoutMs), command);
-      }
-      libssh2_session_set_blocking(session, 1);
-      (void)libssh2_channel_close(channel);
-      libssh2_channel_free(channel);
-      return false;
-    }
-
-    int remainingMs = int(deadlineMs - nowMs);
-    if (mothershipWaitForSSHSessionIO(session, fd, remainingMs) == false)
-    {
-      if (failure)
-      {
-        failure->snprintf<"remote command timed out after {itoa}ms waiting for ssh io: {}"_ctv>(uint64_t(timeoutMs), command);
-      }
-      libssh2_session_set_blocking(session, 1);
-      (void)libssh2_channel_close(channel);
-      libssh2_channel_free(channel);
-      return false;
-    }
-  }
-
-  libssh2_session_set_blocking(session, 1);
-  (void)libssh2_channel_send_eof(channel);
-  (void)libssh2_channel_wait_eof(channel);
-  (void)libssh2_channel_close(channel);
-
-  int exitStatus = libssh2_channel_get_exit_status(channel);
-  libssh2_channel_free(channel);
-  if (exitStatus != 0)
-  {
-    if (failure)
-    {
-      failure->snprintf<"remote command failed: {}"_ctv>(command);
-    }
-    return false;
-  }
-
-  if (failure)
-  {
-    failure->clear();
-  }
-  return true;
-}
-
 static bool mothershipReadProcFile(const String& path, String& output)
 {
   output.clear();
@@ -9340,7 +9182,7 @@ public:
         "printf \"\\n%s\\n\" \"=== unix listeners ===\"; ss -xlpn | grep prodigy || true; "
         "printf \"\\n%s\\n\" \"=== tcp listeners ===\"; ss -ltnp | grep prodigy || true; "
         "printf \"\\n%s\\n\" \"=== environment ===\"; PROD_PID=$(pidof prodigy 2>/dev/null || true); if [ -n \"$PROD_PID\" ]; then tr \"\\0\" \"\\n\" < /proc/$PROD_PID/environ | grep \"^PRODIGY_\" || true; fi; "
-        "printf \"\\n%s\\n\" \"=== ps ===\"; ps -ef | grep \"[p]rodigy\" || true'"_ctv);
+        "printf \"\\n%s\\n\" \"=== ps ===\"; ps -ef | grep \"[p]rodigy\" || true' 2>&1"_ctv);
 
     for (const MothershipProdigyClusterMachine& machine : remoteMachines)
     {
@@ -9629,11 +9471,14 @@ public:
     return recv();
   }
 
+  // maxReceives bounds the receives that bring only other topics. One that
+  // brings part of a frame does not count: a large answer arrives in as many
+  // pieces as the transport makes of it, and the frame limit bounds those.
   Message *recvExpectedTopic(MothershipTopic expectedTopic, uint32_t maxReceives = 64)
   {
     constexpr uint64_t wireHeaderBytes = sizeof(uint32_t) + sizeof(uint16_t) + sizeof(uint8_t) + sizeof(uint8_t);
 
-    for (uint32_t receiveAttempt = 0; receiveAttempt < maxReceives; ++receiveAttempt)
+    for (uint32_t receiveAttempt = 0; receiveAttempt < maxReceives;)
     {
       uint64_t cursorOffset = 0;
       bool awaitingMoreBytes = false;
@@ -9737,6 +9582,7 @@ public:
         uint64_t remaining = rBuffer.size() - cursorOffset;
         memmove(rBuffer.data(), rBuffer.data() + cursorOffset, remaining);
         rBuffer.resize(remaining);
+        ++receiveAttempt;
       }
 
       if (awaitingMoreBytes || rBuffer.size() < wireHeaderBytes)
@@ -9801,13 +9647,6 @@ public:
 
       if (recvAppend() == false)
       {
-        return nullptr;
-      }
-      continue;
-
-      if (cursorOffset != rBuffer.size())
-      {
-        basics_log("invalid framed message from mothership (trailing bytes)\n");
         return nullptr;
       }
     }
@@ -10946,13 +10785,15 @@ private:
     {
       return failure.size() == 0;
     }
+    String notChecked = {};
+    preflight.notChecked = &notChecked;
 
     ProdigyRuntimeEnvironmentConfig environment = {};
     if (mothershipBuildClusterProvisioningRuntimeEnvironment(cluster, credential, environment, &failure) == false)
     {
       return false;
     }
-    return mothershipRunProviderHostJob(
+    const bool passed = mothershipRunProviderHostJob(
         hostRuntime,
         environment,
         MultiCurlClient::Clock::now() + std::chrono::seconds(30),
@@ -10968,6 +10809,11 @@ private:
           }
           completed = jobFailure.empty();
         });
+    if (passed && notChecked.size() > 0)
+    {
+      basics_log("createCluster warning: %s\n", notChecked.c_str());
+    }
+    return passed;
   }
 
   bool validateClusterCreate(MothershipProdigyCluster& cluster,
@@ -11721,9 +11567,12 @@ private:
     return true;
   }
 
-  bool buildLocalClusterMachineProbe(const MothershipProdigyCluster& cluster, ClusterMachine& localMachine, String *failure = nullptr)
+  // A running local Brain holds its store, so its UUID cannot be read then.
+  // storeInUse reports that; without it such a probe fails.
+  bool buildLocalClusterMachineProbe(const MothershipProdigyCluster& cluster, ClusterMachine& localMachine, String *failure = nullptr, bool *storeInUse = nullptr)
   {
     localMachine = {};
+    if (storeInUse) *storeInUse = false;
     if (failure)
     {
       failure->clear();
@@ -11768,6 +11617,10 @@ private:
       {
         localMachine.uuid = localState.uuid;
       }
+      else if (storeInUse && ProdigyInlineTidesDBStore::lockedFailure(stateFailure))
+      {
+        *storeInUse = true;
+      }
       else if (stateFailure.size() > 0 && stateFailure.equal("record not found"_ctv) == false)
       {
         if (failure)
@@ -11791,30 +11644,12 @@ private:
     localMachine = {};
 
     ClusterMachine probe = {};
-    if (buildLocalClusterMachineProbe(cluster, probe, failure) == false)
+    bool storeInUse = false;
+    if (buildLocalClusterMachineProbe(cluster, probe, failure, &storeInUse) == false)
     {
       return false;
     }
-
-    for (const ClusterMachine& existingMachine : topology.machines)
-    {
-      if (existingMachine.sameIdentityAs(probe))
-      {
-        localMachine = existingMachine;
-        if (failure)
-        {
-          failure->clear();
-        }
-        return true;
-      }
-    }
-
-    localMachine = probe;
-    if (failure)
-    {
-      failure->clear();
-    }
-    return false;
+    return mothershipFindLocalMachineInTopology(topology, probe, storeInUse, localMachine, failure);
   }
 
   // Local-authority recovery may run beside a live Brain, whose persistent
@@ -13189,6 +13024,23 @@ private:
       if (failure) failure->clear();
       return true;
     }
+
+    bool recordCreatedSeed(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
+    {
+      MothershipProdigyCluster record = mothershipUnfinishedCreationRecord(cluster);
+      record.lastRefreshMs = Time::now<TimeResolution::ms>();
+      String localFailure = {};
+      bool recorded = false;
+      // Writing it twice is harmless, and a lost daemon must not cost the seed.
+      for (uint32_t attempt = 0; attempt < 2 && recorded == false; ++attempt)
+      {
+        MothershipClusterRegistry clusterRegistry = owner->openClusterRegistry();
+        recorded = clusterRegistry.persistClusterMutation(record, nullptr, &localFailure);
+      }
+      if (failure) *failure = recorded ? ""_ctv : localFailure;
+      return recorded;
+    }
+
     bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
     {
       String localFailure = {};
@@ -34359,6 +34211,11 @@ public:
                                              std::string& output)
   {
     return formatMachinePurchases(report, cluster, output);
+  }
+
+  bool unitTestFindLocalClusterMachine(const ClusterTopology& topology, ClusterMachine& machine, String& failure)
+  {
+    return findLocalClusterMachineInTopology({}, topology, machine, &failure);
   }
 
   static bool unitTestReadClusterStatusReport(Message *response, ClusterStatusReport& report)

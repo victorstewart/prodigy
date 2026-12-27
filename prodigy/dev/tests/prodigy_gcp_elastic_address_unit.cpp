@@ -461,6 +461,127 @@ static void testDurablePlanAndStableMutationIDs(TestSuite& suite)
   }
   suite.expect(noMutationFailure.empty() && noMutationHttp.requests.size() == 2 && onlyReads,
                "durable_compensation_before_apply_never_creates_resource");
+
+  // The create request carries the label, but Compute Engine may not store it.
+  GcpElasticAddressPlanV1 created;
+  suite.expect(GcpElasticAddressTransaction::decodePlan(createPlan, created),
+               "created_address_plan_decodes");
+  const String unlabeled = address(created.desiredName, "34.1.2.3"_ctv);
+  String foreign;
+  foreign.assign(GcpComputeTransaction::slice(unlabeled, 0, unlabeled.size() - 1));
+  foreign.append(",\"labels\":{\"prodigy-elastic-saga\":\"another\"}}"_ctv);
+  auto applyCreate = [&](const String& observed, ProviderElasticAddressAssignment& assignment, String& error) -> bool {
+    ScriptedHttpClient http;
+    ScriptedDelayQueue delay;
+    http.add(404, "{}"_ctv);
+    http.add(200, "{\"name\":\"create\"}"_ctv);
+    http.add(200, "{\"status\":\"DONE\"}"_ctv);
+    http.add(200, String(observed));
+    http.add(200, targetWithoutConfig());
+    http.add(200, "{\"name\":\"attach\"}"_ctv);
+    http.add(200, "{\"status\":\"DONE\"}"_ctv);
+    http.add(200, target("34.1.2.3"_ctv, "PREMIUM"_ctv));
+    GcpElasticAddressTransaction tx = transaction(http, delay);
+    CoroutineStack stack;
+    tx.apply(&stack, createPlan, assignment, error);
+    return drive(stack, http, delay);
+  };
+  auto compensateCreate = [&](const String& observed, uint32_t& deletes, String& error) -> bool {
+    ScriptedHttpClient http;
+    ScriptedDelayQueue delay;
+    http.add(200, String(observed));
+    http.add(200, targetWithoutConfig());
+    http.add(200, String(observed));
+    http.add(200, "{\"name\":\"delete\"}"_ctv);
+    http.add(200, "{\"status\":\"DONE\"}"_ctv);
+    http.add(404, "{}"_ctv);
+    GcpElasticAddressTransaction tx = transaction(http, delay);
+    CoroutineStack stack;
+    tx.compensate(&stack, createPlan, error);
+    const bool finished = drive(stack, http, delay);
+    for (const MultiCurlClient::Request& request : http.requests)
+    {
+      deletes += request.method == MultiCurlClient::Method::delete_ ? 1 : 0;
+    }
+    return finished;
+  };
+  ProviderElasticAddressAssignment createdAssignment;
+  String createdFailure;
+  suite.expect(applyCreate(unlabeled, createdAssignment, createdFailure) && createdFailure.empty() &&
+                   createdAssignment.allocationID == created.desiredName && createdAssignment.releaseOnRemove,
+               "created_address_without_its_label_is_assigned");
+  // The answer to the insert is lost, and the address appears only after an
+  // undo would have looked for it.
+  for (const bool rejectedLater : {false, true})
+  {
+    ScriptedHttpClient http;
+    ScriptedDelayQueue delay;
+    http.add(404, "{}"_ctv);
+    http.add(MultiCurlClient::Status::transportFailure, 0, String());
+    if (rejectedLater)
+    {
+      http.add(409, "{}"_ctv);
+    }
+    else
+    {
+      http.add(200, "{\"name\":\"create\"}"_ctv);
+      http.add(200, "{\"status\":\"RUNNING\"}"_ctv);
+      http.add(200, "{\"status\":\"DONE\"}"_ctv);
+    }
+    http.add(200, String(unlabeled));
+    http.add(200, targetWithoutConfig());
+    http.add(200, "{\"name\":\"attach\"}"_ctv);
+    http.add(200, "{\"status\":\"DONE\"}"_ctv);
+    http.add(200, target("34.1.2.3"_ctv, "PREMIUM"_ctv));
+    GcpElasticAddressTransaction tx = transaction(http, delay);
+    CoroutineStack stack;
+    ProviderElasticAddressAssignment assignment;
+    String error;
+    tx.apply(&stack, createPlan, assignment, error);
+    suite.expect(drive(stack, http, delay) && error.empty() && assignment.allocationID == created.desiredName &&
+                     http.requests[1].url == http.requests[2].url && hasVersion4RequestID(http.requests[2].url) &&
+                     http.requests[1].body == http.requests[2].body,
+                 rejectedLater ? "insert_without_an_answer_is_looked_up_even_if_its_repeat_is_refused" :
+                                 "insert_without_an_answer_is_repeated_under_its_request_id_until_it_settles");
+  }
+  uint32_t deletes = 0;
+  String undoFailure;
+  suite.expect(compensateCreate(unlabeled, deletes, undoFailure) && undoFailure.empty() && deletes == 1,
+               "created_address_without_its_label_is_deleted_by_compensation");
+  ProviderElasticAddressAssignment foreignAssignment;
+  String foreignFailure;
+  suite.expect(applyCreate(foreign, foreignAssignment, foreignFailure) && foreignFailure.empty() == false &&
+                   foreignAssignment.allocationID.empty(),
+               "created_address_with_a_foreign_label_is_refused");
+  deletes = 0;
+  String foreignUndoFailure;
+  suite.expect(compensateCreate(foreign, deletes, foreignUndoFailure) && foreignUndoFailure.empty() == false &&
+                   deletes == 0,
+               "created_address_with_a_foreign_label_is_never_deleted");
+}
+
+static void testEphemeralSSHAddressIsKept(TestSuite& suite)
+{
+  ScriptedHttpClient http;
+  ScriptedDelayQueue delay;
+  http.add(200, "{\"items\":[{\"id\":\"42\",\"name\":\"target\"}]}"_ctv);
+  http.add(200, target("35.9.8.7"_ctv, "PREMIUM"_ctv));
+  http.add(404, "{}"_ctv);
+  http.add(200, "{}"_ctv);
+  GcpElasticAddressTransaction tx = transaction(http, delay);
+  ProviderElasticAddressRequest input = request();
+  input.intent = ElasticPrefixIntent::create;
+  input.requestedAddress.clear();
+  ProviderElasticAddressPlan plan;
+  String failure;
+  CoroutineStack stack;
+  tx.prepare(&stack, input, plan, failure);
+  bool onlyReads = true;
+  const bool finished = drive(stack, http, delay);
+  for (const MultiCurlClient::Request& sent : http.requests) onlyReads = onlyReads && sent.method == MultiCurlClient::Method::get;
+  suite.expect(finished && onlyReads && plan.opaque.empty(), "ephemeral_ssh_address_is_never_replaced");
+  suite.expect(contains(failure, "VM target is reached by SSH at its ephemeral external address 35.9.8.7"),
+               "ephemeral_ssh_address_refusal_names_its_reason");
 }
 
 static void testRelease(TestSuite& suite)
@@ -901,6 +1022,7 @@ int main(void)
   testAlreadySatisfiedCompensationIsNoMutation(suite);
   testCompensationRequiresExactDesiredAccessConfig(suite);
   testFullCompensationRestoresPriorAndSource(suite);
+  testEphemeralSSHAddressIsKept(suite);
   testRelease(suite);
   testReleaseAba(suite);
   testReleaseAbsentAndIdentityMismatch(suite);

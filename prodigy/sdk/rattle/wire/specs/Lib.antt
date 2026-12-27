@@ -75,6 +75,8 @@ topic ContainerTopic.SingleHolder = 38
 topic ContainerTopic.StatefulShardGroups = 39
 topic ContainerTopic.ConditionalHandoff = 41
 topic ContainerTopic.CredentialFailing = 42
+topic ContainerTopic.ApplicationMetrics = 43
+topic ContainerTopic.Panel = 44
 topic ContainerTopic.PairingHandover = 45
 
 abbrev pub header : ContainerTopic → (size padding : ℕ) → List ℕ

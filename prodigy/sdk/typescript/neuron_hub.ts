@@ -25,6 +25,8 @@ const CREDENTIAL_DELTA_MAGIC = Buffer.from("PRDDEL01", "ascii")
 const FRAME_HEADER_SIZE = 8
 const FRAME_ALIGNMENT = 16
 const METRIC_PAIR_SIZE = 16
+// The Neuron closes the stream on a statistics frame of more pairs.
+export const MAX_METRIC_PAIRS_PER_FRAME = 1024
 
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is rejected
@@ -1318,6 +1320,7 @@ export function buildRuntimeReadyFrame(): Buffer
    return buildMessageFrame(ContainerTopic.RuntimeReady)
 }
 
+// Builds one frame and does not split it.
 export function buildStatisticsFrame(metrics: Iterable<MetricPair>): Buffer
 {
    return buildMessageFrame(ContainerTopic.Statistics, encodeMetricPairs(metrics))
@@ -1677,6 +1680,13 @@ export class FrameDecoder
       const frame = Buffer.from(this.buffer.splice(0, size))
       return parseMessageFrame(frame)
    }
+}
+
+// Whether an error of the Neuron stream means that the Neuron is gone.
+function neuronConnectionLost(error: unknown): boolean
+{
+   const code = (error as NodeJS.ErrnoException | null)?.code
+   return code === "ECONNRESET" || code === "EPIPE" || code === "ENOTCONN"
 }
 
 function readMessageFrame(fd: number): MessageFrame
@@ -2413,9 +2423,20 @@ export class NeuronHub
       this.publishStatistics([metric])
    }
 
+   // Splits more pairs than one frame may carry into several frames, in order.
    publishStatistics(metrics: Iterable<MetricPair>): void
    {
-      this.sendEncoded(buildStatisticsFrame(metrics))
+      // Sent together: a send that fails holds none of the frames.
+      const payload = encodeMetricPairs(metrics)
+      const limit = MAX_METRIC_PAIRS_PER_FRAME * METRIC_PAIR_SIZE
+      const frames: Buffer[] = []
+      do
+      {
+         const offset = frames.length * limit
+         frames.push(buildMessageFrame(ContainerTopic.Statistics, payload.subarray(offset, offset + limit)))
+      }
+      while (frames.length * limit < payload.length)
+      this.sendEncoded(Buffer.concat(frames))
    }
 
    pendingResourceDeltaRequest(): ResourceDelta | null
@@ -2668,7 +2689,21 @@ export class NeuronHub
       const frame = readMessageFrame(this.fd)
       for (const outbound of this.handleFrame(frame))
       {
-         this.sendFrame(outbound)
+         try
+         {
+            this.sendFrame(outbound)
+         }
+         catch (error)
+         {
+            // A Neuron that has closed the stream no longer hears the answer,
+            // but what it sent before is still there to read. The read that
+            // finds the end of the stream reports the loss.
+            if (!neuronConnectionLost(error))
+            {
+               throw error
+            }
+            break
+         }
       }
 
       return frame.topic
@@ -3105,8 +3140,7 @@ export class AsyncNeuron
    {
       this.connected = false
       const sink = this.sink!
-      const code = (error as NodeJS.ErrnoException | null)?.code
-      const lost = error === null || code === "ECONNRESET" || code === "EPIPE" || code === "ENOTCONN"
+      const lost = error === null || neuronConnectionLost(error)
       if (!lost || !this.reattachable())
       {
          this.finish(() => {
