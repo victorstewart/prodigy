@@ -21972,6 +21972,8 @@ static void serialize(S&& serializer, LegacyApiCredentialPolicy& legacy)
   serializer.value1b(legacy.refreshPushEnabled);
 }
 
+#include <prodigy/dev/tests/retire_placement_tests.h>
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -21984,6 +21986,7 @@ int main(void)
         "queued-inplace-reservation",
         "raw-cloned-child-credentials",
         "replacement-wait-lifetime",
+        "retire-placement",
         "retained-hot-chain",
         "retained-store-failure",
         "routed-registered-wormhole-placement",
@@ -22035,6 +22038,12 @@ int main(void)
     testContainerStorageQuotaFailsClosed(suite);
     leavePrivateContainersStorageSandbox();
     dprintf(STDOUT_FILENO, "storage_quota passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "retire-placement") == 0)
+  {
+    testRetirePlacement(suite);
+    dprintf(STDOUT_FILENO, "retire_placement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector != nullptr && std::strcmp(selector, "deployment-audit") == 0)
@@ -34572,6 +34581,7 @@ int main(void)
 
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+  testRetirePlacement(suite);
   testDeploymentAuditFixes(suite);
   testQueuedInPlaceReservation(suite);
   testSmallStorageGrantChargesBacking(suite);
