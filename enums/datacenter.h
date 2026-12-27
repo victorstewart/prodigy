@@ -221,7 +221,8 @@ enum class MothershipTopic : uint16_t {
   // should own, and the master orders the missing ones within that type's
   // budget. Master only; one shared payload for request and reply. Appended so
   // an older Brain rejects the request.
-  growMachines = 97
+  growMachines = 97,
+  retireMachineType = 99
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -330,6 +331,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "drainMachines";
     case MothershipTopic::growMachines:
       return "growMachines";
+    case MothershipTopic::retireMachineType:
+      return "retireMachineType";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:
