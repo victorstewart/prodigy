@@ -6691,7 +6691,20 @@ public:
     String clusterName = {};
     if (db.read(clustersByUUIDColumnFamily, identity, clusterName, &getFailure))
     {
-      return getCluster(clusterName, cluster, failure);
+      if (getCluster(clusterName, cluster, failure) == false)
+      {
+        return false;
+      }
+      // An interrupted removal leaves the index row of a cluster that is gone,
+      // and a later cluster can have its name: that is not the one asked for.
+      String ownKey = {};
+      renderClusterUUIDKey(cluster.clusterUUID, ownKey);
+      if (ownKey.equals(identity))
+      {
+        return true;
+      }
+      cluster = {};
+      getFailure.assign("record not found"_ctv);
     }
 
     if (getFailure.equal("record not found"_ctv) == false)

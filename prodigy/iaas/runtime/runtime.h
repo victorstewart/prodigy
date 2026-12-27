@@ -167,8 +167,11 @@ private:
             requested.providerScope.equals(runtimeEnvironment.providerScope) == false);
   }
 
-  void applyRuntimeEnvironment(void)
+  void applyRuntimeEnvironment(bool sameAccount = false)
   {
+    // What was bought or listed through the previous provider stays valid when
+    // the replacement acts in the same account.
+    const uint64_t keptGeneration = sameAccount && providerDelegate ? inventoryGeneration : 0;
     inventoryGeneration = 0;
     // A Brain without a cluster identity can discover bootstrap peers,
     // but must never open an account-wide cloud inventory.
@@ -180,7 +183,8 @@ private:
       // A replacement provider must keep acting only on this cluster.
       providerDelegate->configureClusterIdentity(clusterUUID);
     }
-    advanceInventoryGeneration();
+    if (keptGeneration && providerDelegate) inventoryGeneration = keptGeneration;
+    else advanceInventoryGeneration();
     providerReconfigurationPending = false;
     pendingRuntimeEnvironment = {};
   }
@@ -193,8 +197,9 @@ private:
         completedDelegate == providerDelegate.get() &&
         completedDelegate->hasActiveControlOperations() == false)
     {
+      const bool sameAccount = prodigyRuntimeEnvironmentsShareAccount(pendingRuntimeEnvironment, runtimeEnvironment);
       prodigyOwnRuntimeEnvironmentConfig(pendingRuntimeEnvironment, runtimeEnvironment);
-      applyRuntimeEnvironment();
+      applyRuntimeEnvironment(sameAccount);
       persistBootState();
     }
   }
@@ -341,7 +346,13 @@ public:
 
   MachineInventoryBinding machineInventoryBinding() const override
   {
-    if (providerDelegate && providerReconfigurationPending) return {};
+    if (providerDelegate && providerReconfigurationPending)
+    {
+      // Nothing new starts with the outgoing credential. Work in flight keeps
+      // its binding unless its account changes.
+      if (prodigyRuntimeEnvironmentsShareAccount(pendingRuntimeEnvironment, runtimeEnvironment)) return {inventoryGeneration, false};
+      return {};
+    }
     return {inventoryGeneration, inventoryGeneration != 0 && providerDelegate != nullptr};
   }
 
@@ -391,14 +402,15 @@ public:
         return;
       }
       // The newest configuration replaces one that still waits. Until it is
-      // applied the inventory binding stays empty, so nothing new is bought.
+      // applied the inventory binding admits nothing new, so nothing is bought.
       if (fenced) basics_log("provider configuration waits until machine retirements and elastic address changes in the current scope finish\n");
       prodigyOwnRuntimeEnvironmentConfig(requestedEnvironment, pendingRuntimeEnvironment);
       providerReconfigurationPending = true;
       return;
     }
+    const bool sameAccount = prodigyRuntimeEnvironmentsShareAccount(requestedEnvironment, runtimeEnvironment);
     prodigyOwnRuntimeEnvironmentConfig(requestedEnvironment, runtimeEnvironment);
-    applyRuntimeEnvironment();
+    applyRuntimeEnvironment(sameAccount);
     persistBootState();
   }
 

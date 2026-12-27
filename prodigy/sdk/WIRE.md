@@ -439,6 +439,8 @@ Payload: repeated packed pairs until payload end:
 
 Payload length must be a multiple of 16 bytes.
 
+One frame carries at most 1024 pairs. The Neuron closes the stream on a larger one. Every SDK's publish and queue calls split more pairs into several frames, in order; the functions that build a single frame do not.
+
 #### `credentialsRefresh`
 
 Payload: empty, or raw `CredentialApplyAck` encoded with `PRDCAC01` (a resumption-only acknowledgement carries no TLS identity results)

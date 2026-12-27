@@ -1256,6 +1256,28 @@ int main(void)
           subscriberTfoData.size() == sizeof(std::uint64_t),
       "opinionated aegis stream builds from startup subscription");
 
+  // Reads that always end inside a frame never empty the inbound buffer, so
+  // the bytes of the frames already taken out must not pile up in it.
+  ProdigySDK::Bytes streamed;
+  const ProdigySDK::Bytes message(1000, 0x5a);
+  suite.expect(
+      subscriberStream.session.encryptInto(message, streamed) == ProdigySDK::Result::ok,
+      "opinionated aegis stream frame encrypts");
+  const std::span<const std::uint8_t> frameBytes(streamed);
+  subscriberStream.appendInbound(frameBytes.first(40));
+  std::size_t received = 0;
+  for (std::size_t index = 0; index < 2000; index += 1)
+  {
+    subscriberStream.appendInbound(frameBytes.subspan(40));
+    subscriberStream.appendInbound(frameBytes.first(40));
+    const std::optional<ProdigySDK::Bytes> plaintext = subscriberStream.dequeueInboundPlaintext();
+    received += plaintext.has_value() && *plaintext == message;
+  }
+  suite.expect(received == 2000, "opinionated aegis stream reads frames split across appends");
+  suite.expect(
+      subscriberStream.rBuffer.outstandingBytes() == 40 && subscriberStream.rBuffer.tentativeCapacity() < 16 * streamed.size(),
+      "opinionated aegis stream reuses the room of consumed frames");
+
   ProdigySDK::MessageFrame adoptedFrame;
   ProdigySDK::Bytes adoptedBytes = readFixture("frame.resource_delta.adopted.bin");
   suite.expect(
@@ -1570,6 +1592,36 @@ int main(void)
   }) == ProdigySDK::Result::ok &&
           equalBytes(outboundStatisticsFrame, readFixture("frame.statistics.demo.bin")),
       "hub statistics frame builder");
+
+  // The Neuron closes the stream on a frame of more than 1024 pairs.
+  std::vector<ProdigySDK::MetricPair> manyMetrics;
+  for (std::uint64_t index = 0; index < 2u * 1024u + 1u; ++index)
+  {
+    manyMetrics.push_back(ProdigySDK::MetricPair {index, index * 3u});
+  }
+  ProdigySDK::Bytes splitStatistics;
+  for (const auto& [first, last] : {std::pair {0, 1024}, std::pair {1024, 2048}, std::pair {2048, 2049}})
+  {
+    ProdigySDK::Bytes frame;
+    suite.expect(
+        ProdigySDK::buildStatisticsFrame(frame, std::vector<ProdigySDK::MetricPair>(manyMetrics.begin() + first, manyMetrics.begin() + last)) == ProdigySDK::Result::ok,
+        "hub statistics part");
+    splitStatistics.insert(splitStatistics.end(), frame.begin(), frame.end());
+  }
+  suite.expect(
+      hub.publishStatistics(outboundStatisticsFrame, manyMetrics) == ProdigySDK::Result::ok &&
+          equalBytes(outboundStatisticsFrame, splitStatistics),
+      "hub statistics split into frames");
+  ProdigySDK::NeuronHub statisticsHub(nullptr, parameters);
+  statisticsHub.queueStatistics(manyMetrics);
+  std::vector<ProdigySDK::Bytes> queuedStatistics;
+  suite.expect(statisticsHub.drainQueuedResponseBytes(queuedStatistics) == ProdigySDK::Result::ok && queuedStatistics.size() == 3, "hub queued statistics split");
+  ProdigySDK::Bytes joinedStatistics;
+  for (const ProdigySDK::Bytes& frame : queuedStatistics)
+  {
+    joinedStatistics.insert(joinedStatistics.end(), frame.begin(), frame.end());
+  }
+  suite.expect(equalBytes(joinedStatistics, splitStatistics), "hub queued statistics keep their order");
 
   RecordingDispatch resizeDispatch;
   ProdigySDK::NeuronHub resizeHub(&resizeDispatch, parameters);

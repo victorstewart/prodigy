@@ -1103,6 +1103,15 @@ public:
   virtual bool resolveLocalSeedMachine(const MothershipProdigyCluster& cluster, ClusterMachine& seedMachine, String *failure = nullptr) = 0;
   virtual bool bootstrapLocalSeed(const ProdigyPersistentBootState& bootState, const ProdigyPersistentLocalBrainState *initialLocalState = nullptr, String *failure = nullptr) = 0;
   virtual bool createSeedMachine(const MothershipProdigyCluster& cluster, const CreateMachinesInstruction& instruction, ClusterMachine& seedMachine, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
+  // Stores the seed the provider just created, before Prodigy runs on it. A
+  // creation that is killed later then still names the machine to reach,
+  // resume or remove. The end of the creation writes the whole record again.
+  virtual bool recordCreatedSeed(const MothershipProdigyCluster& cluster, String *failure = nullptr)
+  {
+    (void)cluster;
+    if (failure) failure->assign("recording a created seed is not supported by these create hooks"_ctv);
+    return false;
+  }
   virtual bool destroyCreatedSeedMachine(const MothershipProdigyCluster& cluster, const ClusterMachine& seedMachine, String *failure = nullptr) = 0;
   // After a failed creation destroyed its seed (and so its Brain), destroys
   // the machines that Brain bought: the created machines the topology names
@@ -1280,6 +1289,15 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
     return machine.source == MothershipClusterMachineSource::adopted && machine.uuid != 0 &&
         !machine.ssh.address.empty() && !machine.ssh.user.empty();
   });
+}
+
+// The record of a creation that has its seed but has not finished. The refresh
+// failure is what admits a resume, and the end of the creation replaces it.
+static inline MothershipProdigyCluster mothershipUnfinishedCreationRecord(const MothershipProdigyCluster& cluster)
+{
+  MothershipProdigyCluster record = cluster;
+  record.lastRefreshFailure.assign("cluster creation has not finished"_ctv);
+  return record;
 }
 
 // Whether a resume admitted above recovers a provider-created seed.  Its hooks
@@ -1567,6 +1585,12 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     cluster.topology = seedTopology;
 
     String localFailure;
+    if (seedPlan.mode == MothershipClusterSeedMode::created && cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+        hooks.recordCreatedSeed(cluster, &localFailure) == false)
+    {
+      if (localFailure.empty()) localFailure.assign("the created seed could not be recorded"_ctv);
+      return failWithCleanup(localFailure);
+    }
     ProdigyInitialTransportCredentialProjection initialTransportProjection = {};
     const ProdigyInitialTransportCredentialProjection *initialTransportProjectionPtr = nullptr;
     // The test provider builds the complete virtual-machine credential cohort

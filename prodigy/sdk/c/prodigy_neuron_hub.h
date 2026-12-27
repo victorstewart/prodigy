@@ -668,6 +668,10 @@ prodigy_result prodigy_build_ready_frame(
     prodigy_bytes *frame);
 prodigy_result prodigy_build_runtime_ready_frame(prodigy_bytes *frame);
 
+/* The Neuron closes the stream on a frame of more pairs than this. */
+#define PRODIGY_MAX_METRIC_PAIRS_PER_FRAME 1024u
+
+/* Builds one frame and does not split it. */
 prodigy_result prodigy_build_statistics_frame(
     const prodigy_metric_pair *metrics,
     size_t metric_count,
@@ -899,6 +903,26 @@ prodigy_result prodigy_neuron_hub_build_reattach_frames(
     prodigy_bytes *frames);
 prodigy_result prodigy_neuron_hub_adopt_neuron_fd(prodigy_neuron_hub *hub, int fd);
 
+/* For a reactor that queues frames for the hub's stream. The hub's own calls
+ * (statistics, resize answers, acknowledgements, signals) offer each frame to
+ * `queue` first, so it cannot land inside one the reactor has only partly
+ * written. `queue` copies the bytes and returns OK, or returns
+ * PRODIGY_RESULT_AGAIN when nothing is queued and the hub shall write them
+ * itself. `this_stream_only` is nonzero for frames that must not reach the
+ * next Neuron: its replay carries them, or they answer this one. The hub
+ * calls `hub_destroyed` when it goes away first. _clear_frame_queue does
+ * nothing if another context has taken over. Applications need none of this. */
+typedef struct prodigy_neuron_hub_frame_queue {
+  void *context;
+  prodigy_result (*queue)(void *context, const uint8_t *frames, size_t size, uint8_t this_stream_only);
+  void (*hub_destroyed)(void *context);
+} prodigy_neuron_hub_frame_queue;
+
+void prodigy_neuron_hub_set_frame_queue(
+    prodigy_neuron_hub *hub,
+    const prodigy_neuron_hub_frame_queue *frame_queue);
+void prodigy_neuron_hub_clear_frame_queue(prodigy_neuron_hub *hub, const void *context);
+
 /* Declare that this container answers resizes. Call before signalling ready;
  * the timeout (1..600 s) bounds how long the Neuron waits for an answer that
  * is not DEFERRED. */
@@ -923,6 +947,7 @@ prodigy_result prodigy_neuron_hub_publish_statistic(
     uint64_t metric_key,
     uint64_t metric_value);
 
+/* Splits more pairs than one frame may carry into several frames, in order. */
 prodigy_result prodigy_neuron_hub_publish_statistics(
     prodigy_neuron_hub *hub,
     const prodigy_metric_pair *metrics,

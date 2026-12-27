@@ -21,7 +21,7 @@ mothership unfreezeProvisioning "$CLUSTER_NAME"
 
 Once the removal record is committed, provisioning stays frozen even if a later step fails, and `unfreezeProvisioning` refuses. Retry `removeCluster` with the same registry. It can finish from the recorded IDs even if the remaining Brains have lost quorum. Use the same retry if the command reports an uncertain checkpoint.
 
-Any other remote cluster is swept by its provider tag. Mothership first reads the live topology to prove that its registry names every adopted machine, then commits the removal record, so a retry can still sweep after the Brains have stopped. If no Brain answers before that point, removal changes nothing and fails. It cannot know whether an unrecorded adopted machine still carries the tag, or which machines a Brain bought recently. This includes a cluster whose creation failed before a Brain ran.
+Any other remote cluster is swept by its provider tag. Mothership first reads the live topology to prove that its registry names every adopted machine, then commits the removal record, so a retry can still sweep after the Brains have stopped. If no Brain answers before that point, removal changes nothing and fails. It cannot know whether an unrecorded adopted machine still carries the tag, or which machines a Brain bought recently. This includes a cluster whose creation failed before a Brain ran. Creation records the seed machine it bought before it installs Prodigy on it, so `--brains-unreachable` below also destroys the seed of a creation that was killed after that point.
 
 Mothership tags an adopted machine only after its registry records that machine's provider ID.
 

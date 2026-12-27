@@ -293,6 +293,20 @@ public:
     transitionToNewBundle();
   }
 
+  // As when the restores of a state upload have settled.
+  std::optional<bool> inventoryCompleteForTest = {};
+  bool liveContainerInventoryComplete(String& failure) const override
+  {
+    return inventoryCompleteForTest ? *inventoryCompleteForTest : Neuron::liveContainerInventoryComplete(failure);
+  }
+  bool settleRecoveryForTest(bool inventoryComplete)
+  {
+    inventoryCompleteForTest = inventoryComplete;
+    stateUploadPlansAdmitted = true;
+    sweepRetainedWhiteholesOnceSettled();
+    return !storageTeardownRecoveryPending;
+  }
+
   static constexpr std::string_view controlInbound = "0123456789abcdefghijklmnopqrstuv";
   static constexpr std::string_view controlOutbound = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
   static constexpr uint64_t controlSplit = 10;
@@ -1191,6 +1205,105 @@ static void testContainerMaterializationYieldsRingAndFencesRetirement(TestSuite&
   thisNeuron = savedNeuron;
 }
 
+// A machine can lose power, or a Neuron crash, before the worker has deleted
+// what a destroyed member left. The next Neuron gives it back, and touches
+// nothing that a member may still own or that holds data.
+static void testForgottenMembersGiveTheirDiskBack(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  const bool started = store.root.size() != 0 && neuron.startForArtifactTest(store.root);
+  suite.expect(started, "forgotten_member_test_starts_artifact_worker");
+  if (!started)
+  {
+    thisNeuron = savedNeuron;
+    return;
+  }
+
+  auto recordOf = [](const Container& container) {
+    return std::filesystem::path(ContainerManager::storageTeardownRecordPath(container.plan.uuid).c_str());
+  };
+  auto grantOf = [](const Container& container) {
+    String root;
+    prodigyContainerStorageRootPathForName(container.name, root);
+    return std::filesystem::path(root.c_str());
+  };
+  Container member = {};
+  member.plan.uuid = uint128_t(0xc011a201);
+  member.name.assignItoa(member.plan.uuid);
+  member.plan.config.applicationID = 62'904;
+  member.plan.config.versionID = 1;
+  member.plan.config.storageMB = 64;
+  member.plan.config.type = ApplicationType::stateless;
+
+  // Recorded at launch, so a member the Brain replaced elsewhere is known.
+  ContainerManager::noteStorageLaunch(&member);
+  suite.expect(std::filesystem::exists(recordOf(member)), "stateless_storage_is_recorded_before_it_exists");
+  member.plan.isStateful = true;
+  member.plan.config.type = ApplicationType::stateful;
+  ContainerManager::noteStorageLaunch(&member);
+  suite.expect(!std::filesystem::exists(recordOf(member)), "stateful_storage_drops_an_older_record_of_its_uuid");
+
+  // Destroying a stateful member decides that its data goes. A crash before
+  // the worker's turn must not lose that decision.
+  String failure = {};
+  std::filesystem::create_directories(grantOf(member));
+  std::ofstream(grantOf(member) / "payload") << "member data";
+  suite.expect(ContainerManager::writeDirectStorageProvenance(&member, &failure), "forgotten_member_test_records_the_grant");
+  member.storageRootPath.assign(grantOf(member).c_str());
+  member.storagePayloadPath = member.storageRootPath;
+  std::atomic<bool> release {false};
+  suite.expect(neuron.containerArtifactIO()->submitFinal(0, [&] { while (!release) usleep(1000); }, [] {}, [](std::exception_ptr) {}),
+               "forgotten_member_test_holds_the_worker");
+  ContainerManager::teardownContainerStorage(&member);
+  suite.expect(std::filesystem::exists(recordOf(member)) && std::filesystem::exists(grantOf(member)),
+               "storage_teardown_is_recorded_before_the_worker_reaches_it");
+  release = true;
+  runRingUntil(ring, [&] { return !member.storageTurnHeld; });
+  suite.expect(ring.timedOut == false && !std::filesystem::exists(grantOf(member)) && !std::filesystem::exists(recordOf(member)),
+               "finished_storage_teardown_leaves_no_record");
+
+  // Images: only one that nobody owns and that holds no data may go.
+  const std::filesystem::path containers(ContainerStoreRoot::containersPath().c_str());
+  auto image = [&](const char *name) {
+    std::filesystem::create_directories(containers / name / "rootfs" / "storage");
+    return containers / name;
+  };
+  const auto forgotten = image("501"), owned = image("502"), pending = image("503"), data = image("504"),
+             updating = image("505"), unfinished = image("506"), other = image("0507");
+  std::ofstream(data / "rootfs" / "storage" / "rows") << "member data";
+  std::filesystem::create_directories(containers / "505.inplace");
+  std::filesystem::create_directories(unfinished / ".prodigy-private");
+  std::ofstream(unfinished / ".prodigy-private" / "create.pending") << ::getpid() << "\n";
+  Container live = {};
+  neuron.containers.insert_or_assign(uint128_t(502), &live);
+  ContainerPlan launching = member.plan;
+  launching.uuid = 503;
+  const uint64_t launch = neuron.beginPendingContainerLaunch(launching);
+  suite.expect(!neuron.settleRecoveryForTest(false) && std::filesystem::exists(forgotten),
+               "forgotten_images_wait_for_a_complete_process_inventory");
+  suite.expect(neuron.settleRecoveryForTest(true), "forgotten_images_are_looked_up_once_recovery_settled");
+  neuron.containers.erase(uint128_t(502));
+  neuron.finishPendingContainerLaunch(launching.uuid, launch);
+  runRingUntil(ring, [&] { return !std::filesystem::exists(forgotten); });
+  suite.expect(ring.timedOut == false && !std::filesystem::exists(forgotten), "image_of_a_forgotten_member_is_deleted");
+  suite.expect(std::filesystem::exists(owned) && std::filesystem::exists(pending), "image_of_an_owned_member_is_kept");
+  suite.expect(std::filesystem::exists(data), "image_with_data_in_its_storage_directory_is_kept");
+  suite.expect(std::filesystem::exists(updating) && std::filesystem::exists(unfinished) && std::filesystem::exists(other),
+               "image_with_another_recovery_owner_is_kept");
+
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(ring.timedOut == false, "forgotten_member_test_quiesces_artifact_worker");
+  std::error_code error = {};
+  for (const auto& path : {owned, pending, data, updating, unfinished, other, containers / "505.inplace"})
+    std::filesystem::remove_all(path, error);
+  thisNeuron = savedNeuron;
+}
+
 // An adopted member can be destroyed before the hardware inventory names its
 // storage mounts. Its grant is not proved yet, so the teardown must wait for
 // the inventory instead of finishing without it and leaving the grant behind.
@@ -1261,6 +1374,10 @@ static void testAdoptedStorageDestroyedBeforeInventory(TestSuite& suite)
   ContainerManager::unprovenStorageTeardowns.clear();
   ContainerManager::unprovenStorageTeardownUUIDs.clear();
   neuron.containers.insert_or_assign(interrupted.plan.uuid, &interrupted);
+  ContainerManager::recoverStorageTeardowns([](uint128_t) { return false; });
+  suite.expect(std::filesystem::exists(record) && ContainerManager::unprovenStorageTeardownUUIDs.empty(),
+               "recorded_storage_of_a_live_stateless_member_stays_recorded");
+  interrupted.plan.isStateful = true;
   ContainerManager::recoverStorageTeardowns([](uint128_t) { return false; });
   neuron.containers.erase(interrupted.plan.uuid);
   suite.expect(!std::filesystem::exists(record) && ContainerManager::unprovenStorageTeardownUUIDs.empty(),
@@ -4093,6 +4210,7 @@ int main()
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testAdoptedStorageDestroyedBeforeInventory(suite);
+  testForgottenMembersGiveTheirDiskBack(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);
   testBundleWaitsForArtifactWorker(suite);
   testCgroupTreeRemovalRetriesOnTheRing(suite);

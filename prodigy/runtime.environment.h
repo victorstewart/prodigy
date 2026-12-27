@@ -414,6 +414,42 @@ static inline bool prodigyResolveProviderScopeRegion(const String& scope, String
   return region.size() > 0;
 }
 
+// Whether both environments provably act in one account and scope. The same
+// credential does. Another one does only where the scope itself names the
+// account: requests to GCP and Azure carry the project or subscription, and an
+// AWS scope may start with the account ID. A Vultr scope is only a region.
+static inline bool prodigyRuntimeEnvironmentsShareAccount(const ProdigyRuntimeEnvironmentConfig& a,
+                                                          const ProdigyRuntimeEnvironmentConfig& b)
+{
+  if (a.kind != b.kind || a.providerScope.equals(b.providerScope) == false)
+  {
+    return false;
+  }
+  if (a.providerCredentialMaterial.equals(b.providerCredentialMaterial) &&
+      a.aws.bootstrapCredentialRefreshCommand.equals(b.aws.bootstrapCredentialRefreshCommand) &&
+      a.aws.instanceProfileName.equals(b.aws.instanceProfileName) &&
+      a.aws.instanceProfileArn.equals(b.aws.instanceProfileArn) &&
+      a.gcp.bootstrapAccessTokenRefreshCommand.equals(b.gcp.bootstrapAccessTokenRefreshCommand) &&
+      a.azure.bootstrapAccessTokenRefreshCommand.equals(b.azure.bootstrapAccessTokenRefreshCommand) &&
+      a.azure.managedIdentityResourceID.equals(b.azure.managedIdentityResourceID))
+  {
+    return true;
+  }
+  if (a.kind == ProdigyEnvironmentKind::gcp || a.kind == ProdigyEnvironmentKind::azure)
+  {
+    return a.providerScope.size() > 0;
+  }
+  if (a.kind == ProdigyEnvironmentKind::aws)
+  {
+    constexpr uint64_t accountIDDigits = 12;
+    if (a.providerScope.size() <= accountIDDigits || a.providerScope[accountIDDigits] != '/') return false;
+    for (uint64_t index = 0; index < accountIDDigits; ++index)
+      if (a.providerScope[index] < '0' || a.providerScope[index] > '9') return false;
+    return true;
+  }
+  return false;
+}
+
 static inline void prodigyApplyInternalRuntimeEnvironmentDefaults(ProdigyRuntimeEnvironmentConfig& config)
 {
   if (config.test.enabled)

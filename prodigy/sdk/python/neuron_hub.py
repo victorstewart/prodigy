@@ -506,6 +506,8 @@ _CONTAINER_PARAMETERS_MAGIC = b"PRDPAR04"
 _CREDENTIAL_BUNDLE_MAGIC = b"PRDBUN01"
 _CREDENTIAL_DELTA_MAGIC = b"PRDDEL01"
 _FRAME_HEADER = struct.Struct("<I H B B")
+# The Neuron closes the stream on a statistics frame of more pairs.
+MAX_METRIC_PAIRS_PER_FRAME = 1024
 _METRIC_PAIR = struct.Struct("<Q Q")
 
 # Smallest wire encoding of one element of each decoded collection.
@@ -1023,6 +1025,8 @@ def build_runtime_ready_frame() -> bytes:
 
 
 def build_statistics_frame(metrics: Iterable[MetricPair]) -> bytes:
+   """Builds one frame and does not split it; the Neuron takes at most
+   MAX_METRIC_PAIRS_PER_FRAME pairs in one."""
    return build_message_frame(ContainerTopic.STATISTICS, _encode_metric_pairs(metrics))
 
 
@@ -1812,6 +1816,8 @@ class NeuronHub:
       # Set by an event-loop owner of a non-blocking transport: every encoded
       # frame goes to it, in call order, instead of a blocking write.
       self._frame_sink: Callable[[bytes], None] | None = None
+      # The latest error of a write to a stream that the Neuron had closed.
+      self._write_loss: OSError | None = None
       if self.fd < 0:
          raise ValueError("invalid neuron fd")
 
@@ -1880,11 +1886,18 @@ class NeuronHub:
          os.close(self.fd)
 
    def _send(self, topic: ContainerTopic, payload: bytes = b"") -> None:
-      frame = _build_frame(topic, payload)
+      self._send_encoded(_build_frame(topic, payload))
+
+   def _send_encoded(self, frame: bytes) -> None:
       if self._frame_sink is not None:
          self._frame_sink(frame)
       else:
-         _write_all(self.fd, frame)
+         try:
+            _write_all(self.fd, frame)
+         except OSError as error:
+            if _is_neuron_connection_loss(error):
+               self._write_loss = error
+            raise
 
    def send_frame(self, frame: MessageFrame) -> None:
       self._send(frame.topic, frame.payload)
@@ -2100,7 +2113,14 @@ class NeuronHub:
       self.publish_statistics([metric])
 
    def publish_statistics(self, metrics: Iterable[MetricPair]) -> None:
-      self._send(ContainerTopic.STATISTICS, _encode_metric_pairs(metrics))
+      """Splits more pairs than one frame may carry into several frames, in
+      order. They are sent together: a send that fails holds none of them."""
+      payload = _encode_metric_pairs(metrics)
+      limit = MAX_METRIC_PAIRS_PER_FRAME * _METRIC_PAIR.size
+      self._send_encoded(b"".join(
+         _build_frame(ContainerTopic.STATISTICS, payload[offset : offset + limit])
+         for offset in range(0, len(payload) or 1, limit)
+      ))
 
    def pending_resource_delta(self) -> ResourceDelta | None:
       return self._pending_resource_delta
@@ -2287,8 +2307,15 @@ class NeuronHub:
 
    def run_once(self) -> ContainerTopic:
       frame = MessageFrame(*_read_frame(self.fd))
-      for outbound in self.handle_frame(frame):
-         self.send_frame(outbound)
+      try:
+         for outbound in self.handle_frame(frame):
+            self.send_frame(outbound)
+      except OSError as error:
+         # A Neuron that has closed the stream no longer hears an answer, but
+         # what it sent before is still there to read. The read that finds the
+         # end of the stream reports the loss.
+         if error is not self._write_loss:
+            raise
       return frame.topic
 
    def run_forever(self) -> None:
@@ -2590,6 +2617,9 @@ class AsyncioNeuron:
       # when a command wins the race can discard bytes it already read.
       recv_task: asyncio.Task[bytes] | None = None
       command_task: asyncio.Task[_NeuronCommand] | None = None
+      # A Neuron that has closed the stream fails the writer, but what it sent
+      # before is still there to read: the end of the stream is the loss.
+      writer_failed = False
       try:
          while True:
             if recv_task is None:
@@ -2598,17 +2628,17 @@ class AsyncioNeuron:
                command_task = asyncio.create_task(commands.get())
             writer = self._writer
             assert writer is not None
-            done, _ = await asyncio.wait(
-               {recv_task, command_task, writer},
-               return_when=asyncio.FIRST_COMPLETED,
-            )
+            waited: set[asyncio.Task[Any]] = {recv_task, command_task}
+            if not writer_failed:
+               waited.add(writer)
+            done, _ = await asyncio.wait(waited, return_when=asyncio.FIRST_COMPLETED)
             lost = False
             if writer in done:
                # The writer only ends by raising.
                error = writer.exception()
                if not _is_neuron_connection_loss(error):
                   writer.result()
-               lost = True
+               writer_failed = True
 
             if command_task in done:
                command = command_task.result()
@@ -2656,11 +2686,8 @@ class AsyncioNeuron:
                   self._ended = True
                   await sink._neuron(NeuronEvent.CLOSED)
                   return
-               if recv_task is not None:
-                  recv_task.cancel()
-                  await asyncio.wait({recv_task})
-                  recv_task = None
                await self._reattach()
+               writer_failed = False
       finally:
          for task in (recv_task, command_task):
             if task is not None:

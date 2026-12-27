@@ -1397,14 +1397,6 @@ int main(void)
         "blocking_ssh_socket_rejects_hostname");
     suite.expect(fd == -1, "blocking_ssh_socket_rejects_hostname_without_fd");
     suite.expect(errno == EINVAL, "blocking_ssh_socket_rejects_hostname_reason");
-
-    fd = 42;
-    errno = 0;
-    suite.expect(
-        mothershipOpenNumericConnectedSocket("gateway.invalid.example"_ctv, 443, fd) == false,
-        "mothership_socket_rejects_hostname");
-    suite.expect(fd == -1, "mothership_socket_rejects_hostname_without_fd");
-    suite.expect(errno == EINVAL, "mothership_socket_rejects_hostname_reason");
   }
   String failure;
 
@@ -1430,6 +1422,25 @@ int main(void)
     suite.expect(elapsed < 500, "blocking_ssh_setup_deadline_bounds_silent_banner");
     suite.expect(session == nullptr && fd == -1, "blocking_ssh_setup_deadline_closes_silent_peer");
     suite.expect(stringContains(failure, "timed out"), "blocking_ssh_setup_deadline_reports_timeout");
+  }
+
+  {
+    ScopedSilentTCPPeer silentPeer = {};
+    MothershipProdigyClusterMachine machine = {};
+    machine.ssh.address.assign("127.0.0.1"_ctv);
+    machine.ssh.port = silentPeer.port;
+    machine.ssh.user.assign("root"_ctv);
+    machine.ssh.privateKeyPath.assign("unused"_ctv);
+    machine.ssh.hostPublicKeyOpenSSH.assign("unused"_ctv);
+    LIBSSH2_SESSION *session = nullptr;
+    int fd = -1;
+    const auto started = std::chrono::steady_clock::now();
+    suite.expect(silentPeer.port != 0 && mothershipConnectSSHSession(machine, session, fd, &failure, nullptr, nullptr, 200) == false,
+                 "mothership_ssh_setup_rejects_a_silent_host");
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+    suite.expect(elapsed < 1500, "mothership_ssh_setup_does_not_wait_for_a_silent_host");
+    suite.expect(session == nullptr && fd == -1, "mothership_ssh_setup_closes_a_silent_host");
+    suite.expect(stringContains(failure, "timed out"), "mothership_ssh_setup_reports_a_silent_host");
   }
 
   String resolvedBootstrapUser = {};
@@ -1746,6 +1757,16 @@ int main(void)
               &failure),
           "mothership_ssh_session_accepts_pinned_host_key");
       suite.expect(failure.size() == 0, "mothership_ssh_session_accepts_pinned_host_key_clears_failure");
+      String output = {};
+      suite.expect(mothershipRunSSHCommandCaptureOutput(session, fd, "echo warning >&2; echo answer"_ctv, output, &failure) && output.equals("answer\n"_ctv),
+                   "mothership_ssh_command_returns_only_the_standard_output");
+      suite.expect(mothershipRunSSHCommandCaptureOutput(session, fd, "echo answer; [ $$ -gt 1 ] && kill -KILL $$"_ctv, output, &failure) == false,
+                   "mothership_ssh_command_killed_by_a_signal_fails");
+      const auto stalledStarted = std::chrono::steady_clock::now();
+      suite.expect(mothershipRunSSHCommandCaptureOutput(session, fd, "trap '' HUP; sleep 3"_ctv, output, &failure, 300) == false,
+                   "mothership_ssh_command_ends_at_its_timeout");
+      suite.expect(std::chrono::steady_clock::now() - stalledStarted < std::chrono::milliseconds(1500),
+                   "mothership_ssh_command_teardown_does_not_wait_for_the_command");
       mothershipCloseSSHSession(session, fd);
 
       machine.ssh.hostPublicKeyOpenSSH = bootstrapPublicKey;

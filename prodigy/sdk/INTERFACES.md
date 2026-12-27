@@ -58,7 +58,7 @@ Every SDK should be written with maximal performance in mind within its language
 - Preserve batching opportunities:
   - one read may yield many frames
   - one handler pass may queue many outbound frames
-  - one statistics frame may carry many metric pairs
+  - one statistics frame may carry up to 1024 metric pairs; the publish calls split more
 - Zero-fill tail padding on writes so fixtures remain deterministic.
 - Avoid runtime-imposed event loops in the transport-neutral layer. The core SDK should compose cleanly with the host language's fastest mainstream I/O model.
 
@@ -325,10 +325,10 @@ Inbound semantics for the shared frame handler:
   - handler behavior: decode strictly and notify the subscription-pairing callback; a malformed body rejects the frame with no callback
 - `runtimeReady`
   - The container sends an empty payload to the Neuron when it can process live pairings, before waiting for its first dependency.
-  - All six SDK handlers ignore an empty inbound frame without replying.
+  - Every SDK handler ignores an empty inbound frame without replying.
 - `healthy`
   - The container sends a four-byte `ResizeAdoptionDeclaration` to the Neuron when the application can serve requests. The SDK then re-sends its latest answer to the pending resize, if any.
-  - Both readiness topics are outbound. On inbound dispatch C rejects a nonempty payload on either topic with `PRODIGY_RESULT_PROTOCOL`. C++, Rust, Go, Python and TypeScript ignore both topics.
+  - Both readiness topics are outbound. On inbound dispatch C rejects a nonempty payload on either topic with `PRODIGY_RESULT_PROTOCOL`. The other SDKs ignore both topics.
 - `message`
   - payload: opaque bytes
   - handler behavior: deliver exactly as bytes to the application callback
@@ -597,7 +597,7 @@ Payload is repeated packed pairs until payload end:
 1. `metric_key: u64`
 2. `metric_value: u64`
 
-Payload length must be a multiple of 16 bytes.
+Payload length must be a multiple of 16 bytes, and at most 1024 pairs. The publish calls split more pairs into several frames.
 
 ### `credentialsRefresh`
 
@@ -848,7 +848,7 @@ An SDK implementation is conformant when it can:
 - decode `pairingHandover` strictly, and declare and confirm as described under Pairing Handover
 - decode `fleetClusters` strictly, keep the latest notice, and report `cousinProgress` as described under Fleet Clusters
 - signal pairing readiness with an empty `runtimeReady` frame and serving readiness with a four-byte `healthy` declaration
-- publish `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, and typed `CredentialApplyAck` frames when needed
+- publish `statistics`, `resourceDelta` answers, empty `credentialsRefresh` ack frames, and typed `CredentialApplyAck` frames when needed
 - decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly
 - reject removed compatibility payloads in the in-tree contract
 - if it implements Aegis support, match the pairing-hash, TFO, frame, and encrypt/decrypt rules above

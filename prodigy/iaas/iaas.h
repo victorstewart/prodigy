@@ -210,6 +210,8 @@ public:
   String gcpNetwork;
   String gcpSubnetwork;
   String azureManagedIdentityResourceID;
+  // Receives what a preflight that passed could not check.
+  String *notChecked = nullptr;
 };
 
 class BrainIaaSMachineProvisioningProgressSink {
@@ -492,8 +494,9 @@ public:
 
   struct MachineInventoryBinding {
     uint64_t generation = 0;
-    bool cloud = false;
-    bool operator==(const MachineInventoryBinding&) const = default;
+    bool cloud = false; // new cloud work may start on this binding
+    // Work that already started stays bound while no new work may start.
+    bool operator==(const MachineInventoryBinding& other) const { return generation == other.generation; }
   };
 
   // An uninstrumented provider can supply local data only.

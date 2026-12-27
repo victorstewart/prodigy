@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -1453,6 +1456,89 @@ func TestFixtureSingleHolder(t *testing.T) {
 	}
 	if state := plain.SingleHolderState(ServiceRoleClients, 2); state != held {
 		t.Fatalf("plain state = %#v", state)
+	}
+}
+
+// An application asks for the status and for the pending resize on its own
+// goroutines while the reader handles new notices.
+// The Neuron closes the stream on a frame of more than 1024 pairs.
+func TestPublishStatisticsSplitsIntoFrames(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe: %v", err)
+	}
+	defer reader.Close()
+	hub := &NeuronHub{file: writer}
+	metrics := make([]MetricPair, 2*MaxMetricPairsPerFrame+1)
+	for index := range metrics {
+		metrics[index] = MetricPair{Key: uint64(index), Value: uint64(index) * 3}
+	}
+	published := make(chan error, 1)
+	go func() {
+		err := errors.Join(hub.PublishStatistics(metrics), hub.PublishStatistics(nil))
+		published <- errors.Join(err, writer.Close())
+	}()
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if err := <-published; err != nil {
+		t.Fatalf("PublishStatistics: %v", err)
+	}
+	want := bytes.Join([][]byte{
+		BuildStatisticsFrame(metrics[:MaxMetricPairsPerFrame]),
+		BuildStatisticsFrame(metrics[MaxMetricPairsPerFrame : 2*MaxMetricPairsPerFrame]),
+		BuildStatisticsFrame(metrics[2*MaxMetricPairsPerFrame:]),
+		BuildStatisticsFrame(nil),
+	}, nil)
+	if !bytes.Equal(data, want) {
+		t.Fatalf("published %d bytes, want %d in four frames", len(data), len(want))
+	}
+}
+
+func TestHubStateIsReadWhileFramesAreHandled(t *testing.T) {
+	hub, err := NewBorrowedNeuronHubFromParameters(plainDispatch{}, ContainerParameters{})
+	if err != nil {
+		t.Fatalf("NewBorrowedNeuronHubFromParameters: %v", err)
+	}
+	holder, err := ParseMessageFrame(fixtureBytes(t, "frame.single_holder.holder.bin"))
+	if err != nil {
+		t.Fatalf("ParseMessageFrame: %v", err)
+	}
+	resize, err := ParseMessageFrame(fixtureBytes(t, "frame.resource_delta.request_dedicated.bin"))
+	if err != nil {
+		t.Fatalf("ParseMessageFrame: %v", err)
+	}
+
+	done := make(chan struct{})
+	var readers sync.WaitGroup
+	for range 2 {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					hub.SingleHolderState(ServiceRoleClients, 2)
+					hub.PendingResourceDelta()
+				}
+			}
+		}()
+	}
+	for range 100000 {
+		if _, err = hub.HandleFrame(holder); err != nil {
+			break
+		}
+		if _, err = hub.HandleFrame(resize); err != nil {
+			break
+		}
+	}
+	close(done)
+	readers.Wait()
+	if err != nil {
+		t.Fatalf("HandleFrame: %v", err)
 	}
 }
 

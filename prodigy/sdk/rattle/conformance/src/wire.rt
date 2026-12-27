@@ -183,7 +183,7 @@ fn frames(checks: &mut Checks)
       ("topic 11", header(16, 11, 8, 8)),
       ("topic 30", header(16, 30, 8, 8)),
       ("topic 40", header(16, 40, 8, 8)),
-      ("topic 43", header(16, 43, 8, 8)),
+      ("topic 46", header(16, 46, 8, 8)),
    ]
    {
       checks.that(name, parse_header(&bytes).is_err() && FrameDecoder::new().feed(&bytes).is_err());

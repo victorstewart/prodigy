@@ -793,6 +793,99 @@ static void testClusterReportCertificateList(TestSuite& suite)
   suite.expect(!reads(trailing), "cluster_report_with_unknown_argument_refused");
 }
 
+// A running Brain holds its store open for as long as it lives. A membership
+// change still has to find this machine in the cluster then.
+// Logs of 1 MiB are allowed, and a transport may deliver them in any number of
+// pieces. A small send buffer makes them small here.
+static void testALargeAnswerArrivesInManyPieces(TestSuite& suite)
+{
+  int pair[2] = {-1, -1};
+  const int sendBytes = 4096;
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0 ||
+      ::setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &sendBytes, sizeof(sendBytes)) != 0)
+  {
+    suite.expect(false, "large_answer_socket_pair");
+    return;
+  }
+  String payload = {};
+  payload.reserve(containerLogsMaximumBytes);
+  for (uint32_t index = 0; index < containerLogsMaximumBytes; ++index) payload.append(uint8_t('a' + index % 26));
+  std::thread brain([&, brainFD = pair[1]]() {
+    String frame = {}, ignored = {};
+    Message::construct(frame, MothershipTopic::pullContainerLogs, payload);
+    (void)sendAll(brainFD, frame, ignored);
+    // Only other topics from here on: that wait must still end.
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      String other = {};
+      Message::construct(other, MothershipTopic::spinApplication, uint8_t(0));
+      (void)sendAll(brainFD, other, ignored);
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    pollfd descriptor = {brainFD, POLLIN, 0};
+    (void)::poll(&descriptor, 1, 5000);
+    ::close(brainFD);
+  });
+  {
+    MothershipSocket socket = {};
+    socket.unitTestAdoptLocalTransportFD(pair[0]);
+    Message *answer = socket.recvExpectedTopic(MothershipTopic::pullContainerLogs);
+    String received = {};
+    if (answer != nullptr)
+    {
+      uint8_t *args = answer->args;
+      Message::extractToStringView(args, received);
+    }
+    suite.expect(answer != nullptr && received.equals(payload), "large_answer_in_many_pieces_is_received");
+    const int64_t startMs = Time::now<TimeResolution::ms>();
+    suite.expect(socket.recvExpectedTopic(MothershipTopic::pullContainerLogs, 2) == nullptr &&
+                     Time::now<TimeResolution::ms>() - startMs < 3000,
+                 "answers_of_other_topics_stay_bounded");
+  }
+  brain.join();
+}
+
+static void testLocalMachineIsFoundBesideItsRunningBrain(TestSuite& suite)
+{
+  Vector<ClusterMachinePeerAddress> candidates = {};
+  prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, candidates);
+  if (candidates.empty())
+  {
+    basics_log("SKIP: this host has no address besides the loopback\n");
+    return;
+  }
+  ClusterTopology topology = {};
+  ClusterMachine& member = topology.machines.emplace_back();
+  member.uuid = 0x5151;
+  prodigyAssignClusterMachineAddressesFromPeerCandidates(member.addresses, candidates);
+
+  char scratch[] = "/tmp/prodigy-live-brain-store-XXXXXX";
+  if (::mkdtemp(scratch) == nullptr)
+  {
+    suite.expect(false, "local_machine_store_fixture");
+    return;
+  }
+  ::setenv("PRODIGY_STATE_DB", (std::string(scratch) + "/state").c_str(), 1);
+  ::setenv("PRODIGY_STATE_SECRETS_DB", (std::string(scratch) + "/secrets").c_str(), 1);
+  {
+    ProdigyPersistentStateStore running;
+    String failure = {};
+    ProdigyPersistentBootState boot = {};
+    (void)running.loadBootState(boot, &failure);
+    suite.expect(failure.equal("record not found"_ctv), "local_machine_store_is_open");
+    ClusterMachine found = {};
+    failure.assign("stale"_ctv);
+    Mothership mothership = {};
+    suite.expect(mothership.unitTestFindLocalClusterMachine(topology, found, failure) && found.uuid == 0x5151 && failure.empty(),
+                 "local_machine_is_found_beside_its_running_brain");
+    if (failure.size() > 0) std::fprintf(stderr, "DETAIL: local_machine_failure='%s'\n", failure.c_str());
+  }
+  ::unsetenv("PRODIGY_STATE_DB");
+  ::unsetenv("PRODIGY_STATE_SECRETS_DB");
+  std::error_code ignored = {};
+  std::filesystem::remove_all(scratch, ignored);
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -803,6 +896,8 @@ int main(void)
   TestSuite suite;
   testPerClusterBootstrapSSHKey(suite);
   testClusterReportCertificateList(suite);
+  testLocalMachineIsFoundBesideItsRunningBrain(suite);
+  testALargeAnswerArrivesInManyPieces(suite);
   Mothership mothership = {};
 
   // Management endpoint (local/test cluster): reachable endpoint carries the

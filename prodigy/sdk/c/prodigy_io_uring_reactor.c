@@ -39,7 +39,10 @@ typedef struct prodigy_io_uring_send_item {
 } prodigy_io_uring_send_item;
 
 typedef struct prodigy_io_uring_neuron_source {
+  /* NULL once the application has destroyed it. */
   prodigy_neuron_hub *hub;
+  prodigy_io_uring_reactor *reactor;
+  size_t index;
   prodigy_frame_decoder decoder;
   int fd;
   uint8_t auto_ack_credentials_refresh;
@@ -463,6 +466,40 @@ static prodigy_result prodigy_io_uring_queue_send_bytes(
   return prodigy_io_uring_submit_head_send(reactor, neuron_index);
 }
 
+/* Takes the frames of the hub's own calls while bytes are queued ahead of
+ * them or no stream is open. */
+static prodigy_result prodigy_io_uring_queue_hub_frames(
+    void *context,
+    const uint8_t *frames,
+    size_t size,
+    uint8_t this_stream_only)
+{
+  prodigy_io_uring_neuron_source *source = (prodigy_io_uring_neuron_source *)context;
+  prodigy_bytes copy;
+
+  if (source->closed || (source->accepting == 0u && source->send_head == NULL))
+  {
+    return PRODIGY_RESULT_AGAIN;
+  }
+  if (size == 0u || (source->accepting && this_stream_only))
+  {
+    return PRODIGY_RESULT_OK;
+  }
+  copy.data = (uint8_t *)malloc(size);
+  copy.size = size;
+  if (copy.data == NULL)
+  {
+    return PRODIGY_RESULT_MEMORY;
+  }
+  memcpy(copy.data, frames, size);
+  return prodigy_io_uring_queue_send_bytes(source->reactor, source->index, &copy, 0u);
+}
+
+static void prodigy_io_uring_hub_destroyed(void *context)
+{
+  ((prodigy_io_uring_neuron_source *)context)->hub = NULL;
+}
+
 static prodigy_result prodigy_io_uring_queue_ready(
     prodigy_io_uring_reactor *reactor,
     size_t neuron_index)
@@ -815,6 +852,7 @@ void prodigy_io_uring_reactor_destroy(prodigy_io_uring_reactor *reactor)
   for (index = 0; index < reactor->neuron_count; index += 1u)
   {
     prodigy_io_uring_neuron_source *source = reactor->neurons[index];
+    prodigy_neuron_hub_clear_frame_queue(source->hub, source);
     prodigy_frame_decoder_free(&source->decoder);
     prodigy_io_uring_free_send_list(source->send_head);
     prodigy_io_uring_free_send_list(source->orphans);
@@ -870,6 +908,16 @@ prodigy_result prodigy_io_uring_reactor_attach_neuron(
     prodigy_frame_decoder_free(&source->decoder);
     free(source);
     return result;
+  }
+
+  source->reactor = reactor;
+  source->index = index;
+  {
+    const prodigy_neuron_hub_frame_queue frame_queue = {
+        source,
+        prodigy_io_uring_queue_hub_frames,
+        prodigy_io_uring_hub_destroyed};
+    prodigy_neuron_hub_set_frame_queue(hub, &frame_queue);
   }
 
   handle->reactor = reactor;

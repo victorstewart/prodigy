@@ -531,5 +531,37 @@ int main(void)
     suite.expect(request.adoptedMachines.size() == 0, "reconcile_remove_adopted_no_missing_adds");
   }
 
+  {
+    // Beside a running Prodigy the probe has addresses, but no UUID.
+    ClusterTopology topology = {};
+    for (const char *address : {"10.0.0.5", "10.0.0.6"})
+    {
+      ClusterMachine& member = topology.machines.emplace_back();
+      member.uuid = 0x51 + topology.machines.size();
+      prodigyAppendUniqueClusterMachineAddress(member.addresses.privateAddresses, String(address));
+    }
+    ClusterMachine probe = {}, found = {};
+    prodigyAppendUniqueClusterMachineAddress(probe.addresses.privateAddresses, "10.0.0.6"_ctv);
+    failure.assign("stale"_ctv);
+    suite.expect(mothershipFindLocalMachineInTopology(topology, probe, true, found, &failure) && found.uuid == topology.machines[1].uuid && failure.empty(),
+                 "find_local_machine_by_address_beside_a_running_prodigy");
+
+    ClusterMachine stranger = {};
+    prodigyAppendUniqueClusterMachineAddress(stranger.addresses.privateAddresses, "10.0.0.7"_ctv);
+    suite.expect(mothershipFindLocalMachineInTopology(topology, stranger, true, found, &failure) == false && failure.size() > 0,
+                 "find_local_machine_running_prodigy_without_a_match_is_unknown");
+    suite.expect(mothershipFindLocalMachineInTopology(topology, stranger, false, found, &failure) == false && failure.empty(),
+                 "find_local_machine_without_prodigy_is_no_member");
+    stranger = probe;
+    stranger.uuid = 0x99;
+    suite.expect(mothershipFindLocalMachineInTopology(topology, stranger, false, found, &failure) == false && failure.empty() && found.uuid == 0x99,
+                 "find_local_machine_goes_by_its_uuid_if_known");
+
+    topology.machines.push_back(topology.machines[1]);
+    topology.machines[2].uuid = 0x77;
+    suite.expect(mothershipFindLocalMachineInTopology(topology, probe, true, found, &failure) == false && failure.size() > 0,
+                 "find_local_machine_refuses_an_ambiguous_address");
+  }
+
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

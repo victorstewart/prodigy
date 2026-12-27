@@ -86,6 +86,8 @@ public:
   bool hardwareInventoryFailureRequested = false;
   bool credentialFailuresRequested = false;
   bool controlAbsencesRequested = false;
+  // The Brain waits to hear that a container can send to a peer's address.
+  Vector<std::pair<uint128_t, uint128_t>> forwardingQuestions;
   String sentHardwareInventoryFailure;
   bool transitionAfterBundleAck = false;
   String durableWorkerBundleStageSHA256;
@@ -120,6 +122,7 @@ public:
     hardwareInventoryFailureRequested = false;
     credentialFailuresRequested = false;
     controlAbsencesRequested = false;
+    forwardingQuestions.clear();
     sentHardwareInventoryFailure.clear();
     transitionAfterBundleAck = false;
     durableWorkerBundleStageSHA256.clear();
@@ -414,6 +417,7 @@ protected:
   TimeoutPacket bgpIPv6ReadinessRetryTick;
   bool bgpIPv6ReadinessRetryQueued = false;
   uint32_t bgpIPv6ReadinessRetryAttempts = 0;
+  uint32_t bgpProviderRefreshFailures = 0;
   uint64_t bgpIPv6ReadinessRetryPendingGeneration = 0;
   bytell_hash_map<uint128_t, std::unique_ptr<StateUploadRestoreOperation>> pendingStateUploadRestores;
   // Every retained container with its own network namespace holds one
@@ -780,6 +784,10 @@ protected:
     pendingAdvertisementPairings.erase(containerUUID);
     pendingSubscriptionPairings.erase(containerUUID);
     pendingCredentialRefreshes.erase(containerUUID);
+    if (brain == nullptr) return;
+    auto& questions = brain->forwardingQuestions;
+    questions.erase(std::remove_if(questions.begin(), questions.end(),
+                                   [&](const auto& question) { return question.first == containerUUID; }), questions.end());
   }
 
   struct BrainContainerResize {
@@ -936,6 +944,8 @@ protected:
   // reconnecting. The replacement Neuron adopts them, or reopens them after
   // stateUpload when it cannot.
   bool bundleExecQuiescing = false;
+  // Some container's controlReadHeld is set.
+  bool containerReadsHeld = false;
   bool bundleExecKeepsContainerControls = false;
   class WormholeFlowGC final : public TimeoutDispatcher {
     SwitchboardWormholeFlowGCPinnedMaps map;
@@ -1517,6 +1527,41 @@ protected:
     }
 
     Ring::queueClose(stream);
+  }
+
+  // The failed process is gone and the next one has not started. A fired
+  // restart timer whose control close is still in flight (restartAfterClose)
+  // is the same state, although pid still names the failed process: nothing
+  // can answer a stop frame, and no exit will follow.
+  static bool containerBetweenRestarts(const Container *container)
+  {
+    return container->restartTimer != nullptr || container->pid <= 0 || container->restartAfterClose;
+  }
+
+  static void cancelContainerRestart(Container *container)
+  {
+    if (container->restartTimer != nullptr)
+    {
+      Ring::queueCancelTimeout(container->restartTimer);
+      container->restartTimer = nullptr;
+    }
+    container->killedOnPurpose = true;
+  }
+
+  // Stops a drained source, or retires it at once, as killContainer does, when
+  // it has no process to drain. The process can also have failed while its UDP
+  // targets were being retired.
+  void stopDrainedReplacement(Container *container)
+  {
+    if (containerBetweenRestarts(container) == false)
+    {
+      container->stopDrainedReplacement();
+      return;
+    }
+    cancelContainerRestart(container);
+    container->replacementTCPStopIssued = true;
+    queueDrainedReplacementAck(container);
+    ContainerManager::destroyContainer(container);
   }
 
   bool retireContainerControlBeforeRestart(Container *container)
@@ -2171,13 +2216,16 @@ protected:
   void sweepRetainedWhiteholesOnceSettled(void)
   {
     sweepUnreferencedImagesOnceSettled();
-    if (storageTeardownRecoveryPending && retainedRecoverySettled())
+    // A process outside the inventory may still use what a member left.
+    if (String failure = {}; storageTeardownRecoveryPending && retainedRecoverySettled() && liveContainerInventoryComplete(failure))
     {
       storageTeardownRecoveryPending = false;
-      ContainerManager::recoverStorageTeardowns([this](uint128_t uuid) {
-        return isPendingContainerLaunch(uuid) || heldWhiteholeMembers.contains(uuid) ||
-            ContainerManager::heldInPlaceRecoveries.contains(uuid);
-      });
+      const auto mayOwn = [this](uint128_t uuid) {
+        return isPendingContainerLaunch(uuid) || heldWhiteholeMembers.contains(uuid) || containerCgroupOwned(uuid) ||
+            quarantinedContainerNetworks.contains(uuid) || ContainerManager::heldInPlaceRecoveries.contains(uuid);
+      };
+      ContainerManager::recoverStorageTeardowns(mayOwn);
+      ContainerManager::retireForgottenArtifactRoots(mayOwn);
     }
     if (retainedWhiteholeSweepPending == false || retainedRecoverySettled() == false) return;
     retainedWhiteholeSweepPending = false;
@@ -2764,6 +2812,7 @@ protected:
       // coroutines verify their generation before they can publish.
       resetContainerLaunchControlForBrainReplacement();
       brain = nullptr;
+      resumeHeldContainerReads();
       fleetAnnouncer.controlLost();
     }
 
@@ -4986,6 +5035,7 @@ protected:
     {
       Ring::queueSend(container);
     }
+    answerForwardingQuestions(container);
   }
 
   void applyPendingCredentialRefreshes(Container *container)
@@ -5218,6 +5268,7 @@ protected:
       switchboard->ingressAdmission = [this](uint32_t containerID) {
         return localIngressAdmission(containerID);
       };
+      switchboard->forwardingPrefixesChanged = [this]() { publishOrdinaryPublicForwardingPrefixes(); };
     }
 
     switchboard->setHostIngressRouter(tcx_ingress_program);
@@ -6261,7 +6312,7 @@ protected:
     return additionalIngressReady;
   }
 
-  void publishOrdinaryPublicForwardingPrefixes(void)
+  virtual void publishOrdinaryPublicForwardingPrefixes(void)
   {
     if (!bgp) return;
     Vector<IPPrefix> confirmed;
@@ -8021,6 +8072,66 @@ public:
     waitidHandler(container);
   }
 
+  // The Neuron answers a container's frames on its connection and passes others
+  // to the Brain. A container that writes and never reads, or that writes
+  // faster than the Brain takes, would otherwise fill this Neuron's memory.
+  bool containerReadsMustWait(const Container *container) const
+  {
+    constexpr uint64_t maximumQueuedBytes = ProdigyContainerControlQueue::maximumUndeliveredBytes;
+    return container->wBuffer.outstandingBytes() > maximumQueuedBytes ||
+        (brain != nullptr && brain->queuedSendOutstandingBytes() > maximumQueuedBytes);
+  }
+
+  // Reads on, or leaves the rest in the socket until the queues have drained.
+  // An exited process adds nothing to what its socket holds.
+  void receiveContainerControl(Container *container)
+  {
+    container->controlReadHeld = container->exitAwaitsControl == false && containerReadsMustWait(container);
+    if (container->controlReadHeld) containerReadsHeld = true;
+    else Ring::queueRecv(container);
+  }
+
+  // Called when a queue has shrunk or the Brain's is gone.
+  void resumeHeldContainerReads(void)
+  {
+    if (containerReadsHeld == false || bundleExecQuiescing) return;
+    containerReadsHeld = false;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->controlReadHeld == false) continue;
+      container->controlReadHeld = false;
+      if (container->pendingDestroy == false && streamIsActive(container) && Ring::socketIsClosing(container) == false)
+        receiveContainerControl(container);
+    }
+  }
+
+  // A task may exit right after it wrote its result, and its exit can be seen
+  // before the last bytes are. They are in the socket, followed by its end.
+  bool deferTaskExitUntilControlIsRead(Container *container)
+  {
+    if (container->plan.config.type != ApplicationType::task || container->pendingDestroy ||
+        container->killedOnPurpose || bundleExecQuiescing ||
+        (container->pendingRecv == false && container->controlReadHeld == false) ||
+        streamIsActive(container) == false || Ring::socketIsClosing(container)) return false;
+    container->exitAwaitsControl = true;
+    receiveContainerControl(container);
+#ifdef __linux__
+    // Ends the stream after what it holds, whoever else has the other side.
+    if (container->isFixedFile == false) (void)::shutdown(container->fd, SHUT_RD);
+#endif
+    return true;
+  }
+
+  // Returns true when the exit was handled; the container may be gone then.
+  bool resumeDeferredTaskExit(Container *container)
+  {
+    if (container->exitAwaitsControl == false) return false;
+    container->exitAwaitsControl = false;
+    waitidHandler(container);
+    return true;
+  }
+
   void waitidHandler(void *waiter) override
   {
     // typedef struct {
@@ -8053,6 +8164,7 @@ public:
 
     Container *container = reinterpret_cast<Container *>(waiter);
     readExitedAdoptedContainerControl(container);
+    if (deferTaskExitUntilControlIsRead(container)) return;
     siginfo_t infop = container->infop;
     bool pidfdExitStatusUnknown = container->pidfdExitStatusUnknown;
     bool nonRestartableStartupFailure = (pidfdExitStatusUnknown == false && infop.si_code == CLD_EXITED && infop.si_status == containerStartupFailureExitCode);
@@ -9255,26 +9367,20 @@ public:
     receivedContainerArtifactFinished(operation.deploymentID, adopted, receivedArtifactSourceIsCurrent(operation));
   }
 
-  void replayPendingContainerDownloadAfterArtifactFailure(const PendingReceivedContainerArtifact& operation)
+  // The image arrived, but this machine cannot keep it: no room, a store that
+  // turned read-only, or bytes that are no image. The next copy would meet
+  // the same, and closing the stream for it would take every other command to
+  // this machine down each time. So every waiter resumes without the image,
+  // and its launch or update reports the failure to the Brain.
+  void settleContainerDownloadAfterArtifactFailure(const PendingReceivedContainerArtifact& operation)
   {
-    if (receivedArtifactSourceIsCurrent(operation))
-    {
-      if (operation.prepared.downloadBlocked)
-      {
-        // The store's filesystem has no room for the artifact. Never wait
-        // for space indefinitely: every waiter resumes without the image
-        // and its launch or update reports the failure to the Brain.
-        String reason = operation.failure;
-        std::fprintf(stderr, "neuron requestContainerBlob refused for lack of space deploymentID=%llu bytes=%llu reason=%s\n",
-                     (unsigned long long)operation.deploymentID, (unsigned long long)operation.prepared.retrySpace,
-                     reason.c_str());
-        resumeStoredContainerDownload(operation.deploymentID);
-        return;
-      }
-      std::fprintf(stderr, "neuron requestContainerBlob replaying after artifact failure deploymentID=%llu\n",
-                 (unsigned long long)operation.deploymentID);
-      queueCloseIfActive(operation.stream);
-    }
+    if (receivedArtifactSourceIsCurrent(operation) == false) return;
+    String reason = operation.failure;
+    std::fprintf(stderr, "neuron requestContainerBlob image not stored deploymentID=%llu noSpaceForBytes=%llu reason=%s\n",
+                 (unsigned long long)operation.deploymentID,
+                 (unsigned long long)(operation.prepared.downloadBlocked ? operation.prepared.retrySpace : 0),
+                 reason.c_str());
+    resumeStoredContainerDownload(operation.deploymentID);
   }
 
   // Images that arrived while other artifacts held the whole worker: at most
@@ -9342,7 +9448,7 @@ public:
           if (operation->prepared.prepared == false || receivedArtifactSourceIsCurrent(*operation) == false)
           {
             finishReceivedContainerArtifact(*operation, false);
-            replayPendingContainerDownloadAfterArtifactFailure(*operation);
+            settleContainerDownloadAfterArtifactFailure(*operation);
             (void)artifactIO->continueWith(
                 [operation] { ContainerStore::discardPreparedAppArtifact(operation->prepared); },
                 [] {},
@@ -9379,7 +9485,7 @@ public:
                   }
                   if (operation->prepared.published) ContainerRegistry::destroyUnreferencedImage(operation->deploymentID);
                   finishReceivedContainerArtifact(*operation, false);
-                  replayPendingContainerDownloadAfterArtifactFailure(*operation);
+                  settleContainerDownloadAfterArtifactFailure(*operation);
                   return;
                 }
                 resumeStoredContainerDownload(operation->deploymentID);
@@ -9390,20 +9496,21 @@ public:
                 std::fprintf(stderr, "neuron requestContainerBlob publish worker failed deploymentID=%llu\n",
                            (unsigned long long)operation->deploymentID);
                 finishReceivedContainerArtifact(*operation, false);
-                replayPendingContainerDownloadAfterArtifactFailure(*operation);
+                settleContainerDownloadAfterArtifactFailure(*operation);
               });
           if (queued == false)
           {
             std::fprintf(stderr, "neuron requestContainerBlob publish continuation rejected deploymentID=%llu\n",
                        (unsigned long long)operation->deploymentID);
-            replayPendingContainerDownloadAfterArtifactFailure(*operation);
+            // The worker is stopping for the next Neuron, which asks again.
+            if (receivedArtifactSourceIsCurrent(*operation)) queueCloseIfActive(operation->stream);
           }
         },
         [this, operation](std::exception_ptr) {
           std::fprintf(stderr, "neuron requestContainerBlob worker failed deploymentID=%llu\n",
                      (unsigned long long)operation->deploymentID);
           finishReceivedContainerArtifact(*operation, false);
-          replayPendingContainerDownloadAfterArtifactFailure(*operation);
+          settleContainerDownloadAfterArtifactFailure(*operation);
           (void)artifactIO->continueWith(
               [operation] { ContainerStore::discardPreparedAppArtifact(operation->prepared); },
               [] {},
@@ -9630,7 +9737,7 @@ public:
   // refuses it. A fault of this Neuron or of the machine settles nothing.
   static bool containerControlSettled(Container *container)
   {
-    return (streamIsActive(container) && container->pendingRecv) || container->controlAbsentBeforeExec ||
+    return (streamIsActive(container) && (container->pendingRecv || container->controlReadHeld)) || container->controlAbsentBeforeExec ||
         prodigyContainerControlAbsenceIsTheProcess(container->controlAbsence);
   }
 
@@ -9970,7 +10077,8 @@ public:
   {
     if (!retainLocalWormholes)
     {
-      privateOverlayHostRoutingReady = false;
+      // The private overlay's links stay attached, and nothing before the next
+      // container launch would prove them again: it remains ready.
       if (bgp) bgp->resetPublicRoutablePrefixes();
       armFleetAnnounceTick();
       // The overlay config is not part of the reset. Only the master's next
@@ -11451,6 +11559,28 @@ protected:
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
+  // The Brain tells the peer to dial only after the answer. The container's own
+  // half of the pairing came first on this stream, and is applied by now.
+  void answerForwardingQuestions(Container *container)
+  {
+    if (brain == nullptr || container == nullptr || container->pendingDestroy) return;
+    auto& questions = brain->forwardingQuestions;
+    bool answered = false;
+    for (auto it = questions.begin(); it != questions.end();)
+    {
+      if (it->first != container->plan.uuid ||
+          (!container->plan.useHostNetworkNamespace && !container->pairingForwardingReady(it->second)))
+      {
+        ++it;
+        continue;
+      }
+      Message::construct(brain->wBuffer, NeuronTopic::pairingForwarding, it->first, it->second);
+      it = questions.erase(it);
+      answered = true;
+    }
+    if (answered && streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
   void queuePanelAnswerToBrain(uint128_t containerUUID, uint64_t requestID, const String& answer)
   {
     if (brain == nullptr) return;
@@ -12029,9 +12159,10 @@ protected:
     (void)operation.runner->advance();
   }
 
-  // One timer and one attempt count serve both reasons to ask the provider
-  // again, so a generation's retries stay bounded whichever it alternates in.
-  void queueBGPRefreshRetry(uint64_t generation, const char *reason)
+  // One timer serves both reasons to ask the provider again. attempts is the
+  // count of that reason alone: a long provider outage must not use up the
+  // finite wait for a public IPv6 address.
+  void queueBGPRefreshRetry(uint64_t generation, uint32_t& attempts)
   {
     bgpIPv6ReadinessRetryPendingGeneration = generation;
     if (bgpIPv6ReadinessRetryQueued) return;
@@ -12039,13 +12170,8 @@ protected:
     bgpIPv6ReadinessRetryTick.flags = uint64_t(NeuronTimeoutFlags::bgpIPv6ReadinessRetry);
     bgpIPv6ReadinessRetryTick.identifier = generation;
     bgpIPv6ReadinessRetryTick.originator = this;
-    const uint32_t delayMs = prodigyBGPIPv6ReadinessRetryDelayMs(bgpIPv6ReadinessRetryAttempts++);
-    bgpIPv6ReadinessRetryTick.setTimeoutMs(delayMs);
+    bgpIPv6ReadinessRetryTick.setTimeoutMs(prodigyBGPIPv6ReadinessRetryDelayMs(attempts++));
     bgpIPv6ReadinessRetryQueued = true;
-    std::fprintf(stderr,
-                 "neuron BGP %s retry scheduled generation=%llu attempt=%u delayMs=%u\n",
-                 reason, (unsigned long long)generation,
-                 unsigned(bgpIPv6ReadinessRetryAttempts), unsigned(delayMs));
     Ring::queueTimeout(&bgpIPv6ReadinessRetryTick);
   }
 
@@ -12059,8 +12185,6 @@ protected:
       co_return;
     }
 
-    std::fprintf(stderr, "neuron BGP provider refresh start generation=%llu\n",
-                 (unsigned long long)generation);
     const bool ready = co_await iaas->refreshBGPConfiguration(&operation->coro);
     if (lifetime.expired() || bgpConfigurationRefresh.get() != operation ||
         operation->generation != generation || runtimeEnvironmentGeneration != generation)
@@ -12070,6 +12194,12 @@ protected:
 
     if (ready)
     {
+      if (bgpProviderRefreshFailures != 0)
+      {
+        std::fprintf(stderr, "neuron BGP provider refresh recovered generation=%llu failures=%u\n",
+                     (unsigned long long)generation, unsigned(bgpProviderRefreshFailures));
+        bgpProviderRefreshFailures = 0;
+      }
       NeuronBGPConfig bgpConfig = {};
       const NeuronBGPConfigurationRetry configurationRetry =
           iaas->gatherBGPConfig(bgpConfig, eth, private4);
@@ -12096,7 +12226,9 @@ protected:
                    true, bgpConfig, configurationRetry,
                    bgpIPv6ReadinessRetryAttempts))
       {
-        queueBGPRefreshRetry(generation, "IPv6 readiness");
+        std::fprintf(stderr, "neuron BGP waits for a public IPv6 address generation=%llu attempt=%u\n",
+                     (unsigned long long)generation, unsigned(bgpIPv6ReadinessRetryAttempts + 1));
+        queueBGPRefreshRetry(generation, bgpIPv6ReadinessRetryAttempts);
       }
       else
       {
@@ -12105,16 +12237,14 @@ protected:
     }
     else
     {
-      std::fprintf(stderr, "neuron BGP provider refresh failed generation=%llu\n",
-                   (unsigned long long)generation);
-      if (prodigyBGPProviderRefreshRetryEligible(ready, bgpIPv6ReadinessRetryAttempts))
+      // Nothing else asks again until the control stream or the environment
+      // changes, so this goes on for as long as the provider fails.
+      if (bgpProviderRefreshFailures == 0)
       {
-        queueBGPRefreshRetry(generation, "provider refresh");
+        std::fprintf(stderr, "neuron BGP provider refresh failed generation=%llu; asking again at least once a minute until it succeeds\n",
+                     (unsigned long long)generation);
       }
-      else
-      {
-        bgpIPv6ReadinessRetryPendingGeneration = 0;
-      }
+      queueBGPRefreshRetry(generation, bgpProviderRefreshFailures);
     }
     operation->settled = true;
 
@@ -12128,6 +12258,7 @@ protected:
   {
     runtimeEnvironmentGeneration += 1;
     bgpConfigurationRefresh.reset();
+    bgpProviderRefreshFailures = 0;
     bgpIPv6ReadinessRetryAttempts = 0;
     bgpIPv6ReadinessRetryPendingGeneration = 0;
     if (bgpIPv6ReadinessRetryQueued)
@@ -12610,6 +12741,19 @@ public:
           ProdigyWire::Writer(payload).u64(requestID);
           (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::applicationMetrics, payload);
           Ring::queueSend(container);
+          break;
+        }
+      case NeuronTopic::pairingForwarding:
+        {
+          // containerUUID(16) peerAddress(16)
+          uint128_t containerUUID = 0, address = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, address);
+          if (brain == nullptr) break;
+          const std::pair<uint128_t, uint128_t> question(containerUUID, address);
+          auto& questions = brain->forwardingQuestions;
+          if (std::find(questions.begin(), questions.end(), question) == questions.end()) questions.push_back(question);
+          if (const auto it = containers.find(containerUUID); it != containers.end()) answerForwardingQuestions(it->second);
           break;
         }
       case NeuronTopic::pairingHandover:
@@ -13675,19 +13819,9 @@ public:
             break;
           }
 
-          if (container->restartTimer != nullptr || container->pid <= 0)
+          if (containerBetweenRestarts(container))
           {
-            // Between restart attempts there is no process to drain. Retire
-            // it now, as killContainer does, and answer with the receipt.
-            if (container->restartTimer != nullptr)
-            {
-              Ring::queueCancelTimeout(container->restartTimer);
-              container->restartTimer = nullptr;
-            }
-            container->killedOnPurpose = true;
-            container->replacementTCPStopIssued = true;
-            queueDrainedReplacementAck(container);
-            ContainerManager::destroyContainer(container);
+            stopDrainedReplacement(container);
             break;
           }
 
@@ -13704,7 +13838,7 @@ public:
             if (!retired)
               basics_log("neuron drained replacement UDP target retirement failed containerUUID=%llu: stopping anyway\n",
                          (unsigned long long)containerUUID);
-            live->second->stopDrainedReplacement();
+            stopDrainedReplacement(live->second);
           });
           break;
         }
@@ -13819,17 +13953,9 @@ public:
             // an accepted operator cancellation) for the full application
             // shutdown timeout.  Cancel the pending restart and retire the
             // already-stopped container through the normal destruction owner.
-            // A fired restart timer whose control close is still in flight
-            // (restartAfterClose) is the same state: the failed process is
-            // gone and nothing can answer a stop frame.
-            if (container->restartTimer != nullptr || container->pid <= 0 || container->restartAfterClose)
+            if (containerBetweenRestarts(container))
             {
-              if (container->restartTimer != nullptr)
-              {
-                Ring::queueCancelTimeout(container->restartTimer);
-                container->restartTimer = nullptr;
-              }
-              container->killedOnPurpose = true;
+              cancelContainerRestart(container);
               ContainerManager::destroyContainer(container);
             }
             else
@@ -13926,7 +14052,6 @@ public:
           ensureBGP()->setPublicRoutableSubnets(routableSubnets);
           ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
           ensureSwitchboard()->setRoutableSubnets(routableSubnets);
-          publishOrdinaryPublicForwardingPrefixes();
           break;
         }
       case NeuronTopic::configureSwitchboardHostedIngressPrefixes:
@@ -14146,6 +14271,16 @@ public:
                 Switchboard::RingConsumer::containerRefresh);
           }
 
+          break;
+        }
+      case NeuronTopic::switchboardWormholeContainers:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          if (serialized.size() % sizeof(uint32_t) != 0) break;
+          Vector<uint32_t> containerIDs(serialized.size() / sizeof(uint32_t), 0);
+          if (!containerIDs.empty()) std::memcpy(containerIDs.data(), serialized.data(), serialized.size());
+          ensureSwitchboard()->noteMasterWormholeContainers(containerIDs);
           break;
         }
       case NeuronTopic::closeSwitchboardWormholesToContainer:
@@ -14585,7 +14720,8 @@ public:
       if constexpr (std::is_same_v<T, Container>) receives = receives && bundleExecQuiescing == false;
       if (receives)
       {
-        Ring::queueRecv(stream);
+        if constexpr (std::is_same_v<T, Container>) receiveContainerControl(stream);
+        else Ring::queueRecv(stream);
       }
       if constexpr (std::is_same_v<T, Container>)
       {
@@ -14691,6 +14827,7 @@ public:
       recvHandler(container, result, [&](Message *message) -> void {
         containerHandler(container, message);
       });
+      if (container->pendingRecv == false || Ring::socketIsClosing(container)) (void)resumeDeferredTaskExit(container);
     }
   }
 
@@ -14766,6 +14903,8 @@ public:
       {
         stream->prepareNextArtifactChunk();
       }
+
+      resumeHeldContainerReads();
 
       bool queueAnotherSend = (stream->wBuffer.outstandingBytes() > 0);
       if constexpr (requires (T *s) { s->transportEncryptionEnabled(); })
@@ -14863,6 +15002,15 @@ public:
       // Do not replay partial frame tails after reconnect. A container's next
       // connection starts the frame again.
       stream->clearQueuedSendBytes();
+      // A task that exited reads no answer, but its result may still be in the
+      // socket. The receive ends the connection once it is read.
+      if constexpr (std::is_same_v<T, Container>)
+        if (stream->plan.config.type == ApplicationType::task && (stream->pendingRecv || stream->controlReadHeld) &&
+            (result == -EPIPE || result == -ECONNRESET))
+        {
+          resumeHeldContainerReads();
+          return;
+        }
       if constexpr (std::is_same_v<T, Container>)
         noteContainerControlAbsent(stream, prodigyContainerControlStreamAbsence(result), -result);
       queueCloseIfActive(stream);
@@ -15139,6 +15287,7 @@ public:
         return;
       }
       Container *container = static_cast<Container *>(socket);
+      if (const bool retiring = container->pendingDestroy; resumeDeferredTaskExit(container) && retiring == false) return;
       if (container->resumeAfterControlClose != nullptr)
       {
         // A same-container update resumes once the stopped process's control
@@ -15574,9 +15723,6 @@ public:
       // restart a superseded provider configuration.
       if (bgpIPv6ReadinessRetryPendingGeneration == runtimeEnvironmentGeneration)
       {
-        std::fprintf(stderr, "neuron BGP refresh retry start generation=%llu attempt=%u\n",
-                     (unsigned long long)runtimeEnvironmentGeneration,
-                     unsigned(bgpIPv6ReadinessRetryAttempts));
         scheduleRuntimeEnvironmentBGPRefresh();
       }
       return;

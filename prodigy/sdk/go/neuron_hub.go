@@ -779,7 +779,11 @@ type NeuronHub struct {
 	autoCredentialsRefreshAck bool
 	shutdownRequested         atomic.Bool
 	closed                    atomic.Bool
-	singleHolderStates        map[singleHolderKey]SingleHolderState
+	// state guards singleHolderStates and the pending resize with its answer:
+	// the reader updates them while other goroutines ask and answer. It is held
+	// for no call into the application and no write.
+	state              sync.Mutex
+	singleHolderStates map[singleHolderKey]SingleHolderState
 	// Set by DeclareResizeAdoption; zero declares that this container does
 	// not answer resizes.
 	resizeAdoptionTimeoutSeconds uint16
@@ -827,6 +831,8 @@ type singleHolderKey struct {
 // services, by role and shard group. Before the first notice it is unknown
 // (and not the holder).
 func (hub *NeuronHub) SingleHolderState(role ServiceRole, shardGroup uint32) SingleHolderState {
+	hub.state.Lock()
+	defer hub.state.Unlock()
 	return hub.singleHolderStates[singleHolderKey{role: role, shardGroup: shardGroup}]
 }
 
@@ -1126,6 +1132,7 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		}
 		// The Neuron re-sends a pending request on every connection. The same
 		// DeltaID is the same resize: repeat the latest answer.
+		hub.state.Lock()
 		if hub.pendingResourceDelta != nil && request.DeltaID == hub.pendingResourceDelta.DeltaID {
 			if hub.pendingResourceDeltaReply != nil {
 				outbound = append(outbound, MessageFrame{
@@ -1133,11 +1140,13 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 					Payload: cloneBytes(hub.pendingResourceDeltaReply),
 				})
 			}
+			hub.state.Unlock()
 			return outbound, nil
 		}
 		pending := request
 		hub.pendingResourceDelta = &pending
 		hub.pendingResourceDeltaReply = nil
+		hub.state.Unlock()
 		if hub.resizeAdoptionTimeoutSeconds == 0 {
 			// Undeclared: the Neuron's own step completed the resize.
 			hub.applyResourceDelta(request)
@@ -1193,11 +1202,13 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		if err != nil {
 			return nil, err
 		}
+		hub.state.Lock()
 		if hub.singleHolderStates == nil {
 			hub.singleHolderStates = make(map[singleHolderKey]SingleHolderState)
 		}
 		key := singleHolderKey{role: notice.Role, shardGroup: notice.ShardGroup}
 		hub.singleHolderStates[key] = SingleHolderState{Known: true, Generation: notice.Generation, IsHolder: notice.IsHolder}
+		hub.state.Unlock()
 		if target, ok := hub.Dispatch.(SingleHolderDispatch); ok {
 			target.SingleHolder(hub, notice.Role, notice.ShardGroup, notice.Generation, notice.IsHolder)
 		}
@@ -1255,6 +1266,8 @@ func (hub *NeuronHub) ReadyFrames() ([]MessageFrame, error) {
 		return nil, err
 	}
 	frames := []MessageFrame{{Topic: ContainerTopicHealthy, Payload: declaration}}
+	hub.state.Lock()
+	defer hub.state.Unlock()
 	if hub.pendingResourceDeltaReply != nil {
 		frames = append(frames, MessageFrame{Topic: ContainerTopicResourceDelta, Payload: cloneBytes(hub.pendingResourceDeltaReply)})
 	}
@@ -1586,8 +1599,28 @@ func (hub *NeuronHub) PublishStatistic(metric MetricPair) error {
 	return hub.PublishStatistics([]MetricPair{metric})
 }
 
+// PublishStatistics splits more pairs than one frame may carry into several
+// frames, in order.
 func (hub *NeuronHub) PublishStatistics(metrics []MetricPair) error {
-	return hub.sendFrame(ContainerTopicStatistics, encodeMetricPairs(metrics))
+	if hub == nil {
+		return errors.New("prodigy: hub is not initialized")
+	}
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	return hub.writeFramesLocked(statisticsFrames(metrics))
+}
+
+// statisticsFrames makes one empty frame of no metrics.
+func statisticsFrames(metrics []MetricPair) []MessageFrame {
+	var frames []MessageFrame
+	for {
+		count := min(len(metrics), MaxMetricPairsPerFrame)
+		frames = append(frames, MessageFrame{Topic: ContainerTopicStatistics, Payload: encodeMetricPairs(metrics[:count])})
+		metrics = metrics[count:]
+		if len(metrics) == 0 {
+			return frames
+		}
+	}
 }
 
 func (hub *NeuronHub) Statistics(metrics []MetricPair) error {
@@ -1596,6 +1629,8 @@ func (hub *NeuronHub) Statistics(metrics []MetricPair) error {
 
 // PendingResourceDelta returns the pending resize request, if any.
 func (hub *NeuronHub) PendingResourceDelta() (ResourceDelta, bool) {
+	hub.state.Lock()
+	defer hub.state.Unlock()
 	if hub.pendingResourceDelta == nil {
 		return ResourceDelta{}, false
 	}
@@ -1607,9 +1642,19 @@ func (hub *NeuronHub) PendingResourceDelta() (ResourceDelta, bool) {
 // what the container now uses and may be sent more than once as adoption
 // progresses; the latest wins.
 func (hub *NeuronHub) answerResourceDelta(deltaID uint64, answer ResourceDelta) error {
+	payload, err := hub.latchResourceDeltaAnswer(deltaID, answer)
+	if err != nil {
+		return err
+	}
+	return hub.sendFrame(ContainerTopicResourceDelta, payload)
+}
+
+func (hub *NeuronHub) latchResourceDeltaAnswer(deltaID uint64, answer ResourceDelta) ([]byte, error) {
+	hub.state.Lock()
+	defer hub.state.Unlock()
 	pending := hub.pendingResourceDelta
 	if pending == nil || deltaID != pending.DeltaID {
-		return fmt.Errorf("prodigy: no pending resource delta %d", deltaID)
+		return nil, fmt.Errorf("prodigy: no pending resource delta %d", deltaID)
 	}
 	answer.DeltaID = pending.DeltaID
 	answer.CPUMode = pending.CPUMode
@@ -1619,20 +1664,20 @@ func (hub *NeuronHub) answerResourceDelta(deltaID uint64, answer ResourceDelta) 
 	answer.GraceSeconds = pending.GraceSeconds
 	payload, err := EncodeResourceDeltaPayload(answer)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if answer.Phase == ResourceDeltaPhaseAdopted {
 		hub.applyResourceDelta(answer)
 	}
 	hub.pendingResourceDeltaReply = payload
-	return hub.sendFrame(ContainerTopicResourceDelta, payload)
+	return payload, nil
 }
 
 func (hub *NeuronHub) AdoptResourceDelta(deltaID uint64, logicalCores uint16, cpuMillis, memoryMB, storageMB uint32) error {
-	if hub.pendingResourceDelta == nil {
+	answer, pending := hub.PendingResourceDelta()
+	if !pending {
 		return fmt.Errorf("prodigy: no pending resource delta %d", deltaID)
 	}
-	answer := *hub.pendingResourceDelta
 	answer.Phase = ResourceDeltaPhaseAdopted
 	answer.LogicalCores = logicalCores
 	answer.CPUMillis = cpuMillis
@@ -1658,10 +1703,10 @@ func (hub *NeuronHub) DeferResourceDelta(deltaID uint64, reason string, code Res
 }
 
 func (hub *NeuronHub) reasonedResourceDeltaAnswer(deltaID uint64, phase ResourceDeltaPhase, reason string, code ResourceDeltaReasonCode) error {
-	if hub.pendingResourceDelta == nil {
+	answer, pending := hub.PendingResourceDelta()
+	if !pending {
 		return fmt.Errorf("prodigy: no pending resource delta %d", deltaID)
 	}
-	answer := *hub.pendingResourceDelta
 	answer.Phase = phase
 	answer.ReasonCode = code
 	answer.Reason = reason
@@ -2425,6 +2470,11 @@ func BuildRuntimeReadyFrame() []byte {
 	return BuildMessageFrame(ContainerTopicRuntimeReady, nil)
 }
 
+// MaxMetricPairsPerFrame is the most the Neuron takes in one statistics frame;
+// it closes the stream on a larger one.
+const MaxMetricPairsPerFrame = 1024
+
+// BuildStatisticsFrame builds one frame and does not split it.
 func BuildStatisticsFrame(metrics []MetricPair) []byte {
 	return BuildMessageFrame(ContainerTopicStatistics, encodeMetricPairs(metrics))
 }

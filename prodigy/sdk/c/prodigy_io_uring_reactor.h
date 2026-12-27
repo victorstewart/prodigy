@@ -31,7 +31,10 @@ typedef struct prodigy_io_uring_reactor_event {
 } prodigy_io_uring_reactor_event;
 
 /* The reactor owns the Neuron stream of each attached hub. Frames go out
- * whole and in order, one send in flight per stream. When the stream ends
+ * whole and in order, one send in flight per stream. The hub's own calls
+ * (prodigy_neuron_hub_publish_statistic, _adopt_resource_delta, ...) stay
+ * usable on the reactor's thread: they write at once when nothing is queued,
+ * and otherwise wait behind the queued frames. When the stream ends
  * before `stop` and the hub has a listener (PRODIGY_NEURON_LISTENER_FD), the
  * reactor accepts the restarted Neuron's connection, replays the latched
  * ready and runtimeReady frames on it and keeps going without an event;

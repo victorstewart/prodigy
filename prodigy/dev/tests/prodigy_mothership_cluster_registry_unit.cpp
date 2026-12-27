@@ -657,6 +657,7 @@ private:
 public:
 
   uint32_t loseAfterWrites = 0;
+  bool loseAfterClusterRemoval = false;
   bool staysLost = false;
 
   bool attach(const MothershipStoreIdentity& store, String *failure) override { return open(store, failure); }
@@ -674,7 +675,13 @@ public:
   }
   bool remove(const MothershipStoreIdentity& store, const String& family, const String& key, String *failure) override
   {
-    return open(store, failure) && db->remove(family, key, failure);
+    if (open(store, failure) == false || db->remove(family, key, failure) == false) return false;
+    if (loseAfterClusterRemoval && family == "clusters"_ctv)
+    {
+      loseAfterClusterRemoval = false;
+      lost = true;
+    }
+    return true;
   }
   bool listValues(const MothershipStoreIdentity& store, const String& family, Vector<String>& values, String *failure) override
   {
@@ -718,6 +725,24 @@ static void testClusterCreationSurvivesLostStoreAnswer(TestSuite& suite, const S
     suite.expect(registry.createCluster(cluster, &stored, &failure, nullptr, &mayBeStored) == false && mayBeStored == false &&
                      failure.equals("cluster already exists"_ctv),
                  "create_cluster_refusal_is_certain");
+
+    // A removal that ends between its two rows leaves the UUID of the removed
+    // cluster, which must never lead to a later cluster of the same name.
+    cluster.name = "reused-name"_ctv;
+    MothershipProdigyCluster removed = {}, successor = {};
+    const bool created = registry.createCluster(cluster, &removed, &failure);
+    backend.loseAfterClusterRemoval = true;
+    const bool interrupted = registry.removeCluster(cluster.name, &failure) == false;
+    { MothershipStoreSection section; }
+    const bool recreated = registry.createCluster(cluster, &successor, &failure);
+    String removedUUID = {}, successorUUID = {};
+    removedUUID.assignItoh(removed.clusterUUID);
+    successorUUID.assignItoh(successor.clusterUUID);
+    suite.expect(created && interrupted && recreated && removed.clusterUUID != successor.clusterUUID &&
+                     registry.getClusterByIdentity(removedUUID, read, &failure) == false && failure.equals("record not found"_ctv),
+                 "uuid_of_a_removed_cluster_never_names_its_successor");
+    suite.expect(registry.getClusterByIdentity(successorUUID, read, &failure) && read.clusterUUID == successor.clusterUUID,
+                 "uuid_of_the_successor_still_names_it");
   }
   MothershipInlineTidesDBStore::backend() = nullptr;
 }
@@ -1049,6 +1074,10 @@ static void testSecretStoreInterruptedRemoval(TestSuite& suite, const std::strin
     suite.expect(!store.remove(record.key, [] { return false; }, kept, failure) && store.push({record}, {}, outcomes, failure) && items.size() == 1 && items.contains(item),
                  "secret_store_refused_removal_keeps_the_item");
     suite.expect(store.remove(record.key, [] { return true; }, kept, failure) && !kept && items.empty(), "secret_store_removal_deletes_the_item");
+    // The answer to a removal that was carried out can be lost.
+    suite.expect(store.push({record}, {}, outcomes, failure) && items.size() == 1 &&
+                     !store.remove(record.key, [] { return false; }, kept, failure) && store.push({}, {}, outcomes, failure) && items.empty(),
+                 "secret_store_unconfirmed_removal_deletes_the_item_of_a_record_that_is_gone");
   }
   // Another Mothership's item is none of this one's business.
   {

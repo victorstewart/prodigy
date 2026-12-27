@@ -2501,6 +2501,30 @@ inline Result buildTaskResultFrame(Bytes& output, const Bytes& result)
   return buildMessageFrame(output, ContainerTopic::taskResult, result);
 }
 
+// The Neuron closes the stream on a frame of more pairs than this.
+inline constexpr std::size_t MaxMetricPairsPerFrame = 1024;
+
+namespace Detail {
+// Statistics payloads of at most MaxMetricPairsPerFrame pairs each, in order.
+// No metrics make one empty payload.
+template <typename MetricPairs>
+std::vector<Bytes> statisticsPayloads(const MetricPairs& metrics)
+{
+  std::vector<Bytes> payloads(1);
+  for (const auto& metric : metrics)
+  {
+    if (payloads.back().size() == MaxMetricPairsPerFrame * 16u)
+    {
+      payloads.emplace_back();
+    }
+    appendU64LE(payloads.back(), static_cast<std::uint64_t>(metric.key));
+    appendU64LE(payloads.back(), static_cast<std::uint64_t>(metric.value));
+  }
+  return payloads;
+}
+} // namespace Detail
+
+// Builds one frame and does not split it.
 template <typename MetricPairs>
 Result buildStatisticsFrame(Bytes& output, const MetricPairs& metrics)
 {
@@ -3133,10 +3157,22 @@ public:
     });
   }
 
+  // `output` holds several frames, in order, when there are more pairs than
+  // one frame may carry.
   template <typename MetricPairs>
   Result publishStatistics(Bytes& output, const MetricPairs& metrics) const
   {
-    return buildStatisticsFrame(output, metrics);
+    output.clear();
+    for (const Bytes& payload : Detail::statisticsPayloads(metrics))
+    {
+      Bytes frame;
+      if (const Result result = buildMessageFrame(frame, ContainerTopic::statistics, payload); result != Result::ok)
+      {
+        return result;
+      }
+      output.insert(output.end(), frame.begin(), frame.end());
+    }
+    return Result::ok;
   }
 
   Result acknowledgeCredentialsRefresh(Bytes& output) const
@@ -3368,17 +3404,10 @@ public:
   template <typename MetricPairs>
   void queueStatistics(const MetricPairs& metrics)
   {
-    Bytes payload;
-    for (const auto& metric : metrics)
+    for (Bytes& payload : Detail::statisticsPayloads(metrics))
     {
-      Detail::appendU64LE(payload, static_cast<std::uint64_t>(metric.key));
-      Detail::appendU64LE(payload, static_cast<std::uint64_t>(metric.value));
+      queuedResponses.push_back(MessageFrame {ContainerTopic::statistics, std::move(payload)});
     }
-
-    queuedResponses.push_back(MessageFrame {
-        ContainerTopic::statistics,
-        std::move(payload),
-    });
   }
 
   void queueCredentialsRefreshAck(void)

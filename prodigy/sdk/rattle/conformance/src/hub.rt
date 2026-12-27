@@ -176,6 +176,22 @@ fn resizes(checks: &mut Checks)
    let undeclared = checks.fixture("frame.healthy.undeclared.bin");
    checks.that("undeclared ready", hub.drain_outbound_bytes().ok() == Some(vec![undeclared]));
 
+   // Offered by no Rattle application, but a Neuron may still ask for a panel that the deployment plan declares.
+   let ignored = [ContainerTopic::ApplicationMetrics, ContainerTopic::Panel];
+   checks.that("unanswered topics", ignored.iter().all(|topic| matches!(hub.handle_frame(&message(*topic, b"any".as_slice())), Ok(it) if it.is_empty())));
+
+   // More pairs than one frame may carry become several frames.
+   let mut metrics = Vec::new();
+   for key in 0..2049u64
+   {
+      metrics.push(MetricPair { key, value: key });
+   }
+   hub.queue_statistics(&metrics);
+   hub.queue_statistics(&[]);
+   let split = hub.drain_outbound();
+   checks.that("split statistics", split.len() == 4 && [16384usize, 16384, 16, 0].iter().zip(split.iter()).all(|(size, it)| it.payload.len() == *size));
+   checks.that("split statistics in order", split.len() == 4 && split[1].payload[..8] == 1024u64.to_le_bytes() && split[2].payload[..8] == 2048u64.to_le_bytes());
+
    // Declared: it applies on adoption, and new connections hear the latest answer.
    let mut hub = new_hub(checks, Recorder::default());
    checks.that("bad timeouts", hub.declare_resize_adoption(0).is_err() && hub.declare_resize_adoption(601).is_err());

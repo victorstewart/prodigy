@@ -71,18 +71,41 @@ public:
     return client;
   }
 
-  ClientTlsMintResponse mint(void)
+  ClientTlsMintResponse mint(uint32_t validityDays = 0)
+  {
+    sendMint(validityDays);
+    ClientTlsMintResponse response = {};
+    if (minted(response) == false) response.failure.assign("no answer"_ctv);
+    return response;
+  }
+
+  void sendMint(uint32_t validityDays)
   {
     ClientTlsMintRequest request = {};
     request.applicationID = applicationID;
+    request.validityDays = validityDays;
     request.name.assign("client"_ctv);
     String serialized = {}, frame = {};
     BitseryEngine::serialize(serialized, request);
     mothership.wBuffer.clear();
     brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::mintClientTlsIdentity, serialized));
-    ClientTlsMintResponse response = {};
-    if (extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::mintClientTlsIdentity, response) == false) response.failure.assign("no answer"_ctv);
-    return response;
+  }
+
+  bool minted(ClientTlsMintResponse& response)
+  {
+    response = {};
+    return extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::mintClientTlsIdentity, response);
+  }
+
+  const Vector<ProdigyClientTrust>& clientTrusts(void) const { return brain.masterAuthorityRuntimeState.clientTrusts; }
+
+  // Lets a new generated authority announce itself, and then sign at `nowMs`.
+  bool rotateTo(TestBrain::TlsAuthorityStep step, int64_t nowMs)
+  {
+    TlsVaultFactoryUpsertRequest rotation = {};
+    rotation.mode = prodigyTlsVaultRotate;
+    rotation.defaultLeafValidityDays = 0; // The vault's own.
+    return upsert(rotation).success && acknowledge() == 2 && (step == TestBrain::TlsAuthorityStep::announced || (tick(nowMs) == step && acknowledge() == 2));
   }
 
   static TlsVaultFactoryUpsertRequest importing(const ApplicationTlsVaultFactory& material, CryptoScheme scheme)
@@ -893,7 +916,7 @@ static void testTlsAuthorityChangesDuringAnOverlap(TestSuite& suite)
 {
   using Step = TestBrain::TlsAuthorityStep;
   TlsVaultFactoryUpsertRequest settings = {}, rotation = {};
-  settings.defaultLeafValidityDays = 9;
+  settings.defaultLeafValidityDays = 20;
   rotation.mode = prodigyTlsVaultRotate;
   const int64_t nowMs = Time::now<TimeResolution::ms>();
   TlsVaultFixture app(suite);
@@ -908,7 +931,7 @@ static void testTlsAuthorityChangesDuringAnOverlap(TestSuite& suite)
                    TestBrain::pemBlocks(app.factory().rootCertPem, "CERTIFICATE").size() == 2 && TlsVaultFixture::allAcceptEachOther(app.inUse()),
                "tls_overlap_replaces_an_announced_authority");
   const ApplicationTlsVaultFactory second = TestBrain::newestTlsAuthority(app.factory());
-  suite.expect(app.upsert(settings).success && app.factory().defaultLeafValidityDays == 9 && TestBrain::newestTlsAuthority(app.factory()).rootCertPem.equals(second.rootCertPem) &&
+  suite.expect(app.upsert(settings).success && app.factory().defaultLeafValidityDays == 20 && TestBrain::newestTlsAuthority(app.factory()).rootCertPem.equals(second.rootCertPem) &&
                    TestBrain::tlsAuthorityStep(app.factory()) == Step::announced,
                "tls_overlap_announcement_survives_other_settings");
   suite.require(app.acknowledge() == 2 && app.tick(nowMs) == Step::crossed, "tls_overlap_crossed_fixture");
@@ -1063,4 +1086,309 @@ static void testTlsAuthorityIsReplacedAtOnce(TestSuite& suite)
   TlsVaultFixture empty(suite);
   rotation.mode = prodigyTlsVaultRotateAtOnce;
   suite.expect(empty.upsert(rotation).failure.equals("the application has no tls vault to rotate"_ctv) && empty.brain.tlsVaultFactoriesByApp.empty(), "tls_authority_at_once_needs_a_vault_to_rotate");
+}
+
+static TlsIdentity mintedClientIdentity(const ClientTlsMintResponse& response)
+{
+  TlsIdentity client = {};
+  client.certPem = response.certPem;
+  client.chainPem = response.chainPem;
+  return client;
+}
+
+// A client certificate for longer than the default stays trusted through a
+// rotation, and the record of it ends with it.
+static void testTlsRotationWaitsForLongLivedClients(TestSuite& suite)
+{
+  using Step = TestBrain::TlsAuthorityStep;
+  constexpr int64_t dayMs = int64_t(24) * 60 * 60 * 1000;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  for (const bool mintedWhileAnnounced : {false, true})
+  {
+    auto check = [&](const char *text) { return std::string(mintedWhileAnnounced ? "tls_client_trust_announced_" : "tls_client_trust_") + text; };
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.acknowledge() == 2, check("fixture"));
+    suite.expect(app.mint().success && app.mint(15).success && app.mint(1).success && app.clientTrusts().empty() && app.brain.requiredMasterAuthorityStateReaderVersion() == 0,
+                 check("default_validity_needs_no_record"));
+    if (mintedWhileAnnounced) suite.require(app.rotateTo(Step::announced, nowMs), check("announced"));
+    const ClientTlsMintResponse minted = app.mint(90);
+    const TlsIdentity client = mintedClientIdentity(minted);
+    suite.expect(minted.success && app.clientTrusts().size() == 1 && app.clientTrusts()[0].untilMs == minted.notAfterMs && app.brain.requiredMasterAuthorityStateReaderVersion() == 53,
+                 check("long_validity_is_recorded"));
+    suite.expect(app.mint(60).success && app.clientTrusts().size() == 1 && app.clientTrusts()[0].untilMs == minted.notAfterMs, check("keeps_the_latest_end"));
+    if (mintedWhileAnnounced) suite.require(app.tick(nowMs) == Step::crossed && app.acknowledge() == 2, check("crossed"));
+    else suite.require(app.rotateTo(Step::crossed, nowMs), check("crossed"));
+
+    suite.expect(TlsVaultFixture::accepts(client, app.issued()) && app.tick(nowMs + 20 * dayMs) == Step::crossed && app.acknowledge() == 2, check("outlasts_the_default"));
+    suite.expect(app.tick(nowMs - 30 * dayMs) == Step::crossed && app.clientTrusts().size() == 1, check("survives_a_clock_that_was_set_back"));
+    (void)app.acknowledge();
+    suite.expect(app.tick(minted.notAfterMs - 1000) == Step::crossed && app.acknowledge() == 2 && TlsVaultFixture::accepts(app.issued(), client, minted.notAfterMs - 1000),
+                 check("holds_to_its_end"));
+    suite.expect(app.tick(minted.notAfterMs + 1000) == Step::none && app.clientTrusts().empty() && app.brain.requiredMasterAuthorityStateReaderVersion() == 0, check("ends_with_it"));
+  }
+  {
+    // The clock was set back by a month between the mint and the switch.
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.acknowledge() == 2, "tls_client_trust_clock_fixture");
+    const ClientTlsMintResponse minted = app.mint(90);
+    suite.require(minted.success && app.rotateTo(Step::crossed, nowMs - 30 * dayMs), "tls_client_trust_clock_crossed");
+    suite.expect(app.tick(minted.notAfterMs - 1000) == Step::crossed && app.acknowledge() == 2 && app.tick(minted.notAfterMs + 1000) == Step::none,
+                 "tls_client_trust_ends_on_its_date_whatever_the_clock_did");
+  }
+  {
+    // Nothing is valid for longer than the authority that signed it.
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.mint(5000).success, "tls_client_trust_cap_fixture");
+    suite.expect(app.clientTrusts().size() == 1 && app.clientTrusts()[0].untilMs == TestBrain::tlsAuthorityNotAfterMs(app.factory()), "tls_client_trust_ends_with_the_authority");
+  }
+  {
+    // A rotation that is being written has counted the clients already.
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.acknowledge() == 2, "tls_client_trust_pending_fixture");
+    app.brain.holdRuntimePersistence = true;
+    TlsVaultFactoryUpsertRequest rotation = {};
+    rotation.mode = prodigyTlsVaultRotate;
+    app.send(rotation);
+    suite.expect(textContains(app.mint(90).failure, "durability pending") && app.clientTrusts().empty(), "tls_client_trust_waits_for_a_rotation_under_way");
+    app.finishWrites();
+    ClientTlsMintResponse response = {};
+    app.sendMint(90);
+    suite.expect(app.minted(response) == false, "tls_client_trust_is_answered_once_stored");
+    app.finishWrites();
+    suite.expect(app.minted(response) && response.success && app.clientTrusts().size() == 1, "tls_client_trust_is_answered_with_its_record");
+    app.sendMint(90);
+    app.finishWrites(false);
+    suite.expect(app.minted(response) && response.success == false && response.keyPem.empty(), "tls_client_trust_hands_out_nothing_that_was_not_stored");
+  }
+}
+
+// Clients minted under a default that was lowered since stay trusted through a
+// rotation too.
+static void testTlsRotationWaitsForClientsOfAHigherDefault(TestSuite& suite)
+{
+  using Step = TestBrain::TlsAuthorityStep;
+  constexpr int64_t dayMs = int64_t(24) * 60 * 60 * 1000;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  TlsVaultFactoryUpsertRequest higher = {}, lower = {};
+  higher.defaultLeafValidityDays = 90;
+  lower.defaultLeafValidityDays = 5;
+  for (const Step from : {Step::none, Step::announced, Step::crossed})
+  {
+    const char *names[] = {"none", "announced", "crossed"};
+    auto check = [&](const char *text) { return std::string("tls_lowered_default_") + names[int(from)] + "_" + text; };
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(higher).success && app.acknowledge() == 2, check("fixture"));
+    const ClientTlsMintResponse first = app.mint();
+    suite.require(from == Step::none || app.rotateTo(from, nowMs), check("fixture_step"));
+    const ClientTlsMintResponse second = app.mint();
+    suite.expect(first.success && second.success && app.clientTrusts().empty() && app.brain.requiredMasterAuthorityStateReaderVersion() == 0, check("higher_default_needs_no_record"));
+    suite.expect(app.upsert(lower).success && app.acknowledge() == 2 && app.clientTrusts().size() == (from == Step::crossed ? 2 : 1) && prodigyClientTrustsValid(app.clientTrusts()),
+                 check("records_each_root"));
+    suite.expect(app.brain.clientTrustUntilMs(app.factory()) >= second.notAfterMs && app.brain.clientTrustUntilMs(app.factory()) < second.notAfterMs + dayMs, check("records_the_date"));
+    const Vector<ProdigyClientTrust> recorded = app.clientTrusts();
+    suite.expect(app.upsert(lower).success && app.clientTrusts() == recorded, check("the_same_default_records_nothing"));
+    (void)app.acknowledge();
+    if (from == Step::announced) suite.require(app.tick(nowMs) == Step::crossed && app.acknowledge() == 2, check("crossed"));
+    else if (from == Step::none) suite.require(app.rotateTo(Step::crossed, nowMs), check("crossed"));
+    else suite.expect(app.rotateTo(Step::crossed, nowMs) == false, check("the_oldest_root_stays"));
+    const int64_t endMs = std::min(first.notAfterMs, second.notAfterMs) - dayMs;
+    (void)app.tick(nowMs + 10 * dayMs);
+    (void)app.acknowledge();
+    suite.expect(app.tick(endMs) == Step::crossed && TlsVaultFixture::accepts(app.issued(), mintedClientIdentity(first), endMs) &&
+                     TlsVaultFixture::accepts(app.issued(), mintedClientIdentity(second), endMs),
+                 check("clients_stay_trusted"));
+  }
+
+  TlsVaultFactoryUpsertRequest rotation = lower, atOnce = lower;
+  rotation.mode = prodigyTlsVaultRotate;
+  atOnce.mode = prodigyTlsVaultRotateAtOnce;
+  {
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(higher).success && app.acknowledge() == 2, "tls_lowered_default_rotated_fixture");
+    const ClientTlsMintResponse client = app.mint();
+    suite.expect(app.upsert(rotation).success && app.clientTrusts().size() == 1 && app.acknowledge() == 2 && app.tick(nowMs) == Step::crossed && app.acknowledge() == 2 &&
+                     app.tick(nowMs + 30 * dayMs) == Step::crossed && TlsVaultFixture::accepts(app.issued(), mintedClientIdentity(client), nowMs + 30 * dayMs),
+                 "tls_lowered_default_together_with_a_rotation");
+  }
+  {
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(higher).success && app.acknowledge() == 2, "tls_lowered_default_at_once_fixture");
+    suite.expect(app.upsert(atOnce).success && app.clientTrusts().empty(), "tls_lowered_default_at_once_ends_the_trust");
+  }
+  {
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(lower).success && app.upsert(higher).success, "tls_raised_default_fixture");
+    suite.expect(app.clientTrusts().empty(), "tls_raised_default_needs_no_record");
+    app.brain.holdRuntimePersistence = true;
+    app.send(lower);
+    suite.expect(textContains(app.mint().failure, "durability pending") && app.factory().defaultLeafValidityDays == 90, "tls_lowered_default_counts_no_later_client");
+    TlsVaultFactoryUpsertResponse response = {};
+    suite.expect(app.answered(response) == false, "tls_lowered_default_is_answered_once_stored");
+    app.finishWrites();
+    suite.expect(app.factory().defaultLeafValidityDays == 5 && app.clientTrusts().size() == 1, "tls_lowered_default_is_stored_with_its_record");
+  }
+}
+
+// Only two authorities overlap, so a second successor would end the trust in
+// clients of the first one.
+static void testTlsRotationNeverDropsRecordedClients(TestSuite& suite)
+{
+  using Step = TestBrain::TlsAuthorityStep;
+  constexpr int64_t dayMs = int64_t(24) * 60 * 60 * 1000;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  TlsVaultFactoryUpsertRequest rotation = {}, atOnce = {};
+  rotation.mode = prodigyTlsVaultRotate;
+  atOnce.mode = prodigyTlsVaultRotateAtOnce;
+  ApplicationTlsVaultFactory other = {};
+  String failure = {};
+  suite.require(generateApplicationTlsFactory(other, failure, CryptoScheme::p256), "tls_client_trust_import_fixture");
+  for (const bool byDate : {false, true})
+  {
+    auto check = [&](const char *text) { return std::string(byDate ? "tls_client_trust_later_" : "tls_client_trust_now_") + text; };
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.acknowledge() == 2, check("fixture"));
+    const TlsIdentity client = mintedClientIdentity(app.mint(90));
+    suite.require(app.rotateTo(Step::announced, nowMs), check("announced"));
+    suite.expect(app.rotateTo(Step::crossed, nowMs) && app.clientTrusts().size() == 1, check("an_announced_successor_can_be_replaced"));
+    suite.expect(app.mint(120).success && app.clientTrusts().size() == 2 && prodigyClientTrustsValid(app.clientTrusts()), check("records_both_roots"));
+
+    const uint64_t generation = app.factory().factoryGeneration;
+    const String until = TestBrain::utcTimeText(app.brain.clientTrustLostUntilMs(app.factory(), other, nowMs));
+    for (const TlsVaultFactoryUpsertRequest& request : {rotation, TlsVaultFixture::importing(other, CryptoScheme::p256)})
+    {
+      const TlsVaultFactoryUpsertResponse response = app.upsert(request);
+      suite.expect(response.success == false && textContains(response.failure, "still need the old root until 20") && textContains(response.failure, "dropOldAuthority") &&
+                       response.generatedRootKeyPem.empty() && app.factory().factoryGeneration == generation && app.clientTrusts().size() == 2,
+                   check("second_successor_is_refused"));
+    }
+    suite.expect(until.size() == 20, check("names_the_date"));
+    if (byDate)
+    {
+      for (ProdigyClientTrust& trust : app.brain.masterAuthorityRuntimeState.clientTrusts)
+        if (trust.untilMs < nowMs + 100 * dayMs) trust.untilMs = nowMs - 1;
+      suite.expect(app.upsert(rotation).success && app.clientTrusts().size() == 1 && TestBrain::tlsAuthorityStep(app.factory()) == Step::announced, check("goes_on_after_the_date"));
+    }
+    else
+    {
+      suite.expect(app.upsert(atOnce).success && app.clientTrusts().empty() && app.acknowledge() == 2 && TlsVaultFixture::accepts(app.issued(), client) == false,
+                   check("at_once_ends_the_trust_on_purpose"));
+    }
+  }
+
+  // An authority is renewed before it ends, whoever needs the one before it.
+  TlsVaultFixture app(suite);
+  suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.acknowledge() == 2 && app.mint(3000).success && app.rotateTo(Step::crossed, nowMs), "tls_client_trust_automatic_fixture");
+  const uint64_t generation = app.factory().factoryGeneration;
+  app.lifecycle().rootNotBeforeMs = app.lifecycle().rootNotAfterMs = 0;
+  app.lifecycle().intermediateNotBeforeMs = nowMs - 700 * dayMs;
+  app.lifecycle().intermediateNotAfterMs = nowMs + 300 * dayMs;
+  app.lifecycle().nextRenewAtMs = 1;
+  suite.expect(app.tick(nowMs) == Step::crossed && app.factory().factoryGeneration == generation && app.clientTrusts().size() == 1, "tls_client_trust_holds_back_an_automatic_renewal");
+  app.lifecycle().intermediateNotBeforeMs = nowMs - 900 * dayMs;
+  app.lifecycle().intermediateNotAfterMs = nowMs + 100 * dayMs;
+  suite.expect(app.tick(nowMs) == Step::announced && app.clientTrusts().empty() && TlsVaultFixture::allAcceptEachOther(app.inUse()), "tls_client_trust_never_blocks_an_automatic_renewal_for_good");
+}
+
+// Whoever is master next has to know it too.
+static void testTlsClientTrustOutlivesTheMaster(TestSuite& suite)
+{
+  using Step = TestBrain::TlsAuthorityStep;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  {
+    TlsVaultFixture former(suite), app(suite);
+    suite.require(former.upsert(TlsVaultFactoryUpsertRequest {}).success && former.mint(90).success, "tls_client_trust_successor_fixture");
+    const int64_t untilMs = former.clientTrusts()[0].untilMs;
+    ProdigyPersistentMasterAuthorityPackage package = {}, stored = {};
+    former.brain.capturePersistentMasterAuthorityPackage(package);
+    String bytes = {};
+    BitseryEngine::serialize(bytes, package);
+    suite.require(BitseryEngine::deserializeSafe(bytes, stored), "tls_client_trust_successor_package");
+    app.factory() = stored.tlsVaultFactoriesByApp[TlsVaultFixture::applicationID];
+    app.brain.masterAuthorityRuntimeState = stored.runtimeState;
+    for (ContainerView& copy : app.copies)
+    {
+      copy.hasCredentialBundle = true;
+      copy.credentialBundle = {};
+      copy.credentialBundle.tlsIdentities.push_back(app.issued());
+    }
+    suite.expect(app.rotateTo(Step::crossed, nowMs) && app.tick(untilMs - 1000) == Step::crossed && app.acknowledge() == 2 && app.tick(untilMs + 1000) == Step::none,
+                 "tls_client_trust_is_kept_by_the_next_master");
+  }
+
+  TestNeuron self;
+  self.uuid = 0x7751;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+  {
+    TlsVaultFixture app(suite);
+    auto& brain = app.brain;
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success, "tls_client_trust_peer_fixture");
+    BrainView peer = {};
+    peer.uuid = 0x7752;
+    peer.boottimens = 7752;
+    peer.version = ProdigyBinaryVersion;
+    peer.connected = peer.isFixedFile = peer.registrationFresh = true;
+    peer.fslot = 23;
+    brain.brains.insert(&peer);
+    brain.nBrains = 2;
+    brain.servedTopology.emplace();
+    for (uint128_t uuid : {uint128_t(self.uuid), peer.uuid})
+    {
+      auto& member = brain.servedTopology->machines.emplace_back();
+      member.uuid = uuid;
+      member.isBrain = true;
+    }
+    const uint64_t supported = brain.prodigyBrainSupportedCapabilities(&peer);
+    const auto acknowledge = [&](uint64_t capabilities) {
+      String frame = {};
+      brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeCapabilities, capabilities));
+      peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+    };
+    acknowledge(supported & ~ProdigyClientTrustCapability);
+    suite.expect((supported & ProdigyClientTrustCapability) != 0 && textContains(app.mint(90).failure, "more than 15 days has to be recorded on every Brain") && app.clientTrusts().empty() &&
+                     app.mint(15).success && brain.peerCanReceiveMasterAuthorityState(&peer),
+                 "tls_client_trust_is_not_promised_with_an_earlier_brain");
+    acknowledge(supported);
+    ClientTlsMintResponse response = {};
+    app.sendMint(90);
+    suite.expect(app.clientTrusts().size() == 1 && app.minted(response) == false, "tls_client_trust_waits_for_the_other_brain");
+    auto& tracking = brain.masterAuthorityReplicationByPeer[&peer];
+    tracking.uuid = peer.uuid;
+    tracking.bootNs = peer.boottimens;
+    tracking.ioGeneration = peer.ioGeneration;
+    tracking.transportEpoch = peer.transportEpoch;
+    tracking.fileSlot = peer.fslot;
+    tracking.acknowledgedGeneration = brain.masterAuthorityRuntimeState.generation;
+    tracking.acknowledgedTransitionDigest.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+    brain.observeAuthorityCommits();
+    suite.expect(app.minted(response) && response.success && response.keyPem.size() > 0, "tls_client_trust_is_promised_once_every_brain_has_it");
+    TlsVaultFactoryUpsertRequest lower = {};
+    TlsVaultFactoryUpsertResponse changed = {};
+    lower.defaultLeafValidityDays = 9;
+    app.send(lower);
+    suite.expect(app.answered(changed) == false, "tls_lowered_default_waits_for_the_other_brain");
+    tracking.acknowledgedGeneration = brain.masterAuthorityRuntimeState.generation;
+    brain.observeAuthorityCommits();
+    suite.expect(app.answered(changed) && changed.success && changed.effectiveLeafValidityDays == 9, "tls_lowered_default_is_answered_once_every_brain_has_its_record");
+    lower.defaultLeafValidityDays = 8;
+    app.send(lower);
+    brain.observeAuthorityCommits(Time::msSinceBoot() + 60'000);
+    suite.expect(app.answered(changed) && changed.success == false && textContains(changed.failure, "is unknown"), "tls_lowered_default_is_not_promised_without_a_receipt");
+    acknowledge(supported & ~ProdigyClientTrustCapability);
+    lower.defaultLeafValidityDays = 7;
+    changed = app.upsert(lower);
+    suite.expect(changed.success == false && textContains(changed.failure, "cannot be lowered from 8 now") && app.factory().defaultLeafValidityDays == 8, "tls_lowered_default_is_refused_with_an_earlier_brain");
+    lower.defaultLeafValidityDays = 30;
+    suite.expect(app.upsert(lower).success, "tls_raised_default_needs_no_brain");
+    acknowledge(supported);
+    app.sendMint(90);
+    brain.observeAuthorityCommits(Time::msSinceBoot() + 60'000);
+    suite.expect(app.minted(response) && response.success == false && textContains(response.failure, "mint it again") && response.keyPem.empty(), "tls_client_trust_is_not_promised_without_a_receipt");
+    acknowledge(supported & ~ProdigyClientTrustCapability);
+    suite.expect(brain.peerCanReceiveMasterAuthorityState(&peer) == false, "tls_client_trust_is_not_sent_to_an_earlier_brain");
+    brain.masterAuthorityReplicationByPeer.clear();
+    brain.brains.clear();
+    brain.nBrains = 1;
+  }
+  thisNeuron = previousNeuron;
 }

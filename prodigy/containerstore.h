@@ -826,6 +826,18 @@ public:
     Filesystem::openReadAtClose(-1, pathForContainerImage(deploymentID), containerBlob);
   }
 
+  // Worker-thread only. Reads the image that a plan names, or fails if the
+  // stored file is another one, damaged or gone.
+  static bool readAppArtifact(uint64_t deploymentID, const String& expectedDigest, uint64_t expectedBytes, String& containerBlob)
+  {
+    get(deploymentID, containerBlob);
+    String digest = {};
+    if (expectedBytes > 0 && containerBlob.size() == expectedBytes &&
+        (expectedDigest.empty() || (prodigyComputeSHA256Hex(containerBlob, digest) && digest.equals(expectedDigest)))) return true;
+    containerBlob.reset();
+    return false;
+  }
+
   static bool store(
       uint64_t deploymentID,
       const String& containerBlob,

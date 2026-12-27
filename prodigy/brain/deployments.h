@@ -1771,6 +1771,8 @@ public:
   {
     if (!statelessPlannedStopDrains(*owner, *container)) return false;
     container->replacementTCPDrain = plannedStopSuccessorDeploymentID(*owner);
+    // Overrides an earlier stop that this member was still returning from.
+    container->replacementRestoring = container->replacementRestoreHeld = false;
     if (thisBrain->replacementTCPHasSuccessor(container))
     {
       thisBrain->plannedStopDrains += 1;
@@ -13403,6 +13405,22 @@ public:
     return work;
   }
 
+  // A container that is stopping has returned its fragment, but its network
+  // device and its address keep it until the process is gone, and a launch
+  // given the same one fails on the Neuron. Take another while there is one.
+  static uint8_t takeContainerFragment(Machine *machine)
+  {
+    const std::bitset<256> reserved = thisBrain->containerFragmentReservations(machine->uuid);
+    std::bitset<256> occupied = reserved;
+    for (const auto& [uuid, container] : thisBrain->containers)
+    {
+      (void)uuid;
+      if (container != nullptr && container->machine == machine) occupied.set(container->fragment);
+    }
+    const uint8_t fragment = machine->getContainerFragment(occupied);
+    return fragment != 0 ? fragment : machine->getContainerFragment(reserved);
+  }
+
   void scheduleStatelessConstruction(Machine *machine, ApplicationLifetime lifetime)
   {
     toSchedule.push_back(planStatelessConstruction(machine, lifetime));
@@ -18280,7 +18298,7 @@ public:
             container->state = ContainerState::scheduled;
             container->remainingSubscriberCapacity = plan.minimumSubscriberCapacity;
 
-            container->fragment = machine->getContainerFragment(thisBrain->containerFragmentReservations(machine->uuid));
+            container->fragment = takeContainerFragment(machine);
             if (container->fragment == 0)
             {
               basics_log("container fragment allocation returned reserved fragment zero\n");
@@ -23747,6 +23765,11 @@ public:
     {
       if (report.rolloutHold.size() > 0) report.rolloutHold.append("; "_ctv);
       report.rolloutHold.append(unprovenReservationWait);
+    }
+    if (thisBrain != nullptr && thisBrain->imagesDamaged.contains(plan.config.deploymentID()))
+    {
+      if (report.rolloutHold.size() > 0) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append("the image stored on the master Brain is missing or damaged: a copy is requested from the other Brains, and new containers fail to launch while none has a good one; check that machine's disk"_ctv);
     }
     reportLaunchHold(report, credentialHold, credentialHoldSinceMs);
     reportLaunchHold(report, launchRecordHold, launchRecordHoldSinceMs);

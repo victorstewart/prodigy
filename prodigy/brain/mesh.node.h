@@ -90,8 +90,8 @@ public:
     return false;
   }
 
-  // True while this advertiser is about to stop: a client that can be paired
-  // with another one is.
+  // True while this advertiser is about to stop or its retirement is planned:
+  // a client that can be paired with another one is.
   virtual bool leavingService(void) const { return false; }
 
   // True when this advertiser may not be paired with `subscriber`: a member

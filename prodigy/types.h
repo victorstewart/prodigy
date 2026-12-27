@@ -5603,8 +5603,10 @@ static constexpr uint64_t ProdigyAuthorityElectionYieldCapability = uint64_t(1) 
 static constexpr uint64_t ProdigyIssuedOSUpdatesCapability = uint64_t(1) << 48;
 // The peer decodes a v52 authority snapshot, which names the shard groups that are being added.
 static constexpr uint64_t ProdigyShardGrowthCapability = uint64_t(1) << 49;
+// The peer decodes a v53 authority snapshot, which says how long minted client certificates need a vault's root.
+static constexpr uint64_t ProdigyClientTrustCapability = uint64_t(1) << 50;
 // The peer decodes the fleet state and a plan that carries a fleet section.
-static constexpr uint64_t ProdigyFleetCapability = uint64_t(1) << 50;
+static constexpr uint64_t ProdigyFleetCapability = uint64_t(1) << 51;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -13001,6 +13003,42 @@ static inline bool prodigySupersededMembersValid(const Vector<ProdigySupersededM
   return members.size() <= prodigyShardGrowthMaximumRecords;
 }
 
+// How long client certificates that were minted for longer than their vault's
+// default need the root that they were minted under.
+struct ProdigyClientTrust {
+  uint16_t applicationID = 0;
+  // The first half of the SHA-256 digest of the root's public key.
+  uint128_t rootKeyDigest = 0;
+  int64_t untilMs = 0;
+
+  bool operator==(const ProdigyClientTrust&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyClientTrust& trust)
+{
+  serializer.value2b(trust.applicationID);
+  serializer.value16b(trust.rootKeyDigest);
+  serializer.value8b(trust.untilMs);
+}
+
+// A vault trusts two roots at most, and there are 65535 application IDs.
+constexpr inline uint32_t prodigyClientTrustMaximumRecords = 2 * 65536;
+
+// One per root, in the order of the applications and digests.
+static inline bool prodigyClientTrustsValid(const Vector<ProdigyClientTrust>& trusts)
+{
+  const ProdigyClientTrust *last = nullptr;
+  for (const ProdigyClientTrust& trust : trusts)
+  {
+    if (trust.applicationID == 0 || trust.rootKeyDigest == 0 || trust.untilMs <= 0 ||
+        (last && (trust.applicationID < last->applicationID ||
+                  (trust.applicationID == last->applicationID && trust.rootKeyDigest <= last->rootKeyDigest)))) return false;
+    last = &trust;
+  }
+  return trusts.size() <= prodigyClientTrustMaximumRecords;
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -13087,6 +13125,8 @@ public:
   // Version-52 tail.
   Vector<ProdigyShardGrowth> shardGrowths;
   Vector<ProdigySupersededMember> supersededMembers;
+  // Version-53 tail.
+  Vector<ProdigyClientTrust> clientTrusts;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -13109,6 +13149,7 @@ public:
         osUpdateStop != other.osUpdateStop ||
         shardGrowths != other.shardGrowths ||
         supersededMembers != other.supersededMembers ||
+        clientTrusts != other.clientTrusts ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
@@ -14600,7 +14641,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // they superseded, written only while there are any. It also carries the
   // stopped OS update and the compaction, if any.
   constexpr uint64_t shardGrowthVersion = 52;
-  constexpr uint64_t explicitVersion = shardGrowthVersion;
+  // Version 53 appends how long minted client certificates need the root of
+  // their vault, written only while any does. It also carries all of the above.
+  constexpr uint64_t clientTrustVersion = 53;
+  constexpr uint64_t explicitVersion = clientTrustVersion;
   static_assert(explicitVersion == prodigyMasterAuthorityStateReaderVersion, "the upgrade contract must declare the newest layout");
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -14717,15 +14761,18 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     const bool frozen = state.provisioningFreeze.active();
     if (!operatorDevicesValid(state.operatorDevices) || !operatorIssuesValid(state.operatorIssues) ||
         (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid() ||
-        !prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers)) return;
+        !prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers) ||
+        !prodigyClientTrustsValid(state.clientTrusts)) return;
+    const bool clientsTrusted = !state.clientTrusts.empty();
     const bool growing = !state.shardGrowths.empty() || !state.supersededMembers.empty();
     const bool hasDevices = !state.operatorDevices.empty();
     const bool osUpdateStopped = state.osUpdateStop.active();
     const bool compacted = state.transportCredentialsCompactedThrough != 0;
-    if (growing || compacted || osUpdateStopped || hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
+    if (clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = growing ? shardGrowthVersion
+      version = clientsTrusted ? clientTrustVersion
+                : growing ? shardGrowthVersion
                 : compacted ? credentialCompactionVersion
                 : osUpdateStopped ? osUpdateStopVersion
                 : hasDevices ? operatorDevicesVersion
@@ -15490,6 +15537,20 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.shardGrowths.clear();
     state.supersededMembers.clear();
   }
+  if (version >= clientTrustVersion)
+  {
+    serializer.container(state.clientTrusts, prodigyClientTrustMaximumRecords,
+        [](auto& nested, ProdigyClientTrust& trust) { nested.object(trust); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v53 record exists only to carry one.
+      if (!prodigyClientTrustsValid(state.clientTrusts) || (version == clientTrustVersion && state.clientTrusts.empty()))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.clientTrusts.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.

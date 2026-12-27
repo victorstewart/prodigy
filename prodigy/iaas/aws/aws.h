@@ -3036,13 +3036,21 @@ public:
     {
       appendPreflightFailure(failures, stepFailure);
     }
+    // A policy may allow termination only for instances that Prodigy tagged,
+    // so the answer for any other instance says nothing.
     String existingInstanceID = {};
     for (const String& block : instances)
     {
-      if (awsExtractXMLValue(block, "instanceId", existingInstanceID))
+      String app = {};
+      if (awsExtractTagValue(block, "app"_ctv, app) && app == "prodigy"_ctv &&
+          awsExtractXMLValue(block, "instanceId", existingInstanceID))
       {
         break;
       }
+    }
+    if (existingInstanceID.size() == 0 && preflight.notChecked != nullptr)
+    {
+      preflight.notChecked->assign("aws permission for TerminateInstances was not checked: the region has no instance with the tag app=prodigy to try it on"_ctv);
     }
     if (existingInstanceID.size() > 0 && co_await dryRunTerminateInstances(coro, existingInstanceID, stepFailure) == false)
     {

@@ -306,6 +306,22 @@ static inline void mothershipCountryDisplayFromKey(const String& key, String& di
   {
     display.assign("New Zealand"_ctv);
   }
+  else if (key.equal("indonesia"_ctv))
+  {
+    display.assign("Indonesia"_ctv);
+  }
+  else if (key.equal("malaysia"_ctv))
+  {
+    display.assign("Malaysia"_ctv);
+  }
+  else if (key.equal("thailand"_ctv))
+  {
+    display.assign("Thailand"_ctv);
+  }
+  else if (key.equal("bahrain"_ctv))
+  {
+    display.assign("Bahrain"_ctv);
+  }
   else if (key.equal("norway"_ctv))
   {
     display.assign("Norway"_ctv);
@@ -650,16 +666,22 @@ static inline bool mothershipResolveAwsRegionCountry(const String& region, Strin
       {"eu-south-2",     "spain"             },
       {"af-south-1",     "southafrica"       },
       {"me-central-1",   "unitedarabemirates"},
+      {"me-south-1",     "bahrain"           },
       {"il-central-1",   "israel"            },
       {"ap-south-1",     "india"             },
       {"ap-south-2",     "india"             },
       {"ap-east-1",      "hongkong"          },
+      {"ap-east-2",      "taiwan"            },
       {"ap-northeast-1", "japan"             },
       {"ap-northeast-2", "southkorea"        },
       {"ap-northeast-3", "japan"             },
       {"ap-southeast-1", "singapore"         },
       {"ap-southeast-2", "australia"         },
-      {"ap-southeast-4", "australia"         }
+      {"ap-southeast-3", "indonesia"         },
+      {"ap-southeast-4", "australia"         },
+      {"ap-southeast-5", "malaysia"          },
+      {"ap-southeast-6", "newzealand"        },
+      {"ap-southeast-7", "thailand"          }
   };
 
   countryKey.clear();
@@ -1410,8 +1432,20 @@ static inline bool mothershipParseMemoryTextMB(const String& text, uint32_t& mem
     return false;
   }
 
+  // "1,952 GiB": a comma before exactly three digits only groups them.
+  auto digitAt = [&](uint64_t index) {
+    return index < text.size() && std::isdigit(static_cast<unsigned char>(text[index]));
+  };
   String ownedText = {};
-  ownedText.assign(text);
+  for (uint64_t index = 0; index < text.size(); ++index)
+  {
+    const bool groups = text[index] == ',' && index > 0 && digitAt(index - 1) && digitAt(index + 1) &&
+                        digitAt(index + 2) && digitAt(index + 3) && digitAt(index + 4) == false;
+    if (groups == false)
+    {
+      ownedText.append(text[index]);
+    }
+  }
   char *end = nullptr;
   double value = std::strtod(ownedText.c_str(), &end);
   if (end == nullptr || end == ownedText.c_str() || std::isfinite(value) == false || value <= 0.0)
@@ -1477,6 +1511,18 @@ static inline uint32_t mothershipParseNetworkPerformanceMbps(const String& perfo
   if (end == performanceText.c_str() || std::isfinite(value) == false || value <= 0.0)
   {
     return 0;
+  }
+
+  // "4x 100 Gigabit": four network cards of 100 each.
+  if (*end == 'x' || *end == 'X')
+  {
+    char *speed = end + 1;
+    const double perCard = std::strtod(speed, &end);
+    if (end == speed || std::isfinite(perCard) == false || perCard <= 0.0)
+    {
+      return 0;
+    }
+    value *= perCard;
   }
 
   String suffix = {};
