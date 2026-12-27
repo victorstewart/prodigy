@@ -876,7 +876,9 @@ static void testPlanDirectoryResolves(TestSuite& suite, Mothership& mothership, 
     DeploymentPlan plan = {};
     String failure = {};
     const std::string argument = "@" + path;
-    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", argument.c_str(), plan, failure);
+    // A plan for a fleet is prepared once and sent to its clusters.
+    MothershipFleetScopeRequest scope = {};
+    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", argument.c_str(), plan, failure, true, &scope);
     bool resolved = parsed && plan.config.applicationID != 0 && reservedID(plan.config.applicationID);
     uint32_t services = 0;
     auto check = [&](uint64_t service, const char *kind) {
