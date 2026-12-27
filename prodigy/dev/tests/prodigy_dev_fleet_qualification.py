@@ -50,7 +50,9 @@ def fields(line):
 class Mothership:
     def __init__(self, binary, evidence):
         self.binary, self.evidence, self.count = binary, evidence, 0
-        self.environment = {**os.environ, 'PRODIGY_MOTHERSHIP_TIDESDB_PATH': str(evidence / 'mothership.tidesdb')}
+        # The evidence may be on a mount shared with the host, where Mothership's socket cannot be.
+        self.state = pathlib.Path(tempfile.mkdtemp(prefix='prodigy-fleet-qualification.', dir='/run')) / 'mothership.tidesdb'
+        self.environment = {**os.environ, 'PRODIGY_MOTHERSHIP_TIDESDB_PATH': str(self.state)}
 
     def __call__(self, *arguments, timeout=60, check=True):
         self.count += 1
@@ -475,6 +477,8 @@ class Qualification:
         for name, cluster in self.fleet.clusters.items():
             self.mothership('removeCluster', name, check=False, timeout=180)
             self.expect(not cluster.workspace.exists(), f'{name} leaves nothing behind')
+        with contextlib.suppress(OSError):
+            shutil.copy(self.mothership.state / 'daemon' / 'daemon.log', self.evidence / 'mothership-daemon.log')
 
 
 def main():
