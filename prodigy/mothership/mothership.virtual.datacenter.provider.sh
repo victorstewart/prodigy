@@ -3425,9 +3425,14 @@ test_internet_join_locked()
    ${site} ip -6 addr replace "${site_transit6}::2/64" nodad dev internet
    ${site} ip addr replace "${site_transit4}.2/30" dev internet
    ${site} ip link set internet up
-   # A flow stays on one machine while its machines stay the same.
-   ${site} sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
-      net.ipv4.fib_multipath_hash_policy=1 net.ipv6.fib_multipath_hash_policy=1
+   # A flow stays on one machine while its machines stay the same. A kernel
+   # built without IPv4 multipath has no IPv4 policy, and sends all IPv4 to the
+   # first machine that announces it.
+   ${site} sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv6.fib_multipath_hash_policy=1
+   if ${site} test -e /proc/sys/net/ipv4/fib_multipath_hash_policy
+   then
+      ${site} sysctl -q -w net.ipv4.fib_multipath_hash_policy=1
+   fi
    ${site} ip -6 route replace default via "${site_transit6}::1" dev internet
    ${site} ip route replace default via "${site_transit4}.1" dev internet
 
