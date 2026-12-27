@@ -14686,6 +14686,11 @@ public:
   void resetCopyFetches()
   {
     copiesLackedAtPromotion.clear();
+    // An acceptance can be the only durable reference to a task. Include it
+    // before a follower's first reconciliation can cull the last copy.
+    if (weAreMaster)
+      for (const auto& [id, task] : masterAuthorityRuntimeState.taskExecutions)
+        if (!task.terminal() && lacksCopyOf(id)) copiesLackedAtPromotion.insert(id);
     imagesLacked.clear();
     imagesDamaged.clear();
     copyFetches.clear();
@@ -14699,15 +14704,63 @@ public:
     return fetch != copyFetches.end() && !fetch->second.holders.empty();
   }
 
+  bool everyBrainReportedCopies() const
+  {
+    ClusterTopology topology = {};
+    if (!nBrains || !loadAuthoritativeClusterTopology(topology) || clusterTopologyBrainCount(topology) != nBrains)
+      return false;
+    bytell_hash_set<uint128_t> identities;
+    for (const auto& member : topology.machines)
+    {
+      if (!member.isBrain) continue;
+      if (!member.uuid || !identities.insert(member.uuid).second) return false;
+      if (clusterMachineMatchesThisBrain(member)) continue;
+      BrainView *peer = brainPeerForTopologyMember(member);
+      if (!peerSocketActive(peer) || peer->quarantined || !peer->registrationFresh ||
+          !copyInventoryReporters.contains(member.uuid)) return false;
+    }
+    return identities.contains(selfBrainUUID());
+  }
+
+  static constexpr auto lostTaskPlanReason = "task plan was lost"_ctv;
+
   // A version without a plan counts as gone only once every other Brain has
   // sent its inventory and none holds a copy.
   void forgetCopiesNoBrainHolds()
   {
     if (copiesLackedAtPromotion.empty() || copyInventoryReporters.size() + 1 < nBrains) return;
     Vector<uint64_t> gone = {};
+    std::optional<bool> allReported;
+    bool failedTask = false;
     for (uint64_t deploymentID : copiesLackedAtPromotion)
-      if (!copyHeldElsewhere(deploymentID)) gone.push_back(deploymentID);
+    {
+      if (copyHeldElsewhere(deploymentID)) continue;
+      auto task = masterAuthorityRuntimeState.taskExecutions.find(deploymentID);
+      if (task != masterAuthorityRuntimeState.taskExecutions.end() && !task->second.terminal() && lacksCopyOf(deploymentID))
+      {
+        // An assigned attempt may still have an outcome at a Neuron. A
+        // missing plan alone cannot authorize another run of that attempt.
+        auto& record = task->second;
+        if (!isActiveMaster() || recoveringPersistedNeuronInventory || !taskReadyForAdmission(deploymentID, record) ||
+            pendingMothershipSpinArtifacts.contains(deploymentID)) continue;
+        if (!allReported) allReported = everyBrainReportedCopies();
+        if (!*allReported) continue;
+        if (!failedTask && masterAuthorityGenerationExhaustedInTerm()) return;
+        const int64_t now = Time::now<TimeResolution::ms>();
+        if (!taskExecutionTransition(record, TaskExecutionState::failed, now)) continue;
+        record.hasFinalAttempt = true;
+        auto& failure = record.finalAttempt;
+        failure.state = record.state;
+        failure.acceptedAtMs = record.acceptedAtMs;
+        failure.completedAtMs = failure.termination.observedAtMs = now;
+        failure.termination.kind = TaskTerminationKind::startupFailed;
+        failure.termination.summary.assign(lostTaskPlanReason);
+        failedTask = true;
+      }
+      gone.push_back(deploymentID);
+    }
     for (uint64_t deploymentID : gone) copiesLackedAtPromotion.erase(deploymentID);
+    if (failedTask) noteMasterAuthorityRuntimeStateChanged();
   }
 
   // Whether a Brain is known to hold a copy, or one that is connected has yet
@@ -27610,7 +27663,11 @@ public:
   // plan is installed. Only that unstarted execution may resume admission.
   bool taskReadyForAdmission(uint64_t id, const TaskExecutionRecord& record, bool installed = false) const
   {
-    return record.executionID == id && record.state == TaskExecutionState::accepted &&
+    const bool lostBeforeLaunch = !installed && record.state == TaskExecutionState::failed &&
+        record.hasFinalAttempt && !record.finalAttempt.attemptNumber &&
+        record.finalAttempt.termination.kind == TaskTerminationKind::startupFailed &&
+        record.finalAttempt.termination.summary.equals(lostTaskPlanReason);
+    return record.executionID == id && (record.state == TaskExecutionState::accepted || lostBeforeLaunch) &&
            !record.currentAttemptNumber && !record.attemptsStarted &&
            (installed || (!deployments.contains(id) && !deploymentPlans.contains(id)));
   }
@@ -27619,7 +27676,8 @@ public:
   {
     const auto& executions = masterAuthorityRuntimeState.taskExecutions;
     auto it = executions.find(pending.deploymentID);
-    return it != executions.end() && taskReadyForAdmission(pending.deploymentID, it->second, installed) &&
+    return it != executions.end() && it->second.state == TaskExecutionState::accepted &&
+           taskReadyForAdmission(pending.deploymentID, it->second, installed) &&
            it->second.acceptedAtMs == pending.taskAcceptedAtMs && it->second.fingerprint == pending.taskFingerprint;
   }
 
@@ -30890,6 +30948,7 @@ public:
     brain->isNonBlocking = true;
     brain->currentStreamAccepted = true;
     brain->registrationFresh = false;
+    copyInventoryReporters.erase(brain->uuid);
     brain->noteTransportActivated();
     forgetUpdateSelfIssuesCarriedByRetiredStream(brain);
     PRODIGY_DEBUG_LOG(
@@ -31179,6 +31238,7 @@ public:
 
         brain->currentStreamAccepted = false;
         brain->connected = true;
+        copyInventoryReporters.erase(brain->uuid);
         brain->noteTransportActivated();
         forgetUpdateSelfIssuesCarriedByRetiredStream(brain);
         brain->registrationFresh = false;
@@ -59147,6 +59207,16 @@ public:
             deploymentIDs.insert(deploymentID);
           }
 
+          // A new inventory supersedes a previous claim, even if that
+          // peer disconnected before it could send the task plan.
+          for (auto& [id, fetch] : copyFetches)
+          {
+            if (deploymentIDs.contains(id) || !copiesLackedAtPromotion.contains(id) ||
+                !masterAuthorityRuntimeState.taskExecutions.contains(id)) continue;
+            auto holder = std::find(fetch.holders.begin(), fetch.holders.end(), bv->uuid);
+            if (holder != fetch.holders.end()) fetch.holders.erase(holder);
+          }
+
           uint64_t before = bv->wBuffer.size();
 
           ClusterTopology authoritativeTopology = {};
@@ -70028,7 +70098,7 @@ public:
                 delete deployment;
                 return;
               }
-              if (boundedAuthorityEffects() && !pending->taskAdmissionGeneration)
+              if (!existing.terminal() && boundedAuthorityEffects() && !pending->taskAdmissionGeneration)
               {
                 pending->taskAdmissionGeneration = masterAuthorityRuntimeState.generation;
                 pending->taskAcceptedAtMs = existing.acceptedAtMs;
@@ -70136,7 +70206,7 @@ public:
             if (boundedAuthorityEffects())
             {
               auto prior = masterAuthorityRuntimeState.taskExecutions.find(deploymentID);
-              const bool create = prior == masterAuthorityRuntimeState.taskExecutions.end();
+              const bool create = prior == masterAuthorityRuntimeState.taskExecutions.end() || prior->second.terminal();
               if (create && masterAuthorityGenerationExhaustedInTerm())
               {
                 rejectInvalidPlan("master authority generation is exhausted"_ctv);
@@ -70157,8 +70227,10 @@ public:
             const ProdigyMasterAuthorityRuntimeState previousRuntimeState = masterAuthorityRuntimeState;
             const bool previousDurable = masterAuthorityRuntimeStateDurable;
             const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
-            // A retry keeps the acceptance it resumes.
-            masterAuthorityRuntimeState.taskExecutions.emplace(record.executionID, record);
+            // A retry keeps an open acceptance. A lost plan requires a new
+            // acceptance after the immutable specification matched above.
+            auto [prior, inserted] = masterAuthorityRuntimeState.taskExecutions.emplace(record.executionID, record);
+            if (!inserted && prior->second.terminal()) prior->second = record;
             const uint64_t authorityEpoch = masterAuthorityEpoch;
             const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
             const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;

@@ -1196,6 +1196,124 @@ static void testBoundedApplicationID(Suite& suite)
 #include "authority_enrollment_store_tests.h"
 #include "authority_enrollment_storage_tests.h"
 
+static void testTaskPlanRecovery(Suite& suite)
+{
+  DeploymentPlan plan = {};
+  plan.config.type = ApplicationType::task;
+  plan.config.applicationID = 125;
+  plan.config.versionID = 7;
+  const uint64_t id = plan.config.deploymentID();
+  TaskExecutionRecord task = {};
+  task.executionID = id;
+  task.applicationID = plan.config.applicationID;
+  task.versionID = plan.config.versionID;
+  task.acceptedAtMs = task.updatedAtMs = 123;
+  task.fingerprint.assign("task-plan-identity"_ctv);
+  auto promote = [&](EffectProbeBrain& brain, unsigned voters) {
+    brain.masterAuthorityEpoch = 3;
+    brain.nBrains = voters;
+    brain.weAreMaster = brain.hasCompletedInitialMasterElection = true;
+    brain.noMasterYet = false;
+    brain.brainConfig.clusterUUID = 0xB001;
+    brain.masterAuthorityRuntimeState.taskExecutions.emplace(id, task);
+    brain.resetCopyFetches();
+    suite.expect(brain.copiesLackedAtPromotion.contains(id), "promotion_seeks_an_unstarted_tasks_plan");
+  };
+  for (bool held : {false, true})
+  {
+    EffectProbeBrain brain;
+    BrainView peer;
+    peer.uuid = brain.selfBrainUUID() + 1;
+    peer.isFixedFile = true;
+    peer.fslot = 7;
+    peer.registrationFresh = true;
+    peer.quarantined = false;
+    brain.brains.insert(&peer);
+    promote(brain, 2);
+    auto& execution = brain.masterAuthorityRuntimeState.taskExecutions.at(id);
+    brain.copyInventoryReporters.insert(peer.uuid);
+    peer.connected = false;
+    brain.forgetCopiesNoBrainHolds();
+    suite.expect(!execution.terminal() && brain.copiesLackedAtPromotion.contains(id),
+                 "an_absent_brains_old_inventory_cannot_end_a_task");
+    peer.connected = true;
+    brain.copyInventoryReporters.clear();
+    brain.forgetCopiesNoBrainHolds();
+    suite.expect(!execution.terminal() && brain.copiesLackedAtPromotion.contains(id),
+                 "a_returning_brain_must_send_its_inventory");
+    brain.copyInventoryReporters.insert(peer.uuid);
+    if (held) brain.noteCopyHolder(&peer, id);
+    brain.recoveringPersistedNeuronInventory = true;
+    brain.forgetCopiesNoBrainHolds();
+    suite.expect(!execution.terminal(), "plan_loss_waits_for_neuron_inventory_recovery");
+    brain.recoveringPersistedNeuronInventory = false;
+    brain.forgetCopiesNoBrainHolds();
+    if (held)
+    {
+      suite.expect(brain.copyHeldElsewhere(id) && !execution.terminal(), "a_returning_brain_keeps_the_last_task_plan");
+      auto *savedBrain = thisBrain;
+      thisBrain = &brain;
+      brain.adoptLackedPlan(plan);
+      auto live = brain.deployments.find(id);
+      if (live != brain.deployments.end() && brain.taskExecutionAwaitsAttempt(live->second))
+      {
+        ContainerView attempt = {};
+        attempt.taskAttemptNumber = brain.nextTaskAttemptNumber(plan);
+        brain.noteTaskAttemptAssigned(live->second->plan, attempt);
+      }
+      suite.expect(execution.state == TaskExecutionState::running && execution.attemptsStarted == 1,
+                   "the_returned_plan_allows_the_task_to_start");
+      if (live != brain.deployments.end()) { delete live->second; brain.deployments.erase(live); }
+      thisBrain = savedBrain;
+    }
+    else
+    {
+      suite.expect(execution.state == TaskExecutionState::failed && execution.completedAtMs &&
+                       execution.expiresAtMs > execution.completedAtMs && execution.hasFinalAttempt &&
+                       execution.finalAttempt.termination.summary.equals("task plan was lost"_ctv) &&
+                       !brain.copiesLackedAtPromotion.contains(id) && brain.writes == 1,
+                   "all_brains_missing_the_plan_durably_fail_the_task_with_a_reason");
+    }
+    brain.brains.erase(&peer);
+  }
+  {
+    EffectProbeBrain started;
+    promote(started, 1);
+    ContainerView attempt = {};
+    attempt.taskAttemptNumber = 1;
+    started.noteTaskAttemptAssigned(plan, attempt);
+    started.forgetCopiesNoBrainHolds();
+    const auto& running = started.masterAuthorityRuntimeState.taskExecutions.at(id);
+    suite.expect(running.state == TaskExecutionState::running && !started.taskReadyForAdmission(id, running),
+                 "plan_loss_cannot_reopen_an_assigned_attempt");
+  }
+  EffectProbeBrain brain;
+  promote(brain, 1);
+  brain.ignited = true;
+  brain.authorityCommitTimeoutMs = 30'000;
+  brain.forgetCopiesNoBrainHolds();
+  brain.finishWrite();
+  auto& execution = brain.masterAuthorityRuntimeState.taskExecutions.at(id);
+  suite.expect(execution.terminal() && brain.taskReadyForAdmission(id, execution),
+               "only_the_unstarted_plan_loss_allows_a_terminal_task_to_resume");
+  auto pending = std::make_shared<Brain::PendingMothershipSpinArtifact>();
+  pending->deploymentID = id;
+  pending->authorityEpoch = brain.masterAuthorityEpoch;
+  brain.pendingMothershipSpinArtifacts.emplace(id, pending);
+  unsigned resumed = 0;
+  task.acceptedAtMs = task.updatedAtMs = 456;
+  if (brain.taskReadyForAdmission(id, execution))
+    brain.awaitTaskStage(pending, task, execution.terminal(), [&] { ++resumed; });
+  suite.expect(!resumed, "plan_loss_retry_waits_for_its_acceptance");
+  brain.finishWrite();
+  brain.finishWrite();
+  ContainerView attempt = {};
+  attempt.taskAttemptNumber = brain.nextTaskAttemptNumber(plan);
+  if (resumed) brain.noteTaskAttemptAssigned(plan, attempt);
+  suite.expect(resumed == 1 && execution.state == TaskExecutionState::running && execution.attemptsStarted == 1 &&
+                   !brain.taskReadyForAdmission(id, execution), "plan_loss_retry_runs_once");
+}
+
 static int runBoundedAuthorityEffects()
 {
   Suite suite;
@@ -1203,6 +1321,7 @@ static int runBoundedAuthorityEffects()
   neuron.uuid = 0xB011;
   auto *saved = thisNeuron;
   thisNeuron = &neuron;
+  testTaskPlanRecovery(suite);
   testMachineBudgetOperations(suite);
   testPersistedApplicationIDFrontier(suite);
   testApplicationIDUnionPreflight(suite);
