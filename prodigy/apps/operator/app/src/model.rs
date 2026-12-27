@@ -69,11 +69,15 @@ pub struct Hardware {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Disk {
     pub kind: String,
     #[serde(rename = "sizeMB")]
     pub size_mb: u64,
+    /// Of the writes the maker rates it for.
+    pub used_percent: Option<u32>,
+    /// The drive does not tell how worn it is.
+    pub wear_unknown: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -295,7 +299,12 @@ impl Machine {
         parts.push(format!("{} cores", self.cores));
         parts.push(megabytes(if hardware.memory_mb > 0 { hardware.memory_mb } else { self.memory_mb }));
         for disk in &hardware.disks {
-            parts.push(format!("{} {}", megabytes(disk.size_mb), disk.kind).trim_end().to_owned());
+            let wear = match disk.used_percent {
+                Some(percent) => format!(" ({percent}% worn)"),
+                None if disk.wear_unknown => " (wear unknown)".to_owned(),
+                None => String::new(),
+            };
+            parts.push(format!("{} {}", megabytes(disk.size_mb), disk.kind).trim_end().to_owned() + &wear);
         }
         let nics: Vec<u64> = hardware.nics.iter().filter(|nic| nic.up && nic.mbps > 0).map(|nic| nic.mbps).collect();
         if let Some(first) = nics.first() {
@@ -519,6 +528,7 @@ impl Issue {
 
     pub fn health(&self) -> Health {
         match self.kind.as_str() {
+            "machineHardware" if self.disks_worn() || self.wear_unknown() => Health::Warn,
             "machineHardware" | "deploymentFailed" => Health::Bad,
             _ => Health::Warn,
         }
@@ -545,6 +555,21 @@ impl Issue {
         self.detail.starts_with("Stopped after a failed update")
     }
 
+    /// They work, for now. The subject is "10.0.0.5 disk wear".
+    fn disks_worn(&self) -> bool {
+        self.detail.starts_with("Nearly worn out: ")
+    }
+
+    /// The drives themselves say so. The subject is "10.0.0.5 disks".
+    fn disks_failing(&self) -> bool {
+        self.detail.starts_with("Failing: ")
+    }
+
+    /// Some drives do not tell how worn they are.
+    fn wear_unknown(&self) -> bool {
+        self.detail.starts_with("Unknown wear: ")
+    }
+
     pub fn title(&self) -> String {
         match self.kind.as_str() {
             "machineBudget" => {
@@ -557,6 +582,12 @@ impl Issue {
             "machineUnavailable" if self.awaits_update() => format!("{} could not start its OS update", self.subject),
             "machineUnavailable" if self.updates_stopped() => format!("{} {}", self.subject, if self.open() { "are stopped" } else { "were stopped" }),
             "machineUnavailable" => format!("{} stopped answering", self.subject),
+            "machineHardware" if self.disks_worn() => {
+                let machine = self.subject.trim_end_matches(" disk wear");
+                format!("{machine} disks {} nearly worn out", if self.open() { "are" } else { "were" })
+            }
+            "machineHardware" if self.disks_failing() => format!("{} {} failing", self.subject, if self.open() { "are" } else { "were" }),
+            "machineHardware" if self.wear_unknown() => format!("{} can't be read on some machines", self.subject),
             "machineHardware" => format!("Hardware failed in {}", self.subject),
             "deploymentFailed" => format!("{} failed", self.subject),
             "applicationDegraded" => format!("{} {} short of containers", self.subject, if self.open() { "is" } else { "was" }),
@@ -681,6 +712,22 @@ mod tests {
         let stopped = issue("machineUnavailable", "OS updates", "Stopped after a failed update. 10.0.0.5: it did not come back");
         assert_eq!(stopped.title(), "OS updates are stopped");
         assert_eq!(stopped.text(), "Stopped after a failed update. 10.0.0.5: it did not come back.");
+        let worn = issue("machineHardware", "10.0.0.5 disk wear", "Nearly worn out: sda has 83% of its rated writes used. Replace the machine");
+        assert_eq!((worn.title().as_str(), worn.health()), ("10.0.0.5 disks are nearly worn out", Health::Warn));
+        let failing = issue("machineHardware", "10.0.0.5 disks", "Failing: sda has 12% of its rated writes used, the drive no longer accepts writes. Replace the machine");
+        assert_eq!((failing.title().as_str(), failing.health()), ("10.0.0.5 disks are failing", Health::Bad));
+        let unknown = issue("machineHardware", "Disk wear", "Unknown wear: 10.0.0.5 sda, sdb. Prodigy can't warn before these drives wear out");
+        assert_eq!((unknown.title().as_str(), unknown.health()), ("Disk wear can't be read on some machines", Health::Warn));
+        assert_eq!(issue("machineHardware", "10.0.0.5", "Hardware failure").health(), Health::Bad);
+    }
+
+    #[test]
+    fn hardware_tells_how_worn_the_drives_are() {
+        let machine: Machine = serde_json::from_str(
+            r#"{"cores":6,"memoryMB":32768,"hardware":{"disks":[{"kind":"SSD","sizeMB":972800,"usedPercent":12},{"kind":"SSD","sizeMB":972800,"wearUnknown":true},{"kind":"HDD","sizeMB":972800}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(machine.hardware_text(), "6 cores, 32 GB, 950 GB SSD (12% worn), 950 GB SSD (wear unknown), 950 GB HDD");
     }
 
     #[test]

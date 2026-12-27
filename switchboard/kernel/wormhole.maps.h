@@ -23,6 +23,25 @@ struct {
   __uint(map_flags, BPF_F_NO_PREALLOC);
 } wh_flows SEC(".maps");
 
+// Connected QUIC phones. A phone keeps its row while it stays quiet, however
+// many others connect: this table never evicts, and only a client that used a
+// connection ID its server chose gets a row. Container egress adds the row.
+// When the table is full a phone stays in wh_pending, where newer phones can
+// push it out until it writes again.
+//
+// The three programs on a phone's path need not share one instance while a
+// machine changes release, and then every one of them must still work. Each
+// treats a missing row as "ask wh_pending", and host ingress leaves out the
+// pending row only while both of the container's programs keep marking the row
+// in the instance host ingress itself reads.
+struct {
+  __uint(type, BPF_MAP_TYPE_HASH);
+  __type(key, struct switchboard_wormhole_flow_key);
+  __type(value, struct switchboard_quic_flow);
+  __uint(max_entries, WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES);
+  __uint(map_flags, BPF_F_NO_PREALLOC);
+} wh_quic SEC(".maps");
+
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __uint(max_entries, 1);

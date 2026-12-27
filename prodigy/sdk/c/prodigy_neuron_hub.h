@@ -16,8 +16,8 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_PATCH 0u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "2.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V3"
-#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 8u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 13u
+#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 9u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 14u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -32,6 +32,15 @@ extern "C" {
 #define PRODIGY_SINGLE_HOLDER_NOTICE_BYTES 16u
 #define PRODIGY_PAIRING_HANDOVER_NOTICE_BYTES 36u
 #define PRODIGY_PAIRING_HANDOVER_MAX_DEADLINE_MS 600000u
+/* The fleet notice body: 44 + 4n bytes, little-endian, packed: version u8 (1),
+ * local_tag u8, history_percent u8 (1-100), count u8, roster_generation u64
+ * (never 0), retired_tags 32 bytes, then count of { tag u8, state u8,
+ * reachable u8, replicates u8 } by ascending tag. */
+#define PRODIGY_FLEET_CLUSTERS_NOTICE_VERSION 1u
+#define PRODIGY_FLEET_CLUSTERS_NOTICE_FIXED_BYTES 44u
+#define PRODIGY_FLEET_CLUSTERS_MAX 255u
+#define PRODIGY_COUSIN_PROGRESS_VERSION 1u
+#define PRODIGY_COUSIN_PROGRESS_BYTES 20u
 /* A stateless application's service, or a peer that has no shard group. */
 #define PRODIGY_NO_SHARD_GROUP 0xFFFFFFFFu
 /* Application names are 1-96 bytes of [A-Za-z0-9_.-]. */
@@ -106,7 +115,11 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_PANEL = 44,
   /* Move from one subscription pairing to another: the container declares
    * that it handles the notice, the Neuron sends it, the container confirms. */
-  PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER = 45
+  PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER = 45,
+  /* Neuron -> container only: the clusters of the fleet, whole each time. */
+  PRODIGY_CONTAINER_TOPIC_FLEET_CLUSTERS = 46,
+  /* Container -> Neuron only: how far one cousin stream has got. */
+  PRODIGY_CONTAINER_TOPIC_COUSIN_PROGRESS = 47
 } prodigy_container_topic;
 
 /* Which delivered credential a failure report names. The name is, in order:
@@ -422,6 +435,65 @@ typedef struct prodigy_pairing_handover {
   uint32_t deadline_ms;
 } prodigy_pairing_handover;
 
+/* Joining takes no traffic at the shared client addresses yet; draining has
+ * stopped taking it. Both still replicate. */
+typedef enum prodigy_fleet_cluster_state {
+  PRODIGY_FLEET_CLUSTER_JOINING = 1,
+  PRODIGY_FLEET_CLUSTER_SERVING = 2,
+  PRODIGY_FLEET_CLUSTER_DRAINING = 3
+} prodigy_fleet_cluster_state;
+
+typedef struct prodigy_fleet_cluster {
+  /* The cluster's datacenter tag. */
+  uint8_t tag;
+  /* What this container's cluster sees of its link: a hint, never a vote. */
+  uint8_t reachable;
+  /* Whether this store's cousins there exchange writes with it. */
+  uint8_t replicates;
+  prodigy_fleet_cluster_state state;
+} prodigy_fleet_cluster;
+
+/* The clusters of this container's fleet. A store keeps the writes that a
+ * replicating cluster has not confirmed, reachable or not, up to
+ * history_percent of its storage, and drops them once that cluster is retired.
+ * It never waits for one. */
+typedef struct prodigy_fleet_clusters {
+  /* This container's own cluster. Once that was removed from the fleet it is
+   * retired and missing from clusters, and nothing replicates. */
+  uint8_t local_tag;
+  uint8_t history_percent;
+  /* Entries of clusters, ascending by tag, with this container's own among
+   * them. */
+  uint8_t cluster_count;
+  uint64_t roster_generation;
+  /* One bit for each tag whose cluster left for good; see
+   * prodigy_fleet_tag_retired. */
+  uint8_t retired_tags[32];
+  prodigy_fleet_cluster clusters[PRODIGY_FLEET_CLUSTERS_MAX];
+} prodigy_fleet_clusters;
+
+typedef enum prodigy_cousin_stream_state {
+  /* No cousin of that cluster is connected. */
+  PRODIGY_COUSIN_STREAM_WAITING = 1,
+  /* Taking or giving a full copy. */
+  PRODIGY_COUSIN_STREAM_COPYING = 2,
+  /* Following writes. */
+  PRODIGY_COUSIN_STREAM_STREAMING = 3,
+  /* Past its history, so the cousin must take a fresh copy. */
+  PRODIGY_COUSIN_STREAM_BEHIND = 4
+} prodigy_cousin_stream_state;
+
+/* How far one stream of this container's shard group has got. Exactly one of
+ * the two tags is this container's own cluster. Only the sending side knows
+ * the two amounts; a receiving store leaves them 0. */
+typedef struct prodigy_cousin_progress {
+  uint8_t from_tag;
+  uint8_t to_tag;
+  prodigy_cousin_stream_state state;
+  uint64_t bytes_behind;
+  uint64_t oldest_waiting_ms;
+} prodigy_cousin_progress;
+
 typedef struct prodigy_neuron_hub_callbacks {
   void (*end_of_dynamic_args)(void *context, prodigy_neuron_hub *hub);
   void (*begin_shutdown)(void *context, prodigy_neuron_hub *hub);
@@ -498,6 +570,14 @@ typedef struct prodigy_neuron_hub_callbacks {
       const prodigy_u128 *retiring,
       const prodigy_u128 *replacement,
       uint32_t deadline_ms);
+  /* The clusters of the fleet, whole each time; only a container whose plan
+   * has a fleet section hears it, on every Neuron connection and on every
+   * change. `notice` is what prodigy_neuron_hub_fleet_clusters returns; copy
+   * what must outlive the next notice. */
+  void (*fleet_clusters)(
+      void *context,
+      prodigy_neuron_hub *hub,
+      const prodigy_fleet_clusters *notice);
 } prodigy_neuron_hub_callbacks;
 
 typedef struct prodigy_neuron_hub_options {
@@ -668,6 +748,13 @@ prodigy_result prodigy_build_pairing_handover_confirm_frame(
     const prodigy_u128 *retiring,
     prodigy_bytes *frame);
 
+/* Builds version u8 (1), from_tag u8, to_tag u8, state u8, bytes_behind u64,
+ * oldest_waiting_ms u64. PRODIGY_RESULT_ARGUMENT unless the two tags are
+ * nonzero and different and the state is one of the four. */
+prodigy_result prodigy_build_cousin_progress_frame(
+    const prodigy_cousin_progress *progress,
+    prodigy_bytes *frame);
+
 prodigy_result prodigy_decode_container_parameters(
     const uint8_t *data,
     size_t size,
@@ -693,6 +780,18 @@ prodigy_result prodigy_decode_pairing_handover_notice(
     const uint8_t *data,
     size_t size,
     prodigy_pairing_handover *notice);
+
+/* Strict: exactly 44 + 4n bytes, version 1, and a roster in which every listed
+ * tag is nonzero, ascending and not retired. The own cluster is listed without
+ * replicating, or it is retired and nothing replicates. Otherwise
+ * PRODIGY_RESULT_PROTOCOL and `notice` is zeroed. */
+prodigy_result prodigy_decode_fleet_clusters_notice(
+    const uint8_t *data,
+    size_t size,
+    prodigy_fleet_clusters *notice);
+
+/* Nonzero when the cluster of `tag` has left the fleet for good. */
+int prodigy_fleet_tag_retired(const prodigy_fleet_clusters *notice, uint8_t tag);
 
 /* Nonzero when `role` is one of the five roles. */
 int prodigy_service_role_valid(uint32_t role);
@@ -744,6 +843,11 @@ prodigy_single_holder_state prodigy_neuron_hub_single_holder_state(
     const prodigy_neuron_hub *hub,
     prodigy_service_role role,
     uint32_t shard_group);
+
+/* The latest fleet notice, or NULL before the first one. It outlives a lost
+ * Neuron connection; the next notice overwrites it. */
+const prodigy_fleet_clusters *prodigy_neuron_hub_fleet_clusters(
+    const prodigy_neuron_hub *hub);
 
 prodigy_result prodigy_neuron_hub_handle_message_frame(
     prodigy_neuron_hub *hub,
@@ -957,6 +1061,23 @@ prodigy_result prodigy_neuron_hub_take_pairing_handover_frames(
 prodigy_result prodigy_neuron_hub_build_pairing_handover_confirm_frames(
     const prodigy_neuron_hub *hub,
     const prodigy_u128 *retiring,
+    prodigy_bytes *frames);
+
+/* Tells Prodigy how far one cousin stream of this container's shard group has
+ * got: at most once a second for each stream while it changes, and every 30
+ * seconds while it does not. Sends nothing, with PRODIGY_RESULT_OK, before this
+ * connection has carried a fleet notice, so report again after the next one.
+ * PRODIGY_RESULT_ARGUMENT for a malformed report. Under a reactor use
+ * prodigy_io_uring_neuron_report_cousin_progress. */
+prodigy_result prodigy_neuron_hub_report_cousin_progress(
+    prodigy_neuron_hub *hub,
+    const prodigy_cousin_progress *progress);
+
+/* For reactors and borrowed transports: the frame of that report, or nothing if
+ * this connection has not carried a fleet notice. */
+prodigy_result prodigy_neuron_hub_build_cousin_progress_frames(
+    const prodigy_neuron_hub *hub,
+    const prodigy_cousin_progress *progress,
     prodigy_bytes *frames);
 
 /* Acknowledges a retirement the application has durably applied. Needed only

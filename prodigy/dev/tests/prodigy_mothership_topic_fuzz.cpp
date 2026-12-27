@@ -22,6 +22,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       MothershipTopic::resolveMachinePurchase,
       MothershipTopic::freezeProvisioning,
       MothershipTopic::confirmMachineGone,
+      MothershipTopic::drainMachines,
+      MothershipTopic::growMachines,
       MothershipTopic::deviceAccess,
       MothershipTopic::resumeOSUpdates,
       MothershipTopic::deleteMachineSchema,
@@ -29,6 +31,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       MothershipTopic::measureApplication,
       MothershipTopic::addMachines,
       MothershipTopic::reserveApplicationID,
+      MothershipTopic::pullApplicationIDs,
       MothershipTopic::reserveDeploymentVersionID,
       MothershipTopic::reserved12,
       MothershipTopic::upsertTlsVaultFactory,
@@ -54,6 +57,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       MothershipTopic::transferPublicTlsCertificates,
       MothershipTopic::reserved27,
       MothershipTopic::pullContainerLogs,
+      MothershipTopic::configureFleet,
+      MothershipTopic::pullFleetStatus,
+      MothershipTopic::publishFleetRelease,
+      MothershipTopic::pullFleetReleases,
   };
 
   std::vector<uint8_t> bytes(data, data + size);

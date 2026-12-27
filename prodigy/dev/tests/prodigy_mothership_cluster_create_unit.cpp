@@ -407,6 +407,7 @@ public:
   bool failFetchSeedTopology = false;
   bool failApplyAddMachines = false;
   bool failUpsertMachineSchemas = false;
+  bool buysEveryBrain = true;
   bool failDestroyCreatedSeed = false;
   bool failPrepareProviderBootstrapArtifacts = false;
 
@@ -693,10 +694,11 @@ public:
 
   bool upsertMachineSchemas(const MothershipProdigyCluster& cluster, const Vector<ProdigyManagedMachineSchemaPatch>& patches, ClusterTopology& topology, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) override
   {
-    (void)cluster;
     (void)timingAttribution;
     upsertMachineSchemasCalls += 1;
     lastMachineSchemaPatches = patches;
+    while (buysEveryBrain && clusterTopologyBrainCount(finalTopology) < cluster.nBrains)
+      finalTopology.machines.emplace_back().isBrain = true;
     topology = finalTopology;
     callSequence.push_back(ClusterCreateCall::upsertMachineSchemas);
     if (timingAttribution != nullptr)
@@ -971,8 +973,127 @@ static void testNewCloudBrainSchema(TestSuite& suite)
   }
 }
 
+// A cluster of machines that the operator owns stands up without a provider:
+// the first listed Brain is the seed and nothing is bought or prepared.
+static void testClusterWithoutProvider(TestSuite& suite)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name = "homelab"_ctv;
+  cluster.clusterUUID = 0x6001;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  cluster.nBrains = 3;
+  cluster.architecture = prodigyCurrentBuildMachineArchitecture();
+  cluster.controls.push_back(makeUnixControl("/run/prodigy/homelab.sock"_ctv));
+  cluster.bootstrapSshUser = "root"_ctv;
+  cluster.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+  cluster.remoteProdigyPath = "/root/prodigy"_ctv;
+  cluster.desiredEnvironment = ProdigyEnvironmentKind::owned;
+  cluster.bgp.specified = cluster.bgp.config.enabled = true;
+  NeuronBGPPeerConfig router = {};
+  router.peerASN = 64'512;
+  router.peerAddress = IPAddress("10.0.0.1", false);
+  cluster.bgp.config.peers.push_back(router);
+  // Names and certificates have a provider and a credential of their own.
+  cluster.dnsProvider = MothershipClusterProvider::gcpCloudDNS;
+  cluster.dnsProviderCredentialName = "names"_ctv;
+  MothershipProviderCredential dnsCredential = {};
+  dnsCredential.name = "names"_ctv;
+  dnsCredential.provider = MothershipClusterProvider::gcpCloudDNS;
+  dnsCredential.material = "bearer"_ctv;
+  dnsCredential.allowPropagateToProdigy = true;
+  dnsCredential.metadata["project"_ctv] = "homelab"_ctv;
+  FakeClusterCreateHooks hooks = {};
+  for (const char *address : {"10.0.0.11", "10.0.0.12", "10.0.0.13"})
+  {
+    cluster.machines.push_back(makeAdoptedMachine({}, String(address), true));
+    hooks.finalTopology.machines.push_back(makeTopologyMachine({}, String(address), true, ClusterMachineSource::adopted));
+  }
+  hooks.finalTopology.version = 2;
+  hooks.fetchedTopology.version = 1;
+  hooks.fetchedTopology.machines.push_back(hooks.finalTopology.machines[0]);
+
+  String failure = {};
+  const bool ok = mothershipStandUpCluster(cluster, nullptr, hooks, nullptr, &failure, &dnsCredential);
+  if (!ok) std::fprintf(stderr, "create_without_provider: %s\n", failure.c_str());
+  suite.expect(ok && failure.empty(), "create_without_provider_ok");
+  suite.expect(hooks.createSeedCalls == 0 && hooks.prepareProviderBootstrapArtifactsCalls == 0 && hooks.upsertMachineSchemasCalls == 0 &&
+                   hooks.destroyCreatedClusterMachinesCalls == 0,
+               "create_without_provider_asks_no_provider");
+  suite.expect(hooks.remoteBootstrapCalls == 1 && hooks.lastRemoteSeedMachine.ssh.address.equals("10.0.0.11"_ctv) &&
+                   hooks.lastAddMachinesRequest.adoptedMachines.size() == 2 && hooks.lastAddMachinesRequest.readyMachines.empty(),
+               "create_without_provider_adopts_the_listed_machines");
+  for (const ProdigyRuntimeEnvironmentConfig *environment : {&hooks.lastRemoteRuntimeEnvironment, &hooks.lastConfig.runtimeEnvironment})
+  {
+    suite.expect(environment->kind == ProdigyEnvironmentKind::owned && environment->providerScope.empty() &&
+                     environment->providerCredentialMaterial.empty() && environment->bgp == cluster.bgp,
+                 "create_without_provider_tells_the_brain_and_keeps_bgp");
+  }
+  suite.expect(hooks.lastConfig.dnsProvider.equal("gcp-cloud-dns"_ctv) && hooks.lastConfig.dnsCredential.material.equal("bearer"_ctv),
+               "create_without_provider_keeps_dns");
+}
+
 int main(void)
 {
+  {
+    // Creation deletes every server when it runs out of time, so it waits as
+    // long as a bare metal server may take, and no longer for cloud servers.
+    using Kind = MachineConfig::MachineKind;
+    const auto seconds = [](Kind kind) { return std::chrono::duration_cast<std::chrono::seconds>(mothershipSeedProvisioningJobTimeout(kind)).count(); };
+    if (seconds(Kind::vm) != 900 || seconds(Kind::bareMetal) != 6900) return 1;
+    MothershipProdigyCluster cluster = {};
+    cluster.nBrains = 3;
+    MothershipProdigyClusterMachineSchema schema = {};
+    schema.budget = 3;
+    schema.kind = Kind::vm;
+    cluster.machineSchemas.push_back(schema);
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 0) return 1;
+    cluster.machineSchemas[0].kind = Kind::bareMetal;
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 130 * 60'000) return 1;
+    cluster.machineSchemas[0].budget = 1; // The seed buys the first server.
+    schema.kind = Kind::bareMetal;
+    schema.budget = 1;
+    cluster.machineSchemas.push_back(schema);
+    cluster.machineSchemas.push_back(schema);
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 190 * 60'000) return 1;
+
+    // The cluster refuses a purchase in a region that its schema does not
+    // name, after the seed was paid for.
+    String regionFailure = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.providerScope = "dfw"_ctv;
+    cluster.machineSchemas[1].region = "dfw"_ctv;
+    if (!mothershipResolveVultrSchemaRegions(cluster, &regionFailure) || cluster.machineSchemas[0].region != "dfw"_ctv ||
+        cluster.machineSchemas[2].region != "dfw"_ctv) return 1;
+    cluster.machineSchemas[1].region = "ewr"_ctv;
+    if (mothershipResolveVultrSchemaRegions(cluster, &regionFailure) || regionFailure.empty()) return 1;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.machineSchemas[0].region.clear();
+    if (!mothershipResolveVultrSchemaRegions(cluster, &regionFailure) || !cluster.machineSchemas[0].region.empty()) return 1;
+    cluster.machineSchemas.resize(1);
+    cluster.nBrains = 1;
+    if (mothershipBrainPurchaseBudgetMs(cluster) != 0) return 1;
+
+    // A cluster that lost its connection during the purchase is asked how it
+    // stands with that purchase, not told to buy again.
+    using State = MothershipBrainPurchase;
+    cluster.nBrains = 3;
+    FreezeProvisioning report = {};
+    report.topology.machines.resize(1);
+    report.topology.machines[0].isBrain = true;
+    if (mothershipBrainPurchaseState(cluster, report) != State::ended) return 1;
+    report.pendingMachines.resize(1);
+    if (mothershipBrainPurchaseState(cluster, report) != State::running) return 1;
+    report.pendingMachines.clear();
+    report.purchases.resize(2);
+    report.purchases[0].reason = report.purchases[1].reason = ListMachinePurchases::pending;
+    if (mothershipBrainPurchaseState(cluster, report) != State::running) return 1;
+    report.purchases[1].reason = ListMachinePurchases::unresolvedPurchase;
+    if (mothershipBrainPurchaseState(cluster, report) != State::held) return 1;
+    report.topology.machines.resize(4);
+    for (uint32_t index = 1; index < 3; ++index) report.topology.machines[index].isBrain = true;
+    if (mothershipBrainPurchaseState(cluster, report) != State::complete) return 1;
+  }
   {
     MothershipProdigyCluster cluster = {};
     cluster.clusterUUID = 123;
@@ -1105,6 +1226,7 @@ int main(void)
   }
 
   TestSuite suite;
+  testClusterWithoutProvider(suite);
   testNewCloudBrainSchema(suite);
 
   testDeployableMachineSchema(suite);
@@ -1625,6 +1747,23 @@ int main(void)
                      iaas.destroyCalls == 2 &&
                      failure == "provider returned 2 created machines but 1 was requested"_ctv,
                  "seed_provision_snapshot_count_mismatch_destroys_every_provider_machine");
+  }
+
+  // Machines somebody owns: the operator names the site's router.
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.bgp.specified = true;
+    cluster.bgp.config.enabled = true;
+    NeuronBGPPeerConfig router = {};
+    router.peerASN = 64'512;
+    router.peerAddress = IPAddress("10.0.0.1", false);
+    cluster.bgp.config.peers.push_back(router);
+    ProdigyRuntimeEnvironmentConfig environment = {};
+    String failure;
+    suite.expect(mothershipBuildClusterRuntimeEnvironment(cluster, nullptr, environment, &failure) && environment.bgp == cluster.bgp,
+                 "remote_static_bgp_reaches_the_machines");
   }
 
   // Creation interrupted after the seed was configured and before the Brain
@@ -3226,6 +3365,17 @@ int main(void)
         "c7i.large"_ctv);
     hooks.fetchedTopology.machines.push_back(hooks.createdSeedMachine);
     hooks.failUpsertMachineSchemas = true;
+
+    // Nor does an answer without an error make a cluster that lacks Brains.
+    MothershipProdigyCluster unfinished = cluster;
+    FakeClusterCreateHooks shortHooks;
+    shortHooks.createdSeedMachine = hooks.createdSeedMachine;
+    shortHooks.fetchedTopology = shortHooks.finalTopology = hooks.fetchedTopology;
+    shortHooks.buysEveryBrain = false;
+    String shortFailure;
+    suite.expect(!mothershipStandUpCluster(unfinished, &credential, shortHooks, nullptr, &shortFailure) &&
+                     shortFailure.equals("cluster has 1 of its 3 Brains"_ctv) && shortHooks.destroyCreatedSeedCalls == 1,
+                 "create_remote_managed_with_too_few_brains_is_rejected");
 
     String failure;
     bool ok = mothershipStandUpCluster(cluster, &credential, hooks, nullptr, &failure);

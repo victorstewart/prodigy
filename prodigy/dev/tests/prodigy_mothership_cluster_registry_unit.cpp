@@ -747,6 +747,111 @@ static void testClusterCreationSurvivesLostStoreAnswer(TestSuite& suite, const S
   MothershipInlineTidesDBStore::backend() = nullptr;
 }
 
+// A remote cluster that lists its own machines needs neither a provider nor a
+// provider credential, and cannot hold anything that only a provider acts on.
+static void testClusterWithoutProvider(TestSuite& suite, const String& directory)
+{
+  String path = {}, failure = {};
+  path.snprintf<"{}/no-provider"_ctv>(directory);
+  MothershipClusterRegistry registry(path);
+
+  auto owned = [](const String& address, bool isBrain) {
+    MothershipProdigyClusterMachine machine = {};
+    machine.source = MothershipClusterMachineSource::adopted;
+    machine.backing = ClusterMachineBacking::owned;
+    machine.kind = MachineConfig::MachineKind::bareMetal;
+    machine.lifetime = MachineLifetime::owned;
+    machine.isBrain = isBrain;
+    machine.ssh = makeMachineSSH(address);
+    machine.addresses = makeMachineAddresses(address);
+    machine.ownership.mode = ClusterMachineOwnershipMode::wholeMachine;
+    return machine;
+  };
+
+  MothershipProdigyCluster homelab = {};
+  homelab.name = "homelab"_ctv;
+  homelab.deploymentMode = MothershipClusterDeploymentMode::remote;
+  setRemoteClusterArchitecture(homelab, MachineCpuArchitecture::x86_64);
+  homelab.nBrains = 3;
+  homelab.controls.push_back(MothershipProdigyClusterControl {
+      .kind = MothershipClusterControlKind::unixSocket,
+      .path = "/run/prodigy/control.sock"_ctv});
+  homelab.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+  assignFixtureBootstrapSSHKeyPackage(homelab);
+  homelab.remoteProdigyPath = "/root/prodigy"_ctv;
+  homelab.dnsProvider = MothershipClusterProvider::cloudflare;
+  homelab.dnsProviderCredentialName = "names"_ctv;
+  homelab.bgp.specified = homelab.bgp.config.enabled = true;
+  NeuronBGPPeerConfig router = {};
+  router.peerASN = 64'512;
+  router.peerAddress = IPAddress("10.0.0.1", false);
+  homelab.bgp.config.peers.push_back(router);
+  for (const char *address : {"10.0.0.11", "10.0.0.12", "10.0.0.13"}) homelab.machines.push_back(owned(String(address), true));
+
+  auto refused = [&](const char *name, const char *reason, auto&& change) {
+    MothershipProdigyCluster candidate = homelab, unused = {};
+    change(candidate);
+    failure.clear();
+    const bool created = registry.createCluster(candidate, &unused, &failure);
+    if (created || !stringContains(failure, reason)) std::fprintf(stderr, "%s: %s\n", name, failure.c_str());
+    suite.expect(!created && stringContains(failure, reason), name);
+  };
+  refused("no_provider_refuses_a_credential", "must not include providerCredentialName", [](auto& cluster) { cluster.providerCredentialName = "aws"_ctv; });
+  refused("no_provider_refuses_a_scope", "must not include providerScope", [](auto& cluster) { cluster.providerScope = "us-east-1"_ctv; });
+  refused("no_provider_refuses_propagation", "must not include propagateProviderCredentialToProdigy", [](auto& cluster) { cluster.propagateProviderCredentialToProdigy = true; });
+  refused("no_provider_refuses_provider_bgp", "must not include providerManagedBGP", [](auto& cluster) { cluster.providerManagedBGP = true; });
+  refused("no_provider_refuses_machines_to_buy", "there is no provider to buy machines from", [](auto& cluster) {
+    appendMachineSchema(cluster, MothershipProdigyClusterMachineSchema {.schema = "vm"_ctv, .kind = MachineConfig::MachineKind::vm, .lifetime = MachineLifetime::ondemand, .providerMachineType = "vm"_ctv, .budget = 1});
+  });
+  refused("no_provider_refuses_another_environment", "desiredEnvironment other than owned", [](auto& cluster) { cluster.desiredEnvironment = ProdigyEnvironmentKind::dev; });
+  refused("no_provider_needs_a_machine", "at least one machine that you own", [](auto& cluster) { cluster.machines.clear(); });
+  refused("no_provider_refuses_a_cloud_machine", "backing=owned and lifetime=owned", [](auto& cluster) {
+    cluster.machines[1].backing = ClusterMachineBacking::cloud;
+    cluster.machines[1].lifetime = MachineLifetime::reserved;
+    cluster.machines[1].cloud.schema = "vm"_ctv;
+    cluster.machines[1].cloud.cloudID = "i-1"_ctv;
+  });
+  refused("a_provider_refuses_the_owned_environment", "desiredEnvironment owned is only for", [](auto& cluster) {
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.providerCredentialName = "vultr"_ctv;
+    cluster.desiredEnvironment = ProdigyEnvironmentKind::owned;
+  });
+
+  MothershipProdigyCluster stored = {}, loaded = {};
+  failure.clear();
+  const bool created = registry.createCluster(homelab, &stored, &failure);
+  if (!created) std::fprintf(stderr, "no_provider_create: %s\n", failure.c_str());
+  suite.expect(created && mothershipClusterHasNoProvider(stored) && mothershipClusterListsItsMachines(stored) &&
+                   stored.provider == MothershipClusterProvider::unknown && stored.desiredEnvironment == ProdigyEnvironmentKind::owned &&
+                   stored.machines.size() == 3 && stored.dnsProvider == MothershipClusterProvider::cloudflare && stored.datacenterFragment != 0,
+               "a_cluster_without_a_provider_is_registered");
+  if (!created) return;
+
+  MothershipSecretRecord record = {};
+  suite.expect(mothershipClusterSecretRecord(stored, record), "it_has_a_secret_copy");
+  String bytes = {};
+  bytes.assign(reinterpret_cast<const uint8_t *>(record.bytes.data()), record.bytes.size());
+  String copyPath = {};
+  copyPath.snprintf<"{}/no-provider-restored"_ctv>(directory);
+  MothershipClusterRegistry copy(copyPath);
+  MothershipProdigyCluster parsed = {};
+  suite.expect(MothershipClusterRegistry::parseClusterRecord(bytes, parsed, &failure) && copy.restoreClusterRecord(parsed, &failure) &&
+                   copy.getClusterByIdentity(stored.name, loaded, &failure) && equalClusters(loaded, stored),
+               "it_is_restored_as_it_was");
+
+  // The machine list is the operator's: it grows, shrinks and is never empty.
+  MothershipProdigyCluster changed = stored;
+  changed.machines.push_back(owned("10.0.0.14"_ctv, false));
+  suite.expect(registry.persistClusterMutation(changed, &stored, &failure) && stored.machines.size() == 4, "a_machine_is_added");
+  changed = stored;
+  changed.machines.pop_back();
+  suite.expect(registry.persistClusterMutation(changed, &stored, &failure) && stored.machines.size() == 3 &&
+                   stored.desiredEnvironment == ProdigyEnvironmentKind::owned, "a_machine_is_taken_out");
+  changed.machines.clear();
+  suite.expect(!registry.persistClusterMutation(changed, &loaded, &failure) && stringContains(failure, "at least one machine that you own"),
+               "the_last_machine_stays");
+}
+
 static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& directory)
 {
   String path = {};
@@ -1011,6 +1116,7 @@ int main(void)
   dbPath.assign(created);
   testPlanBoundRecoveryRegressions(suite, dbPath);
   testScopedClusterMutationWriteBack(suite, dbPath);
+  testClusterWithoutProvider(suite, dbPath);
   MothershipProdigyCluster local = {};
   local.name = "local-alpha"_ctv;
   local.deploymentMode = MothershipClusterDeploymentMode::local;
@@ -1495,9 +1601,14 @@ int main(void)
   invalidRemoteOwnedLifetime.name = "remote-owned-lifetime"_ctv;
   invalidRemoteOwnedLifetime.machineSchemas[1].lifetime = MachineLifetime::owned;
 
-  MothershipProdigyCluster invalidRemoteBGP = remoteCreated;
-  invalidRemoteBGP.name = "remote-bgp-invalid"_ctv;
-  invalidRemoteBGP.bgp = localAdopted.bgp;
+  // One configuration for every machine: each uses its own addresses.
+  MothershipProdigyCluster remoteOwnBGP = remoteCreated;
+  remoteOwnBGP.name = "remote-own-bgp"_ctv;
+  remoteOwnBGP.bgp = localAdopted.bgp;
+  remoteOwnBGP.bgp.config.ourBGPID = 0;
+  remoteOwnBGP.bgp.config.nextHop4 = {};
+  remoteOwnBGP.bgp.config.nextHop6 = {};
+  for (NeuronBGPPeerConfig& peer : remoteOwnBGP.bgp.config.peers) peer.sourceAddress = {};
 
   MothershipProdigyCluster invalidACMENoDNS = remoteManagedGcp;
   invalidACMENoDNS.name = "remote-acme-no-dns"_ctv;
@@ -1553,6 +1664,8 @@ int main(void)
                "remote_vultr_provider_managed_bgp_requires_propagation");
 
   MothershipProdigyCluster storedRemoteVultrBGP = remoteVultrBGP;
+  // A schema without a region gets the cluster's own.
+  for (auto& schema : storedRemoteVultrBGP.machineSchemas) schema.region = "ewr"_ctv;
   storedRemoteVultrBGP.includeLocalMachine = false;
   storedRemoteVultrBGP.bootstrapSshUser = defaultMothershipClusterSSHUser();
   storedRemoteVultrBGP.remoteProdigyPath = defaultMothershipRemoteProdigyPath();
@@ -2456,9 +2569,16 @@ int main(void)
     suite.expect(createRemoteOwnedLifetime == false, "create_remote_owned_lifetime_rejected");
     suite.expect(failure.equals("cluster machineSchemas must not use lifetime=owned"_ctv), "create_remote_owned_lifetime_reason");
 
-    bool createRemoteBGP = registry.createCluster(invalidRemoteBGP, nullptr, &failure);
-    suite.expect(createRemoteBGP == false, "create_remote_bgp_rejected");
-    suite.expect(failure.equals("remote cluster provider does not support bgp"_ctv), "create_remote_bgp_reason");
+    MothershipProdigyCluster mixedFamilies = remoteOwnBGP;
+    mixedFamilies.bgp.config.peers[0].sourceAddress = IPAddress("2001:db8::1", true);
+    suite.expect(!registry.createCluster(mixedFamilies, nullptr, &failure) &&
+                     failure.equals("bgp.peers require matching peer and source address families"_ctv),
+                 "create_remote_bgp_source_of_another_family_rejected");
+    MothershipProdigyCluster ownBGP = {};
+    suite.expect(registry.createCluster(remoteOwnBGP, nullptr, &failure) && registry.getCluster(remoteOwnBGP.name, ownBGP, &failure) &&
+                     ownBGP.bgp == remoteOwnBGP.bgp && ownBGP.bgp.config.peers[1].sourceAddress.isNull(),
+                 "create_remote_bgp_with_each_machines_own_addresses");
+    suite.expect(registry.removeCluster(remoteOwnBGP.name, &failure), "remote_own_bgp_cluster_removed");
 
     // The stored peer record has no scope, so accepting this one would turn it
     // into an upstream peer on the next load.

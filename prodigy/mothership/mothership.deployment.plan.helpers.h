@@ -5,9 +5,11 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <simdjson.h>
 
+#include <prodigy/fleet.client.h>
 #include <prodigy/types.h>
 #include <switchboard/common/constants.h>
 
@@ -1563,6 +1565,72 @@ static inline bool mothershipResolveTlsVaultMode(TlsVaultFactoryUpsertRequest& r
   return false;
 }
 
+// "fleetAddress": "ipv6" or "ipv4" asks for a client address that is the same
+// in every cluster of the fleet. It names the fleet's shared prefix itself, so
+// it needs no routablePrefixUUID, which would differ between clusters.
+static inline bool mothershipParseWormholeFleetAddress(
+    const simdjson::dom::element& value,
+    Wormhole& wormhole,
+    String *failure = nullptr)
+{
+  std::string_view family = {};
+  if (value.get(family) != simdjson::SUCCESS || (family != "ipv6" && family != "ipv4"))
+  {
+    if (failure) failure->assign("wormhole.fleetAddress requires \"ipv6\" or \"ipv4\""_ctv);
+    return false;
+  }
+  wormhole.routablePrefixUUID = family == "ipv6" ? prodigyFleetSharedIPv6UUID : prodigyFleetSharedIPv4UUID;
+  return true;
+}
+
+// "fleetAddressIndex": which of the application's shared addresses, for one
+// that needs several, as for two names on one port. 0 when it is left out.
+static inline bool mothershipParseWormholeFleetAddressIndex(
+    const simdjson::dom::element& value,
+    std::optional<uint32_t>& index,
+    String *failure = nullptr)
+{
+  uint64_t number = 0;
+  if (value.get(number) != simdjson::SUCCESS || number >= prodigyFleetSharedAddressCount)
+  {
+    if (failure) failure->assign("wormhole.fleetAddressIndex requires an integer from 0 to 15"_ctv);
+    return false;
+  }
+  index = uint32_t(number);
+  return true;
+}
+
+// Run once every field of the wormhole is read, if one of the two was there.
+static inline bool mothershipFinishWormholeFleetAddress(
+    Wormhole& wormhole,
+    bool fleetAddressWasSet,
+    std::optional<uint32_t> index,
+    bool addressWasSet,
+    bool sourceWasSet,
+    bool routablePrefixUUIDWasSet,
+    String *failure = nullptr)
+{
+  const char *problem = nullptr;
+  if (!fleetAddressWasSet) problem = "wormhole.fleetAddressIndex requires wormhole.fleetAddress";
+  else if (routablePrefixUUIDWasSet) problem = "wormhole.fleetAddress and wormhole.routablePrefixUUID are mutually exclusive";
+  else if (sourceWasSet && wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
+    problem = "wormhole.fleetAddress requires source=registeredRoutablePrefix, or no source";
+  else if (wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0)
+    problem = "wormhole.fleetAddress and wormhole.dns.bindingName are mutually exclusive";
+  else if (addressWasSet && wormhole.externalAddress.is6 != prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID))
+    problem = "wormhole.externalAddress is not of the family wormhole.fleetAddress names";
+  else if (addressWasSet && index)
+    problem = "wormhole.fleetAddressIndex and wormhole.externalAddress are mutually exclusive";
+  if (problem)
+  {
+    if (failure) failure->assign(problem);
+    return false;
+  }
+  wormhole.routablePrefixUUID = prodigyFleetSharedAddressUUID(prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID), index.value_or(0));
+  wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+  return true;
+}
+
 static inline bool mothershipParseWormholeQuicCidKeyRotationHours(
     const simdjson::dom::element& value,
     Wormhole& wormhole,
@@ -1626,6 +1694,17 @@ static inline bool mothershipParseWormholeQuicCidKeyRotationHours(
 
   wormhole.quicCidKeyState.rotationHours = uint32_t(rotationHours);
   return true;
+}
+
+// Only a QUIC wormhole has keys to rotate. Every other keeps the plan bytes it
+// always had, so that its unchanged plan stays the same release.
+static inline bool mothershipResolveWormholeQuicCidKeyRotationHours(Wormhole& wormhole, bool hoursWereSet)
+{
+  if (wormhole.isQuic && hoursWereSet == false)
+  {
+    wormhole.quicCidKeyState.rotationHours = Wormhole::QuicCidKeyState::defaultRotationHours;
+  }
+  return wormhole.isQuic || hoursWereSet == false;
 }
 
 static inline bool mothershipParseWormholeTlsResumptionConfig(
@@ -1833,11 +1912,14 @@ static inline bool mothershipParseWormholeDNSConfig(
     }
   }
 
-  if (config.bindingName.size() == 0 && (config.provider.size() == 0 || config.credentialName.size() == 0 || config.zone.size() == 0 || config.name.size() == 0 || ttlSet == false))
+  // Without both, each cluster uses its own DNS provider and credential.
+  const bool clusterCredential = config.provider.size() == 0 && config.credentialName.size() == 0;
+  if (config.bindingName.size() == 0 &&
+      ((clusterCredential == false && (config.provider.size() == 0 || config.credentialName.size() == 0)) || config.zone.size() == 0 || config.name.size() == 0 || ttlSet == false))
   {
     if (failure)
     {
-      failure->assign("wormhole.dns requires bindingName or provider, credentialName, zone, name, and ttl"_ctv);
+      failure->assign("wormhole.dns requires bindingName, or zone, name, and ttl, with provider and credentialName together or neither"_ctv);
     }
     return false;
   }

@@ -37,6 +37,18 @@ static ProdigyPersistentBrainSnapshot persistedBrainSnapshot;
 static String persistedBrainSnapshotAuthoritySHA256;
 static ProdigyPersistentLocalBrainState persistentLocalBrainState;
 static bool havePersistedBrainSnapshot = false;
+// What this machine's store holds of the fleet; a Brain starts from it.
+static ProdigyFleetState persistentFleetState;
+
+// The fleet's applications lie beside this machine's store, and the container
+// images that no deployment of this cluster has beside those that one has.
+static void fleetReleaseDirectories(String& entries, String& images)
+{
+  entries.assign(persistentStateStore.secretsPath());
+  entries.append(".fleet"_ctv);
+  images.assign(ContainerStoreRoot::app());
+  images.append("/fleet"_ctv);
+}
 static ProdigyBootstrapConfig effectiveBootstrapConfig;
 static std::weak_ptr<ProdigyPersistentStateWriter> livePersistentWriter;
 static RuntimeAwareNeuronIaaS *liveRuntimeAwareNeuronIaaS = nullptr;
@@ -561,6 +573,16 @@ static bool loadProdigyStartupState(
     // An explicit reset intentionally replaces this record below.  Do not
     // decode stale bytes that the caller has authorized us to erase.
     havePersistedBrainSnapshot = false;
+  }
+
+  persistentFleetState = {};
+  if (resetBrainSnapshot == false)
+  {
+    // The other Brains and Mothership can give a lost fleet back, so no fault
+    // of this record keeps the cluster from starting.
+    String fleetFailure;
+    if (!stateStore.loadFleetState(persistentFleetState, &fleetFailure) && fleetFailure != "record not found"_ctv)
+      std::fprintf(stderr, "prodigy startup could not load its fleet state: %s\n", fleetFailure.c_str());
   }
 
   if (havePersistedBrainSnapshot)
@@ -1699,6 +1721,18 @@ public:
     });
   }
 
+  // The fleet owner repeats a write that was refused or failed.
+  void persistFleetState(const ProdigyFleetState& state, std::function<void(bool)> done) override
+  {
+    if (!ensurePersistentWriter()) { done(false); return; }
+    auto shared = std::make_shared<std::function<void(bool)>>(std::move(done));
+    const bool admitted = persistentWriter->submitFleetState(state, [state, shared](auto&& result) {
+      if (result.durable) persistentFleetState = state;
+      (*shared)(result.durable);
+    });
+    if (!admitted) (*shared)(false);
+  }
+
   void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
   {
     if (authorityEnrollmentPending())
@@ -2010,6 +2044,13 @@ public:
     }
 
     refreshMasterAuthorityRuntimeStateFromLiveFields();
+
+    String fleetFailure;
+    if (!fleet.control.restore(persistentFleetState, &fleetFailure))
+      std::fprintf(stderr, "prodigy startup refused its stored fleet state: %s\n", fleetFailure.c_str());
+    String fleetEntries, fleetImages;
+    fleetReleaseDirectories(fleetEntries, fleetImages);
+    startFleetReleases(fleetEntries, fleetImages);
 
     if (brainConfig.runtimeEnvironment.configured() == false)
     {
@@ -2651,6 +2692,8 @@ int main(int argc, char *argv[])
     std::printf("%s\n", prodigyContainerStorageProtocol);
     return EXIT_SUCCESS;
   }
+  // The Neuron starts this for each drive. It only reads the drive's log.
+  if (argc > 1 && !strcmp(argv[1], ProdigyDiskWearReader::mode)) return ProdigyDiskWearReader::answer(argc, argv);
   // Claim the predecessor's sealed exec carrier before any runtime work or
   // child launch; a malformed selector fails startup closed.
   if (!Neuron::claimInheritedWorkerBundleExecCarrier())
@@ -2726,7 +2769,16 @@ int main(int argc, char *argv[])
       return EXIT_FAILURE;
     }
 
+    String fleetEntries, fleetImages;
+    fleetReleaseDirectories(fleetEntries, fleetImages);
+    if (!ProdigyFleetReleaseStore(fleetEntries, fleetImages).clear(&removeFailure))
+    {
+      std::fprintf(stderr, "failed to reset the fleet's stored releases: %s\n", removeFailure.c_str());
+      return EXIT_FAILURE;
+    }
+
     persistedBrainSnapshot = {};
+    persistentFleetState = {};
     havePersistedBrainSnapshot = false;
     std::fprintf(stderr, "prodigy startup reset persistent brain snapshot\n");
   }

@@ -3,6 +3,7 @@
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/iaas/vultr/vultr.http.h>
 #include <services/debug.h>
+#include <prodigy/iaas/bare.metal.user.data.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/base.h>
 #include <prodigy/cluster.machine.helpers.h>
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -40,6 +42,37 @@ constexpr static inline uint32_t vultrManagedVPCDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrManagedVPCDeleteRetryMs = 2'000u;
 constexpr static inline uint32_t vultrMachineDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrMachineDeleteRetryMs = 2'000u;
+// Vultr installs a bare metal server from its firmware up, which takes many
+// minutes and changes state only a few times. Poll it slowly, so that several
+// installs together stay far below the account's request limit.
+constexpr static inline uint32_t vultrBareMetalProvisioningPollSleepMs = 5'000u;
+// How long a deleted bare metal server may take to disappear, and how long
+// Prodigy keeps asking while Vultr refuses because it is still installing it.
+constexpr static inline uint32_t vultrBareMetalDeleteMaxAttempts = 150u;
+constexpr static inline uint32_t vultrBareMetalRefusedDeleteMaxAttempts = 600u;
+// Polls of an active bare metal server without any VPC before it is attached
+// again, and refused attachments that end its provisioning.
+constexpr static inline uint32_t vultrBareMetalVPCMissingPolls = 12u;
+constexpr static inline uint32_t vultrBareMetalVPCAttachMaxRefusals = 12u;
+// A VPC attached to an installed server reaches its network settings at the
+// next boot. Restart it once SSH has answered this many polls in a row, so
+// that the first boot has finished, and ask again when SSH still answers this
+// many polls after an accepted restart. A few unanswered polls in a row show
+// that the server went down, because one alone can be a lost packet.
+constexpr static inline uint32_t vultrBareMetalRestartSettlePolls = 12u;
+constexpr static inline uint32_t vultrBareMetalRestartNoticePolls = 60u;
+constexpr static inline uint32_t vultrBareMetalRestartDownPolls = 3u;
+
+static inline uint32_t vultrProvisioningTimeoutMs(MachineConfig::MachineKind kind)
+{
+  return kind == MachineConfig::MachineKind::bareMetal ? prodigyBareMetalProvisioningTimeoutMs : vultrMachineProvisioningTimeoutMs;
+}
+
+static inline uint32_t vultrDeleteMaxAttempts(MachineConfig::MachineKind kind, bool repeatsRefused)
+{
+  if (kind != MachineConfig::MachineKind::bareMetal) return vultrMachineDeleteMaxAttempts;
+  return repeatsRefused ? vultrBareMetalRefusedDeleteMaxAttempts : vultrBareMetalDeleteMaxAttempts;
+}
 // Destroys of one machine that wait for Vultr to detach its boot block.
 constexpr static inline uint32_t vultrBootBlockDetachMaxDestroys = 3u;
 
@@ -669,15 +702,19 @@ static inline void vultrPreferPrivateMachinePeerAddress(
   peerAddresses = std::move(preferred);
 }
 
-static inline bool vultrExtractAttachedVPCIPv4(simdjson::dom::element doc, String& privateAddress)
+// `noneAttached` tells a complete answer that lists no VPC at all from one
+// whose VPC has no address yet.
+static inline bool vultrExtractAttachedVPCIPv4(simdjson::dom::element doc, String& privateAddress, bool *noneAttached = nullptr)
 {
   privateAddress.clear();
+  if (noneAttached) *noneAttached = false;
 
   simdjson::dom::array vpcs = {};
   if (doc["vpcs"].get(vpcs) != simdjson::SUCCESS)
   {
     return false;
   }
+  if (noneAttached) *noneAttached = vpcs.size() == 0;
 
   for (auto vpc : vpcs)
   {
@@ -696,22 +733,47 @@ static inline bool vultrExtractAttachedVPCIPv4(simdjson::dom::element doc, Strin
   return false;
 }
 
-static inline void vultrAppendManagedVPCCreateFields(MachineConfig::MachineKind kind, const String& vpcID, String& body)
+static inline void vultrAppendManagedVPCCreateFields(const String& vpcID, String& body)
 {
   if (vpcID.size() == 0)
   {
     return;
   }
 
-  if (kind == MachineConfig::MachineKind::vm)
+  // Vultr requires enable_vpc plus attach_vpc at create time; an unknown field
+  // is ignored, which silently leaves the machine without a private address
+  // and strands bootstrap. A bare metal server needs it at creation too: its
+  // first boot configures only the networks it already has.
+  body.append(",\"enable_vpc\":true,\"attach_vpc\":["_ctv);
+  prodigyAppendEscapedJSONStringLiteral(body, vpcID);
+  body.append("]"_ctv);
+}
+
+// A cloud server reports its cores as `vcpu_count` and its memory in MB. A
+// bare metal server reports `cpu_count`, its physical cores, and its memory as
+// text such as "32768 MB". Its own hardware inventory replaces both later.
+static inline uint32_t vultrMachineCores(simdjson::dom::element machine)
+{
+  uint64_t cores = 0;
+  if ((machine["vcpu_count"].get(cores) != simdjson::SUCCESS && machine["cpu_count"].get(cores) != simdjson::SUCCESS) ||
+      cores > UINT32_MAX)
   {
-    // Vultr instances require enable_vpc plus attach_vpc at create time; an
-    // unknown field is ignored, which silently leaves the VM without a
-    // private address and strands bootstrap.
-    body.append(",\"enable_vpc\":true,\"attach_vpc\":["_ctv);
-    prodigyAppendEscapedJSONStringLiteral(body, vpcID);
-    body.append("]"_ctv);
+    return 0;
   }
+  return uint32_t(cores);
+}
+
+static inline uint32_t vultrMachineMemoryMB(simdjson::dom::element machine)
+{
+  uint64_t memoryMB = 0;
+  std::string_view text = {};
+  if (machine["ram"].get(memoryMB) != simdjson::SUCCESS && machine["ram"].get(text) == simdjson::SUCCESS)
+  {
+    const char *end = text.data() + text.size();
+    auto [unit, failure] = std::from_chars(text.data(), end, memoryMB);
+    if (failure != std::errc {} || std::string_view(unit, size_t(end - unit)) != " MB") return 0;
+  }
+  return memoryMB <= UINT32_MAX ? uint32_t(memoryMB) : 0;
 }
 
 static inline void vultrManagedVPCDescription(const String& region, String& description)
@@ -992,7 +1054,8 @@ static inline bool vultrExtractPlanMetadata(
     }
 
     std::string_view extractedCpuVendor = {};
-    if (plan["cpu_vendor"].get(extractedCpuVendor) == simdjson::SUCCESS && extractedCpuVendor.size() > 0)
+    if ((plan["cpu_vendor"].get(extractedCpuVendor) == simdjson::SUCCESS && extractedCpuVendor.size() > 0) ||
+        (plan["cpu_manufacturer"].get(extractedCpuVendor) == simdjson::SUCCESS && extractedCpuVendor.size() > 0))
     {
       cpuVendor.assign(extractedCpuVendor);
     }
@@ -1007,7 +1070,22 @@ static inline bool vultrExtractPlanMetadata(
   return true;
 }
 
-static inline NeuronBGPConfigurationRetry vultrBuildCloudComputeBGPConfig(
+// Vultr stamps every cloud server with its own DMI manufacturer. A bare metal
+// server keeps its maker's. An unreadable name keeps the cloud server peers.
+static inline bool vultrHostIsBareMetal(const char *vendorPath = "/sys/class/dmi/id/sys_vendor")
+{
+  std::ifstream file(vendorPath);
+  std::string vendor;
+  std::getline(file, vendor);
+  while (vendor.empty() == false && std::isspace(static_cast<unsigned char>(vendor.back())))
+  {
+    vendor.pop_back();
+  }
+  return vendor.empty() == false && vendor != "Vultr";
+}
+
+static inline NeuronBGPConfigurationRetry vultrBuildBGPConfig(
+    bool bareMetal,
     uint32_t customerASN,
     const String& md5Password,
     uint32_t bgpID,
@@ -1034,20 +1112,22 @@ static inline NeuronBGPConfigurationRetry vultrBuildCloudComputeBGPConfig(
   config.nextHop4.v4 = bgpID;
   config.nextHop6 = public6;
 
-  // Vultr Cloud Compute requires separate IPv4 and IPv6 sessions to AS64515.
-  // The selected primary device's globally routable IPv4 address is the BGP
-  // source and NEXT_HOP. A VPC, link-local, or other special-use address is
-  // rejected above.
+  // Vultr requires separate IPv4 and IPv6 sessions: to AS64515 from a cloud
+  // server, and to AS20473 at another IPv4 address from bare metal. Neither
+  // peer answers the other kind of server. The selected primary device's
+  // globally routable IPv4 address is the BGP source and NEXT_HOP. A VPC,
+  // link-local, or other special-use address is rejected above.
+  const uint32_t peerASN = bareMetal ? 20'473 : 64'515;
   NeuronBGPPeerConfig peer4 = {};
-  peer4.peerASN = 64'515;
-  peer4.peerAddress = IPAddress("169.254.169.254", false);
+  peer4.peerASN = peerASN;
+  peer4.peerAddress = IPAddress(bareMetal ? "169.254.1.1" : "169.254.169.254", false);
   peer4.sourceAddress = config.nextHop4;
   peer4.md5Password = md5Password;
   peer4.hopLimit = 2;
   config.peers.push_back(std::move(peer4));
 
   NeuronBGPPeerConfig peer6 = {};
-  peer6.peerASN = 64'515;
+  peer6.peerASN = peerASN;
   peer6.peerAddress = IPAddress("2001:19f0:ffff::1", true);
   peer6.sourceAddress = public6;
   peer6.md5Password = md5Password;
@@ -1186,17 +1266,19 @@ public:
     // Resolve the public IPv4 independently from private4. Vultr machines may
     // also carry a VPC address, which is not a valid BGP source or NEXT_HOP.
     const IPAddress public4 = prodigyGetGlobalIPv4Address(eth.name);
+    const bool bareMetal = vultrHostIsBareMetal();
+    const char *hostKind = bareMetal ? "bare metal" : "Cloud Compute";
     const NeuronBGPConfigurationRetry retry =
-        vultrBuildCloudComputeBGPConfig(
-            customerASN, bgpMD5, public4.v4, public6, config);
+        vultrBuildBGPConfig(
+            bareMetal, customerASN, bgpMD5, public4.v4, public6, config);
     if (config.enabled == false)
     {
-      std::fprintf(stderr, "vultr: Cloud Compute BGP config unavailable customerASNValid=%d passwordPresent=%d bgpIDPresent=%d globalIPv6Present=%d\n",
-                   int(customerASN == 35'870), int(bgpMD5.empty() == false), int(public4.v4 != 0),
+      std::fprintf(stderr, "vultr: %s BGP config unavailable customerASNValid=%d passwordPresent=%d bgpIDPresent=%d globalIPv6Present=%d\n",
+                   hostKind, int(customerASN == 35'870), int(bgpMD5.empty() == false), int(public4.v4 != 0),
                    int(publicIPv6Ready));
       return retry;
     }
-    std::fprintf(stderr, "vultr: Cloud Compute BGP config ready peers=%u\n", unsigned(config.peers.size()));
+    std::fprintf(stderr, "vultr: %s BGP config ready peers=%u\n", hostKind, unsigned(config.peers.size()));
     return NeuronBGPConfigurationRetry::none;
   }
 
@@ -1304,7 +1386,8 @@ public:
     waitingForPublicSSHAddress = 2,
     waitingForInstanceAddresses = 3,
     waitingForSSHAccept = 4,
-    transportRetry = 5
+    transportRetry = 5,
+    waitingForNetworkRestart = 6
   };
 
   class MachineProvisioningPollObservation {
@@ -1327,8 +1410,14 @@ public:
 
   static uint32_t nextMachineProvisioningPollDelayMs(
       const MachineProvisioningPollObservation *previous,
-      const MachineProvisioningPollObservation& current)
+      const MachineProvisioningPollObservation& current,
+      MachineConfig::MachineKind kind = MachineConfig::MachineKind::vm)
   {
+    if (kind == MachineConfig::MachineKind::bareMetal)
+    {
+      return vultrBareMetalProvisioningPollSleepMs;
+    }
+
     if (previous == nullptr || *previous != current)
     {
       return 0;
@@ -1601,17 +1690,9 @@ private:
       m->slug.assign(plan);
     }
 
-    uint64_t vcpuCount = 0;
-    if (dev["vcpu_count"].get(vcpuCount) == simdjson::SUCCESS && vcpuCount > 0 && vcpuCount <= UINT32_MAX)
-    {
-      m->totalLogicalCores = uint32_t(vcpuCount);
-    }
-
-    uint64_t ramMB = 0;
-    if (dev["ram"].get(ramMB) == simdjson::SUCCESS && ramMB > 0 && ramMB <= UINT32_MAX)
-    {
-      m->totalMemoryMB = uint32_t(ramMB);
-    }
+    m->bareMetal = kind == MachineConfig::MachineKind::bareMetal;
+    if (uint32_t cores = vultrMachineCores(dev); cores > 0) m->totalLogicalCores = cores;
+    if (uint32_t memoryMB = vultrMachineMemoryMB(dev); memoryMB > 0) m->totalMemoryMB = memoryMB;
 
     std::string_view region;
     if (!dev["region"].get(region))
@@ -1826,23 +1907,32 @@ private:
     VultrHttpTransport client = transport();
     String url;
     url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
-    MultiCurlClient::Result response = co_await client.send(
-        coro, client.request(MultiCurlClient::Method::delete_, url));
-    if (!VultrHttpTransport::succeeded(response) &&
-        !vultrVerifiedResourceNotFound(response.status, response.statusCode))
+    const uint32_t maxAttempts = vultrDeleteMaxAttempts(kind, true);
+    bool accepted = false;
+    for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt)
     {
-      co_return false;
-    }
-    for (uint32_t attempt = 0; attempt < vultrMachineDeleteMaxAttempts; ++attempt)
-    {
+      if (accepted == false)
+      {
+        MultiCurlClient::Result response = co_await client.send(
+            coro, client.request(MultiCurlClient::Method::delete_, url));
+        accepted = VultrHttpTransport::succeeded(response) ||
+                   vultrVerifiedResourceNotFound(response.status, response.statusCode);
+        // Vultr can refuse to delete a bare metal server that it is still
+        // installing, so only that kind asks again.
+        if (accepted == false && kind != MachineConfig::MachineKind::bareMetal)
+        {
+          co_return false;
+        }
+      }
       String detail;
       MultiCurlClient::Status detailStatus = MultiCurlClient::Status::initializationFailure;
       long detailStatusCode = 0;
       if (!co_await fetchMachineDetail(coro, cloudID, kind, detail, &detailStatus, &detailStatusCode))
       {
-        co_return vultrVerifiedResourceNotFound(detailStatus, detailStatusCode);
+        if (vultrVerifiedResourceNotFound(detailStatus, detailStatusCode)) co_return true;
+        if (kind != MachineConfig::MachineKind::bareMetal) co_return false;
       }
-      if (attempt + 1 < vultrMachineDeleteMaxAttempts &&
+      if (attempt + 1 < maxAttempts &&
           !co_await client.wait(coro, std::chrono::milliseconds(vultrMachineDeleteRetryMs)))
       {
         co_return false;
@@ -2047,9 +2137,11 @@ private:
                                            const String& id,
                                            MachineConfig::MachineKind kind,
                                            const String& vpcID,
-                                           String& error)
+                                           String& error,
+                                           bool *transient = nullptr)
   {
     error.clear();
+    if (transient) *transient = false;
 
     if (id.size() == 0 || vpcID.size() == 0)
     {
@@ -2062,34 +2154,15 @@ private:
     prodigyAppendEscapedJSONStringLiteral(body, vpcID);
     body.append("}"_ctv);
 
-    Vector<String> urls = {};
-    String primaryURL = {};
-    primaryURL.snprintf<"https://api.vultr.com/v2/{}/{}/vpcs/attach"_ctv>(String(resourcePath(kind)), id);
-    urls.push_back(primaryURL);
-    if (kind == MachineConfig::MachineKind::bareMetal)
-    {
-      String fallbackURL = {};
-      fallbackURL.snprintf<"https://api.vultr.com/v2/instances/{}/vpcs/attach"_ctv>(id);
-      urls.push_back(fallbackURL);
-    }
-
+    String url = {};
+    url.snprintf<"https://api.vultr.com/v2/{}/{}/vpcs/attach"_ctv>(String(resourcePath(kind)), id);
     VultrHttpTransport client = transport();
-    MultiCurlClient::Result result = {};
-    bool attached = false;
-    for (String& url : urls)
+    MultiCurlClient::Result result = co_await client.send(
+        coro, client.request(MultiCurlClient::Method::post, url, &body));
+    if (VultrHttpTransport::succeeded(result) == false)
     {
-      result = co_await client.send(
-          coro, client.request(MultiCurlClient::Method::post, url, &body));
-      if (VultrHttpTransport::succeeded(result))
-      {
-        attached = true;
-        break;
-      }
-    }
-
-    if (attached == false)
-    {
-      error.snprintf<"vultr machine vpc attach failed http={itoa} body={}"_ctv>(uint32_t(result.statusCode), result.body);
+      if (transient) *transient = vultrListFailureIsTransient(result);
+      error.snprintf<"vultr machine vpc attach failed id={} http={itoa} body={}"_ctv>(id, uint32_t(result.statusCode), result.body);
       co_return false;
     }
 
@@ -2101,10 +2174,12 @@ private:
                                              MachineConfig::MachineKind kind,
                                              String& privateAddress,
                                              String& error,
-                                             bool *unreadable = nullptr)
+                                             bool *unreadable = nullptr,
+                                             bool *noneAttached = nullptr)
   {
     privateAddress.clear();
     error.clear();
+    if (noneAttached) *noneAttached = false;
 
     if (id.size() == 0)
     {
@@ -2156,13 +2231,14 @@ private:
       co_return false;
     }
 
-    co_return vultrExtractAttachedVPCIPv4(doc, privateAddress);
+    co_return vultrExtractAttachedVPCIPv4(doc, privateAddress, noneAttached);
   }
 
   ProdigyHostTask<bool> populateMachineAttachedVPCIPv4(CoroutineStack *coro,
                                                        MachineConfig::MachineKind kind,
                                                        Machine& machine,
-                                                       bool *unreadable = nullptr)
+                                                       bool *unreadable = nullptr,
+                                                       bool *noneAttached = nullptr)
   {
     if (vultrMachineKindUsesManagedVPC(kind) == false || machine.cloudID.size() == 0)
     {
@@ -2172,7 +2248,7 @@ private:
     String privateAddress = {};
     String failure = {};
     if (co_await fetchAttachedVPCIPv4(coro, machine.cloudID, kind,
-                                      privateAddress, failure, unreadable) == false ||
+                                      privateAddress, failure, unreadable, noneAttached) == false ||
         privateAddress.size() == 0)
     {
       co_return false;
@@ -2251,14 +2327,25 @@ private:
                                       String& error,
                                       const String *requiredVMVPCID = nullptr,
                                       bool vpcRequestedAtCreate = false,
-                                      bool *adopted = nullptr)
+                                      bool *adopted = nullptr,
+                                      int64_t *sharedDeadlineMs = nullptr)
   {
     if (adopted) *adopted = false;
     VultrHttpTransport client = transport();
     machine = nullptr;
     bool waitingForVPCPrivateAddress = requiredVMVPCID != nullptr && requiredVMVPCID->size() > 0;
     bool vpcAttachSubmitted = vpcRequestedAtCreate;
-    int64_t deadlineMs = Time::now<TimeResolution::ms>() + int64_t(vultrMachineProvisioningTimeoutMs);
+    int64_t deadlineMs = sharedDeadlineMs != nullptr ? *sharedDeadlineMs :
+                                                Time::now<TimeResolution::ms>() + int64_t(vultrProvisioningTimeoutMs(kind));
+    const bool bareMetal = kind == MachineConfig::MachineKind::bareMetal;
+    uint32_t vpcMissingPolls = 0;
+    uint32_t vpcAttachRefusals = 0;
+    // An installed server whose VPC was attached here has to boot once more.
+    bool needsRestart = false;
+    bool restartRequested = false;
+    bool restartTimeGranted = false;
+    uint32_t sshAcceptedPolls = 0;
+    uint32_t sshRefusedPolls = 0;
     String lastStatus = {};
     lastStatus.assign("launch-submitted"_ctv);
     MachineProvisioningPollObservation previousObservation = {};
@@ -2269,7 +2356,7 @@ private:
       current.phase = phase;
       current.vpcAttachSubmitted = vpcAttachSubmitted;
       current.providerStatus.assign(providerStatus);
-      uint32_t delayMs = nextMachineProvisioningPollDelayMs(havePreviousObservation ? &previousObservation : nullptr, current);
+      uint32_t delayMs = nextMachineProvisioningPollDelayMs(havePreviousObservation ? &previousObservation : nullptr, current, kind);
       previousObservation = std::move(current);
       havePreviousObservation = true;
       return delayMs;
@@ -2317,12 +2404,22 @@ private:
         {
           if (providerStatus == "active" && vpcAttachSubmitted == false)
           {
-            if (co_await attachMachineToVPC(coro, id, kind, *requiredVMVPCID, error) == false)
+            bool transient = false;
+            // The attachment can succeed although its answer is lost or a
+            // repeated request is refused, so any attempt needs the restart.
+            needsRestart = bareMetal;
+            if (co_await attachMachineToVPC(coro, id, kind, *requiredVMVPCID, error, &transient))
+            {
+              vpcAttachSubmitted = true;
+            }
+            else if (bareMetal == false || (transient == false && ++vpcAttachRefusals >= vultrBareMetalVPCAttachMaxRefusals))
             {
               co_return false;
             }
-
-            vpcAttachSubmitted = true;
+            else
+            {
+              error.clear();
+            }
           }
         }
       }
@@ -2335,10 +2432,23 @@ private:
       }
       if (waitingForVPCPrivateAddress && hasInternalVPCAddress == false && machine != nullptr)
       {
-        hasInternalVPCAddress = co_await populateMachineAttachedVPCIPv4(coro, kind, *machine);
+        bool noneAttached = false;
+        if (bareMetal == false || providerStatus == "active")
+        {
+          hasInternalVPCAddress = co_await populateMachineAttachedVPCIPv4(coro, kind, *machine, nullptr, &noneAttached);
+        }
         if (hasInternalVPCAddress)
         {
+          // Also when the answer to the attachment was lost or refused: asking
+          // again would only be refused until the server is given up.
+          vpcAttachSubmitted = true;
           prodigyPopulateMachineProvisioningProgressFromMachine(progress, *machine);
+        }
+        else if (bareMetal && noneAttached && vpcAttachSubmitted && ++vpcMissingPolls >= vultrBareMetalVPCMissingPolls)
+        {
+          // The server is installed and its create request brought no VPC.
+          vpcMissingPolls = 0;
+          vpcAttachSubmitted = false;
         }
       }
       if (waitingForVPCPrivateAddress && hasInternalVPCAddress == false)
@@ -2396,6 +2506,48 @@ private:
       {
         machineSSHReady = co_await machineAcceptsSSH(coro, *machine, prodigyBrainControlPlaneConnectTimeoutMs);
       }
+      if (needsRestart && machineAddressesReady)
+      {
+        if (machineSSHReady) sshRefusedPolls = 0;
+        if (machineSSHReady == false)
+        {
+          sshAcceptedPolls = 0;
+          // Down after the request: it boots with its private network.
+          if (restartRequested && ++sshRefusedPolls >= vultrBareMetalRestartDownPolls) needsRestart = false;
+        }
+        else if (++sshAcceptedPolls >= (restartRequested ? vultrBareMetalRestartNoticePolls : vultrBareMetalRestartSettlePolls))
+        {
+          String restartFailure = {};
+          restartRequested = co_await requestMachineReboot(coro, id, kind, restartFailure);
+          sshAcceptedPolls = 0;
+          if (restartRequested && std::exchange(restartTimeGranted, true) == false)
+          {
+            // The install may have used up most of its hour, and the servers
+            // that wait their turn behind this one may need a restart too.
+            deadlineMs = std::max(deadlineMs, Time::now<TimeResolution::ms>() + int64_t(prodigyBrainBareMetalRebootWatchdogMs));
+            if (sharedDeadlineMs != nullptr) *sharedDeadlineMs = deadlineMs;
+          }
+          if (restartRequested == false)
+          {
+            basics_log("vultr bare metal restart for its private network failed cloudID=%s: %s\n", String(id).c_str(), restartFailure.c_str());
+          }
+        }
+        if (needsRestart || machineSSHReady == false)
+        {
+          lastStatus.assign("waiting-for-private-network-restart"_ctv);
+          progress.status.assign("waiting-for-private-network-restart"_ctv);
+          progress.ready = false;
+          delete machine;
+          machine = nullptr;
+          provisioningProgress.emitMaybe(Time::now<TimeResolution::ms>());
+          if (co_await client.wait(coro, std::chrono::milliseconds(
+                  nextDelayMs(MachineProvisioningPollPhase::waitingForNetworkRestart, providerStatus))) == false)
+          {
+            co_return false;
+          }
+          continue;
+        }
+      }
       if (machineSSHReady)
       {
         lastStatus.assign("active"_ctv);
@@ -2434,8 +2586,42 @@ private:
       }
     }
 
-    error.snprintf<"vultr machine provisioning timed out status={}"_ctv>(lastStatus);
+    error.snprintf<"vultr machine provisioning timed out id={} status={}"_ctv>(id, lastStatus);
     co_return false;
+  }
+
+  ProdigyHostTask<bool> requestMachineReboot(CoroutineStack *coro,
+                                             const String& cloudID,
+                                             MachineConfig::MachineKind kind,
+                                             String& failure)
+  {
+    failure.clear();
+    String url;
+    url.snprintf<"https://api.vultr.com/v2/{}/reboot"_ctv>(String(resourcePath(kind)));
+    String body;
+    if (kind == MachineConfig::MachineKind::bareMetal)
+    {
+      body.assign("{\"baremetal_ids\":["_ctv);
+    }
+    else
+    {
+      body.assign("{\"instance_ids\":["_ctv);
+    }
+    prodigyAppendEscapedJSONStringLiteral(body, cloudID);
+    body.append("]}"_ctv);
+    // Use Vultr's batch endpoint even for one machine.  Its explicit JSON
+    // body keeps the asynchronous HTTP transport from treating a bodyless
+    // POST as an upload whose end-of-stream was never framed.
+    VultrHttpTransport client = transport();
+    MultiCurlClient::Result result = co_await client.send(
+        coro, client.request(MultiCurlClient::Method::post, url, &body));
+    if (VultrHttpTransport::succeeded(result) == false)
+    {
+      failure.snprintf<"vultr reboot request failed transport={itoa} http={itoa}"_ctv>(
+          uint32_t(result.status), uint32_t(result.statusCode));
+      co_return false;
+    }
+    co_return true;
   }
 
   enum class MachineTagMutation : uint8_t { reconcileCurrent, retireExact };
@@ -2594,6 +2780,15 @@ private:
     if (requestedStorageMB)
     {
       *requestedStorageMB = 0;
+    }
+
+    if (config.kind == MachineConfig::MachineKind::bareMetal)
+    {
+      // Ask for separate disks: the system takes one, and Prodigy joins the
+      // space that the system leaves on all of them into one volume. A mirror
+      // of the system's disk would halve that space and double every write.
+      body.append(",\"mdisk_mode\":\"none\""_ctv);
+      co_return true;
     }
 
     if (config.kind != MachineConfig::MachineKind::vm || config.providerMachineType.size() == 0)
@@ -2924,6 +3119,11 @@ public:
     if (bootstrapSSHPublicKey.size() > 0)
     {
       prodigyBuildBootstrapSSHUserData(bootstrapSSHUser, bootstrapSSHPublicKey, bootstrapSSHHostKeyPackage, userData);
+      if (config.kind == MachineConfig::MachineKind::bareMetal)
+      {
+        String script = std::move(userData);
+        prodigyBuildBareMetalUserData(script, userData);
+      }
       String encodedUserData = {};
       Base64::encodePadded(userData.data(), userData.size(), encodedUserData);
       userData = std::move(encodedUserData);
@@ -3020,8 +3220,8 @@ public:
       }
       if (managedVPCID.size() > 0)
       {
-        vultrAppendManagedVPCCreateFields(config.kind, managedVPCID, body);
-        submission.managedVPCRequestedAtCreate = config.kind == MachineConfig::MachineKind::vm;
+        vultrAppendManagedVPCCreateFields(managedVPCID, body);
+        submission.managedVPCRequestedAtCreate = true;
       }
       if (userData.size() > 0)
       {
@@ -3069,7 +3269,9 @@ public:
       }
 
       submission.requestIndex = requests.size();
-      requests.push_back(client.createRequest(url, submission.body));
+      requests.push_back(client.createRequest(
+          url, submission.body,
+          config.kind == MachineConfig::MachineKind::bareMetal ? VultrHttpTransport::bareMetalCreateTimeout : VultrHttpTransport::createTimeout));
     }
 
     Vector<MultiCurlClient::Result> results = {};
@@ -3157,7 +3359,7 @@ public:
       if (bound && createdID.empty())
       {
         preserveForReview = true;
-        if (error.empty()) error.assign("vultr create unconfirmed"_ctv);
+        if (error.empty()) error.snprintf<"vultr create unconfirmed label={}"_ctv>(submission.label);
         continue;
       }
       if (createdID.empty())
@@ -3204,6 +3406,9 @@ public:
 
     if (error.empty())
     {
+      // Bare metal servers of one request install side by side, so one
+      // deadline covers them all. A cloud server gets its own.
+      int64_t sharedDeadlineMs = Time::now<TimeResolution::ms>() + int64_t(vultrProvisioningTimeoutMs(config.kind));
       for (PendingMachineProvisioning& pending : pendingMachines)
       {
         Machine *machine = nullptr;
@@ -3216,7 +3421,8 @@ public:
                                     error,
                                     managedVPCID.empty() ? nullptr : &managedVPCID,
                                     pending.managedVPCRequestedAtCreate,
-                                    &pending.adopted) == false || !machine)
+                                    &pending.adopted,
+                                    config.kind == MachineConfig::MachineKind::bareMetal ? &sharedDeadlineMs : nullptr) == false || !machine)
         {
           if (error.empty())
           {
@@ -3248,7 +3454,16 @@ public:
         delete machine;
       }
       readyMachines.clear();
-      if (preserveForReview || !expectedSeedID.empty()) co_return;
+      if (preserveForReview || !expectedSeedID.empty())
+      {
+        // Nothing here proves which servers this purchase may delete, so the
+        // person who pays for them needs their IDs.
+        for (const PendingMachineProvisioning& pending : pendingMachines)
+        {
+          if (pending.adopted == false) error.snprintf_add<"; vultr machine {} may still exist and be billed"_ctv>(pending.createdID);
+        }
+        co_return;
+      }
 
       // Only a unique ID returned by this purchase belongs to its rollback.
       // Exclude inventory matches and aliases before selecting boot blocks too.
@@ -3268,20 +3483,13 @@ public:
           continue;
         }
         labels.push_back(pending.hostname);
-        if (bound)
+        // Settlement needs evidence that the machine is gone, and the person
+        // who pays for it needs its ID when there is none.
+        if (!co_await deleteCreatedMachineVerified(coro, config.kind, pending.createdID))
         {
-          // Settlement needs evidence that the machine is gone.
-          if (!co_await deleteCreatedMachineVerified(coro, config.kind, pending.createdID))
-          {
-            rollbackProven = false;
-          }
-          continue;
+          rollbackProven = false;
+          error.snprintf_add<"; vultr machine {} may still exist and be billed"_ctv>(pending.createdID);
         }
-        String destroyURL;
-        destroyURL.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(
-            String(resourcePath(config.kind)), pending.createdID);
-        (void)(co_await client.send(
-            coro, client.request(MultiCurlClient::Method::delete_, destroyURL)));
       }
       if (config.kind == MachineConfig::MachineKind::vm && labels.empty() == false)
       {
@@ -3573,11 +3781,20 @@ public:
       failure.assign("vultr auth failed"_ctv);
       co_return;
     }
+    String lookupFailure;
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
       String detail;
-      if (co_await fetchMachineDetail(coro, cloudID, kind, detail) == false)
+      MultiCurlClient::Status detailStatus = MultiCurlClient::Status::initializationFailure;
+      long detailStatusCode = 0;
+      if (co_await fetchMachineDetail(coro, cloudID, kind, detail, &detailStatus, &detailStatusCode) == false)
       {
+        // Unreadable now does not make the machine absent.
+        if (vultrVerifiedResourceNotFound(detailStatus, detailStatusCode) == false)
+        {
+          lookupFailure.snprintf<"vultr machine lookup before reboot failed transport={itoa} http={itoa}"_ctv>(
+              uint32_t(detailStatus), uint32_t(detailStatusCode));
+        }
         continue;
       }
       if (clusterMembershipValue.empty() == false)
@@ -3591,33 +3808,11 @@ public:
           co_return;
         }
       }
-      String url;
-      url.snprintf<"https://api.vultr.com/v2/{}/reboot"_ctv>(String(resourcePath(kind)));
-      String body;
-      if (kind == MachineConfig::MachineKind::bareMetal)
-      {
-        body.assign("{\"baremetal_ids\":["_ctv);
-      }
-      else
-      {
-        body.assign("{\"instance_ids\":["_ctv);
-      }
-      prodigyAppendEscapedJSONStringLiteral(body, cloudID);
-      body.append("]}"_ctv);
-      // Use Vultr's batch endpoint even for one machine.  Its explicit JSON
-      // body keeps the asynchronous HTTP transport from treating a bodyless
-      // POST as an upload whose end-of-stream was never framed.
-      MultiCurlClient::Request request =
-          client.request(MultiCurlClient::Method::post, url, &body);
-      MultiCurlClient::Result result = co_await client.send(coro, std::move(request));
-      if (VultrHttpTransport::succeeded(result) == false)
-      {
-        failure.snprintf<"vultr reboot request failed transport={itoa} http={itoa}"_ctv>(
-            uint32_t(result.status), uint32_t(result.statusCode));
-      }
+      (void)co_await requestMachineReboot(coro, cloudID, kind, failure);
       co_return;
     }
-    failure.assign("vultr machine not found"_ctv);
+    if (lookupFailure.empty()) lookupFailure.assign("vultr machine not found"_ctv);
+    failure = std::move(lookupFailure);
   }
 
   void reportHardwareFailure(uint128_t uuid, const String& report) override
@@ -3634,20 +3829,56 @@ public:
 
   void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
   {
+    (void)co_await destroyMachineInline(coro, cloudID, BareMetalDelete::requestAndConfirm, failure);
+  }
+
+  // A bare metal server can take minutes to disappear. Ask for every deletion
+  // first, so that a roster waits once and not one server after the other.
+  void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure) override
+  {
+    failure.reset();
+    bytell_hash_set<String> requested = {};
+    if (cloudIDs.size() > 1)
+    {
+      for (const String& cloudID : cloudIDs)
+      {
+        // Whatever goes wrong here is tried again, and reported, below.
+        String requestFailure = {};
+        if (co_await destroyMachineInline(coro, cloudID, BareMetalDelete::requestOnly, requestFailure)) requested.insert(cloudID);
+      }
+    }
+    for (const String& cloudID : cloudIDs)
+    {
+      String machineFailure = {};
+      (void)co_await destroyMachineInline(coro, cloudID, requested.contains(cloudID) ? BareMetalDelete::confirmOnly
+                                                                                     : BareMetalDelete::repeatAndConfirm, machineFailure);
+      if (!machineFailure.empty()) noteMachineDestroyFailure(failure, cloudID, machineFailure, cloudIDs.size() > 1);
+    }
+  }
+
+private:
+
+  // Which part of a bare metal server's deletion to do. A cloud server's is
+  // always done whole, and not by requestOnly.
+  enum class BareMetalDelete : uint8_t { requestAndConfirm, requestOnly, confirmOnly, repeatAndConfirm };
+
+  ProdigyHostTask<bool> destroyMachineInline(CoroutineStack *coro, const String& cloudID, BareMetalDelete part, String& failure)
+  {
     failure.clear();
     if (cloudID.size() == 0)
     {
       failure.assign("vultr machine cloudID required"_ctv);
-      co_return;
+      co_return false;
     }
     VultrHttpTransport client = transport();
     if (coro == nullptr || client.available() == false)
     {
       failure.assign("vultr auth failed"_ctv);
-      co_return;
+      co_return false;
     }
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
+      if (part == BareMetalDelete::requestOnly && kind != MachineConfig::MachineKind::bareMetal) co_return true;
       String detailResponse;
       MultiCurlClient::Status detailStatus = MultiCurlClient::Status::initializationFailure;
       long detailStatusCode = 0;
@@ -3658,7 +3889,7 @@ public:
           continue;
         }
         failure.assign("vultr machine deletion failed"_ctv);
-        co_return;
+        co_return false;
       }
       auto validDetail = [&](const String& body, String *label) {
         simdjson::dom::parser parser; simdjson::dom::element doc = {}, detail = {};
@@ -3673,7 +3904,7 @@ public:
       if (!validDetail(detailResponse, kind == MachineConfig::MachineKind::vm ? &label : nullptr))
       {
         failure.assign("vultr machine deletion received invalid machine detail"_ctv);
-        co_return;
+        co_return false;
       }
       if (clusterMembershipValue.empty() == false)
       {
@@ -3683,44 +3914,68 @@ public:
             !extractResourceObject(doc, kind, resource) || !carriesClusterMembership(resource))
         {
           failure.assign("vultr machine is not a member of this cluster"_ctv);
-          co_return;
+          co_return false;
         }
       }
       if (!label.empty()) destroyingVMs[cloudID].label = std::move(label);
+      const bool bareMetal = kind == MachineConfig::MachineKind::bareMetal;
+      // Vultr can refuse to delete a bare metal server that it is still
+      // installing. Only a caller that nobody repeats asks again here.
+      const bool repeats = bareMetal && part == BareMetalDelete::repeatAndConfirm;
       String url;
       url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
-      MultiCurlClient::Result response = co_await client.send(
-          coro, client.request(MultiCurlClient::Method::delete_, url));
-      if (!VultrHttpTransport::succeeded(response) &&
-          !vultrVerifiedResourceNotFound(response.status, response.statusCode))
+      bool accepted = bareMetal && part == BareMetalDelete::confirmOnly;
+      if (!accepted)
       {
-        failure.assign("vultr machine deletion failed"_ctv);
-        co_return;
+        MultiCurlClient::Result response = co_await client.send(
+            coro, client.request(MultiCurlClient::Method::delete_, url));
+        accepted = VultrHttpTransport::succeeded(response) ||
+                   vultrVerifiedResourceNotFound(response.status, response.statusCode);
+        if (!accepted && !repeats)
+        {
+          failure.assign("vultr machine deletion failed"_ctv);
+          co_return false;
+        }
       }
+      if (part == BareMetalDelete::requestOnly) co_return true;
+      const uint32_t maxAttempts = vultrDeleteMaxAttempts(kind, repeats);
       bool verifiedAbsent = false;
-      for (uint32_t attempt = 0; attempt < vultrMachineDeleteMaxAttempts; ++attempt)
+      for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt)
       {
         detailResponse.clear(); detailStatus = MultiCurlClient::Status::initializationFailure; detailStatusCode = 0;
         if (!(co_await fetchMachineDetail(coro, cloudID, kind, detailResponse, &detailStatus, &detailStatusCode)))
         {
           if (vultrVerifiedResourceNotFound(detailStatus, detailStatusCode)) { verifiedAbsent = true; break; }
-          failure.assign("vultr machine deletion verification failed"_ctv);
-          co_return;
+          // One lost answer in the minutes that bare metal takes proves nothing.
+          if (!bareMetal)
+          {
+            failure.assign("vultr machine deletion verification failed"_ctv);
+            co_return false;
+          }
         }
-        if (!validDetail(detailResponse, nullptr)) {
+        else if (!validDetail(detailResponse, nullptr))
+        {
           failure.assign("vultr machine deletion received invalid machine detail"_ctv);
-          co_return;
+          co_return false;
         }
-        if (attempt + 1 < vultrMachineDeleteMaxAttempts &&
+        else if (!accepted)
+        {
+          MultiCurlClient::Result response = co_await client.send(
+              coro, client.request(MultiCurlClient::Method::delete_, url));
+          accepted = VultrHttpTransport::succeeded(response);
+        }
+        if (attempt + 1 < maxAttempts &&
             !(co_await client.wait(coro, std::chrono::milliseconds(vultrMachineDeleteRetryMs)))) {
           failure.assign("vultr machine deletion verification interrupted"_ctv);
-          co_return;
+          co_return false;
         }
       }
       if (!verifiedAbsent) {
         failure.assign("timed out waiting for vultr machine deletion"_ctv);
-        co_return;
+        co_return false;
       }
+      // No cloud server has the ID of a bare metal server.
+      if (bareMetal) co_return true;
     }
     if (auto destroying = destroyingVMs.find(cloudID); destroying != destroyingVMs.end())
     {
@@ -3733,16 +3988,14 @@ public:
         // keep its removal open for ever; cluster removal still finds it.
         destroying = destroyingVMs.find(cloudID);
         if (!onlyAttachedLeft || destroying == destroyingVMs.end() ||
-            ++destroying->second.attachedDestroys < vultrBootBlockDetachMaxDestroys) co_return;
+            ++destroying->second.attachedDestroys < vultrBootBlockDetachMaxDestroys) co_return false;
         basics_log("vultr machine removal left a boot block until the cluster is removed cloudID=%s: %s\n", String(cloudID).c_str(), failure.c_str());
         failure.clear();
       }
       destroyingVMs.erase(cloudID);
     }
-    co_return;
+    co_return true;
   }
-
-private:
 
   ProdigyHostTask<bool> collectClusterMachines(CoroutineStack *coro,
                                                MachineConfig::MachineKind kind,
@@ -3814,6 +4067,7 @@ private:
     Vector<String> vmCloudIDs;
     Vector<String> vmLabels;
     Vector<String> bareMetalCloudIDs;
+    bool sweptBareMetal = false;
     if (co_await collectClusterMachines(coro, MachineConfig::MachineKind::vm,
                                         clusterTag, vmCloudIDs, &vmLabels, error, skipped) == false ||
         co_await collectClusterMachines(coro, MachineConfig::MachineKind::bareMetal,
@@ -3845,16 +4099,30 @@ private:
         error.assign("vultr delete machine submission failed"_ctv);
         co_return false;
       }
-      for (const MultiCurlClient::Result& result : deleteResults)
+      // Vultr can refuse to delete a bare metal server that it is still
+      // installing, and a purchase in flight can add one after the first list.
+      // Every one without an accepted deletion is asked for again below.
+      bytell_hash_set<String> acceptedCloudIDs, askedCloudIDs;
+      for (const String& cloudID : bareMetalCloudIDs) askedCloudIDs.insert(cloudID);
+      for (size_t index = 0; index < deleteResults.size(); ++index)
       {
-        if (VultrHttpTransport::succeeded(result) == false)
+        const MultiCurlClient::Result& result = deleteResults[index];
+        const bool accepted = VultrHttpTransport::succeeded(result) || vultrVerifiedResourceNotFound(result.status, result.statusCode);
+        if (index >= vmCloudIDs.size())
+        {
+          if (accepted) acceptedCloudIDs.insert(bareMetalCloudIDs[index - vmCloudIDs.size()]);
+        }
+        else if (!accepted)
         {
           error.assign("vultr delete machine failed"_ctv);
           co_return false;
         }
       }
 
-      for (uint32_t attempt = 0; attempt < 30; ++attempt)
+      sweptBareMetal = bareMetalCloudIDs.empty() == false;
+      for (uint32_t attempt = 0;
+           attempt < vultrDeleteMaxAttempts(sweptBareMetal ? MachineConfig::MachineKind::bareMetal : MachineConfig::MachineKind::vm, true);
+           ++attempt)
       {
         if (co_await collectClusterMachines(coro, MachineConfig::MachineKind::vm,
                                             clusterTag, vmCloudIDs, nullptr, error, skipped) == false ||
@@ -3867,6 +4135,16 @@ private:
         {
           break;
         }
+        sweptBareMetal = sweptBareMetal || bareMetalCloudIDs.empty() == false;
+        for (const String& cloudID : bareMetalCloudIDs)
+        {
+          if (acceptedCloudIDs.contains(cloudID)) continue;
+          if (askedCloudIDs.insert(cloudID).second) destroyed += 1;
+          String url;
+          url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(MachineConfig::MachineKind::bareMetal)), cloudID);
+          MultiCurlClient::Result result = co_await client.send(coro, client.request(MultiCurlClient::Method::delete_, url));
+          if (VultrHttpTransport::succeeded(result)) acceptedCloudIDs.insert(cloudID);
+        }
         if (co_await client.wait(coro, std::chrono::seconds(2)) == false)
         {
           co_return false;
@@ -3874,7 +4152,11 @@ private:
       }
       if (vmCloudIDs.empty() == false || bareMetalCloudIDs.empty() == false)
       {
-        error.assign("timed out waiting for vultr cluster machines to terminate"_ctv);
+        error.assign("timed out waiting for vultr cluster machines to terminate:"_ctv);
+        for (const Vector<String> *left : {&vmCloudIDs, &bareMetalCloudIDs})
+        {
+          for (const String& cloudID : *left) error.snprintf_add<" {}"_ctv>(cloudID);
+        }
         co_return false;
       }
     }
@@ -3949,7 +4231,8 @@ private:
       String deleteURL = {};
       deleteURL.snprintf<"https://api.vultr.com/v2/vpcs/{}"_ctv>(targetVPCID);
       MultiCurlClient::Result deleteResult = {};
-      for (uint32_t attempt = 0; attempt < vultrManagedVPCDeleteMaxAttempts; ++attempt)
+      const uint32_t maxAttempts = vultrManagedVPCDeleteMaxAttempts * (sweptBareMetal ? 3 : 1);
+      for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt)
       {
         deleteResult = co_await client.send(
             coro, client.request(MultiCurlClient::Method::delete_, deleteURL));
@@ -3959,7 +4242,7 @@ private:
           co_return true;
         }
         if (!vultrManagedVPCDeleteBlockedByLingeringAttachment(deleteResult) ||
-            attempt + 1 == vultrManagedVPCDeleteMaxAttempts)
+            attempt + 1 == maxAttempts)
         {
           break;
         }

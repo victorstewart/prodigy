@@ -1,11 +1,14 @@
 #include <networking/includes.h>
 #include <services/prodigy.h>
+#include <prodigy/machine.leave.h>
 #include <prodigy/types.h>
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
+#include <prodigy/fleet.client.h>
 #include <prodigy/single.holder.wire.h>
 #include <prodigy/pairing.handover.wire.h>
+#include <prodigy/fleet.container.wire.h>
 #include <prodigy/stateful.shard.groups.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
@@ -268,6 +271,22 @@ static bool extractConfirmMachineGoneRequest(uint8_t *cursor, uint8_t *terminal,
          BitseryEngine::deserializeSafe(bytes, request) && prodigyConfirmMachineGoneRequestValid(request);
 }
 
+static bool extractMachinesLeaveRequest(uint8_t *cursor, uint8_t *terminal, ProdigyMachinesLeave& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= ProdigyMachinesLeave::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyMachinesLeaveRequestValid(request);
+}
+
+static bool extractGrowMachinesRequest(uint8_t *cursor, uint8_t *terminal, GrowMachines& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= GrowMachines::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyGrowMachinesRequestValid(request);
+}
+
 // A request carries only its identity and an empty report. Read the identity
 // and compare the rest with the one valid encoding: decoding the report first
 // would let a few bytes name a container size that exhausts memory.
@@ -329,6 +348,16 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         ConfirmMachineGone request = {};
         return extractConfirmMachineGoneRequest(cursor, terminal, request);
       }
+    case MothershipTopic::drainMachines:
+      {
+        ProdigyMachinesLeave request = {};
+        return extractMachinesLeaveRequest(cursor, terminal, request);
+      }
+    case MothershipTopic::growMachines:
+      {
+        GrowMachines request = {};
+        return extractGrowMachinesRequest(cursor, terminal, request);
+      }
     case MothershipTopic::freezeProvisioning:
       {
         FreezeProvisioning request = {};
@@ -343,8 +372,19 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::panel:
       return consumeVariableBounded(cursor, terminal, OperatorPanelExchange::maximumRequestBytes) && cursor == terminal;
+    case MothershipTopic::configureFleet:
+      return consumeVariableBounded(cursor, terminal, ProdigyFleetConfigure::maximumRequestBytes) && cursor == terminal;
+    case MothershipTopic::pullFleetStatus:
+      return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
+    case MothershipTopic::publishFleetRelease:
+      return consumeVariable(cursor, terminal) && cursor == terminal;
+    case MothershipTopic::pullFleetReleases:
+      return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
+    case MothershipTopic::pullApplicationIDs:
+      // The request is an empty ProdigyReservedApplications.
+      return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::statefulStoreSeedPairingPreflight:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case MothershipTopic::applyStatefulStoreSeedAuthority:
@@ -572,6 +612,8 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
     case BrainTopic::replicateContainerRuntimeState:
     case BrainTopic::retainContainerRuntimeStates:
     case BrainTopic::replicateIssuedOSUpdates:
+    case BrainTopic::replicateFleetState:
+    case BrainTopic::replicateFleetCatalogue:
       {
         if (consumeVariable(cursor, terminal) == false)
         {
@@ -1153,6 +1195,22 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, retiring) &&
             retiring != 0 && extractFixed(cursor, terminal, confirmed) && confirmed <= 1 && cursor == terminal;
       }
+    case NeuronTopic::fleetRouting:
+      {
+        // generation(8)
+        uint64_t generation = 0;
+        return extractFixed(cursor, terminal, generation) && generation != 0 && cursor == terminal;
+      }
+    case NeuronTopic::cousinProgress:
+      {
+        // containerUUID(16) body{4}
+        uint128_t containerUUID = 0;
+        String body = {};
+        ProdigyCousinProgress progress = {};
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractVariableStringView(cursor, terminal, body) && cursor == terminal &&
+               prodigyDecodeCousinProgress(body.data(), body.size(), progress);
+      }
     case NeuronTopic::panel:
       {
         // containerUUID(16) requestID(8) answer{4}
@@ -1166,6 +1224,14 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         uint128_t containerUUID = 0;
         ProdigyCredentialFailure failure = {};
         return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
+      }
+    case NeuronTopic::fleetAnnouncing:
+      {
+        String encoded;
+        ProdigyFleetAnnouncing announcing = {};
+        return extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
+            encoded.size() <= prodigyFleetAnnouncingMaxBytes && BitseryEngine::deserializeSafe(encoded, announcing) &&
+            announcing.valid();
       }
     case NeuronTopic::containerControlAbsent:
       {
@@ -1634,6 +1700,18 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
                consumeVariable(cursor, terminal) && cursor == terminal;
       }
+    case NeuronTopic::fleetRouting:
+      return consumeVariable(cursor, terminal) && cursor == terminal;
+    case NeuronTopic::fleetClusters:
+      {
+        // containerUUID(16) body{4}
+        uint128_t containerUUID = 0;
+        String body = {};
+        ProdigyFleetContainerNotice notice = {};
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractVariableStringView(cursor, terminal, body) && cursor == terminal &&
+               prodigyDecodeFleetContainerNotice(body.data(), body.size(), notice);
+      }
     case NeuronTopic::singleHolder:
       {
         // containerUUID(16) body{4}: the exact 16-byte single-holder notice
@@ -1878,6 +1956,11 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         ProdigyRecoveryProgress progress = {};
         return ProdigyWire::deserializeRecoveryProgressPayload(args, uint64_t(terminal - args), progress);
       }
+    case ContainerTopic::cousinProgress:
+      {
+        ProdigyCousinProgress progress = {};
+        return prodigyDecodeCousinProgress(args, uint64_t(terminal - args), progress);
+      }
     case ContainerTopic::credentialFailing:
       {
         ProdigyCredentialFailure failure = {};
@@ -2053,6 +2136,11 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       {
         // Empty, or the Neuron's 64 capability bits.
         return cursor == terminal || uint64_t(terminal - cursor) == sizeof(uint64_t);
+      }
+    case ContainerTopic::fleetClusters:
+      {
+        ProdigyFleetContainerNotice notice = {};
+        return prodigyDecodeFleetContainerNotice(args, uint64_t(terminal - args), notice);
       }
     case ContainerTopic::singleHolder:
       {

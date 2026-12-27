@@ -14,7 +14,8 @@ enum class ProdigyEnvironmentKind : uint8_t {
   gcp = 2,
   aws = 3,
   azure = 4,
-  vultr = 5
+  vultr = 5,
+  owned = 6 // machines that somebody owns, with no provider behind them
 };
 
 constexpr static uint32_t prodigyRuntimeTestInterContainerMTUDefault = 9000u;
@@ -214,6 +215,10 @@ static inline const char *prodigyEnvironmentKindName(ProdigyEnvironmentKind envi
       {
         return "vultr";
       }
+    case ProdigyEnvironmentKind::owned:
+      {
+        return "owned";
+      }
   }
 
   return "unknown";
@@ -254,6 +259,12 @@ static inline bool parseProdigyEnvironmentKind(const String& value, ProdigyEnvir
   if (value.equal("vultr"_ctv) || value.equal("ProdigyEnvironmentKind::vultr"_ctv))
   {
     environment = ProdigyEnvironmentKind::vultr;
+    return true;
+  }
+
+  if (value.equal("owned"_ctv) || value.equal("ProdigyEnvironmentKind::owned"_ctv))
+  {
+    environment = ProdigyEnvironmentKind::owned;
     return true;
   }
 

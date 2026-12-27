@@ -361,7 +361,7 @@ int ct_egress(struct __sk_buff *skb)
     privateSiteFlow = switchboardCrossSiteContainerFlow(ip6h->saddr.s6_addr, ip6h->daddr.s6_addr);
   }
   // Public application ingress may use unrestricted policy, but its private
-  // cross-site sockets still require an exact authenticated session lease.
+  // connections to other clusters still require the grant of a pairing.
   if ((networkMode == CONTAINER_NETWORK_DECLARED_ONLY || privateSiteFlow) &&
       wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE)
   {
@@ -452,7 +452,7 @@ int ct_egress(struct __sk_buff *skb)
         struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
         if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet))
         {
-          if (!switchboardLearnAndRewriteLocalWormholeIPv4(skb, &pckt, &containerID, targetPort, portalMeta->slot))
+          if (!switchboardLearnAndRewriteLocalWormholeIPv4(skb, &pckt, &containerID, targetPort, portalMeta))
           {
             return NETKIT_DROP;
           }
@@ -542,7 +542,7 @@ int ct_egress(struct __sk_buff *skb)
       struct local_container_subnet6 *localSubnet = bpf_map_lookup_elem(&lc_subnet, &zeroidx);
       if (switchboardContainerIDTargetsLocalMachine(&containerID, localSubnet))
       {
-        if (!switchboardLearnAndRewriteLocalWormholeIPv6(skb, &pckt, &containerID, targetPort, portalMeta->slot))
+        if (!switchboardLearnAndRewriteLocalWormholeIPv6(skb, &pckt, &containerID, targetPort, portalMeta))
         {
           return NETKIT_DROP;
         }

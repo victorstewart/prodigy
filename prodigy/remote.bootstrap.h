@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <memory>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <openssl/rand.h>
 #include <string>
@@ -214,6 +215,13 @@ static inline bool prodigyConnectBlockingSSHSession(
     }
     return false;
   }
+
+  // A request can stay silent for as long as a provider installs a bare metal
+  // server. Keep the connection known to the firewalls and NATs in between.
+  int keepAlive = 1, keepAliveSeconds = 60;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepAliveSeconds, sizeof(keepAliveSeconds));
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepAliveSeconds, sizeof(keepAliveSeconds));
 
   session = libssh2_session_init();
   if (session == nullptr)
@@ -2044,6 +2052,237 @@ static inline void prodigyAppendRemoteContainerMountCommand(String& command, boo
   command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then img=/var/lib/prodigy/containers.btrfs.loop; if mountpoint -q /containers || [ ! -f \"$img\" ]; then echo '/containers must be on Btrfs' >&2; exit 1; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi"_ctv);
 }
 
+// Prepares the storage of a bare metal server that Prodigy itself bought: one
+// LVM volume group, "prodigy", over all the space that the system does not
+// need. Every empty disk joins it whole, and the system's disk with what lies
+// behind the system. It holds two volumes:
+//
+//   data        /mnt/prodigy-data  databases and other container storage,
+//                                  striped across all of its disks
+//   containers  /containers        container images, on Btrfs
+//
+// It uses only disks without partitions, holders, mounts or signatures (an
+// empty partition table aside), so a disk with data stays as it is, and a
+// server whose /containers is on Btrfs already is left alone. LVM's tags
+// record each finished step: an interrupted run continues where it stopped.
+//
+// systemd mounts both for prodigy.service alone. LVM starts the group only
+// when all of its disks are there, so one lost disk keeps Prodigy down, which
+// replaces the server, while the server itself still boots. Losing one disk
+// loses the whole volume, and databases have their copies on other servers.
+static inline void prodigyAppendBareMetalStorageCommand(String& command)
+{
+  command.append(R"SH(
+if [ "$(stat -f -c %T /containers)" != btrfs ]; then
+  prodigy_disk_failure() {
+    echo "cannot prepare this server's storage: $1" >&2
+    lsblk -o NAME,SIZE,TYPE,RO,FSTYPE,MOUNTPOINTS >&2 || true
+    cat /var/lib/prodigy-system-disk >&2 2>/dev/null || true
+    exit 1
+  }
+  prodigy_has_tools() {
+    command -v lvcreate && command -v mkfs.xfs && command -v sfdisk
+  }
+  if ! prodigy_has_tools >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update && apt-get install -y --no-install-recommends lvm2 xfsprogs fdisk
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -S --noconfirm --needed lvm2 xfsprogs util-linux
+    fi
+    prodigy_has_tools >/dev/null 2>&1 || prodigy_disk_failure 'lvm2, xfsprogs or sfdisk is missing'
+  fi
+  prodigy_parent() { lsblk -dnro PKNAME "$1" | sed 's|^.|/dev/&|'; }
+  # Databases want the fastest disks: 2 is NVMe, 1 another SSD, 0 rotates.
+  prodigy_speed() {
+    case "$(prodigy_parent "$1")$1" in
+      /dev/nvme*) echo 2 ;;
+      *) if [ "$(lsblk -dnro ROTA "$1" | tr -d ' ')" = 1 ]; then echo 0; else echo 1; fi ;;
+    esac
+  }
+  # Without content, or prepared for LVM by an interrupted run.
+  prodigy_is_empty() {
+    prodigy_content=$(wipefs --no-act --noheadings --output TYPE "$1") || return 1
+    prodigy_content=$(printf '%s\n' "$prodigy_content" | tr -d ' ' | grep -vxE 'gpt|PMBR|dos|' || true)
+    [ -n "$prodigy_content" ] || return 0
+    [ "$prodigy_content" = LVM2_member ] && prodigy_group=$(pvs --noheadings -o vg_name "$1" 2>/dev/null) && [ -z "$(echo $prodigy_group)" ]
+  }
+  # The system keeps 48 GiB of its disk, and a partition for the volume takes
+  # the rest. bare.metal.user.data.h made that room when the server first
+  # started. Its image can also have left the system small instead.
+  prodigy_free_space() {
+    sfdisk --list-free --quiet --output Start,Sectors "$prodigy_system_disk" |
+      awk -v bytes="$(blockdev --getss "$prodigy_system_disk")" '$1 ~ /^[0-9]+$/ && $1 >= start { start = $1; sectors = $2 }
+        END { step = 1048576 / bytes; first = int((start + step - 1) / step) * step; left = start + sectors - first
+              printf "%.0f %d\n", first, left > 0 ? left * bytes / 1073741824 : 0 }'
+  }
+  prodigy_system=$(findmnt -nro SOURCE /)
+  prodigy_system_disk=
+  if [ "$(lsblk -dnro TYPE "$prodigy_system" 2>/dev/null)" = part ] && ! vgs prodigy >/dev/null 2>&1; then
+    prodigy_system_disk=$(prodigy_parent "$prodigy_system")
+    prodigy_system_gib=$(($(blockdev --getsize64 "$prodigy_system") / 1073741824))
+    prodigy_free=$(prodigy_free_space)
+    if [ "$(findmnt -nro FSTYPE /)" = ext4 ]; then
+      if [ "$prodigy_system_gib" -lt 48 ] && [ "${prodigy_free#* }" -gt 0 ]; then
+        prodigy_size=48GiB
+        [ "$((prodigy_system_gib + ${prodigy_free#* }))" -ge 80 ] || prodigy_size=+
+        prodigy_number=$(cat "/sys/class/block/${prodigy_system##*/}/partition")
+        echo "size=$prodigy_size" | sfdisk --quiet --no-reread --no-tell-kernel -N "$prodigy_number" "$prodigy_system_disk" >&2 &&
+          partx --update "$prodigy_system_disk" >&2 || prodigy_disk_failure 'cannot give the system 48 GiB'
+        prodigy_free=$(prodigy_free_space)
+      fi
+      resize2fs "$prodigy_system" >&2 || prodigy_disk_failure 'cannot grow the system to its partition'
+    fi
+    if [ "${prodigy_free#* }" -ge 32 ]; then
+      echo "start=${prodigy_free% *}, type=lvm" |
+        sfdisk --quiet --append --no-reread --no-tell-kernel --wipe-partitions always "$prodigy_system_disk" >&2 &&
+        partx --update "$prodigy_system_disk" >&2 || prodigy_disk_failure "cannot use the free space of $prodigy_system_disk"
+      udevadm settle --timeout=10 2>/dev/null || true
+    fi
+  fi
+  if ! vgs prodigy >/dev/null 2>&1; then
+    prodigy_found=; prodigy_best=0
+    for prodigy_path in $(lsblk -nrpo PATH,TYPE,RO,RM | sed -n -e 's/ disk 0 0$//p' -e 's/ part 0 0$//p'); do
+      if [ "$(lsblk -dnro TYPE "$prodigy_path")" = part ]; then
+        [ "$(prodigy_parent "$prodigy_path")" = "$prodigy_system_disk" ] || continue
+        case "$(blkid -p -s PART_ENTRY_TYPE -o value "$prodigy_path" || true)" in
+          0x8e|e6d6d379-f507-44c2-a23c-238f2a3df928) ;;
+          *) continue ;;
+        esac
+      else
+        [ -z "$(partx --show --noheadings "$prodigy_path" 2>/dev/null)" ] || continue
+      fi
+      [ "$(lsblk -nro NAME "$prodigy_path" | wc -l)" = 1 ] || continue
+      [ -z "$(lsblk -dnro MOUNTPOINTS "$prodigy_path")" ] || continue
+      prodigy_gib=$(($(blockdev --getsize64 "$prodigy_path") / 1073741824))
+      [ "$prodigy_gib" -ge 32 ] || continue
+      if ! prodigy_is_empty "$prodigy_path"; then
+        echo "leaves $prodigy_path alone, because it holds data" >&2
+        continue
+      fi
+      prodigy_rank=$(prodigy_speed "$prodigy_path")
+      [ "$prodigy_rank" -le "$prodigy_best" ] || prodigy_best=$prodigy_rank
+      prodigy_found="$prodigy_found $prodigy_path,$prodigy_rank,$prodigy_gib"
+    done
+    # A rotating disk slows every container that it is shared with.
+    prodigy_disks=; prodigy_total=0
+    for prodigy_path in $prodigy_found; do
+      prodigy_gib=${prodigy_path##*,}; prodigy_path=${prodigy_path%,*}
+      [ "${prodigy_path##*,}" -gt 0 ] || [ "$prodigy_best" = 0 ] || continue
+      prodigy_disks="$prodigy_disks ${prodigy_path%,*}"; prodigy_total=$((prodigy_total + prodigy_gib))
+    done
+    [ "$prodigy_total" -ge 64 ] || prodigy_disk_failure 'found less than 64 GiB on empty disks and behind the system'
+    for prodigy_path in $prodigy_disks; do
+      wipefs --all "$prodigy_path" >&2 || prodigy_disk_failure "cannot clear $prodigy_path"
+    done
+    vgcreate --yes --physicalextentsize 32m prodigy $prodigy_disks >&2 || prodigy_disk_failure "cannot join$prodigy_disks"
+  fi
+  vgchange --activate y prodigy >&2 || prodigy_disk_failure 'a disk of its volume is missing'
+  # Reads "disk speed extents" lines and prints "volume stripes extents disks"
+  # lines. Images get a tenth of the fastest disks' size, 32 to 128 GiB, on
+  # slower disks if there are any, otherwise from the fullest supply, so that
+  # databases stripe across disks with equal space left. Unequal disks add
+  # narrower stripes at the end.
+  prodigy_layout() {
+    awk '
+      { disk[NR] = $1; speed[NR] = $2; free[NR] = $3; if ($2 > best) best = $2 }
+      END {
+        for (i = 1; i <= NR; i++) if (speed[i] == best) fast += free[i]; else slow += free[i]
+        want = int(fast / 10)
+        if (want < 1024) want = 1024
+        if (want > 4096) want = 4096
+        shared = slow < want
+        low = 0; high = 0
+        for (i = 1; i <= NR; i++) if ((speed[i] == best) == shared && free[i] > high) high = free[i]
+        while (low < high) {
+          level = int((low + high) / 2); taken = 0
+          for (i = 1; i <= NR; i++) if ((speed[i] == best) == shared && free[i] > level) taken += free[i] - level
+          if (taken > want) low = level + 1; else high = level
+        }
+        taken = 0; names = ""
+        for (i = 1; i <= NR; i++) if ((speed[i] == best) == shared && free[i] > low) {
+          names = names " " disk[i] ":0-" (free[i] - low - 1); taken += free[i] - low; free[i] = low
+        }
+        print "containers 1 " taken names
+        while (1) {
+          stripes = 0; least = 0; names = ""
+          for (i = 1; i <= NR; i++) if (speed[i] == best && free[i] > 0) {
+            stripes++; names = names " " disk[i]
+            if (least == 0 || free[i] < least) least = free[i]
+          }
+          if (stripes == 0) break
+          if (stripes * least >= 32) print "data " stripes " " stripes * least names
+          for (i = 1; i <= NR; i++) if (speed[i] == best && free[i] > 0) free[i] -= least
+        }
+      }'
+  }
+  # Nothing is formatted before both volumes are complete, so an interrupted
+  # layout starts over.
+  prodigy_tags=$(vgs --noheadings -o vg_tags prodigy) || prodigy_disk_failure 'cannot read its volumes'
+  if ! printf '%s\n' "$prodigy_tags" | grep -qw complete; then
+    lvremove --yes prodigy >&2 || prodigy_disk_failure 'cannot clear an unfinished layout'
+    prodigy_supply=$(pvs --noheadings -o pv_name,pv_pe_count --select vg_name=prodigy | while read -r prodigy_path prodigy_extents; do
+      echo "$prodigy_path $(prodigy_speed "$prodigy_path") $prodigy_extents"
+    done)
+    printf '%s\n' "$prodigy_supply" | prodigy_layout | while read -r prodigy_volume prodigy_stripes prodigy_extents prodigy_disks; do
+      if [ -z "$(lvs --noheadings -o lv_name "prodigy/$prodigy_volume" 2>/dev/null)" ]; then
+        set -- lvcreate --yes --name "$prodigy_volume" --extents "$prodigy_extents"
+        prodigy_target=prodigy
+      else
+        set -- lvextend --extents "+$prodigy_extents"
+        prodigy_target=prodigy/$prodigy_volume
+      fi
+      [ "$prodigy_stripes" = 1 ] && set -- "$@" --type linear || set -- "$@" --type striped --stripes "$prodigy_stripes" --stripesize 256k
+      "$@" "$prodigy_target" $prodigy_disks </dev/null >&2 || exit 1
+    done && vgchange --addtag complete prodigy >&2 || prodigy_disk_failure 'cannot lay out its volumes'
+  fi
+  prodigy_format() {
+    prodigy_volume=$1; shift
+    prodigy_tags=$(lvs --noheadings -o lv_tags "prodigy/$prodigy_volume") || prodigy_disk_failure 'cannot read its volumes'
+    printf '%s\n' "$prodigy_tags" | grep -qw formatted ||
+      { "$@" "/dev/mapper/prodigy-$prodigy_volume" >&2 && sync && lvchange --addtag formatted "prodigy/$prodigy_volume" >&2; } ||
+      prodigy_disk_failure "cannot format the $prodigy_volume volume"
+  }
+  prodigy_stripes=$(lvs --noheadings --segments -o stripes prodigy/data | head -n 1 | tr -d ' ')
+  # Without its own small log unit, XFS pads every log write to a full stripe.
+  if [ "$prodigy_stripes" -gt 1 ]; then set -- -d "su=256k,sw=$prodigy_stripes" -l su=4k; else set --; fi
+  prodigy_format data mkfs.xfs -q -f -L prodigy-data "$@"
+  prodigy_format containers mkfs.btrfs -q -f -L containers
+  prodigy_mount() {
+    grep -q "^/dev/mapper/prodigy-$1 " /etc/fstab || {
+      [ -z "$(tail -c 1 /etc/fstab)" ] || echo >>/etc/fstab
+      echo "/dev/mapper/prodigy-$1 $2 $3 nosuid,nodev,noatime,nofail,x-systemd.before=prodigy.service,x-systemd.required-by=prodigy.service 0 0" >>/etc/fstab
+    }
+    mkdir -p "$2"
+    systemctl daemon-reload
+    mountpoint -q "$2" || mount "$2" >&2 || prodigy_disk_failure "cannot mount the $1 volume on $2"
+  }
+  prodigy_mount data /mnt/prodigy-data xfs
+  chmod 0700 /mnt/prodigy-data
+  prodigy_mount containers /containers btrfs
+  [ "$(stat -f -c %T /containers)" = btrfs ] || prodigy_disk_failure 'something else is mounted on /containers'
+  sync
+fi
+)SH"_ctv);
+}
+
+// The Brains and Neurons of a cluster talk over its private network. A bare
+// metal server gets the address from the provider, and its own system has to
+// configure it, so say so here when it did not: later it only looks lost.
+static inline void prodigyAppendPrivateAddressCheckCommand(String& command, const ClusterMachine& clusterMachine)
+{
+  for (const ClusterMachineAddress& candidate : clusterMachine.addresses.privateAddresses)
+  {
+    IPAddress address = {};
+    if (ClusterMachine::parseIPAddressLiteral(candidate.address, address) == false || address.is6) continue;
+    command.append("prodigy_try=0; until ip -4 -o addr show | grep -qF ' "_ctv);
+    command.append(candidate.address);
+    command.append("/'; do prodigy_try=$((prodigy_try + 1)); [ \"$prodigy_try\" -lt 30 ] || { echo 'the private network address "_ctv);
+    command.append(candidate.address);
+    command.append(" is not configured on this server; restart it once and install again' >&2; exit 1; }; sleep 1; done; "_ctv);
+  }
+}
+
 // Pin the selected executable across the protocol check and exec. Unknown
 // older binaries must not receive a flag they might ignore and start serving.
 static inline void prodigyAppendRemoteContainerRootCommand(String& command, const String& binary, const String& libraries)
@@ -2797,6 +3036,11 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     // The control socket wait below runs python3.
     plan.installCommand.append("command -v python3 >/dev/null 2>&1 || { echo 'missing python3 on remote host' >&2; exit 1; }; "_ctv);
   }
+  const bool boughtBareMetal = runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr &&
+      clusterMachine.source == ClusterMachineSource::created && clusterMachine.kind == MachineConfig::MachineKind::bareMetal;
+  // Before anything on the server changes, so that it still counts as fresh
+  // once it has been restarted.
+  if (boughtBareMetal) prodigyAppendPrivateAddressCheckCommand(plan.installCommand, clusterMachine);
   plan.installCommand.append(plan.mkdirCommand);
   // Staged parents such as /root, /var, and /var/lib already exist remotely;
   // their archived modes must never rewrite the host's directory modes.
@@ -2831,6 +3075,12 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     plan.installCommand.append("; trap "_ctv);
     prodigyAppendShellSingleQuoted(plan.installCommand, remove);
     plan.installCommand.append(" EXIT"_ctv);
+  }
+  if (boughtBareMetal)
+  {
+    plan.installCommand.append("; "_ctv);
+    prodigyAppendBareMetalStorageCommand(plan.installCommand);
+    plan.installCommand.append("true"_ctv);
   }
   plan.installCommand.append("; tar --no-same-owner --same-permissions --no-overwrite-dir -xf "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteStagePayloadPath);
@@ -4495,9 +4745,9 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
 // Recovery is permitted only before any Prodigy installation or persistent
 // state exists. An earlier bootstrap that stopped before its install changed
 // the server may have left the staging directory, with its install lock and
-// undelivered payloads: that alone is not Prodigy state. The check changes
-// nothing; it names what it found, or prints its last line when it found
-// nothing.
+// undelivered payloads, and an empty /containers, on the disk prepared for it
+// or not: those alone are not Prodigy state. The check changes nothing; it
+// names what it found, or prints its last line when it found nothing.
 static inline void prodigyRequireFreshRemoteBootstrapGuest(ProdigyRemoteBootstrapPlan& plan)
 {
   String& command = plan.recoveryFreshGuestCommand;
@@ -4516,7 +4766,10 @@ static inline void prodigyRequireFreshRemoteBootstrapGuest(ProdigyRemoteBootstra
     prodigyAppendShellSingleQuoted(command, *path);
     command.append("; "_ctv);
   }
-  command.append("prodigy_absent '/containers'; prodigy_absent '/etc/systemd/system/prodigy.service.d'; "_ctv);
+  command.append("prodigy_absent '/etc/systemd/system/prodigy.service.d'; "_ctv);
+  command.append("prodigy_root='/containers'; if [ -d \"$prodigy_root\" ] && [ ! -L \"$prodigy_root\" ]; then "_ctv);
+  command.append("prodigy_entry=$(ls -A \"$prodigy_root/\" 2>/dev/null) || prodigy_unknown \"$prodigy_root\"; "_ctv);
+  command.append("[ -z \"$prodigy_entry\" ] || prodigy_report \"$prodigy_root\"; else prodigy_absent \"$prodigy_root\"; fi; "_ctv);
   // The second directory is prodigyRemoteBootstrapStageDirectory.
   command.append("prodigy_state='/var/lib/prodigy'; prodigy_stage=\"$prodigy_state/remote-bootstrap\"; "_ctv);
   command.append("for prodigy_directory in \"$prodigy_state\" \"$prodigy_stage\"; do "_ctv);

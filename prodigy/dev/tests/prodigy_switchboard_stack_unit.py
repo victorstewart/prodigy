@@ -39,7 +39,7 @@ def frame_bytes(lines):
 
 def measure(dump):
     """Total stack and call chain of every Switchboard program in a disassembly."""
-    bodies, calls, starts, section, name = {}, {}, {}, None, None
+    bodies, calls, starts, section, name, pending = {}, {}, {}, None, None, None
     for line in dump.splitlines():
         if match := re.match(r"Disassembly of section (.*):", line):
             section = match[1]
@@ -54,11 +54,18 @@ def measure(dump):
             # and a PC-relative displacement for calls within .text.
             if match[2].startswith("85 10 "):
                 displacement = int(re.match(r"call ([-+0-9a-fx]+)", match[3])[1], 0)
-                calls[name].add((int(match[1]) if section == ".text" else 0) + 1 + displacement)
+                pending = (int(match[1]) if section == ".text" else 0) + 1 + displacement
+                calls[name].add(pending)
+        elif match := re.match(r"\s*[0-9a-f]+:\s+R_BPF_64_32\s+(\S+)$", line):
+            # A subprogram that is not static is named by its relocation, and
+            # the displacement says nothing.
+            if match[1] != ".text":
+                calls[name].discard(pending)
+                calls[name].add(match[1])
 
     def depth(function):
         frame = (max(1, frame_bytes(bodies[function])) + 31) // 32 * 32
-        nested, chain = max((depth(starts[pc]) for pc in calls[function]), default=(0, []))
+        nested, chain = max((depth(starts.get(callee, callee)) for callee in calls[function]), default=(0, []))
         return frame + nested, [f"{function}:{frame}"] + chain
 
     programs = sorted(bodies.keys() & PROGRAMS)
@@ -92,12 +99,18 @@ Disassembly of section tcx/ingress:
 """
 
 
+# The same call to a subprogram that is not static.
+GLOBAL_SELF_TEST = SELF_TEST.replace("\tcall -0x1\n", "\tcall -0x1\n\t\t0000000000000018:  R_BPF_64_32\thelper\n")
+
+
 def main(paths):
     if measure(SELF_TEST)["host_ingress"][0] != 32 + 512:
         raise ValueError("address-taken stack slots are not counted")
+    if measure(GLOBAL_SELF_TEST)["host_ingress"][0] != 32 + 512:
+        raise ValueError("a global subprogram is not followed")
     failed = False
     for path in paths:
-        dump = subprocess.check_output(["llvm-objdump", "-d", path], text=True)
+        dump = subprocess.check_output(["llvm-objdump", "-dr", path], text=True)
         for program, (size, chain) in measure(dump).items():
             print(path, size, " -> ".join(chain))
             if size > LIMIT:

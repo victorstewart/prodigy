@@ -320,6 +320,22 @@ int main(void)
     resolveFailure.clear();
     suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure), "wormhole_routable_prefix_uuid_allocates_from_ipv6_48");
     suite.expect(wormhole.externalAddress.equals(IPAddress("2001:db8:44::1", true)), "wormhole_routable_prefix_uuid_sets_first_ipv6_48_address");
+
+    const IPPrefix reserved("2001:db8:44:ffff::", true, 64), nothing = {};
+    wormhole.externalAddress = IPAddress("2001:db8:44:ffff::2", true);
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &reserved) == false &&
+                     resolveFailure.equal("wormhole externalAddress is in the subnet reserved for the fleet's gateway and link"_ctv),
+                 "a_new_claim_in_the_fleets_reserved_subnet_is_refused");
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &nothing) &&
+                     resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure),
+                 "outside_a_fleet_nothing_is_reserved");
+    wormhole.externalAddress = IPAddress("2001:db8:44:fffe::2", true);
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &reserved), "its_neighbour_is_free");
+    registeredPrefixes[0].subnet = reserved;
+    wormhole.externalAddress = {};
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &reserved) == false &&
+                     wormhole.externalAddress.isNull(),
+                 "no_address_is_allocated_from_the_fleets_reserved_subnet");
   }
 
   ClusterMachine adoptedIdentityByUUID = {};
@@ -701,6 +717,30 @@ int main(void)
         "machine_neuron_endpoint_cached_candidates_resolve_source");
     suite.expect(configuredSourceAddress.is6, "machine_neuron_endpoint_cached_candidates_preserve_ipv6_family");
     suite.expect(configuredSourceText == "fd00:20::10"_ctv, "machine_neuron_endpoint_cached_candidates_select_matching_source");
+    machine.neuron.close();
+  }
+
+  // A Vultr server's private network has a NIC of its own, while the Neuron
+  // looks at the public one. The kernel must then choose the source, also when
+  // an earlier endpoint had bound another.
+  for (const bool publicPeer : {false, true})
+  {
+    TestNeuronBase neuron = {};
+    Machine machine = {};
+    machine.neuron.setSaddr(IPAddress("203.0.113.10", false));
+    ClusterMachinePeerAddress peer = {};
+    peer.address.assign(publicPeer ? "203.0.113.22" : "10.214.32.22");
+    machine.peerAddresses.push_back(std::move(peer));
+    Vector<ClusterMachinePeerAddress> publicOnly = {};
+    publicOnly.push_back(ClusterMachinePeerAddress {"203.0.113.11"_ctv, 24});
+    prodigyConfigureMachineNeuronEndpoint(machine, &neuron, &publicOnly);
+    IPAddress source = {};
+    String sourceText = {};
+    const bool bound = machine.neuron.saddrLen > 0 &&
+                       prodigySockaddrToIPAddress(machine.neuron.saddr<struct sockaddr>(), source, &sourceText);
+    suite.expect(machine.neuron.daddrLen > 0 && bound == publicPeer && (bound == false || sourceText == "203.0.113.11"_ctv),
+                 publicPeer ? "machine_neuron_endpoint_binds_public_source_for_public_peer"
+                            : "machine_neuron_endpoint_never_binds_public_source_for_private_peer");
     machine.neuron.close();
   }
 

@@ -964,6 +964,64 @@ static void testMachineGoneCli(TestSuite& suite)
   suite.expect(!prodigyConfirmMachineGoneResponseValid(request, response), "machine_gone_response_names_the_same_machine");
 }
 
+static void testMachineGrowthCli(TestSuite& suite)
+{
+  static_assert(uint16_t(MothershipTopic::growMachines) == 97);
+  GrowMachines request = {};
+  const char *grow[] = {"cluster", "vbm-8c-132gb-v2", "7"};
+  suite.expect(Mothership::unitTestParseMachineGrowth(3, grow, request) && request.schema == "vbm-8c-132gb-v2"_ctv && request.count == 7,
+               "machine_growth_cli_reads_type_and_count");
+  const char *zero[] = {"cluster", "worker", "0"};
+  const char *trailing[] = {"cluster", "worker", "3x"};
+  const char *relative[] = {"cluster", "worker", "+3"};
+  const char *unnamed[] = {"cluster", "", "3"};
+  const char *huge[] = {"cluster", "worker", "4294967296"};
+  const std::string longName(GrowMachines::schemaLimit + 1, 'a');
+  const char *tooLong[] = {"cluster", longName.c_str(), "3"};
+  const char *extra[] = {"cluster", "worker", "3", "4"};
+  for (auto [argc, argv, name] : {std::tuple{3, zero, "machine_growth_cli_rejects_zero"},
+                                  std::tuple{3, trailing, "machine_growth_cli_rejects_a_partial_count"},
+                                  std::tuple{3, relative, "machine_growth_cli_takes_an_absolute_count"},
+                                  std::tuple{3, unnamed, "machine_growth_cli_requires_a_type"},
+                                  std::tuple{3, huge, "machine_growth_cli_rejects_a_count_past_32_bits"},
+                                  std::tuple{3, tooLong, "machine_growth_cli_rejects_a_type_the_wire_cannot_carry"},
+                                  std::tuple{4, extra, "machine_growth_cli_rejects_extra_arguments"},
+                                  std::tuple{2, grow, "machine_growth_cli_requires_a_count"}})
+    suite.expect(!Mothership::unitTestParseMachineGrowth(argc, argv, request), name);
+
+  const auto accepts = [](GrowMachines payload) {
+    String frame = {};
+    Message::constructSerialized(frame, payload, MothershipTopic::growMachines);
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+  };
+  request = {};
+  request.clusterUUID = 0x1234;
+  request.schema.assign(longName.data(), GrowMachines::schemaLimit);
+  request.count = 5;
+  suite.expect(accepts(request) && operatorRoleForTopic(MothershipTopic::growMachines) == OperatorRole::none,
+               "machine_growth_wire_accepts_a_request_from_mothership_only");
+  GrowMachines response = request;
+  response.success = true;
+  response.owned = 3;
+  response.ordered = 2;
+  response.budget = 7;
+  response.operationID = 9;
+  suite.expect(!accepts(response) && !accepts({}) && prodigyGrowMachinesResponseValid(request, response),
+               "machine_growth_wire_rejects_a_reply_as_request");
+  response.ordered = 1;
+  suite.expect(!prodigyGrowMachinesResponseValid(request, response), "machine_growth_response_accounts_for_every_machine");
+  response.ordered = 2;
+  response.operationID = 0;
+  suite.expect(!prodigyGrowMachinesResponseValid(request, response), "machine_growth_response_names_its_order");
+  response.operationID = 9;
+  response.count = 4;
+  suite.expect(!prodigyGrowMachinesResponseValid(request, response), "machine_growth_response_answers_the_same_request");
+  response = request;
+  response.failure = "refused"_ctv;
+  suite.expect(prodigyGrowMachinesResponseValid(request, response), "machine_growth_refusal_needs_no_order");
+}
+
 // A refused createCluster must leave every stored provider credential as it
 // was.  Its inline override used to be written before the name check and
 // before credential validation, replacing a credential other clusters use.
@@ -1255,6 +1313,7 @@ int main(void)
     testMachinePurchaseStatus(suite);
     testMachinePurchaseResolutionCli(suite);
     testMachineGoneCli(suite);
+    testMachineGrowthCli(suite);
     basics_log("SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -1271,6 +1330,7 @@ int main(void)
   testMachinePurchaseStatus(suite);
   testMachinePurchaseResolutionCli(suite);
   testMachineGoneCli(suite);
+  testMachineGrowthCli(suite);
   testPricingBounds(suite);
   testPurchaseRetryListMatchesProviders(suite);
   testCreateClusterRefusalKeepsStoredCredentials(suite);

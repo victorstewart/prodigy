@@ -104,6 +104,12 @@
 #define PRODIGY_MACHINE_PROVISIONING_TIMEOUT_MS 600'000u
 #endif
 
+// A provider installs a bare metal server from its firmware up. When this ends
+// the server is deleted, so it must exceed the slowest normal install.
+#ifndef PRODIGY_BARE_METAL_PROVISIONING_TIMEOUT_MS
+#define PRODIGY_BARE_METAL_PROVISIONING_TIMEOUT_MS 3'600'000u
+#endif
+
 // Neuron hardware inventory runs off the pre-listen critical path. Poll the
 // completed result frequently enough to forward it quickly without turning
 // control-socket readiness into a blocking wait.
@@ -151,6 +157,44 @@
 
 #ifndef PRODIGY_BRAIN_HARD_REBOOT_RECONNECT_WINDOW_MS
 #define PRODIGY_BRAIN_HARD_REBOOT_RECONNECT_WINDOW_MS 29'000u
+#endif
+
+// A bare metal server spends minutes in its firmware before it starts to boot,
+// and ends its reboot in the same way as a dead one: declared failed, and
+// destroyed with the data on its disks if this cluster created it. It is given
+// the slowest reboot that is still a reboot, not the usual one. A replacement
+// takes as long to rent and longer to seed.
+#ifndef PRODIGY_BRAIN_BARE_METAL_REBOOT_WATCHDOG_MS
+#define PRODIGY_BRAIN_BARE_METAL_REBOOT_WATCHDOG_MS 1'200'000u
+#endif
+
+#ifndef PRODIGY_BRAIN_BARE_METAL_REBOOT_RECONNECT_WINDOW_MS
+#define PRODIGY_BRAIN_BARE_METAL_REBOOT_RECONNECT_WINDOW_MS 1'199'000u
+#endif
+
+// How long a lost bare metal server may take to return before Prodigy power
+// cycles it. It may already be booting, and a power cycle would start its
+// firmware over. Its stateless work has moved by then, and its stateful groups
+// serve from their other members.
+#ifndef PRODIGY_BRAIN_BARE_METAL_SELF_RECOVERY_MS
+#define PRODIGY_BRAIN_BARE_METAL_SELF_RECOVERY_MS 600'000u
+#endif
+
+// A bare metal server whose Neuron is connected when such a window ends is not
+// dead, only slow to report. It is given this many hard reboot reconnect
+// windows more before it is power cycled or declared failed.
+#ifndef PRODIGY_BRAIN_BARE_METAL_RETURN_EXTENSIONS
+#define PRODIGY_BRAIN_BARE_METAL_RETURN_EXTENSIONS 10u
+#endif
+
+// A provider that refuses a reboot request is asked again this often, and less
+// often after the first minute, until the machine's failure is judged.
+#ifndef PRODIGY_BRAIN_HARD_REBOOT_RETRY_MS
+#define PRODIGY_BRAIN_HARD_REBOOT_RETRY_MS 10'000u
+#endif
+
+#ifndef PRODIGY_BRAIN_HARD_REBOOT_SLOW_RETRY_MS
+#define PRODIGY_BRAIN_HARD_REBOOT_SLOW_RETRY_MS 60'000u
 #endif
 
 // How long a machine may be away after it was told to exec its new bundle. The
@@ -232,6 +276,7 @@ constexpr inline uint32_t prodigyRemoteBootstrapControlSocketProbeSleepMs = PROD
 constexpr inline uint32_t prodigyRemoteBootstrapSocketDiagnosticsTimeoutSeconds = PRODIGY_REMOTE_BOOTSTRAP_SOCKET_DIAGNOSTICS_TIMEOUT_SECONDS;
 constexpr inline uint32_t prodigyMachineProvisioningPollSleepMs = PRODIGY_MACHINE_PROVISIONING_POLL_SLEEP_MS;
 constexpr inline uint32_t prodigyMachineProvisioningTimeoutMs = PRODIGY_MACHINE_PROVISIONING_TIMEOUT_MS;
+constexpr inline uint32_t prodigyBareMetalProvisioningTimeoutMs = PRODIGY_BARE_METAL_PROVISIONING_TIMEOUT_MS;
 constexpr inline uint32_t prodigyNeuronDeferredHardwarePollMs = PRODIGY_NEURON_DEFERRED_HARDWARE_POLL_MS;
 
 constexpr inline uint32_t prodigyBrainPostIgnitionRecoveryTimeoutMs = PRODIGY_BRAIN_POST_IGNITION_RECOVERY_TIMEOUT_MS;
@@ -243,6 +288,12 @@ constexpr inline uint32_t prodigyBrainNeuronControlHandshakeTimeoutMs = PRODIGY_
 constexpr inline uint32_t prodigyBrainPeerHandshakeTimeoutMs = PRODIGY_BRAIN_PEER_HANDSHAKE_TIMEOUT_MS;
 constexpr inline uint32_t prodigyBrainHardRebootWatchdogMs = PRODIGY_BRAIN_HARD_REBOOT_WATCHDOG_MS;
 constexpr inline uint32_t prodigyBrainHardRebootReconnectWindowMs = PRODIGY_BRAIN_HARD_REBOOT_RECONNECT_WINDOW_MS;
+constexpr inline uint32_t prodigyBrainBareMetalRebootWatchdogMs = PRODIGY_BRAIN_BARE_METAL_REBOOT_WATCHDOG_MS;
+constexpr inline uint32_t prodigyBrainBareMetalRebootReconnectWindowMs = PRODIGY_BRAIN_BARE_METAL_REBOOT_RECONNECT_WINDOW_MS;
+constexpr inline uint32_t prodigyBrainBareMetalSelfRecoveryMs = PRODIGY_BRAIN_BARE_METAL_SELF_RECOVERY_MS;
+constexpr inline uint32_t prodigyBrainBareMetalReturnExtensions = PRODIGY_BRAIN_BARE_METAL_RETURN_EXTENSIONS;
+constexpr inline uint32_t prodigyBrainHardRebootRetryMs = PRODIGY_BRAIN_HARD_REBOOT_RETRY_MS;
+constexpr inline uint32_t prodigyBrainHardRebootSlowRetryMs = PRODIGY_BRAIN_HARD_REBOOT_SLOW_RETRY_MS;
 constexpr inline uint32_t prodigyBrainBundleStepReconnectWindowMs = PRODIGY_BRAIN_BUNDLE_STEP_RECONNECT_WINDOW_MS;
 constexpr inline uint32_t prodigyBrainOSUpdateCommandRebootDeadlineMs = PRODIGY_BRAIN_OS_UPDATE_COMMAND_REBOOT_DEADLINE_MS;
 constexpr inline uint32_t prodigyBrainOSUpdateRebootWatchdogMs = PRODIGY_BRAIN_OS_UPDATE_REBOOT_WATCHDOG_MS;
@@ -267,6 +318,7 @@ static_assert(prodigyRemoteBootstrapControlSocketProbeSleepMs > 0, "remote boots
 static_assert(prodigyRemoteBootstrapSocketDiagnosticsTimeoutSeconds > 0, "remote bootstrap socket diagnostics timeout must be non-zero");
 static_assert(prodigyMachineProvisioningPollSleepMs > 0, "machine provisioning poll sleep must be non-zero");
 static_assert(prodigyMachineProvisioningTimeoutMs >= prodigyMachineProvisioningPollSleepMs, "machine provisioning timeout must cover at least one poll interval");
+static_assert(prodigyBareMetalProvisioningTimeoutMs >= prodigyMachineProvisioningTimeoutMs, "bare metal installs must not get less time than cloud servers");
 static_assert(prodigyNeuronDeferredHardwarePollMs > 0, "deferred neuron hardware poll must be non-zero");
 static_assert(prodigyBrainStatefulTopologyRollbackWindowSeconds > 0, "stateful topology rollback window must be non-zero");
 static_assert(prodigyBrainDevPeerHeartbeatTimeoutMs > prodigyBrainDevPeerHeartbeatIntervalMs, "dev peer heartbeat timeout must exceed interval");
@@ -283,6 +335,12 @@ static_assert(
 static_assert(
     prodigyBrainHardRebootReconnectWindowMs < prodigyBrainHardRebootWatchdogMs,
     "hard reboot reconnect window must expire before the hard reboot watchdog");
+static_assert(
+    prodigyBrainBareMetalRebootReconnectWindowMs < prodigyBrainBareMetalRebootWatchdogMs,
+    "bare metal reboot reconnect window must expire before its reboot watchdog");
+static_assert(
+    prodigyBrainHardRebootRetryMs < prodigyBrainHardRebootWatchdogMs,
+    "a refused reboot must be asked for again before the hard reboot watchdog expires");
 static_assert(
     prodigyBrainOSUpdateReconnectWindowMs < prodigyBrainOSUpdateRebootWatchdogMs,
     "OS update reconnect window must expire before the OS update reboot watchdog");

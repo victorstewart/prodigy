@@ -458,6 +458,11 @@ public:
   bool settled() const { return completed; }
 };
 
+// What the operator reads whenever a cluster without a provider would have to
+// grow beyond the machines it lists.
+static constexpr auto prodigyNoProviderToBuyFrom =
+    "this cluster has no provider to buy machines from; add a machine that you own with setClusterMachines"_ctv;
+
 class BrainIaaS {
 protected:
 
@@ -722,6 +727,13 @@ public:
   {
     return false;
   }
+  // True only for a cluster made of machines that somebody owns. An adapter
+  // that merely cannot buy, such as the one used before a Brain knows its
+  // environment, leaves this false.
+  virtual bool hasNoProvider(void) const
+  {
+    return false;
+  }
   virtual bool supportsIncrementalProvisioningCallbacks() const
   {
     return false;
@@ -738,7 +750,10 @@ public:
 // readiness retry can make the same provider inputs usable.
 enum class NeuronBGPConfigurationRetry : uint8_t {
   none,
-  waitForPublicIPv6
+  waitForPublicIPv6,
+  // This machine filled in its own addresses (prodigy/bgp.own.addresses.h).
+  // Gather again now and then: they can change, or a route may be missing.
+  followOwnAddresses
 };
 
 class NeuronIaaS {

@@ -98,7 +98,7 @@ static void testOpenNegotiatesHoldTime(void)
   };
 
   BGPPeer shorter = {};
-  expect(receiveOpen(90, shorter) && shorter.state == BGPState::openconfirm && shorter.negotiatedHoldTimeSeconds == 90,
+  expect(receiveOpen(15, shorter) && shorter.state == BGPState::openconfirm && shorter.negotiatedHoldTimeSeconds == 15,
          "bgp_open_negotiates_smaller_peer_hold_time");
 
   BGPPeer longer = {};

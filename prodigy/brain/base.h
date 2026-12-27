@@ -33,6 +33,8 @@ class ApplicationDeployment;
 class MachineTicket;
 class Mesh;
 class MeshNode;
+class FleetPairing;
+class FleetGrowth;
 class Wormhole;
 class TlsResumptionApplyAck;
 class CredentialApplyAck;
@@ -121,6 +123,7 @@ public:
   // It reconciled with this master in its current term, so it is told about
   // every OS update that begins or ends.
   bool issuedOSUpdatesFollowed = false;
+  bool fleetCapabilityAcknowledged = false;
   bool growthMaximumCapabilityAcknowledged = false;
   bool panelsCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
@@ -248,6 +251,7 @@ public:
     retainedContainersDue = false;
     issuedOSUpdatesCapabilityAcknowledged = false;
     issuedOSUpdatesFollowed = false;
+    fleetCapabilityAcknowledged = false;
     growthMaximumCapabilityAcknowledged = false;
     panelsCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
@@ -564,9 +568,14 @@ public:
     retireAbandonedArtifactStages();
   }
 
+  // True once the links to other clusters have no operation in the kernel.
+  virtual bool quiesceFleetForBundleExec(void) { return true; }
+
   bool quiesceArtifactIOForBundleExec(void)
   {
+    const bool fleetQuiesced = quiesceFleetForBundleExec();
     if (artifactIO && artifactIO->quiesceForExec() == false) return false;
+    if (!fleetQuiesced) return false;
     retireAbandonedArtifactStages();
     return true;
   }
@@ -711,6 +720,10 @@ public:
 
   uint64_t version = ProdigyBinaryVersion;
   BrainConfig brainConfig;
+  // The /64 that a cluster of a fleet keeps for its gateway and link
+  // (prodigyFleetReservedSubnet). cidr 0 outside a fleet. No new address is
+  // given out of it.
+  virtual IPPrefix fleetReservedSubnet(void) const { return {}; }
 
   BrainIaaS *iaas = nullptr;
 
@@ -889,11 +902,16 @@ public:
   bool singleHolderMember(const ContainerView *container, uint64_t service) const;
   bool singleHolderReleased(uint64_t service) const;
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
+  // Whether the application leaves this cluster and takes no more client work
+  // here, while its last writes reach the other clusters.
+  virtual bool clientsRefused(uint16_t) const { return false; }
   bool singleHolderFit(const ContainerView *container) const;
   bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
   void sendSingleHolderStatus(ContainerView *member);
   void noteSingleHolderMemberChanged(ContainerView *container);
+  // Tells a container whose plan has a fleet section about the clusters.
+  virtual void sendFleetClusters(ContainerView *container) { (void)container; }
   // A same-container rollout of this deployment halted: a resubmission of its
   // release is a new attempt and needs a new version ID.
   virtual void retireHaltedInPlaceVersion(uint64_t deploymentID) { (void)deploymentID; }
@@ -1003,6 +1021,15 @@ public:
 
   // only master also
   Mesh *mesh;
+  // A store's pairings and shard groups across clusters, in a Brain that has
+  // them (prodigy/brain/fleet.stores.h).
+  FleetPairing *fleetPairing = nullptr;
+  FleetGrowth *fleetGrowth = nullptr;
+  // The clusters that an application here shares with now. While one joins or
+  // leaves, the plan that runs names others than its next version does.
+  virtual DeploymentFleet currentFleet(const DeploymentPlan& plan) const { return plan.fleet; }
+  // Whether a new master still gathers from the Neurons which pairings exist.
+  virtual bool collectingRecoveredPairingHalves(void) const { return false; }
   MetricsStore metrics;
 
   constexpr static int64_t metricRetentionMs = prodigyBrainMetricRetentionMs; // 6h
@@ -1346,6 +1373,9 @@ public:
   // Why shard groups of this deployment serve no clients although a serving
   // record names the member that should.
   virtual String servingClientHold(uint64_t) const { return {}; }
+  // Which retired servers are kept, and billed, because they may hold the
+  // last copy of this application's data.
+  virtual String retiredServerHold(uint64_t) const { return {}; }
   // Why a member that has been replaced does not stop yet.
   virtual String memberMoveHold(uint64_t) const { return {}; }
   // The same for the cutover of a topology upgrade.
@@ -1925,7 +1955,8 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
-  virtual void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) {}
+  // True when the budget pays for the machines and they are on their way.
+  virtual bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) { return false; }
   virtual void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) = 0;
 
   constexpr static uint64_t brainPeerReplicationBufferedBytesLimit = 512_MB;
@@ -2239,6 +2270,9 @@ public:
   // A router that still holds another master's exec carrier refuses every route
   // until its bound reset; the replay after that reset delivers them all.
   virtual bool carrierResetOwesRoutes(const Machine *) const { return false; }
+  // A lost bare metal server inside its long windows to return. Nothing waits
+  // for it, and its reconnect replays every route.
+  virtual bool bareMetalAwaitsReturn(const Machine *) const { return false; }
   // False while a new master still collects the machines' inventories.
   virtual bool knowsEveryWormholeContainer(void) const { return true; }
   void appendNeuronWormholeContainers(Machine *machine);
@@ -2264,6 +2298,13 @@ public:
   }
 
   virtual bool managementEndpointHostedIngress(IPPrefix& prefix, Machine *&owner) const
+  {
+    (void)prefix;
+    owner = nullptr;
+    return false;
+  }
+  // The fleet link's /128 and the machine that answers there, the master's.
+  virtual bool fleetLinkHostedIngress(IPPrefix& prefix, Machine *&owner) const
   {
     (void)prefix;
     owner = nullptr;

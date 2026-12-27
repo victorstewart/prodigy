@@ -116,12 +116,15 @@ __attribute__((__always_inline__)) static inline int host_egress_route_wormhole(
   }
 
   __be16 wireProtocol = 0;
-  struct portal_definition portal = {};
-  if (bpf_skb_load_bytes(skb, __builtin_offsetof(struct ethhdr, h_proto), &wireProtocol, sizeof(wireProtocol)) != 0 ||
-      host_egress_portal_definition(skb, wireProtocol, &portal) == false ||
-      bpf_map_lookup_elem(&ext_portals, &portal) == NULL)
   {
-    return TC_ACT_OK;
+    // Scoped, so that the rest of the program can use its stack bytes.
+    struct portal_definition portal = {};
+    if (bpf_skb_load_bytes(skb, __builtin_offsetof(struct ethhdr, h_proto), &wireProtocol, sizeof(wireProtocol)) != 0 ||
+        host_egress_portal_definition(skb, wireProtocol, &portal) == false ||
+        bpf_map_lookup_elem(&ext_portals, &portal) == NULL)
+    {
+      return TC_ACT_OK;
+    }
   }
 
   *handled = true;
@@ -237,6 +240,12 @@ int host_egress(struct __sk_buff *skb)
   if ((void *)(eth + 1) > data_end)
   {
     return TC_ACT_SHOT;
+  }
+  // Container egress chose this packet's outer addresses for the site's network.
+  if (skb->mark == SWITCHBOARD_FLEET_WRAPPED_SKB_MARK)
+  {
+    skb->mark = 0;
+    return TC_ACT_OK;
   }
   // Neighbor discovery establishes addresses on this link even when the
   // packet names an address that is also registered for hosted ingress.

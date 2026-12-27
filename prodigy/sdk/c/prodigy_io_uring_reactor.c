@@ -1427,3 +1427,28 @@ prodigy_result prodigy_io_uring_neuron_confirm_pairing_handover(
   }
   return prodigy_io_uring_queue_send_bytes(handle->reactor, handle->index, &frames, 0u);
 }
+
+prodigy_result prodigy_io_uring_neuron_report_cousin_progress(
+    prodigy_io_uring_neuron_handle *handle,
+    const prodigy_cousin_progress *progress)
+{
+  prodigy_io_uring_neuron_source *source = prodigy_io_uring_handle_source(handle);
+  prodigy_bytes frames;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (source == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  result = prodigy_neuron_hub_build_cousin_progress_frames(source->hub, progress, &frames);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+  if (source->accepting)
+  {
+    prodigy_bytes_free(&frames);
+    return PRODIGY_RESULT_OK;
+  }
+  return prodigy_io_uring_queue_send_bytes(handle->reactor, handle->index, &frames, 0u);
+}

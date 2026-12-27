@@ -11,6 +11,7 @@
 #include <prodigy/wire.h>
 
 #include <prodigy/container.services.h>
+#include <prodigy/fleet.address.h>
 
 // A graph store (prodigyDeploymentStoreKind) has one logical graph.  The
 // current all-master graph profile serves locally at every site; the older
@@ -392,8 +393,14 @@ static inline bool prodigyBuildRetainedContainerBootstrap(
       if (peer == byName.end() ||
           (pairing.peerShardGroup != ProdigySDK::NoShardGroup && pairing.peerShardGroup >= maxStatefulShardGroups) ||
           (subscription && pairing.serviceShardGroup != pairing.peerShardGroup)) return false;
-      const uint64_t service = subscription
-          ? prodigyRetainedPairingService(definitions.subscriptions, peer->second, pairing)
+      // A subscription to the store's own shard group in another cluster is
+      // paired without a declaration (prodigy/brain/fleet.pairing.h).
+      const bool cousin = subscription && deployment.isStateful && deployment.fleet.replicate && peer->second == config.applicationID &&
+                          pairing.role == MeshStatefulRole::cousins && pairing.serviceShardGroup < maxStatefulShardGroups &&
+                          prodigyFleetRemoteAddress(pairing.address, expectedDatacenterFragment);
+      const uint64_t service = cousin
+          ? MeshServices::constrainPrefixToGroup(deployment.stateful.cousinPrefix, pairing.serviceShardGroup)
+          : subscription ? prodigyRetainedPairingService(definitions.subscriptions, peer->second, pairing)
           : prodigyRetainedPairingService(definitions.advertisements, config.applicationID, pairing);
       if (!service || (!subscription && pairing.port != prodigyRetainedOwnServicePort(parameters, service))) return false;
       if (subscription)

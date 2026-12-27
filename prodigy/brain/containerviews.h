@@ -1,6 +1,7 @@
 #pragma once
 
 #include <prodigy/debug.h>
+#include <prodigy/fleet.address.h>
 
 class DeploymentWork;
 
@@ -41,6 +42,9 @@ public:
   // retires nothing; a known successor orders the notice after its pairings.
   bool statefulRetirementNeverLaunched = false;
   uint128_t statefulRetirementReplacementUUID = 0;
+  // Brain-local: this member moves to another machine and stops only once this
+  // replacement, a member of the same version, serves in its place.
+  uint128_t moveReplacementUUID = 0;
   // From adoption for a same-container update until the member is healthy
   // and runtime ready again (or the update is refused): the update owns the
   // member's identity, so no destruction in that window is a retirement.
@@ -679,13 +683,15 @@ public:
     };
 
     Vector<SubscriptionPairing> subscriptionsHeld = {};
+    // The mesh knows nothing of a store's pairing with another cluster; its
+    // owner checks what is held by itself (prodigy/brain/fleet.pairing.h).
+    const uint8_t localTag = thisBrain->brainConfig.datacenterFragment;
     for (const auto& [address, pairings] : heldSubscriptionPairings)
-    {
       for (const SubscriptionPairing& pairing : pairings) subscriptionsHeld.push_back(pairing);
-    }
     for (const SubscriptionPairing& held : subscriptionsHeld)
     {
       MeshNode *advertiser = peerAt(subscribedTo, held.service, held.address);
+      if (advertiser == nullptr && prodigyFleetRemoteAddress(held.address, localTag)) continue;
       const uint128_t secret = advertiser ? thisBrain->mesh->pairingSecretFor(advertiser, this, held.service) : 0;
       const uint16_t port = advertiser ? thisBrain->mesh->pairingPortFor(advertiser, this, held.service) : 0;
       if (secret == held.secret && port == held.port) continue;
@@ -697,12 +703,11 @@ public:
 
     Vector<AdvertisementPairing> advertisementsHeld = {};
     for (const auto& [address, pairings] : heldAdvertisementPairings)
-    {
       for (const AdvertisementPairing& pairing : pairings) advertisementsHeld.push_back(pairing);
-    }
     for (const AdvertisementPairing& held : advertisementsHeld)
     {
       MeshNode *subscriber = peerAt(advertisingTo, held.service, held.address);
+      if (subscriber == nullptr && prodigyFleetRemoteAddress(held.address, localTag)) continue;
       const uint128_t secret = subscriber ? thisBrain->mesh->pairingSecretFor(this, subscriber, held.service) : 0;
       if (secret == held.secret) continue;
       if (secret != 0 && readyForPairingNotifications())

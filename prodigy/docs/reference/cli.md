@@ -11,7 +11,10 @@ applicationReport [target] [application]
 containerLogs [target] [application] [optional maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
+growMachines [name|clusterUUID] [schema] [count]
 listMachinePurchases [name|clusterUUID] [--provisioning]
+setClusterMachines [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
+setLocalClusterMembership [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
 confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]
 unfreezeProvisioning [name|clusterUUID]
 resumeOSUpdates [name|clusterUUID]
@@ -25,8 +28,8 @@ listIssues [name|clusterUUID]
 clusterLoad [name|clusterUUID]
 applicationMetrics [name|clusterUUID] [application name or ID]
 configureSecretStore [1Password vault] [1Password account]
-syncSecretStore [--replace cluster|clusterUUID|credential/name]
-restoreSecretStore [clusterUUID|credential/name] [--replace]
+syncSecretStore [--replace cluster|clusterUUID|credential/name|fleet/UUID]
+restoreSecretStore [clusterUUID|credential/name|fleet/UUID] [--replace]
 ```
 
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.
@@ -47,15 +50,23 @@ A compressed container blob may be at most 256 MiB. It travels to the cluster in
 
 An already accepted duplicate can return `duplicate=1 ready=unverified` even with `--wait`. Check `applicationReport` for the current state.
 
+## Adding machines
+
+Prodigy rents machines by itself when a deployment has no room. Raising a budget with `deltaMachineBudget` only allows it to rent more; it rents nothing. Use `growMachines` to have machines ready before anything needs them.
+
+`growMachines prod vbm-8c-132gb-v2 7` makes the cluster own 7 machines of that type. The count is a total and includes Brains, adopted cloud machines, machines that run and machines on their way. Prodigy orders only what is missing, so repeating the command never orders twice, and it never removes a machine.
+
+The command returns once the order is recorded, before the provider has delivered. Installing a bare metal server can take about an hour. Follow it with `listMachinePurchases`, which also shows an order that failed or could not be sent, and with `clusterReport`, which lists each machine that joined. The command orders nothing and names the reason when the type's budget is too small, when an earlier order for the type is still open or waits for your decision, when the cluster still has to replace a Brain, during a Prodigy update, and while a removal of the cluster holds all orders.
+
 ## Machines that left without a record
 
 A retired machine loses its internal credentials, and a retired Brain its vote on credential changes. The cluster does this by itself as long as the retirement is on record. A cluster that ran an older version can have lost that record. The Brain log then names the machine and asks for `confirmMachineGone`.
 
-Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command never deletes a machine at the provider.
+Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command deletes no machine at the provider, with one exception: a retired server that is kept because it may hold the last copy of a database. For such a server the command gives up that data, needs no last argument, and lets the deletion go on. See [Servers that Prodigy keeps](../iaas-adapters.md#servers-that-prodigy-keeps).
 
-### Machines removed from a local cluster
+### Machines removed from a cluster that lists its machines
 
-`setLocalClusterMembership` and `removeCluster` wipe each machine that leaves a local cluster over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
+A local cluster, and a remote one [without a cloud provider](../run-clusters/private-machines.md#a-cluster-without-a-cloud-provider), list their own machines. `setLocalClusterMembership` changes the list of the first, `setClusterMachines` that of the second. Both first [empty the machines that leave](#when-a-removal-is-refused). These commands and `removeCluster` wipe each machine that leaves over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
 
 If the current master runs on a machine that leaves, it first hands its role to a Brain that stays, and Mothership repeats the request there for up to a minute. The command fails and changes nothing if no Brain would stay, or if fewer than a majority of the ones that stay are healthy. Add a Brain with a separate command first, or wait until they are healthy, then repeat the command.
 
@@ -63,7 +74,54 @@ If the machine will never return, run `confirmMachineGone <cluster> <machineUUID
 
 If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.
 
-`includeLocalMachine` cannot add the machine that runs Mothership to an existing cluster. List that machine in `machines`, with an SSH address that the cluster's Brains can reach.
+In a local cluster, `includeLocalMachine` cannot add the machine that runs Mothership to an existing cluster. List that machine in `machines`, with an SSH address that the cluster's Brains can reach.
+
+### When a removal is refused
+
+`setClusterMachines` and `setLocalClusterMembership` remove a machine only when nothing runs on it any more, or when it is out of service. They wait up to 1800 seconds for that. If the time is over, they remove nothing and name what still runs there.
+
+| Option | Effect |
+| --- | --- |
+| `--wait=<seconds>` | Waits up to this long, at most 86400 seconds. |
+| `--now` | Does not wait. What runs on the machine stops with it and starts elsewhere if there is room. |
+| `--accept-data-loss` | As `--now`, and also removes machines that the next rule protects. |
+
+In every cluster, the Brain also refuses a removal after which a shard group of a stateful application would keep no healthy majority of its copies, because writes that it confirmed could be lost. The refusal names the application and the shard group. Before this rule, `setLocalClusterMembership` removed such a machine without a question.
+
+- One dead machine of three is no obstacle. The two other copies are a majority, so the removal goes ahead without an option.
+- If a shard group has already lost its majority to dead machines, repair one of them if you can. If they will never return, their copies are lost anyway: repeat the command with `--accept-data-loss`. Then use [`confirmMachineGone`](#machines-removed-from-a-cluster-that-lists-its-machines) for each machine that cannot be wiped.
+
+A cluster whose master runs a version older than 79 does none of this. The command says so and removes the machine at once.
+
+## Fleet commands
+
+```text
+createFleet [public IPv6 /40] [shared IPv4 prefix]
+addFleetCluster [cluster] [--hold] [--path-mtu bytes]
+serveFleetCluster [cluster]
+drainFleetCluster [cluster] [--force]
+removeFleetCluster [cluster] [--force] [--now]
+setFleetClusterPathMTU [cluster] [bytes]
+setFleetSharedIPv4 [prefix|none]
+fleetStatus
+deploy fleet [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]] [--discard-data]
+upsertApiCredentialSet fleet [json|-|@path]
+upsertTlsVaultFactory fleet [json|-|@path]
+applicationReport fleet [application name]
+withdrawFleetApplication [application name] [--discard-data]
+fleetBudgets
+```
+
+See [join clusters into a fleet](../run-clusters/fleet.md) and [deploy an application to several clusters](../run-clusters/fleet-applications.md). In a cluster of a fleet, `reserveApplicationID` gives an application the same ID as in every other cluster.
+
+Two commands are for clusters in `test` mode that run on one host:
+
+```text
+connectTestClusters [fleet IPv6 /40] [cluster]...
+configureTestClusterInternet [cluster] '{"up":true,"delayMs":0,"lossPermille":0,"preference":100}'
+```
+
+See [try a fleet on one host](../run-clusters/fleet.md#try-a-fleet-on-one-host).
 
 ## Other commands
 

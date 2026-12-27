@@ -38,6 +38,19 @@
 #ifndef WORMHOLE_PENDING_FLOW_MAX_ENTRIES
 #define WORMHOLE_PENDING_FLOW_MAX_ENTRIES (1U << 16)
 #endif
+// The connected QUIC phones' table, wh_quic. An object declares this small
+// size and the runtime gives the machine's one pinned table its real size
+// (switchboardProvideQuicFlowMap): a release that does not know the map gives
+// every program its own copy when it updates a machine to this one.
+#define WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES 1024U
+// A new row's life until its phone writes again. An idle phone writes every 30
+// seconds, so this covers one lost keepalive.
+#define WORMHOLE_QUIC_FLOW_FIRST_LIFE_NS (90ULL * 1000ULL * 1000ULL * 1000ULL)
+// Traffic extends such a row at most this often.
+#define WORMHOLE_QUIC_FLOW_REFRESH_NS (10ULL * 1000ULL * 1000ULL * 1000ULL)
+// A pass over wh_quic starts at most this often: a pass reads every bucket,
+// and a phone that left costs one row until then.
+#define WORMHOLE_QUIC_FLOW_GC_PASS_NS (60ULL * 1000ULL * 1000ULL * 1000ULL)
 #define WORMHOLE_FLOW_GC_BATCH_SIZE 16384U
 #define WORMHOLE_FLOW_GC_INTERVAL_MS 100U
 #define WORMHOLE_FLOW_RECLAIM_GRACE_NS (1000ULL * 1000ULL * 1000ULL)
@@ -56,6 +69,8 @@
 #define SWITCHBOARD_WORMHOLE_SKB_MARK 0x57584d01U
 #define SWITCHBOARD_WORMHOLE_REPLY_VALIDATED_SKB_MARK 0x57584d02U
 #define SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK 0x4f564c44U
+// A packet container egress wrapped for another cluster. Host egress sends it as it is.
+#define SWITCHBOARD_FLEET_WRAPPED_SKB_MARK 0x464c5431U
 #define SWITCHBOARD_OVERLAY_LOCAL_XDP_META_MAGIC 0x4f564c31U
 #define SWITCHBOARD_WORMHOLE_GRE_FLAGS 0x3000U
 #define SWITCHBOARD_WORMHOLE_OVERLAY_VERSION 1U
@@ -64,6 +79,9 @@
 // tcp packet had syn flag set (tcp initial packet)
 #define F_SYN_SET (1 << 0)
 #define F_ACK_SET (1 << 1)
+// A QUIC packet that carries the connection ID the server chose, which named
+// the container it goes to.
+#define F_QUIC_SERVER_ID (1 << 2)
 
 #define INIT_JHASH_SEED 0x4a5b6c7d
 #define INIT_JHASH_SEED_V6 0xe8f9a0b1

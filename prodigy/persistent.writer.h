@@ -244,8 +244,10 @@ public:
     ProdigyPersistentBrainSnapshot snapshot;
     ProdigyPersistentBootState bootState;
     ProdigyPersistentLocalBrainState localState;
+    ProdigyFleetState fleetState;
     bool writeSnapshot = false;
     bool writeLocalState = false;
+    bool writeFleetState = false;
     Completion completion;
   };
   using Commit = std::function<void(ProdigyPersistentStateStore&, Request&)>;
@@ -265,6 +267,7 @@ private:
   {
     if (request.writeSnapshot) return "snapshot";
     if (request.writeLocalState) return "local-state";
+    if (request.writeFleetState) return "fleet-state";
     return "boot-state";
   }
 
@@ -272,7 +275,7 @@ private:
   {
     if (request.writeSnapshot)
       return request.result.snapshotCommitResult() != ProdigyBrainSnapshotCommitResult::snapshotAndBootStateCommitted;
-    if (request.writeLocalState) return !request.result.durable;
+    if (request.writeLocalState || request.writeFleetState) return !request.result.durable;
     return !request.result.bootStateDurable;
   }
 
@@ -359,6 +362,12 @@ public:
         if (request.writeLocalState)
         {
           request.result.durable = store.saveLocalBrainState(request.localState, &request.result.failure);
+          return;
+        }
+        if (request.writeFleetState)
+        {
+          request.result.durable = store.saveFleetState(request.fleetState, &request.result.failure);
+          OPENSSL_cleanse(request.fleetState.clusterPrivateKey.data(), request.fleetState.clusterPrivateKey.size());
           return;
         }
         request.result.bootStateDurable = store.saveBootState(request.bootState, &request.result.failure);
@@ -474,6 +483,19 @@ public:
     if (!detach(request->localState)) return false;
     request->writeLocalState = true;
     request->completion = std::move(completion);
+    return submit(std::move(request), retainedBytes);
+  }
+
+  bool submitFleetState(const ProdigyFleetState& fleetState, Completion completion)
+  {
+    if (!completion || fleetState.empty()) return false;
+    auto request = std::make_shared<Request>();
+    request->result.sequence = nextSequence++;
+    request->fleetState = fleetState;
+    if (!detach(request->fleetState)) return false;
+    request->writeFleetState = true;
+    request->completion = std::move(completion);
+    const uint64_t retainedBytes = retainedBytesFor(request->fleetState);
     return submit(std::move(request), retainedBytes);
   }
 

@@ -14,6 +14,9 @@ public:
   constexpr static std::chrono::milliseconds getTimeout = std::chrono::seconds(15);
   constexpr static std::chrono::milliseconds sendTimeout = std::chrono::seconds(20);
   constexpr static std::chrono::milliseconds createTimeout = std::chrono::seconds(8);
+  // An unanswered create leaves a billed server unconfirmed, and Vultr has to
+  // reserve real hardware before it answers this one.
+  constexpr static std::chrono::milliseconds bareMetalCreateTimeout = std::chrono::seconds(60);
 
 private:
 
@@ -76,10 +79,11 @@ public:
   // are not idempotent, so each one opens its own connection: a fresh
   // connection identity makes MultiCurlClient set CURLOPT_FRESH_CONNECT,
   // and libcurl retries only reused connections.
-  MultiCurlClient::Request createRequest(const String& url, const String& body) const
+  MultiCurlClient::Request createRequest(const String& url, const String& body,
+                                         std::chrono::milliseconds timeout = createTimeout) const
   {
     static uint64_t nextCreateConnection = uint64_t(1) << 63;
-    MultiCurlClient::Request created = request(MultiCurlClient::Method::post, url, &body, createTimeout);
+    MultiCurlClient::Request created = request(MultiCurlClient::Method::post, url, &body, timeout);
     created.identityGeneration = nextCreateConnection++;
     return created;
   }

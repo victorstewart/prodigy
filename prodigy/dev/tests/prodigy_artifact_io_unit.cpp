@@ -5,6 +5,8 @@
 #include <networking/ring.h>
 #include <networking/time.h>
 #include <prodigy/artifact.io.h>
+#include <prodigy/brain/fleet.wake.h>
+#include <sys/eventfd.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 
@@ -390,6 +392,56 @@ int main()
       Ring::exit = false;
       Ring::start();
     }
+  }
+
+  // The wake of the fleet links: another thread's signal reaches the Ring
+  // each time, an exec waits until no poll is left, and a paused or replaced
+  // descriptor is watched again.
+  {
+    ArtifactIORing ring;
+    const int first = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), second = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int watched = first;
+    uint32_t wakes = 0;
+    bool timedOut = false;
+    ProdigyFleetWake wake([&] {
+      eventfd_t value = 0;
+      (void)::eventfd_read(watched, &value);
+      ++wakes;
+    });
+    auto signal = [](int fd) { std::thread([fd] { (void)::eventfd_write(fd, 1); }).join(); };
+    auto until = [&](const std::function<bool()>& done) {
+      ring.tickAction = [&] { if (done()) Ring::exit = true; else ring.armTick(1); };
+      Ring::exit = false;
+      ring.armTick(1);
+      Ring::start();
+    };
+    ring.deadlineAction = [&] { timedOut = true; Ring::exit = true; };
+    ring.armDeadline(5'000);
+    wake.start(first);
+    signal(first);
+    until([&] { return timedOut || wakes == 1; });
+    signal(first);
+    until([&] { return timedOut || wakes == 2; });
+    suite.expect(wakes == 2 && !timedOut, "fleet_wake_hears_every_signal");
+    suite.expect(!wake.quiesce(), "fleet_wake_has_a_poll_in_the_kernel");
+    until([&] { return timedOut || wake.quiesce(); });
+    signal(first);
+    suite.expect(wake.quiesce() && wakes == 2, "fleet_wake_is_quiet_before_an_exec");
+    wake.arm();
+    until([&] { return timedOut || wakes == 3; });
+    suite.expect(wakes == 3, "fleet_wake_resumes_after_an_exec_that_did_not_happen");
+    wake.stop();
+    watched = second;
+    wake.start(second);
+    signal(second);
+    until([&] { return timedOut || wakes == 4; });
+    suite.expect(wakes == 4 && !timedOut, "fleet_wake_follows_a_new_descriptor");
+    wake.stop();
+    until([&] { return timedOut || wake.quiesce(); });
+    suite.expect(!timedOut, "fleet_wake_stops");
+    ::close(first);
+    ::close(second);
+    ring.deadlineAction = {};
   }
 
   // Stopping before the worker returns drops its late completion; Ring still

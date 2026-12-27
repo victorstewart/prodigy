@@ -1,4 +1,5 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
+#include <prodigy/mothership/mothership.machine.leave.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
@@ -26,9 +27,108 @@ public:
   }
 };
 
+static bool says(const String& text, const char *part)
+{
+  return std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(part) != std::string_view::npos;
+}
+
+// How machines are emptied before they leave, against a clock and a cluster
+// that answers from a list.
+static void testMachinesLeave(TestSuite& suite)
+{
+  auto parse = [](std::vector<const char *> words, MothershipMachineLeaveOptions& options) {
+    return mothershipParseMachineLeaveOptions(int(words.size()), const_cast<char **>(words.data()), options);
+  };
+  MothershipMachineLeaveOptions options = {};
+  suite.expect(parse({}, options) && options.mode == MothershipMachineLeaveMode::whenEmpty && options.waitSeconds == 1800, "leave_waits_by_default");
+  suite.expect(parse({"--wait=90"}, options) && options.mode == MothershipMachineLeaveMode::whenEmpty && options.waitSeconds == 90, "leave_wait_is_read");
+  suite.expect(parse({"--now"}, options) && options.mode == MothershipMachineLeaveMode::now, "leave_now_is_read");
+  suite.expect(parse({"--accept-data-loss"}, options) && options.mode == MothershipMachineLeaveMode::acceptDataLoss, "leave_accepted_loss_is_read");
+  for (const char *wrong : {"--wait", "--wait=", "--wait=0", "--wait=1s", "--wait=86401", "--wait=99999999999", "--force", ""})
+    suite.expect(!parse({wrong}, options), "leave_refuses_another_option");
+  suite.expect(!parse({"--now", "--now"}, options), "leave_takes_one_option");
+
+  ClusterStatusReport report = {};
+  suite.expect(!mothershipMasterMovesWorkOffMachines(report), "leave_needs_a_master");
+  report.machineReports.emplace_back().runningProdigyVersion.assignItoa(ProdigyMachineLeaveMinimumVersion);
+  suite.expect(!mothershipMasterMovesWorkOffMachines(report), "leave_asks_the_master_not_another_brain");
+  report.machineReports[0].currentMaster = true;
+  suite.expect(mothershipMasterMovesWorkOffMachines(report), "leave_is_known_from_its_version_on");
+  for (const char *version : {"78", "", "79b"})
+  {
+    report.machineReports[0].runningProdigyVersion.assign(version);
+    suite.expect(!mothershipMasterMovesWorkOffMachines(report), "leave_is_unknown_to_an_older_master");
+  }
+
+  // Three Brains: a fourth cannot join on its own, a worker or two Brains can.
+  ClusterTopology topology = {};
+  for (uint32_t index = 0; index < 3; ++index) topology.machines.emplace_back().isBrain = true;
+  AddMachines request = {};
+  request.removedMachines.emplace_back().uuid = 7;
+  suite.expect(!mothershipMachinesMayJoinFirst(topology, request), "nothing_joins_first_without_a_newcomer");
+  request.adoptedMachines.emplace_back();
+  suite.expect(mothershipMachinesMayJoinFirst(topology, request), "a_worker_joins_first");
+  request.adoptedMachines[0].isBrain = true;
+  suite.expect(!mothershipMachinesMayJoinFirst(topology, request), "a_replacement_brain_joins_with_the_removal");
+  request.adoptedMachines.emplace_back().isBrain = true;
+  suite.expect(mothershipMachinesMayJoinFirst(topology, request), "two_brains_join_first");
+
+  using State = ProdigyMachineLeaveState;
+  struct Run {
+    std::vector<State> states; // the last one stays; `unknown` is no answer
+    bool roomComesLater = false;
+    uint32_t waitSeconds = 60;
+    int64_t clockMs = 1'000;
+    uint32_t asks = 0, kept = 0, said = 0;
+    String failure;
+
+    bool go(void)
+    {
+      ProdigyMachinesLeave leaving = {};
+      leaving.clusterUUID = 5;
+      leaving.machines.emplace_back().machineUUID = 7;
+      return mothershipEmptyMachines(
+          leaving, waitSeconds, roomComesLater,
+          [&](const ProdigyMachinesLeave& question, ProdigyMachinesLeave& reply, String& askFailure) {
+            if (question.action == ProdigyMachineLeaveAction::keep)
+            {
+              ++kept;
+              return true;
+            }
+            const State state = states[std::min<size_t>(asks++, states.size() - 1)];
+            if (state == State::unknown)
+            {
+              askFailure.assign("no master"_ctv);
+              return false;
+            }
+            reply = question;
+            reply.success = true;
+            reply.machines[0].state = state;
+            if (state == State::busy || state == State::noRoom) reply.machines[0].containers = 3;
+            return true;
+          },
+          [&](const String&) { ++said; }, [&](void) { return clockMs; }, [&](int64_t ms) { clockMs += ms; }, failure);
+    }
+  };
+  Run emptied = {.states = {State::busy, State::busy, State::unknown, State::noRoom, State::empty}};
+  suite.expect(emptied.go() && emptied.asks == 5 && emptied.kept == 0 && emptied.said == 3, "leave_waits_until_the_machine_is_empty");
+  Run down = {.states = {State::down}};
+  suite.expect(down.go() && down.asks == 1, "leave_waits_for_no_machine_that_is_down");
+  Run full = {.states = {State::noRoom}};
+  suite.expect(!full.go() && full.kept == 1 && full.clockMs >= 61'000 && full.clockMs < 65'000 && says(full.failure, "no machine was removed") &&
+                   says(full.failure, "still runs 3 containers"), "leave_keeps_a_machine_that_cannot_empty");
+  Run replaced = {.states = {State::busy, State::noRoom}, .roomComesLater = true};
+  suite.expect(replaced.go() && replaced.kept == 0 && replaced.clockMs >= 21'000 && replaced.clockMs < 30'000, "leave_goes_on_when_the_room_joins_with_the_removal");
+  Run busy = {.states = {State::busy}, .roomComesLater = true};
+  suite.expect(!busy.go() && busy.kept == 1, "leave_still_waits_for_what_can_move");
+  Run silent = {.states = {State::unknown}};
+  suite.expect(!silent.go() && silent.kept == 1 && says(silent.failure, "no master"), "leave_names_a_cluster_that_does_not_answer");
+}
+
 int main(void)
 {
   TestSuite suite;
+  testMachinesLeave(suite);
 
   MothershipProdigyCluster cluster = {};
   cluster.nBrains = 3;

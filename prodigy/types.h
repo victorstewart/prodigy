@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <prodigy/disk.wear.h>
 #include <prodigy/machine.hardware.types.h>
 #include <prodigy/runtime.environment.h>
 #include <prodigy/enums/datacenter.h>
@@ -26,6 +27,8 @@
 #include <prodigy/server.state.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/pairing.wire.h>
+#include <prodigy/fleet.shared.uuid.h>
+#include <prodigy/quic.key.chain.h>
 #include <macros/datacenter.h>
 #include <switchboard/common/constants.h>
 
@@ -998,7 +1001,11 @@ enum class ExternalSubnetUsage : uint8_t {
   wormholes = 0,
   whiteholes = 1,
   both = 2,
-  interCluster = 3
+  interCluster = 3,
+  // A client prefix that every cluster of a fleet shares. Each Brain derives
+  // it from the fleet's roster (prodigy/fleet.client.h). It serves wormholes,
+  // and a machine announces it only while fleetRouting says so.
+  fleetShared = 4
 };
 
 enum class RoutableIngressScope : uint8_t {
@@ -4132,6 +4139,62 @@ static inline bool prodigyConfirmMachineGoneResponseValid(const ConfirmMachineGo
          response.success == response.failure.empty();
 }
 
+// One topic and one payload: Mothership states how many machines of one managed
+// type the cluster should own, and the master returns the same payload with
+// success or failure once any later master would hold the order. The count is
+// absolute, so a repeated command never buys twice, and it never removes a
+// machine. owned counts the machines of that type before the order, whether
+// they run or are still being delivered.
+struct GrowMachines {
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t failureLimit = 1024;
+  static constexpr uint32_t schemaLimit = ListMachinePurchases::textLimit;
+  static constexpr uint32_t maximumRequestBytes = schemaLimit + 64;
+  uint32_t version = currentVersion;
+  uint128_t clusterUUID = 0;
+  String schema;
+  uint32_t count = 0;
+  uint32_t owned = 0;
+  uint32_t ordered = 0;
+  uint32_t budget = 0;
+  uint64_t operationID = 0; // of the order; 0 when nothing was missing
+  bool success = false;
+  String failure;
+};
+
+template <typename S>
+static void serialize(S&& serializer, GrowMachines& payload)
+{
+  serializer.value4b(payload.version);
+  serializer.value16b(payload.clusterUUID);
+  serializer.text1b(payload.schema, GrowMachines::schemaLimit);
+  serializer.value4b(payload.count);
+  serializer.value4b(payload.owned);
+  serializer.value4b(payload.ordered);
+  serializer.value4b(payload.budget);
+  serializer.value8b(payload.operationID);
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, GrowMachines::failureLimit);
+}
+
+static inline bool prodigyGrowMachinesRequestValid(const GrowMachines& request)
+{
+  return request.version == GrowMachines::currentVersion && request.clusterUUID && request.schema.size() > 0 &&
+         request.count > 0 && !request.owned && !request.ordered && !request.budget && !request.operationID &&
+         !request.success && request.failure.empty();
+}
+
+static inline bool prodigyGrowMachinesResponseValid(const GrowMachines& request, const GrowMachines& response)
+{
+  if (response.version != request.version || response.clusterUUID != request.clusterUUID ||
+      !response.schema.equals(request.schema) || response.count != request.count ||
+      response.success != response.failure.empty()) return false;
+  // A failed reply can still name an order that not enough Brains confirmed.
+  return !response.success ||
+         ((response.ordered > 0) == (response.operationID > 0) &&
+          uint64_t(response.owned) + response.ordered >= request.count);
+}
+
 // One topic and one payload for a cluster removal's provisioning freeze.
 // Mothership sends freeze (or unfreeze) with its removal ID and the master
 // returns the same payload once every current Brain holds the freeze, or any
@@ -5598,6 +5661,8 @@ static constexpr uint64_t ProdigyIssuedOSUpdatesCapability = uint64_t(1) << 48;
 static constexpr uint64_t ProdigyShardGrowthCapability = uint64_t(1) << 49;
 // The peer decodes a v53 authority snapshot, which says how long minted client certificates need a vault's root.
 static constexpr uint64_t ProdigyClientTrustCapability = uint64_t(1) << 50;
+// The peer decodes the fleet state and a plan that carries a fleet section.
+static constexpr uint64_t ProdigyFleetCapability = uint64_t(1) << 52;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -7931,7 +7996,17 @@ static inline void prodigyStringifyMachineHardwareProfile(const MachineHardwareP
         disk.benchmark.randomWriteIops,
         disk.benchmark.randomReadLatencyP99Us,
         disk.benchmark.randomWriteLatencyP99Us);
-    prodigyStringifyMachineToolCaptures(disk.captures, string, nTabs + 2);
+    Vector<MachineToolCapture> captures = {};
+    for (const MachineToolCapture& capture : disk.captures)
+    {
+      if (!prodigyIsDiskWearCapture(capture)) captures.push_back(capture);
+    }
+    if (MachineDiskWear wear = {}; prodigyDiskWear(disk, wear))
+    {
+      string.appendTabs(nTabs + 2);
+      string.snprintf_add<"wear: {}\n"_ctv>(prodigyDescribeDiskWear(wear));
+    }
+    prodigyStringifyMachineToolCaptures(captures, string, nTabs + 2);
     prodigyStringifyMachineToolCaptures(disk.benchmark.captures, string, nTabs + 2);
   }
 
@@ -8858,7 +8933,7 @@ static inline void prodigyStripMachineHardwareCapturesForClusterReport(MachineHa
 
   for (MachineDiskHardwareProfile& disk : hardware.disks)
   {
-    disk.captures.clear();
+    prodigyKeepDiskWearCaptures(disk.captures);
     disk.benchmark.captures.clear();
   }
 
@@ -8890,11 +8965,19 @@ static inline void prodigyStripMachineHardwareCapturesForBrainTransport(MachineH
   hardware.network.captures = std::move(kernelIPv6Routes);
 }
 
+// Disk wear changes for as long as a machine writes. The topology leaves it
+// out, so a new reading neither writes durable state nor makes a new version.
+static inline void prodigyStripMachineHardwareCapturesForTopology(MachineHardwareProfile& hardware)
+{
+  prodigyStripMachineHardwareCapturesForClusterReport(hardware);
+  for (MachineDiskHardwareProfile& disk : hardware.disks) disk.captures.clear();
+}
+
 static inline void prodigyStripMachineHardwareCapturesFromClusterTopology(ClusterTopology& topology)
 {
   for (ClusterMachine& machine : topology.machines)
   {
-    prodigyStripMachineHardwareCapturesForClusterReport(machine.hardware);
+    prodigyStripMachineHardwareCapturesForTopology(machine.hardware);
   }
 }
 
@@ -9046,10 +9129,18 @@ struct Wormhole {
   class QuicCidKeyState {
   public:
 
+    // For a QUIC wormhole whose plan names no interval. Switchboard keeps the
+    // last two keys, so a connection that keeps its IDs is cut one to two
+    // rotations after it began.
+    constexpr static uint32_t defaultRotationHours = 720;
+    // Every wormhole carries this field. Plans without QUIC were always
+    // written with 24 and are another release at any other value.
     uint32_t rotationHours = 24;
     uint8_t activeKeyIndex = 0;
     int64_t rotatedAtMs = 0;
     uint128_t keyMaterialByIndex[2] = {};
+    // Travels only in the fleet section of a deployment plan.
+    ProdigyQuicKeyChain chain;
   } quicCidKeyState;
 };
 
@@ -9136,14 +9227,42 @@ static void serialize(S&& serializer, SwitchboardLocalWormholeSnapshot& snapshot
       });
 }
 
+// Whether two wormholes of a container lead to the same port of it.
+static inline bool wormholesShareTarget(const Wormhole& lhs, const Wormhole& rhs)
+{
+  return lhs.containerPort == rhs.containerPort && lhs.layer4 == rhs.layer4;
+}
+
+// A port may have one IPv4 and one IPv6 wormhole: the container's replies tell
+// them apart by their family. A plan gives the family by the address, or by the
+// shared fleet prefix that the address will come from.
+static inline bool wormholeFamiliesDiffer(const Wormhole& lhs, const Wormhole& rhs)
+{
+  auto family = [](const Wormhole& wormhole) -> uint8_t {
+    if (!wormhole.externalAddress.isNull()) return wormhole.externalAddress.is6 ? 6 : 4;
+    if (!prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID)) return 0;
+    return prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID) ? 6 : 4;
+  };
+  const uint8_t left = family(lhs), right = family(rhs);
+  return left != 0 && right != 0 && left != right;
+}
+
+static inline bool wormholeTargetsShared(const Vector<Wormhole>& wormholes)
+{
+  for (uint32_t index = 0; index < wormholes.size(); ++index)
+    for (uint32_t other = index + 1; other < wormholes.size(); ++other)
+      if (wormholesShareTarget(wormholes[index], wormholes[other])) return true;
+  return false;
+}
+
 static inline bool wormholeTargetBindingsUnique(const Vector<Wormhole>& wormholes)
 {
   for (uint32_t index = 0; index < wormholes.size(); ++index)
   {
     for (uint32_t other = index + 1; other < wormholes.size(); ++other)
     {
-      if (wormholes[index].containerPort == wormholes[other].containerPort &&
-          wormholes[index].layer4 == wormholes[other].layer4)
+      if (wormholesShareTarget(wormholes[index], wormholes[other]) &&
+          !wormholeFamiliesDiffer(wormholes[index], wormholes[other]))
       {
         return false;
       }
@@ -9442,7 +9561,8 @@ static inline bool distributableExternalSubnetCanAllocateAddresses(const Distrib
 
 static inline bool distributableExternalSubnetAllowsWormholes(const DistributableExternalSubnet& subnet)
 {
-  return subnet.usage == ExternalSubnetUsage::wormholes || subnet.usage == ExternalSubnetUsage::both;
+  return subnet.usage == ExternalSubnetUsage::wormholes || subnet.usage == ExternalSubnetUsage::both ||
+      subnet.usage == ExternalSubnetUsage::fleetShared;
 }
 
 static inline bool distributableExternalSubnetAllowsWhiteholes(const DistributableExternalSubnet& subnet)
@@ -9461,7 +9581,7 @@ static inline bool interClusterRoutableSubnetValid(const DistributableExternalSu
 static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
   return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
-      usage == ExternalSubnetUsage::interCluster;
+      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared;
 }
 
 // Any machine of the fleet can receive the replies to a whitehole on a fleet
@@ -15422,6 +15542,8 @@ static void serialize(S&& serializer, DeploymentPanel& panel)
   serializer.text1b(panel.path, DeploymentPanel::pathLimit);
 }
 
+#include <prodigy/deployment.fleet.h>
+
 class DeploymentPlan {
 public:
 
@@ -15491,6 +15613,8 @@ public:
   VerticalScalingFloor verticalFloor;
 
   Vector<DeploymentPanel> panels;
+
+  DeploymentFleet fleet;
 
   // The most total copies (base plus surge) a stateless plan may scale to,
   // or zero for no maximum.
@@ -15596,13 +15720,18 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.whiteholes);
   // The top bit says that panels follow the plan: one without them keeps its
   // established bytes, and a reader that does not know them refuses the rest.
+  // The next bit says the same of the fleet section, which follows the panels.
   constexpr uint8_t hasPanels = 0x80;
+  constexpr uint8_t hasFleet = 0x40;
   uint8_t networkAccess = uint8_t(plan.networkAccess);
   if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
     if (!plan.panels.empty()) networkAccess |= hasPanels;
+    if (!plan.fleet.absent()) networkAccess |= hasFleet;
+  }
   serializer.value1b(networkAccess);
   if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~hasPanels));
+    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~(hasPanels | hasFleet)));
 
   serializer.value1b(plan.useHostNetworkNamespace);
 
@@ -15624,6 +15753,19 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
       if (plan.panels.empty()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.panels.clear();
+  if ((networkAccess & hasFleet) != 0)
+  {
+    serializer.object(plan.fleet);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+      if (plan.fleet.absent() || !plan.fleet.valid()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    // The key chain of each wormhole, if any has one.
+    bool chains = std::any_of(plan.wormholes.begin(), plan.wormholes.end(), [](const Wormhole& wormhole) { return !wormhole.quicCidKeyState.chain.absent(); });
+    serializer.value1b(chains);
+    for (Wormhole& wormhole : plan.wormholes)
+      if (chains) serializer.object(wormhole.quicCidKeyState.chain);
+      else wormhole.quicCidKeyState.chain = {};
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.fleet = {};
 }
 
 // A plan never carries config.versionID. The master Brain assigns it per

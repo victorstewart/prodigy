@@ -635,6 +635,22 @@ static inline bool mothershipClusterIncludesLocalMachine(const MothershipProdigy
   return cluster.deploymentMode == MothershipClusterDeploymentMode::local && cluster.includeLocalMachine;
 }
 
+// A remote cluster made only of machines that somebody owns, each listed by
+// SSH address. It has no account to buy machines from, tag them in or delete
+// them through, so nothing may ask a provider on its behalf.
+static inline bool mothershipClusterHasNoProvider(const MothershipProdigyCluster& cluster)
+{
+  return cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+         cluster.provider == MothershipClusterProvider::unknown;
+}
+
+// The record lists every machine, and only the operator changes the list. A
+// machine that leaves is wiped over SSH, because nothing else would end it.
+static inline bool mothershipClusterListsItsMachines(const MothershipProdigyCluster& cluster)
+{
+  return cluster.deploymentMode == MothershipClusterDeploymentMode::local || mothershipClusterHasNoProvider(cluster);
+}
+
 static inline MothershipProdigyClusterMachineSchema *mothershipFindClusterMachineSchema(Vector<MothershipProdigyClusterMachineSchema>& machineSchemas, const String& schema)
 {
   for (MothershipProdigyClusterMachineSchema& candidate : machineSchemas)
@@ -688,6 +704,26 @@ static inline bool mothershipUpsertClusterMachineSchema(
     String *failure = nullptr)
 {
   return prodigyUpsertManagedMachineSchema(machineSchemas, patch, created, failure);
+}
+
+// A Vultr cluster buys only in its scope, which is a region. The cluster
+// refuses a purchase whose schema names no region or another one, but the seed
+// is bought before that check, so this settles it first.
+static inline bool mothershipResolveVultrSchemaRegions(MothershipProdigyCluster& cluster, String *failure)
+{
+  String region = {};
+  if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
+      cluster.provider != MothershipClusterProvider::vultr ||
+      prodigyResolveProviderScopeRegion(cluster.providerScope, region) == false) return true;
+  for (MothershipProdigyClusterMachineSchema& schema : cluster.machineSchemas)
+  {
+    if (schema.region.empty()) schema.region = region;
+    if (schema.region.equals(region)) continue;
+    if (failure)
+      failure->snprintf<"cluster machineSchema '{}' region '{}' is not the cluster's region '{}'"_ctv>(schema.schema, schema.region, region);
+    return false;
+  }
+  return true;
 }
 
 static inline void mothershipBuildMachineConfigFromSchema(const MothershipProdigyClusterMachineSchema& schema, MachineConfig& config)

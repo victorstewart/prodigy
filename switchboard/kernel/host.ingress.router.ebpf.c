@@ -4,6 +4,8 @@
 #include <switchboard/common/checksum.h>
 #include <switchboard/common/constants.h>
 #include <switchboard/kernel/csum.h>
+#include <switchboard/kernel/fleet.unwrap.skb.h>
+#include <switchboard/kernel/fleet.wrap.skb.h>
 #include <switchboard/kernel/l4.ports.h>
 #include <switchboard/kernel/services.h>
 #include <switchboard/kernel/structs.h>
@@ -28,7 +30,7 @@
 // primary netkit path for that container
 // otherwise passed to the kernel
 
-__attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_binding_ipv4(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
+__attribute__((noinline)) static bool lookup_whitehole_reply_binding_ipv4(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
 {
   if (bound == NULL)
   {
@@ -63,7 +65,7 @@ __attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_bin
   return whitehole_reply_binding_lookup(&flow, &current, binding);
 }
 
-__attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_binding_ipv6(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
+__attribute__((noinline)) static bool lookup_whitehole_reply_binding_ipv6(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
 {
   if (bound == NULL)
   {
@@ -522,6 +524,32 @@ __attribute__((noinline)) static int switchboardTransmitFromIngress(struct __sk_
   return action == TC_ACT_OK ? bpf_redirect(skb->ifindex, 0) : action;
 }
 
+// Anycast delivered a client's packet here although the connection ID names a
+// server of cluster `tag`. Send it on once; the server answers the client
+// itself. The balancer drops a forwarded packet that names a third cluster, so
+// none is ever forwarded twice.
+__attribute__((__always_inline__)) static inline int switchboardForwardClientToCluster(struct __sk_buff *skb, __u32 tag, bool isIPv6)
+{
+  const struct switchboard_fleet_send *route = bpf_map_lookup_elem(&flt_send, &tag);
+  if (route == NULL)
+  {
+    switchboardFleetCount(SWITCHBOARD_FLEET_NO_ROUTE);
+    return TC_ACT_SHOT;
+  }
+  const __u32 ifindex = route->egress_ifindex != 0 ? route->egress_ifindex : skb->ifindex;
+  int action = switchboardFleetFitSKB(skb, route->inner_mtu, isIPv6, SWITCHBOARD_TOO_BIG_BACK_OUT);
+  if (action == TC_ACT_OK)
+  {
+    action = switchboardFleetWrapSKB(skb, tag, SWITCHBOARD_FLEET_WRAP_CLIENT);
+  }
+  if (action != TC_ACT_OK)
+  {
+    return action;
+  }
+  skb->mark = SWITCHBOARD_FLEET_WRAPPED_SKB_MARK;
+  return bpf_redirect_neigh(ifindex, NULL, 0, 0);
+}
+
 // TC_ACT_OK once skb holds the envelope, which the caller then transmits. The
 // two steps stay apart: together their frames exceed the BPF stack.
 __attribute__((noinline)) static int switchboardEncapSelectedWormhole(struct __sk_buff *skb,
@@ -566,6 +594,11 @@ __attribute__((__always_inline__)) static inline int switchboardForwardSelectedW
                                                                                         const struct container_id *containerID,
                                                                                         bool isIPv6)
 {
+  const struct switchboard_fleet_config *fleet = switchboardFleetConfig();
+  if (fleet != NULL && containerID->hasID && containerID->value[0] != fleet->tag)
+  {
+    return switchboardForwardClientToCluster(skb, containerID->value[0], isIPv6);
+  }
   const int action = switchboardEncapSelectedWormhole(skb, containerID, isIPv6);
   return action == TC_ACT_OK ? switchboardTransmitFromIngress(skb) : action;
 }
@@ -699,7 +732,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv4_portal_
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET);
   }
-  if (switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  if (switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &containerID, targetPort, portalMeta) == false)
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
   }
@@ -775,7 +808,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_ipv6_portal_
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_NOT_TARGET);
   }
-  if (switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort, portalMeta->slot) == false)
+  if (switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &containerID, targetPort, portalMeta) == false)
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
   }
@@ -835,8 +868,8 @@ __attribute__((__always_inline__)) static inline int switchboardRedirectSelected
   // An IPv4 flow that a live local owner already holds stays with it, so
   // selectedContainer may name that owner after the call.
   bool rewritten = isIPv6
-                       ? switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &selectedContainer, targetPort, meta->slot)
-                       : switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &selectedContainer, targetPort, meta->slot);
+                       ? switchboardLearnAndRewriteLocalWormholeIPv6(skb, packet, &selectedContainer, targetPort, meta)
+                       : switchboardLearnAndRewriteLocalWormholeIPv4(skb, packet, &selectedContainer, targetPort, meta);
   if (rewritten == false)
   {
     return switchboardCountWormholeIngressDrop(SWITCHBOARD_WORMHOLE_DROP_FLOW_REFUSED);
@@ -1450,6 +1483,18 @@ int host_ingress(struct __sk_buff *skb)
 
   struct ethhdr *eth = (struct ethhdr *)(long)skb->data;
 
+  if ((void *)(eth + 1) > data_end)
+  {
+    return TC_ACT_SHOT;
+  }
+
+  const int fleetAction = switchboardFleetIngressSKB(skb);
+  if (fleetAction != SWITCHBOARD_FLEET_NONE)
+  {
+    return fleetAction == TC_ACT_OK ? switchboardTransmitFromIngress(skb) : fleetAction;
+  }
+  data_end = (void *)(long)skb->data_end;
+  eth = (struct ethhdr *)(long)skb->data;
   if ((void *)(eth + 1) > data_end)
   {
     return TC_ACT_SHOT;
