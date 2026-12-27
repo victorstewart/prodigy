@@ -14598,8 +14598,9 @@ public:
     return nullptr;
   }
 
-  // Adds what `leaving` still runs to `planned`, except what `deployment`
-  // itself replaces. False when nothing of `config` can be placed beside that.
+  // Adds what still has to move off `leaving` to `planned`, except what
+  // `deployment` itself replaces. False when nothing of `config` can be
+  // placed beside that.
   static bool planAllOf(Machine *leaving, const ApplicationDeployment *deployment, const ApplicationConfig& config, MachineResourcesDelta& planned,
                         uint32_t& slots)
   {
@@ -14609,9 +14610,14 @@ public:
       if (owner == thisBrain->deployments.end() || owner->second == nullptr) continue;
       if (owner->second != deployment && owner->second->plan.config.applicationID == deployment->plan.config.applicationID &&
           owner->second->isDecommissioning()) continue;
+      const auto *moves = thisBrain->memberRelocation(deploymentID);
       for (const ContainerView *member : members)
       {
         if (member == nullptr) continue;
+        // An attempt of a task ends where it runs. A member that is being
+        // copied to another machine holds its place there already.
+        if (owner->second->plan.config.type == ApplicationType::task && member->state != ContainerState::planned) continue;
+        if (moves != nullptr && (moves->relocationSourceUUID == member->uuid || moves->pendingRelocation(member->uuid))) continue;
         const ApplicationConfig reserved = owner->second->reservedConfigForContainer(member);
         if (applicationRequiredWholeGPUs(reserved) > 0 && applicationRequiredWholeGPUs(config) > 0) return false;
         prodigyApplyPlannedMachineScalarDelta(planned, reserved, 1);

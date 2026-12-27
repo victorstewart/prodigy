@@ -1031,6 +1031,11 @@ static void testReplacementBesideFailures(TestSuite& suite)
       expect(f.brain.buildManagedMachineSchemaRequest(f.brain.authoritativeTopology, request, work, &failure, nullptr, true) && work.createdMachines.size() == 1 &&
                  work.createdMachines[0].count == 1 && work.createdMachines[0].isBrain,
              "more_budget_replaces_a_lost_brain_before_it_is_deleted");
+      // The budget for one of two missing ones buys neither yet.
+      ++f.brain.brainConfig.requiredBrainCount;
+      expect(f.brain.buildManagedMachineSchemaRequest(f.brain.authoritativeTopology, request, work, &failure, nullptr, true) && work.createdMachines.empty(),
+             "missing_brains_are_bought_together");
+      --f.brain.brainConfig.requiredBrainCount;
       --schema.budget;
     }
     if (when == Step::order)
@@ -1077,6 +1082,14 @@ static void testReplacementBesideFailures(TestSuite& suite)
     f.iaas.destroyFailure.assign("busy"_ctv);
     f.lose(worn ? f.thirdUUID : fresh);
     for (int again = 0; again < 2; ++again) f.look();
+    // The replacement ends once the provider has deleted that machine. An open
+    // order can't tell that here, where no transport credentials are issued.
+    ProdigyMachineReplacement ended = f.record();
+    ended.step = Step::order;
+    ended.newCloudID.clear();
+    if (worn) f.brain.masterAuthorityRuntimeState.taskExecutions.erase(prodigyMachineReplacementExecutionID);
+    else (void)prodigyWriteMachineReplacement(f.brain.masterAuthorityRuntimeState, ended, Time::now<TimeResolution::ms>());
+    expect(f.iaas.suspendedSpinStack != nullptr && (worn ? f.idle() : f.record().newCloudID.empty()), "replacement_ends_during_the_order_of_another_brain");
     f.iaas.suspendSpinForResult = false;
     if (f.iaas.suspendedSpinStack != nullptr) f.iaas.suspendedSpinStack->co_consume();
     f.turn();
@@ -1204,7 +1217,7 @@ static void testReplacementKeepsRoom(TestSuite& suite)
   Machine *worn = f.at(f.workerUUID), *target = f.at(fresh);
   f.wear(fresh, 1);
   for (const uint32_t uuid : {f.masterUUID, f.secondUUID, f.thirdUUID, f.workerUUID}) f.equip(uuid, 0);
-  // Just enough for all that the worn one runs.
+  // Just enough for all that the worn one runs. Its task never moves.
   f.equip(fresh, 4);
 
   ApplicationDeployment app = {}, other = {}, task = {};
@@ -1262,30 +1275,64 @@ static void testReplacementKeepsRoom(TestSuite& suite)
   expect(f.record().step == Step::move && target->keepsRoomForUUID == 0, "new_machine_is_checked_first");
   f.equip(f.workerUUID, 100);
 
-  bool keeps = true, grows = false, replaces = true;
+  // Nothing that the two of them run may grow into the room.
+  ApplicationConfig cores = app.plan.config, memory = app.plan.config;
+  cores.nLogicalCores += 1;
+  memory.memoryMB += 8192 - 3 * app.plan.config.totalMemoryMB() + 1;
+  const auto grow = [&] {
+    return uint32_t(ProdigyDeploymentTargetTestAccess::canGrowInPlace(app, cores)) + app.memberGrowthFits(worn, memory, 1) + app.memberGrowthFits(target, memory, 1);
+  };
+  const uint32_t alone = grow();
+  target->keepsRoomForUUID = f.workerUUID;
+  const uint32_t beside = grow();
+  expect(alone == 3 && beside == 0, "nothing_grows_into_the_room_for_the_worn_machine");
+  // Members that are being copied hold their place on the new one already.
+  ProdigyStatefulServingAuthority copies = {};
+  copies.deploymentID = app.plan.config.deploymentID();
+  copies.phase = StatefulWorkerTopologyUpgradePhase::relocatingMember;
+  copies.relocationSourceUUID = before[0]->uuid;
+  copies.relocationMachineUUID = fresh;
+  auto& authorities = f.brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+  const uint32_t uncopied = fits(other);
+  authorities.push_back(copies);
+  const uint32_t one = fits(other);
+  authorities.back().pendingRelocations.push_back({before[1]->uuid, fresh});
+  expect(uncopied == 1 && one == 2 && fits(other) == 3, "new_machine_keeps_no_room_twice");
+  authorities.pop_back();
+  // A newer version takes the place of the one before.
+  ApplicationDeployment newer = {};
+  newer.plan = app.plan;
+  newer.plan.config.versionID += 1;
+  newer.state = DeploymentState::deploying;
+  const bool both = fits(newer) == 1;
+  app.next = &newer;
+  expect(both && fits(newer) == 4 && fits(other) == 1, "newer_version_needs_no_room_for_what_it_replaces");
+  app.next = nullptr;
+  target->keepsRoomForUUID = 0;
+
+  // What fits moves, also when there is no room for the rest. One of them has
+  // only just been launched and stays for now.
+  const auto resize = [&](uint32_t cores) {
+    target->nLogicalCores_available += int32_t(cores) - int32_t(target->ownedLogicalCores);
+    target->ownedLogicalCores = target->totalLogicalCores = cores;
+  };
+  resize(2);
+  before[2]->state = ContainerState::scheduled;
+  f.look();
+  before[2]->state = ContainerState::healthy;
+  expect(running(target) == 2 && worn->indexedContainerCount() == 2 && target->keepsRoomForUUID == f.workerUUID, "containers_move_as_far_as_there_is_room");
+  resize(4);
+
+  bool keeps = true;
   for (int round = 0; round < 12 && running(worn) > 0; ++round)
   {
     f.look();
     const uint32_t left = worn->indexedContainerCount(), taken = running(target);
-    keeps = keeps && target->keepsRoomForUUID == f.workerUUID && left > 0 && fits(other) == 4 - taken - left;
+    keeps = keeps && target->keepsRoomForUUID == f.workerUUID && left > 0 && fits(other) == 5 - taken - left;
     {
       const ApplicationDeployment::MovesOff moving(worn);
       keeps = keeps && fits(app) == 4 - taken;
     }
-    // Neither what the two of them run nor a newer version may take that room.
-    ApplicationConfig cores = app.plan.config, memory = app.plan.config;
-    cores.nLogicalCores += 1;
-    memory.memoryMB += target->memoryMB_available;
-    for (const ApplicationConfig *next : {&cores, &memory}) grows = grows || ProdigyDeploymentTargetTestAccess::canGrowInPlace(app, *next);
-    for (Machine *machine : {target, worn}) grows = grows || app.memberGrowthFits(machine, memory, 1);
-    ApplicationDeployment newer = {};
-    newer.plan = app.plan;
-    newer.plan.config.versionID += 1;
-    newer.state = DeploymentState::deploying;
-    replaces = replaces && fits(newer) == 4 - taken - left;
-    app.next = &newer;
-    replaces = replaces && fits(newer) == 3 - taken && fits(other) == 4 - taken - left;
-    app.next = nullptr;
     // The Neurons start the replacements and stop what they replace.
     for (ContainerView *container : Vector<ContainerView *>(app.containers.begin(), app.containers.end()))
       if (container->state == ContainerState::scheduled) app.containerIsRuntimeReady(container), app.containerIsHealthy(container);
@@ -1294,9 +1341,7 @@ static void testReplacementKeepsRoom(TestSuite& suite)
       if (state == ContainerState::destroyed) killed.push_back(container);
     for (ContainerView *container : killed) (void)before[uint32_t(container->uuid - 0x618000)].release(), container->destructionWaiterDeploymentID = 0, app.containerDestroyed(container);
   }
-  expect(keeps && fits(other) == 0, "new_machine_keeps_room_for_what_the_worn_one_runs");
-  expect(!grows, "nothing_grows_into_the_room_for_the_worn_machine");
-  expect(replaces, "newer_version_needs_no_room_for_what_it_replaces");
+  expect(keeps && fits(other) == 1, "new_machine_keeps_room_for_what_the_worn_one_runs");
   expect(running(worn) == 0 && running(target) == 3 && app.containers.size() == 3 && f.member(f.workerUUID), "containers_move_to_the_new_machine");
   f.look();
   expect(f.member(f.workerUUID) && f.waits("a task that runs on it has to end first"), "worn_machine_waits_for_its_task");
