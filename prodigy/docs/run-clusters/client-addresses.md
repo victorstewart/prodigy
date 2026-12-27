@@ -25,7 +25,7 @@ the application to every cluster:
       "fleetAddress": "ipv6",
       "externalPort": 443,
       "containerPort": 8443,
-      "layer4": "tcp"
+      "layer4": "TCP"
     }
   ]
 }
@@ -35,6 +35,41 @@ the application to every cluster:
 the application ID, which is the same everywhere, so every cluster arrives at
 the same one. Two applications can meet in the small IPv4 prefix. The second
 deployment is then refused until its plan names a free one in
+`externalAddress`.
+
+**Several addresses.** An application that needs more than one shared address,
+for example for two names that both use port 443, adds `fleetAddressIndex`:
+
+```json
+{
+  "wormholes": [
+    {
+      "name": "app",
+      "fleetAddress": "ipv6",
+      "externalPort": 443,
+      "containerPort": 8443,
+      "layer4": "TCP"
+    },
+    {
+      "name": "web",
+      "fleetAddress": "ipv6",
+      "fleetAddressIndex": 1,
+      "externalPort": 443,
+      "containerPort": 8444,
+      "layer4": "TCP"
+    }
+  ]
+}
+```
+
+The index is a number from 0 to 15, and 0 when it is left out. Each index is
+another address of the application, the same in every cluster. Wormholes with
+the same family and index share one address, so TCP and UDP on port 443 of one
+name take the same index. Give each wormhole its own `dns` name as usual. In the
+IPv6 slice no index of an application meets an address of another one. In a
+small IPv4 prefix they can meet, and the second deployment is refused as above.
+An IPv4 prefix with fewer than 16 usable addresses refuses the indexes it has no
+room for. `fleetAddressIndex` needs `fleetAddress`, and excludes
 `externalAddress`.
 
 A plan with a shared address that does not go to every cluster is refused:
