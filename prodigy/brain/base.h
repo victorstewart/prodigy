@@ -733,6 +733,8 @@ public:
   bytell_hash_map<uint16_t, ApplicationDeployment *> deploymentsByApp; // when not master we only fill this
   // these are were non master brains store deployment plans
   bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans;
+  // The plan this Brain holds for a deployment, as master or not, or null.
+  const DeploymentPlan *deploymentPlan(uint64_t deploymentID) const;
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeRuntimeState;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
   // The shard groups that are being added, by deployment ID. This master
@@ -1005,7 +1007,8 @@ public:
   Mesh *mesh;
   MetricsStore metrics;
 
-  constexpr static int64_t metricRetentionMs = prodigyBrainMetricRetentionMs; // 6h
+  // The least that metricRetentionMsFor answers.
+  constexpr static int64_t metricRetentionMs = prodigyBrainMetricRetentionMs;
   constexpr static int64_t metricTrimMinIntervalMs = prodigyBrainMetricTrimMinIntervalMs;
   constexpr static int64_t metricPersistMinIntervalMs = prodigyBrainMetricPersistMinIntervalMs;
   constexpr static int64_t autoscaleIntervalMs = prodigyBrainAutoscaleIntervalMs; // 1 minute
@@ -1017,9 +1020,16 @@ public:
     return ProdigyMetrics::metricKeyForName(metricName);
   }
 
+  // Only a deployment's own scalers read its history, and every series costs a
+  // whole block here and in each snapshot. A deployment this Brain has no plan
+  // for yet keeps every key.
+  MetricsUse metricUse(uint64_t deploymentID, uint64_t metricKey) const;
+  int64_t metricRetentionMsFor(uint64_t deploymentID) const;
+
   void recordContainerMetric(uint64_t deploymentID, uint128_t containerUUID, uint64_t metricKey, int64_t sampleTimeMs, double value)
   {
-    metrics.record(deploymentID, containerUUID, metricKey, sampleTimeMs, value);
+    if (metricsSampleUsed(metricUse(deploymentID, metricKey), value))
+      metrics.record(deploymentID, containerUUID, metricKey, sampleTimeMs, value);
 
     int64_t nowMs = Time::now<TimeResolution::ms>();
     // Followers receive the same history but do not run deployment autoscaling.
@@ -1040,8 +1050,28 @@ public:
       return;
     }
 
-    metrics.trimRetention(nowMs, metricRetentionMs);
+    metrics.trimRetention(nowMs, [this](uint64_t deploymentID) { return metricRetentionMsFor(deploymentID); });
     lastMetricTrimMs = nowMs;
+  }
+
+  // A stored or replicated history can come from a Brain that kept more keys
+  // for longer. A ring never gives a block back, so drop those samples here.
+  void importContainerMetrics(const Vector<ProdigyMetricSample>& samples)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    // Exported samples follow each other series by series.
+    const ProdigyMetricSample *previous = nullptr;
+    MetricsUse use = MetricsUse::none;
+    int64_t cutoffMs = 0;
+    metrics.importSamples(samples, [&](const ProdigyMetricSample& sample) {
+      if (previous == nullptr || previous->deploymentID != sample.deploymentID || previous->metricKey != sample.metricKey)
+      {
+        use = metricUse(sample.deploymentID, sample.metricKey);
+        cutoffMs = nowMs - metricRetentionMsFor(sample.deploymentID);
+      }
+      previous = &sample;
+      return sample.ms >= cutoffMs && metricsSampleUsed(use, sample.value);
+    });
   }
 
   // some application might require vertical scaling instead of horizontal

@@ -927,6 +927,9 @@ class ProdigyBrain : public Brain {
   // full. Keep one retry request; its eventual submission rebuilds the latest
   // runtime state instead of retaining every rejected snapshot.
   bool ordinaryRuntimeSnapshotBackpressureRetryQueued = false;
+  // Edges of the two size conditions below, so each is reported once.
+  bool metricHistoryOmitted = false;
+  bool snapshotAboveHalfBudget = false;
 #ifdef PRODIGY_RUNTIME_PERSISTENCE_UNIT
   uint32_t persistentSnapshotBuildCount = 0;
 #endif
@@ -957,6 +960,59 @@ class ProdigyBrain : public Brain {
     if (!snapshotBytes || !bootStateBytes || snapshotBytes > ProdigyPersistentStateWriter::maximumRetainedBytes - bootStateBytes)
       return 0;
     return snapshotBytes + bootStateBytes;
+  }
+
+  // Only the autoscaler reads metric history, and it refills within one scaler
+  // lookback. Its cost grows with the fleet, so it is left out of a snapshot
+  // rather than allowed to use the budget that control state needs.
+  void attachMetricHistory(ProdigyPersistentBrainSnapshot& snapshot)
+  {
+    snapshot.metricSamples.clear();
+    snapshot.metricCapture = metrics.captureSnapshot();
+    const uint64_t bytes = ProdigyPersistentStateWriter::metricBytesFor(*snapshot.metricCapture);
+    // Every return to a stored history writes a full base, so a size near the
+    // limit must not alternate between the two.
+    const uint64_t limit = metricHistoryOmitted ? ProdigyPersistentStateWriter::maximumMetricBytes / 4 * 3
+                                                : ProdigyPersistentStateWriter::maximumMetricBytes;
+    const bool omit = bytes > limit;
+    if (omit != metricHistoryOmitted)
+    {
+      metricHistoryOmitted = omit;
+      std::fprintf(stderr, "ProdigyBrain snapshots %s metric history: series=%zu samples=%zu charge=%llu limit=%llu\n",
+                   omit ? "leave out" : "again hold", snapshot.metricCapture->seriesViews().size(),
+                   snapshot.metricCapture->sampleCount(), static_cast<unsigned long long>(bytes),
+                   static_cast<unsigned long long>(limit));
+    }
+    if (omit) snapshot.metricCapture.reset();
+  }
+
+  // Zero means that no retry can save this state until it shrinks.
+  uint64_t chargeSnapshot(ProdigyPersistentBrainSnapshot& snapshot, ProdigyPersistentBootState& bootState)
+  {
+    constexpr uint64_t budget = ProdigyPersistentStateWriter::maximumRetainedBytes;
+    uint64_t bytes = retainedBytesForSnapshot(snapshot, bootState);
+    if (!bytes && snapshot.metricCapture)
+    {
+      // Control state may need the part of the budget that its history took.
+      snapshot.metricCapture.reset();
+      bytes = retainedBytesForSnapshot(snapshot, bootState);
+    }
+    const bool aboveHalf = !bytes || bytes > (snapshotAboveHalfBudget ? budget / 8 * 3 : budget / 2);
+    const bool reachedHalf = aboveHalf && !snapshotAboveHalfBudget;
+    snapshotAboveHalfBudget = aboveHalf;
+    if (bytes && !reachedHalf) return bytes;
+
+    const char *condition = "uses more than half of its budget; saves stop at the budget";
+    if (!snapshot.authorityEnrollment.valid()) condition = "rejected: authority enrollment is invalid";
+    else if (!bytes) condition = ProdigyPersistentStateWriter::retainedBytesFor(bootState)
+                                     ? "rejected: control state exceeds the budget"
+                                     : "rejected: boot state exceeds the budget";
+    const auto& authority = snapshot.masterAuthority;
+    std::fprintf(stderr, "ProdigyBrain snapshot %s: charge=%llu budget=%llu machines=%zu plans=%zu containers=%zu servingContainers=%zu\n",
+                 condition, static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(budget),
+                 size_t(snapshot.topology.machines.size()), size_t(authority.deploymentPlans.size()),
+                 size_t(authority.containerRuntimeStates.size()), size_t(authority.servingRuntimeStates.size()));
+    return bytes;
   }
 
   // Maintenance owner. A failed commit latches the writer so the writes
@@ -1254,7 +1310,7 @@ public:
     prodigyStripMachineHardwareCapturesFromClusterTopology(snapshot.topology);
 
     capturePersistentMasterAuthorityPackage(snapshot.masterAuthority);
-    snapshot.metricCapture = metrics.captureSnapshot();
+    attachMetricHistory(snapshot);
 
     if (snapshot.topology.machines.empty() == false)
     {
@@ -1334,7 +1390,7 @@ public:
         "prodigy persist snapshot-build-end topologyMachines=%zu brainPeers=%zu metricSamples=%zu\n",
         size_t(snapshot.topology.machines.size()),
         size_t(snapshot.brainPeers.size()),
-        size_t(snapshot.metricCapture->sampleCount()));
+        snapshot.metricCapture ? snapshot.metricCapture->sampleCount() : size_t(0));
     return snapshot;
   }
 
@@ -1495,17 +1551,26 @@ public:
         authorityCandidate && laterTermReplacesLocalHistory(snapshot.masterAuthority.runtimeState.generation));
   }
 
+  static void reportSnapshotRejected(const char *reason)
+  {
+    std::fprintf(stderr, "ProdigyBrain snapshot rejected: %s\n", reason);
+  }
+
   UpdateSelfPersistenceAdmission submitPersistentBrainSnapshotCandidate(
       ProdigyPersistentBrainSnapshot snapshot, RuntimePersistenceCompletion completion,
       bool applicationIDCandidate = false, bool authorityCandidate = false)
   {
     const auto projection = snapshotProjectionAdmission(snapshot, applicationIDCandidate, authorityCandidate);
+    if (projection == UpdateSelfPersistenceAdmission::rejected)
+      reportSnapshotRejected("it would regress durable application IDs or serving state");
     if (projection != UpdateSelfPersistenceAdmission::admitted) return projection;
     prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
     ProdigyPersistentBootState bootState = buildPersistentBootState(snapshot);
-    const uint64_t retainedBytes = retainedBytesForSnapshot(snapshot, bootState);
-    if (!retainedBytes || !ensurePersistentWriter())
+    const uint64_t retainedBytes = chargeSnapshot(snapshot, bootState);
+    if (!retainedBytes) return UpdateSelfPersistenceAdmission::rejected;
+    if (!ensurePersistentWriter())
     {
+      reportSnapshotRejected("persistent writer is unavailable");
       return UpdateSelfPersistenceAdmission::rejected;
     }
     const ProdigyArtifactIO::Admission admission = persistentWriter->admission(retainedBytes);
@@ -1516,6 +1581,7 @@ public:
     }
     if (admission != ProdigyArtifactIO::Admission::admitted)
     {
+      reportSnapshotRejected(prodigyArtifactIOAdmissionName(admission));
       return UpdateSelfPersistenceAdmission::rejected;
     }
     // The writer detaches the records once and hands them back on its Ring
@@ -1529,8 +1595,9 @@ public:
           const auto outcome = applySnapshotReceipt(result, std::move(written), std::move(writtenBootState));
           if (!lifetime.expired() && completion) completion(outcome);
         });
-    return admitted ? UpdateSelfPersistenceAdmission::admitted
-                    : UpdateSelfPersistenceAdmission::rejected;
+    if (admitted) return UpdateSelfPersistenceAdmission::admitted;
+    reportSnapshotRejected("the writer refused the records");
+    return UpdateSelfPersistenceAdmission::rejected;
   }
 
   UpdateSelfPersistenceAdmission persistReplicatedDeploymentPlanCandidate(
@@ -1596,6 +1663,8 @@ public:
         !ensurePersistentWriter() || persistentWriter->hasPending() || !canInstallApplicationIDFrontier(proposal) ||
         !prodigyEnrollmentHistoryValid(next, proposal, next.generation)) return false;
     auto snapshot = persistedBrainSnapshot;
+    // The cached record can hold a flat history of any size from the store.
+    attachMetricHistory(snapshot);
     prodigyProjectAuthorityEnrollment(snapshot, next, proposal);
     return submitPersistentBrainSnapshotCandidate(std::move(snapshot),
         requireConfirmedSnapshot(std::move(completion)), true) == UpdateSelfPersistenceAdmission::admitted;
@@ -1622,12 +1691,11 @@ public:
     if (projection != UpdateSelfPersistenceAdmission::admitted) return projection;
     prodigyDeriveBrainPeersFromSnapshot(snapshot.brainPeers, snapshot);
     ProdigyPersistentBootState bootState = buildPersistentBootState(snapshot);
-    const uint64_t retainedBytes = retainedBytesForSnapshot(snapshot, bootState);
-    if (!retainedBytes || !ensurePersistentWriter())
+    const uint64_t retainedBytes = chargeSnapshot(snapshot, bootState);
+    if (!retainedBytes) return UpdateSelfPersistenceAdmission::rejected;
+    if (!ensurePersistentWriter())
     {
-      std::fprintf(stderr, "ProdigyBrain snapshot admission rejected: %s\n",
-                   !retainedBytes ? "snapshot accounting exceeded its bound" : "persistent writer unavailable");
-      std::fflush(stderr);
+      reportSnapshotRejected("persistent writer is unavailable");
       return UpdateSelfPersistenceAdmission::rejected;
     }
 #if PRODIGY_DEBUG
@@ -1711,8 +1779,7 @@ public:
     }
     if (!ensurePersistentWriter())
     {
-      std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected: persistent writer is unavailable\n");
-      std::fflush(stderr);
+      reportSnapshotRejected("persistent writer is unavailable");
       if (completion) completion(RuntimePersistenceResult::failed);
       return;
     }
@@ -1727,8 +1794,6 @@ public:
     }
     if (result == UpdateSelfPersistenceAdmission::admitted) return;
 
-    if (result == UpdateSelfPersistenceAdmission::rejected)
-      std::fprintf(stderr, "ProdigyBrain snapshot persistence rejected by writer\n");
     if (completion)
     {
       // Callers that own a retry (the authority commit owner, the bool
@@ -1985,7 +2050,7 @@ public:
         _exit(EXIT_FAILURE);
       }
       restoreFailedDeploymentCleaner();
-      metrics.importSamples(persistedBrainSnapshot.metricSamples);
+      importContainerMetrics(persistedBrainSnapshot.metricSamples);
     }
 
     prodigyBackfillBrainConfigSSHFromBootState(persistentBootState, brainConfig);
@@ -2277,7 +2342,7 @@ public:
     // An explicit authoritative topology, including one with no Brain peers,
     // owns its matching boot peer set rather than inheriting an older one.
     bootState.bootstrapConfig.bootstrapPeers = snapshot.brainPeers;
-    const uint64_t retainedBytes = retainedBytesForSnapshot(snapshot, bootState);
+    const uint64_t retainedBytes = chargeSnapshot(snapshot, bootState);
     if (!retainedBytes || !ensurePersistentWriter()) { if (completion) completion(false); return; }
     auto waiters = std::make_shared<Vector<PersistenceCompletion>>();
     if (completion) waiters->push_back(std::move(completion));

@@ -10601,36 +10601,7 @@ private:
       bytell_hash_map<uint64_t, double> valuesByPercentileBits;
     };
 
-    struct IngressMetricKeySet {
-      uint64_t queueWaitComposite = 0;
-      uint64_t handlerComposite = 0;
-
-      uint64_t queueWaitFineBuckets[32] = {};
-      uint64_t handlerFineBuckets[32] = {};
-
-      IngressMetricKeySet()
-      {
-        queueWaitComposite = ProdigyMetrics::runtimeIngressQueueWaitCompositeKey();
-        handlerComposite = ProdigyMetrics::runtimeIngressHandlerCompositeKey();
-
-        for (uint32_t index = 0; index < 32; index++)
-        {
-          std::string indexText = std::to_string(index);
-
-          String queueFineName;
-          queueFineName.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
-          queueFineName.append(indexText.data(), indexText.size());
-          queueWaitFineBuckets[index] = ProdigyMetrics::metricKeyForName(queueFineName);
-
-          String handlerFineName;
-          handlerFineName.assign("runtime.ingress.handler_us.fine.bucket."_ctv);
-          handlerFineName.append(indexText.data(), indexText.size());
-          handlerFineBuckets[index] = ProdigyMetrics::metricKeyForName(handlerFineName);
-        }
-      }
-    };
-
-    static const IngressMetricKeySet ingressMetricKeys;
+    const MetricsIngressKeySet& ingressMetricKeys = metricsIngressKeySet();
     bytell_hash_map<uint8_t, bytell_hash_map<int64_t, IngressHistogramWindow>> ingressHistogramByDimensionLookback;
 
     auto ingressDimensionForMetricKey = [&](uint64_t metricKey) -> IngressLatencyDimension {
@@ -24178,6 +24149,42 @@ inline void BrainBase::rebindMissingScheduledContainerMeshIdentitiesForReplay(
       }
     }
   }
+}
+
+inline const DeploymentPlan *BrainBase::deploymentPlan(uint64_t deploymentID) const
+{
+  if (const auto active = deployments.find(deploymentID); active != deployments.end() && active->second != nullptr)
+    return &active->second->plan;
+  if (const auto retained = deploymentPlans.find(deploymentID); retained != deploymentPlans.end())
+    return &retained->second;
+  return nullptr;
+}
+
+inline MetricsUse BrainBase::metricUse(uint64_t deploymentID, uint64_t metricKey) const
+{
+  const DeploymentPlan *plan = deploymentPlan(deploymentID);
+  if (plan == nullptr) return MetricsUse::all;
+  MetricsUse use = MetricsUse::none;
+  const auto read = [&](const auto& scalers) {
+    for (const Scaler& scaler : scalers) use = std::max(use, metricsUseByScaler(metricKeyFromName(scaler.name), metricKey));
+  };
+  read(plan->horizontalScalers);
+  read(plan->verticalScalers);
+  return use;
+}
+
+inline int64_t BrainBase::metricRetentionMsFor(uint64_t deploymentID) const
+{
+  int64_t longestMs = 0;
+  if (const DeploymentPlan *plan = deploymentPlan(deploymentID))
+  {
+    const auto read = [&](const auto& scalers) {
+      for (const Scaler& scaler : scalers) longestMs = std::max(longestMs, int64_t(scaler.lookbackSeconds) * 1000);
+    };
+    read(plan->horizontalScalers);
+    read(plan->verticalScalers);
+  }
+  return std::clamp<int64_t>(longestMs * 2, metricRetentionMs, prodigyBrainMetricRetentionMaximumMs);
 }
 
 // A gradual correction is not a step: it stays below the bound between looks,

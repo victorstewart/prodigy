@@ -10720,6 +10720,10 @@ static void testBrainHandlerReplicationPaths(TestSuite& suite)
   suite.expect(brain.persistCalls == 5, "replicate_application_id_reservation_persists_on_apply");
 
   DeploymentPlan plan = makeDeploymentPlan(40'001, 101);
+  VerticalScaler cpuScaler = {};
+  cpuScaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+  cpuScaler.lookbackSeconds = 60;
+  plan.verticalScalers.push_back(cpuScaler);
   {
     String serialized;
     BitseryEngine::serialize(serialized, plan);
@@ -10863,12 +10867,19 @@ static void testBrainHandlerReplicationPaths(TestSuite& suite)
 
   Vector<ProdigyMetricSample> metricSamples;
   ProdigyMetricSample metric = {};
-  metric.ms = 1'700'000'000'000;
+  metric.ms = Time::now<TimeResolution::ms>() - 1'000;
   metric.deploymentID = plan.config.deploymentID();
   metric.containerUUID = 0x9911;
   metric.metricKey = ProdigyMetrics::runtimeContainerCpuUtilPctKey();
   metric.value = 87.0f;
   metricSamples.push_back(metric);
+  // An older master sends keys that no scaler reads, and hours of history.
+  ProdigyMetricSample unread = metric;
+  unread.metricKey = ProdigyMetrics::runtimeContainerMemoryUtilPctKey();
+  metricSamples.push_back(unread);
+  ProdigyMetricSample expired = metric;
+  expired.ms -= BrainBase::metricRetentionMs;
+  metricSamples.push_back(expired);
   {
     String serialized;
     ProdigyMetricSamplesSnapshot snapshot = {};
@@ -11180,7 +11191,7 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
 {
   constexpr uint32_t sampleCount = uint32_t(UINT16_MAX) + 1;
   constexpr uint32_t samplesPerSeries = 1024;
-  constexpr int64_t firstSampleMs = 1'700'000'100'000;
+  const int64_t firstSampleMs = Time::now<TimeResolution::ms>() - 2 * int64_t(sampleCount);
   constexpr uint64_t deploymentID = 0x5511;
   constexpr uint64_t metricKey = 0x5522;
 
@@ -45359,6 +45370,14 @@ static void testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(TestSu
 
   ApplicationDeployment deployment = {};
   deployment.plan = makeDeploymentPlan(62'021, 1);
+  // Only what the plan's scalers read is kept.
+  for (const char *name : {ProdigyMetrics::runtimeContainerCpuUtilPctName, ProdigyMetrics::runtimeContainerMemoryUtilPctName})
+  {
+    VerticalScaler scaler = {};
+    scaler.name.assign(name);
+    scaler.lookbackSeconds = 60;
+    deployment.plan.verticalScalers.push_back(scaler);
+  }
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
 
   ContainerView *container = new ContainerView();
@@ -45389,7 +45408,9 @@ static void testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(TestSu
         cpuMetricKey,
         uint64_t(55),
         memoryMetricKey,
-        uint64_t(66));
+        uint64_t(66),
+        ProdigyMetrics::runtimeContainerStorageUtilPctKey(),
+        uint64_t(77));
     brain.neuronHandler(&machine.neuron, message);
   };
   reportMetrics(measuredAtMs);
