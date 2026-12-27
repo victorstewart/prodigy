@@ -463,6 +463,8 @@ What a store does with it:
 
 `reachable` is only this cluster's own view of the link. Never use it to decide who may write, or that a cluster is gone: only `retired` says that. When `localTag` itself is retired, this cluster was removed from the fleet and nothing replicates any more.
 
+What an application with clients on the internet does, once its own cluster is `draining` and another one is `serving` and `reachable`: it closes its open QUIC connections as soon as nothing is under way on them, spread over some seconds, so that the clients connect to another cluster. New connections go there by themselves, but the packets of an open one are forwarded to the cluster that holds it. Close all of them within 30 seconds: `removeFleetCluster` waits only for what was written until then.
+
 A store reports each of its streams to and from another cluster with `reportCousinProgress`:
 
 - `fromTag` and `toTag` name the direction of the writes; exactly one of them is `localTag`
