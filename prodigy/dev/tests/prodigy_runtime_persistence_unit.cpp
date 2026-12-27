@@ -3526,7 +3526,10 @@ static void testMetricHistoryKeepsWhatScalersRead(TestSuite& suite)
     brain.metrics.collectValues(deploymentID, nullptr, key, nowMs, 360 * minute, true, values);
     return values.size();
   };
-  brain.importContainerMetrics(history);
+  ProdigyPersistentBrainSnapshot cached = {};
+  cached.metricSamples = history;
+  prodigyRestoreMetricHistory(brain, cached);
+  suite.expect(cached.metricSamples.capacity() == 0, "metric_restore_releases_flat_history_before_enrollment");
   const bool imported = samplesOf(frontend, cpu) >= 3 && samplesOf(frontend, cpu) <= 4 && samplesOf(database, grant) >= 8 &&
       samplesOf(database, grant) <= 9 && samplesOf(database, cpu) == 0 && samplesOf(unknown, cpu) >= 3 && samplesOf(unknown, cpu) <= 4;
   brain.metrics.importSamples(history);
@@ -3600,18 +3603,10 @@ public:
 
   bool save()
   {
-    bool durable = false;
-    brain->persistLocalRuntimeStateAsync([&](bool result) { durable = result; });
+    auto durable = std::make_shared<bool>(false);
+    brain->persistLocalRuntimeStateAsync([durable](bool result) { *durable = result; });
     settle();
-    return durable;
-  }
-
-  ProdigyPersistentBrainSnapshot stored()
-  {
-    ProdigyPersistentBrainSnapshot snapshot = {};
-    String failure = {};
-    if (store.loadBrainSnapshot(snapshot, &failure) == false) snapshot = {};
-    return snapshot;
+    return !ring.timedOut && *durable;
   }
 };
 
@@ -3633,8 +3628,8 @@ static void testMetricHistoryNeverRefusesStateSave(TestSuite& suite)
     brain.brainConfig.bootstrapSshUser = user;
     const bool admitted = brain.updateSelfPersistenceAdmission() == BrainBase::UpdateSelfPersistenceAdmission::admitted;
     const bool durable = fixture.save();
-    const auto snapshot = fixture.stored();
-    return admitted && durable && snapshot.brainConfig.clusterUUID == 0xCA9801 &&
+    ProdigyPersistentBrainSnapshot snapshot = {};
+    return admitted && durable && fixture.store.loadBrainSnapshot(snapshot) && snapshot.brainConfig.clusterUUID == 0xCA9801 &&
         snapshot.brainConfig.bootstrapSshUser.equals(user) && snapshot.metricSamples.size() == samples;
   };
 
@@ -3705,10 +3700,20 @@ static void testMasterStoreFollowsContainerHealth(TestSuite& suite)
     fixture.settle();
   };
   const auto storedAs = [&](ContainerState state, bool ready) {
-    const auto snapshot = fixture.stored();
+    ProdigyPersistentBrainSnapshot snapshot = {};
+    if (fixture.ring.timedOut || !fixture.store.loadBrainSnapshot(snapshot) || !snapshot.metricSamples.empty()) return false;
     const auto& rows = snapshot.masterAuthority.containerRuntimeStates;
     return rows.size() == 1 && rows[0].plan.uuid == container.uuid && rows[0].plan.state == state && rows[0].plan.runtimeReady == ready;
   };
+
+  // A launch record must survive even when its metric history cannot fit.
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  for (uint32_t key = 1; key <= 2'800; ++key) brain.metrics.record(deploymentID, container.uuid, key, nowMs, key);
+  suite.expect(brain.updateSelfPersistenceAdmission() == BrainBase::UpdateSelfPersistenceAdmission::admitted &&
+                   fixture.save() && storedAs(ContainerState::scheduled, false),
+               "metric_budget_saves_scheduled_container_without_history");
+  brain.metrics.clear();
+  const uint32_t beforeHealth = fixture.writes;
 
   // As noteLocalContainerHealthy and noteLocalContainerRuntimeReady leave it.
   container.state = ContainerState::healthy;
@@ -3718,7 +3723,7 @@ static void testMasterStoreFollowsContainerHealth(TestSuite& suite)
   suite.expect(storedAs(ContainerState::healthy, true), "container_health_reaches_the_store_without_metrics");
   const uint32_t settled = fixture.writes;
   for (uint32_t index = 0; index < 5; ++index) beat();
-  suite.expect(settled == 1 && fixture.writes == settled, "container_health_is_saved_once");
+  suite.expect(settled == beforeHealth + 1 && fixture.writes == settled, "container_health_is_saved_once");
 
   container.state = ContainerState::crashedRestarting;
   container.runtimeReady = false;
@@ -3728,7 +3733,10 @@ static void testMasterStoreFollowsContainerHealth(TestSuite& suite)
   machine.removeContainerIndexEntry(deploymentID, &container);
   brain.containers.erase(container.uuid);
   beat();
-  suite.expect(fixture.stored().masterAuthority.containerRuntimeStates.empty(), "a_removed_container_leaves_the_store");
+  ProdigyPersistentBrainSnapshot removed = {};
+  suite.expect(!fixture.ring.timedOut && fixture.store.loadBrainSnapshot(removed) &&
+                   removed.masterAuthority.containerRuntimeStates.empty(),
+               "a_removed_container_leaves_the_store");
 
   brain.deployments.erase(deploymentID);
   brain.machinesByUUID.erase(machine.uuid);

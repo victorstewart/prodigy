@@ -911,6 +911,13 @@ static bool initializeAuthorityEnrollment(uint32_t requestedTimeout, String& fai
       ProdigyBrainSnapshotCommitResult::snapshotAndBootStateCommitted;
 }
 
+static void prodigyRestoreMetricHistory(BrainBase& brain, ProdigyPersistentBrainSnapshot& cached)
+{
+  // The live rings own the imported history. Release the flat allocation too,
+  // or an enrollment can copy it and retain its capacity outside the charge.
+  brain.importContainerMetrics(std::exchange(cached.metricSamples, Vector<ProdigyMetricSample>{}));
+}
+
 class ProdigyBrain : public Brain {
   ProdigyHostControlNetwork& hostControlNetwork;
   std::shared_ptr<ProdigyPersistentStateWriter> persistentWriter;
@@ -1663,7 +1670,6 @@ public:
         !ensurePersistentWriter() || persistentWriter->hasPending() || !canInstallApplicationIDFrontier(proposal) ||
         !prodigyEnrollmentHistoryValid(next, proposal, next.generation)) return false;
     auto snapshot = persistedBrainSnapshot;
-    // The cached record can hold a flat history of any size from the store.
     attachMetricHistory(snapshot);
     prodigyProjectAuthorityEnrollment(snapshot, next, proposal);
     return submitPersistentBrainSnapshotCandidate(std::move(snapshot),
@@ -2050,7 +2056,7 @@ public:
         _exit(EXIT_FAILURE);
       }
       restoreFailedDeploymentCleaner();
-      importContainerMetrics(persistedBrainSnapshot.metricSamples);
+      prodigyRestoreMetricHistory(*this, persistedBrainSnapshot);
     }
 
     prodigyBackfillBrainConfigSSHFromBootState(persistentBootState, brainConfig);
