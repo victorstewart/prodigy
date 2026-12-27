@@ -13916,6 +13916,22 @@ public:
           ensureSwitchboard()->noteMasterWormholeContainers(containerIDs);
           break;
         }
+      case NeuronTopic::switchboardIngressWeights:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          std::vector<ProdigyIngressFactor> rows;
+          bool known = false;
+          if (!prodigyDecodeIngressFactors(serialized.data(), serialized.size(), rows, known) || !known)
+          {
+            // A newer master's format, or damage: the rings stay as they are.
+            basics_log("neuron ignored ingress weights version=%u bytes=%llu\n",
+                       serialized.empty() ? 0u : unsigned(serialized[0]), (unsigned long long)serialized.size());
+            break;
+          }
+          ensureSwitchboard()->setIngressFactors(rows);
+          break;
+        }
       case NeuronTopic::closeSwitchboardWormholesToContainer:
         {
           uint32_t containerID = 0;

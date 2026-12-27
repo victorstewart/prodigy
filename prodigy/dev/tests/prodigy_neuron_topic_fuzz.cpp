@@ -14,7 +14,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     return 0;
   }
 
-  constexpr static std::array<NeuronTopic, 35> topics = {
+  constexpr static std::array<NeuronTopic, 37> topics = {
       NeuronTopic::spinContainer,
       NeuronTopic::killContainer,
       NeuronTopic::advertisementPairing,
@@ -50,6 +50,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       NeuronTopic::closeSwitchboardWhiteholesToContainer,
       NeuronTopic::switchboardWormholeContainers,
       NeuronTopic::pairingForwarding,
+      NeuronTopic::switchboardIngressWeights,
+      NeuronTopic::clientHandover,
   };
 
   std::vector<uint8_t> bytes(data, data + size);

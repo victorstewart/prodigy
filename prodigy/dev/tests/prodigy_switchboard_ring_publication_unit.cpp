@@ -1104,6 +1104,35 @@ public:
     board.wormholeRevisionByContainer.insert_or_assign(containerID, "admitted"_ctv);
   }
 
+  static SwitchboardPortal *portalAt(Switchboard& board, uint16_t externalPort)
+  {
+    for (auto *portal : board.portals)
+      if (portal && portal->port == externalPort) return portal;
+    return nullptr;
+  }
+
+  // The slots of the ring that the portal publishes, by container.
+  static std::array<uint32_t, RING_SIZE> preparedRing(Switchboard& board, SwitchboardPortal *portal)
+  {
+    auto it = board.portalRings.find(portal);
+    if (it == board.portalRings.end() || !it->second.prepared || it->second.prepared->generation != it->second.generation) return {};
+    return it->second.prepared->ring;
+  }
+
+  // The ring from the planned weights alone, as before there were live ones.
+  static std::array<uint32_t, RING_SIZE> plannedRing(SwitchboardPortal *portal)
+  {
+    return MaglevHashV2::generateHashRingForPortal(portal);
+  }
+
+  static bool ingressFactorsExpiryArmed(const Switchboard& board) { return board.ingressFactorsWake != nullptr; }
+  static void expireIngressFactorsIn(Switchboard& board, uint32_t milliseconds)
+  {
+    board.cancelWake(&Switchboard::ingressFactorsWake);
+    board.ingressFactorsExpiry = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    board.armIngressFactorsExpiry();
+  }
+
   static bool ringRetryPending(const Switchboard& board) { return board.ringRetryWake != nullptr; }
   static void retryFailedRings(Switchboard& board) { board.retryFailedRings(); }
 
@@ -2867,6 +2896,15 @@ public:
     return true;
   }
 
+  void receiveIngressWeights(const std::vector<ProdigyIngressFactor>& rows, uint8_t version = ProdigyIngressFactor::version)
+  {
+    String table = {}, frame = {};
+    (void)prodigyEncodeIngressFactors(rows, table);
+    table[0] = version;
+    Message::construct(frame, NeuronTopic::switchboardIngressWeights, table);
+    neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  }
+
   void trackCheckpointRuntime(NeuronBrainControlStream& control, Container& container)
   {
     isBrain = true;
@@ -3232,6 +3270,111 @@ static void runPortalSlotsStayWithTheirPortals(TestSuite& suite)
   neuron.finish(router, ingress);
 }
 
+// The master's live weights change the rings of the ports they name, and
+// nothing else: no revision, target, egress row or other ring.
+static void runIngressFactorsChangeOnlyTheirRings(TestSuite& suite)
+{
+  TestRing ring = {};
+  fakeKernel.reset();
+  BPFProgram router = {}, ingress = {};
+  PortalReplayNeuron neuron;
+  Switchboard& board = neuron.prepare(0x2470, 3, router, ingress);
+  board.setHostEgressRouter(&ingress);
+  constexpr uint32_t first = 0x02010304u, second = 0x02010305u, third = 0x02010306u;
+  constexpr uint16_t steered = 4612, other = 4613;
+  using Access = SwitchboardRingTestAccess;
+  const auto open = [&](uint32_t containerID, int64_t rotatedAtMs = 0) {
+    SwitchboardWormholeDesiredState desired = {};
+    for (uint16_t externalPort : {steered, other})
+    {
+      Wormhole listener = {};
+      listener.externalAddress = IPAddress("2001:db8::44", true);
+      listener.externalPort = externalPort;
+      listener.containerPort = uint16_t(externalPort + 4000);
+      listener.layer4 = IPPROTO_TCP;
+      listener.quicCidKeyState.rotatedAtMs = rotatedAtMs;
+      desired.wormholes.push_back(listener);
+    }
+    return board.openWormholes(containerID, desired) == SwitchboardWormholeOperationStatus::applied;
+  };
+  const auto announce = [&]() {
+    Vector<IPPrefix> prefixes = {};
+    prefixes.push_back(IPPrefix("2001:db8::44", true, 128));
+    board.setHostedIngressPrefixes(prefixes);
+  };
+  const auto settle = [&]() {
+    bool receipt = false, result = false;
+    board.whenRingsReady(first, [&](bool ready) { receipt = true; result = ready; });
+    return ring.runUntil([&] { return receipt; }) && result;
+  };
+  const auto ringAt = [&](uint16_t externalPort) { return Access::preparedRing(board, Access::portalAt(board, externalPort)); };
+  const auto generation = [&](uint16_t externalPort) { return Access::ringGeneration(board, Access::portalAt(board, externalPort)); };
+  const auto share = [&](uint32_t containerID) {
+    const auto slots = ringAt(steered);
+    return double(std::count(slots.begin(), slots.end(), containerID)) / double(slots.size());
+  };
+  const auto row = [](uint32_t containerID, uint16_t factor, uint16_t externalPort = steered) {
+    return ProdigyIngressFactor{containerID, uint16_t(externalPort + 4000), IPPROTO_TCP, factor};
+  };
+
+  announce();
+  suite.expect(open(first) && open(second) && open(third) && settle(), "switchboard_ingress_factors_fixture_serves");
+  const auto planned = Access::plannedRing(Access::portalAt(board, steered));
+  suite.expect(ringAt(steered) == planned && std::count(planned.begin(), planned.end(), first) > RING_SIZE / 4 &&
+                   !Access::ingressFactorsExpiryArmed(board),
+               "switchboard_ingress_factors_absent_table_leaves_the_planned_ring");
+
+  uint64_t steeredGeneration = generation(steered), otherGeneration = generation(other);
+  // The fake kernel counts a ring's publication as an update as well.
+  const auto rowUpdates = [&]() { return fakeKernel.routingUpdates - fakeKernel.published().size(); };
+  const uint64_t updates = rowUpdates(), deletes = fakeKernel.routingDeletes;
+  neuron.receiveIngressWeights({row(first, 512)});
+  suite.expect(settle() && generation(steered) > steeredGeneration && generation(other) == otherGeneration &&
+                   std::abs(share(first) - 0.2) < 0.001 && std::abs(share(second) - 0.4) < 0.001,
+               "switchboard_ingress_factors_scale_the_planned_weights_of_their_port");
+  const auto weighted = ringAt(steered);
+  steeredGeneration = generation(steered);
+  const size_t published = fakeKernel.published().size();
+  neuron.receiveIngressWeights({row(first, 512)});
+  suite.expect(settle() && generation(steered) == steeredGeneration && generation(other) == otherGeneration &&
+                   fakeKernel.published().size() == published && Access::ingressFactorsExpiryArmed(board),
+               "switchboard_ingress_factors_repeated_table_builds_no_ring");
+  neuron.receiveIngressWeights({row(first, 2048)}, ProdigyIngressFactor::version + 1);
+  suite.expect(settle() && generation(steered) == steeredGeneration, "switchboard_ingress_factors_of_another_version_are_ignored");
+  suite.expect(open(first) && generation(steered) == steeredGeneration, "switchboard_ingress_factors_leave_the_applied_revision");
+
+  neuron.receiveIngressWeights({row(first, 0)});
+  suite.expect(settle() && share(first) == 0 && std::abs(share(second) - 0.5) < 0.001,
+               "switchboard_ingress_factors_zero_gets_no_new_flows");
+  neuron.receiveIngressWeights({row(first, 0), row(second, 0), row(third, 0)});
+  suite.expect(settle() && ringAt(steered) == planned, "switchboard_ingress_factors_never_empty_a_ring");
+  suite.expect(fakeKernel.published().size() > published && rowUpdates() == updates && fakeKernel.routingDeletes == deletes,
+               "switchboard_ingress_factors_write_no_target_egress_or_portal_row");
+
+  // A key rotation closes and reopens the container's wormholes.
+  neuron.receiveIngressWeights({row(first, 512)});
+  suite.expect(settle() && ringAt(steered) == weighted && open(first, 1) && settle() && ringAt(steered) == weighted,
+               "switchboard_ingress_factors_survive_reopened_wormholes");
+  // A new master resets the routing state and replays it.
+  suite.expect(neuron.resetThroughControlOwner() && Access::portalAt(board, steered) == nullptr, "switchboard_ingress_factors_reset_closes_the_ports");
+  announce();
+  suite.expect(open(third) && open(first) && open(second) && settle() && ringAt(steered) == weighted,
+               "switchboard_ingress_factors_survive_a_reset_and_its_replay");
+
+  Access::expireIngressFactorsIn(board, 20);
+  suite.expect(ring.runUntil([&] { return !Access::ingressFactorsExpiryArmed(board); }) && settle() && ringAt(steered) == planned,
+               "switchboard_ingress_factors_expire_without_a_master");
+  neuron.receiveIngressWeights({row(first, 512)});
+  suite.expect(settle() && ringAt(steered) == weighted, "switchboard_ingress_factors_return_with_a_master");
+  neuron.receiveIngressWeights({});
+  suite.expect(settle() && ringAt(steered) == planned, "switchboard_ingress_factors_empty_table_returns_to_the_plan");
+
+  neuron.receiveIngressWeights({row(first, 512)});
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }) && !Access::ingressFactorsExpiryArmed(board),
+               "switchboard_ingress_factors_drain_before_teardown");
+  neuron.finish(router, ingress);
+}
+
 static void runRetainedEndpointIdentityMatching(TestSuite& suite)
 {
   Switchboard::RetainedWormholeEndpoint row = {};
@@ -3549,6 +3692,7 @@ int main()
   runNonQuicPortalRetirementBeforeRingReassignment(suite);
   runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(suite);
   runPortalSlotsStayWithTheirPortals(suite);
+  runIngressFactorsChangeOnlyTheirRings(suite);
   runQuicCidResetCancelsPending(suite);
   runQuicCidEmptyAdoptedMap(suite);
   runQuicCidTwoProgramCoalescing(suite);
