@@ -20675,9 +20675,62 @@ public:
     return true;
   }
 
-  bool prepareDeploymentPlanWormholeQuicCidState(DeploymentPlan& plan, int64_t nowMs)
+  // Calls visit(const Wormhole&) for each live version's wormhole that serves
+  // the same QUIC portal and has keys.
+  template <typename Visit>
+  void forEachLiveQuicPortalWormhole(uint16_t applicationID, const Wormhole& portal, Visit&& visit) const
+  {
+    auto head = deploymentsByApp.find(applicationID);
+    if (head == deploymentsByApp.end()) return;
+    for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
+      for (const ApplicationDeployment *holder = live; holder != nullptr; holder = holder->failedRemnant)
+        for (const Wormhole& wormhole : holder->plan.wormholes)
+          if (wormholeUsesQuicCidEncryption(wormhole) && wormhole.hasQuicCidKeyState && wormhole.externalPort == portal.externalPort &&
+              wormholeSwitchboardAddress(wormhole).equals(wormholeSwitchboardAddress(portal))) visit(wormhole);
+  }
+
+  // Switchboard holds one key set per portal, and versions of one application
+  // serve the same portal during a rollout. A version with its own keys would
+  // replace the ones that phones on the other versions still use, so all of
+  // them take the set minted last, which is the one Switchboard was given last.
+  bool shareLiveQuicPortalKeys(DeploymentPlan& plan) const
   {
     bool changed = false;
+    for (Wormhole& wormhole : plan.wormholes)
+    {
+      if (wormholeUsesQuicCidEncryption(wormhole) == false) continue;
+      const Wormhole::QuicCidKeyState *latest = nullptr;
+      forEachLiveQuicPortalWormhole(plan.config.applicationID, wormhole, [&](const Wormhole& live) {
+        if (latest == nullptr || live.quicCidKeyState.rotatedAtMs > latest->rotatedAtMs) latest = &live.quicCidKeyState;
+      });
+      Wormhole::QuicCidKeyState& state = wormhole.quicCidKeyState;
+      if (latest == nullptr ||
+          (wormhole.hasQuicCidKeyState && state.activeKeyIndex == latest->activeKeyIndex && state.rotatedAtMs == latest->rotatedAtMs &&
+           state.keyMaterialByIndex[0] == latest->keyMaterialByIndex[0] && state.keyMaterialByIndex[1] == latest->keyMaterialByIndex[1])) continue;
+      const uint32_t rotationHours = state.rotationHours;
+      state = *latest;
+      state.rotationHours = rotationHours;
+      wormhole.hasQuicCidKeyState = true;
+      changed = true;
+    }
+    return changed;
+  }
+
+  // The keys rotate once for every version that shares them, when the longest
+  // interval among those versions has passed.
+  bool quicPortalKeyRotationDue(uint16_t applicationID, const Wormhole& portal, int64_t nowMs) const
+  {
+    bool due = true;
+    forEachLiveQuicPortalWormhole(applicationID, portal, [&](const Wormhole& live) {
+      const int64_t rotatedAtMs = live.quicCidKeyState.rotatedAtMs;
+      due = due && nowMs >= rotatedAtMs && uint64_t(nowMs - rotatedAtMs) >= wormholeQuicCidRotationIntervalMs(live);
+    });
+    return due;
+  }
+
+  bool prepareDeploymentPlanWormholeQuicCidState(DeploymentPlan& plan, int64_t nowMs)
+  {
+    bool changed = shareLiveQuicPortalKeys(plan);
     for (Wormhole& wormhole : plan.wormholes)
     {
       if (ensureWormholeQuicCidKeyState(wormhole, nowMs, false))
@@ -21647,31 +21700,14 @@ public:
       return false;
     }
 
-    if (prepareDeploymentPlanWormholeQuicCidState(deployment->plan, nowMs) == false)
+    bool changed = prepareDeploymentPlanWormholeQuicCidState(deployment->plan, nowMs);
+    for (Wormhole& wormhole : deployment->plan.wormholes)
     {
-      bool rotated = false;
-      for (Wormhole& wormhole : deployment->plan.wormholes)
-      {
-        if (ensureWormholeQuicCidKeyState(wormhole, nowMs, allowRotation))
-        {
-          rotated = true;
-        }
-      }
-
-      if (rotated == false)
-      {
-        return false;
-      }
-    }
-    else
-    {
-      for (Wormhole& wormhole : deployment->plan.wormholes)
-      {
-        (void)ensureWormholeQuicCidKeyState(wormhole, nowMs, allowRotation);
-      }
+      const bool rotate = allowRotation && quicPortalKeyRotationDue(deployment->plan.config.applicationID, wormhole, nowMs);
+      changed = ensureWormholeQuicCidKeyState(wormhole, nowMs, rotate) || changed;
     }
 
-    return publishDeploymentWormholeState(deployment);
+    return changed && publishDeploymentWormholeState(deployment);
   }
 
   void refreshAllDeploymentWormholeQuicCidState(bool allowRotation)
