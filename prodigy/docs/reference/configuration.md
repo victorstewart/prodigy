@@ -50,6 +50,21 @@ Prodigy raises a growth alert when an application:
 
 An alert never changes scaling. Each one is written once to the Brain log and the deployment's Mothership progress when it starts, and stays in the deployment report's `rolloutHold` as `growth alert: ...` while it lasts. Prodigy sends no push notification or email for it. The one-hour and three-step histories belong to the master Brain and start again after a failover.
 
+### Shares of new connections
+
+The copies behind one public port share its new connections by the `userCapacity` of their wormhole: `min`, or `max` without it, or equal shares without both. A copy that says how full it is shifts those shares while it runs. It needs no setting in the plan.
+
+It publishes the statistic `runtime.ingress.load.<udp|tcp>.<containerPort>` every 5 to 10 seconds, for example `runtime.ingress.load.udp.443`: how full that port is, in thousandths of what the copy can hold there. The Brain then compares all copies behind the port, whatever version they run:
+
+- An emptier copy gets more new connections, a fuller one fewer: between a quarter and two and a half times an equal share, and never more than 75% of all.
+- A new copy starts with an equal share at most and reaches its full share after two minutes.
+- A copy at 970 or more gets none until it is below 930. A copy that is stopping gets none either. If no other copy is left, they serve on.
+- A copy that never reports counts as average. One that stops reporting for 30 seconds gets no more than an equal share, and no more than before.
+- TCP shares stay as planned until a copy reports 750 or more on that port. A TCP connection whose routing entry is lost follows the current shares and could reach another copy.
+- Established connections stay where they are.
+
+Shares change at most every 30 seconds, except when a copy starts or stops taking new connections. The numbers stay in the master Brain's memory: a new master listens for up to 90 seconds before it changes anything. Without any master for 5 minutes, the planned shares return.
+
 ### A new shard group that loses every member
 
 A new shard group copies its share of the data from the earlier groups, which keep their copy until every new member is healthy and the group takes over. If all its members are lost before that, Prodigy starts the group again from the earlier groups. No command is needed.

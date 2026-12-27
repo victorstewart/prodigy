@@ -69327,6 +69327,254 @@ static void testReplayNamesTheWormholeContainersThatRemain(TestSuite& suite)
   suite.expect(named() == std::vector<uint32_t>({0}), "replay_to_an_older_neuron_stays_as_it_was");
 }
 
+// Two copies behind one public port, on a Neuron that takes live ring weights
+// and one that is a version behind.
+struct IngressWeightsFixture : NewFlowRingFixture
+{
+  constexpr static uint32_t noTable = UINT32_MAX;
+  int64_t startMs = Time::msSinceBoot();
+  Wormhole port = makeTlsResumptionTestWormhole();
+
+  IngressWeightsFixture()
+  {
+    replica.wormholes.push_back(port);
+    sibling.wormholes = replica.wormholes;
+    for (Machine *machine : {&lost, &router})
+    {
+      machine->neuron.reportedBinaryVersion = machine == &router ? ProdigyIngressWeightsMinimumVersion : ProdigyIngressWeightsMinimumVersion - 1;
+      machine->neuron.reportedBinaryVersionIOGeneration = machine->neuron.ioGeneration;
+    }
+  }
+
+  // As the container's Neuron passes it on, but heard at a time of the test's.
+  void report(ContainerView& container, uint64_t permille, int64_t atMs)
+  {
+    String buffer = {};
+    brain.neuronHandler(&container.machine->neuron, buildNeuronMessage(
+        buffer, NeuronTopic::containerStatistics, container.deploymentID, container.uuid, Time::now<TimeResolution::ms>(),
+        ProdigyMetrics::runtimeIngressLoadKey(true, port.containerPort), permille,
+        ProdigyMetrics::runtimeUsersConnectedKey(), permille * 65));
+    for (ContainerView::IngressShare& share : container.ingressShares) share.reportedAtMs = startMs + atMs;
+  }
+
+  void drive(int64_t atMs) { brain.driveIngressWeights(startMs + atMs); }
+
+  // The table that a machine was sent since the last call.
+  static bool taken(Machine& machine, std::vector<ProdigyIngressFactor>& rows)
+  {
+    uint32_t tables = 0;
+    bool valid = true;
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) != NeuronTopic::switchboardIngressWeights) return;
+      tables += 1;
+      valid = valid && ProdigyIngressValidation::validateNeuronPayloadForNeuron(queued->topic, queued->args, queued->terminal());
+      uint8_t *args = queued->args;
+      String table = {};
+      Message::extractToStringView(args, table);
+      bool known = false;
+      valid = valid && prodigyDecodeIngressFactors(table.data(), table.size(), rows, known) && known;
+    });
+    machine.neuron.wBuffer.clear();
+    return tables == 1 && valid;
+  }
+
+  bool sent(void)
+  {
+    std::vector<ProdigyIngressFactor> rows;
+    const bool toOlder = taken(lost, rows);
+    return taken(router, table) && !toOlder;
+  }
+
+  std::vector<ProdigyIngressFactor> table;
+
+  uint32_t factor(ContainerView& container) const
+  {
+    for (const ProdigyIngressFactor& row : table)
+      if (row.containerID == container.generateContainerID() && row.containerPort == port.containerPort && row.layer4 == port.layer4)
+        return row.factor;
+    return ProdigyIngressFactor::neutral;
+  }
+};
+
+static void testIngressLoadReportsStayInMemory(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  f.report(f.replica, 420, 0);
+  Vector<ProdigyMetricSample> samples = {};
+  f.brain.metrics.exportSamples(samples);
+  suite.expect(samples.size() == 1 && samples[0].metricKey == ProdigyMetrics::runtimeUsersConnectedKey(),
+               "ingress_weights_load_leaves_no_metric_history");
+  suite.expect(f.replica.ingressShares.size() == 1 && f.replica.ingressShares[0].permille == 420 &&
+                   f.replica.ingressShares[0].factor == ProdigyIngressFactor::neutral,
+               "ingress_weights_load_is_kept_for_its_wormhole");
+  f.report(f.replica, UINT64_MAX, 0);
+  suite.expect(f.replica.ingressShares[0].permille == 1000, "ingress_weights_load_is_bounded");
+
+  // A port that is not this copy's own is a metric like any other.
+  String buffer = {};
+  f.brain.neuronHandler(&f.lost.neuron, buildNeuronMessage(
+      buffer, NeuronTopic::containerStatistics, f.replica.deploymentID, f.replica.uuid, Time::now<TimeResolution::ms>(),
+      ProdigyMetrics::runtimeIngressLoadKey(false, f.port.containerPort), uint64_t(7)));
+  f.brain.metrics.exportSamples(samples);
+  suite.expect(samples.size() == 3 && f.replica.ingressShares[0].permille == 1000, "ingress_weights_load_of_another_port_is_an_ordinary_metric");
+}
+
+static void testIngressWeightsFollowTheLoads(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  // Another version of the application on the same public port.
+  f.sibling.deploymentID += 1;
+  for (int64_t at = 0; at <= 400'000; at += 1'000) f.drive(at);
+  f.sibling.state = ContainerState::destroying;
+  f.drive(401'000);
+  suite.expect(!f.sent() && f.table.empty() && f.router.neuron.wBuffer.size() == 0,
+               "ingress_weights_are_never_sent_without_a_report");
+  f.sibling.state = ContainerState::healthy;
+  f.sibling.deploymentID -= 1;
+  f.drive(402'000);
+
+  int64_t now = 500'000;
+  const auto run = [&](int64_t forMs, uint64_t replicaLoad, uint64_t siblingLoad) {
+    uint32_t tables = 0;
+    for (const int64_t end = now + forMs; now < end; now += 1'000)
+    {
+      f.report(f.replica, replicaLoad, now);
+      f.report(f.sibling, siblingLoad, now);
+      f.drive(now);
+      tables += f.sent();
+    }
+    return tables;
+  };
+  suite.expect(run(10'000, 700, 100) == 1 && f.factor(f.replica) < 700 && f.factor(f.sibling) > 1300,
+               "ingress_weights_send_new_connections_to_the_emptier_copy");
+  const auto first = f.table;
+  suite.expect(run(50'000, 700, 100) == 0, "ingress_weights_unchanged_table_is_not_sent_again_at_once");
+  suite.expect(run(20'000, 700, 100) == 1 && f.table == first, "ingress_weights_unchanged_table_is_repeated_each_minute");
+
+  suite.expect(run(50'000, 400, 400) == 1 && f.table.empty(), "ingress_weights_empty_table_undoes_the_former_one");
+  suite.expect(run(120'000, 400, 400) == 0, "ingress_weights_empty_table_is_not_repeated");
+
+  // A balance that keeps changing moves the rings twice a minute at most.
+  uint32_t tables = 0;
+  for (uint32_t round = 0; round < 6; ++round) tables += run(10'000, round % 2 ? 700 : 100, round % 2 ? 100 : 700);
+  suite.expect(tables >= 1 && tables <= 2, "ingress_weights_balance_changes_wait_for_their_turn");
+
+  // Its public routes are published again, such as after a key rotation.
+  (void)run(60'000, 400, 400);
+  f.sibling.runtimeReady = false;
+  f.sibling.wormholeRuntimeFailureSuppressedReady = true;
+  ApplicationDeployment::planRetirement(&f.replica);
+  suite.expect(run(20'000, 400, 400) == 0, "ingress_weights_copies_that_still_serve_keep_their_share");
+  f.sibling.runtimeReady = true;
+  f.sibling.wormholeRuntimeFailureSuppressedReady = false;
+
+  f.replica.replacementTCPDrain = 7'102;
+  suite.expect(run(2'000, 400, 400) == 1 && f.table.size() == 1 && f.factor(f.replica) == 0,
+               "ingress_weights_draining_copy_gets_no_new_connections_at_once");
+  f.replica.replacementTCPDrain = 0;
+  suite.expect(run(2'000, 400, 400) == 1 && f.factor(f.replica) > 0, "ingress_weights_restored_copy_returns_at_once");
+  f.replica.state = ContainerState::destroying;
+  suite.expect(run(1'000, 400, 400) == 1 && f.factor(f.replica) == 0, "ingress_weights_stopping_copy_gets_no_new_connections");
+  // Its container ID can go to another container now.
+  f.replica.state = ContainerState::destroyed;
+  suite.expect(run(12'000, 400, 400) == 1 && f.table.empty(), "ingress_weights_forget_a_copy_that_is_gone");
+}
+
+static void testIngressWeightsReachANewStreamBeforeTheWormholes(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  const auto replay = [&](Machine& machine) {
+    f.clearBuffers();
+    for (ContainerView *container : {&f.replica, &f.sibling})
+    {
+      container->wormholeRuntimePendingMachines.clear();
+      container->wormholeRuntimePendingIOGenerations.clear();
+    }
+    f.brain.sendNeuronSwitchboardStateSync(&machine);
+    String order = {};
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) == NeuronTopic::resetSwitchboardState) order.append("R"_ctv);
+      if (NeuronTopic(queued->topic) == NeuronTopic::switchboardIngressWeights) order.append("W"_ctv);
+      if (NeuronTopic(queued->topic) == NeuronTopic::openSwitchboardWormholes) order.append("O"_ctv);
+    });
+    return order;
+  };
+  suite.expect(replay(f.router).equals("ROO"_ctv), "ingress_weights_replay_without_a_table_stays_as_it_was");
+  f.router.neuron.ioGeneration += 1;
+  f.report(f.replica, 700, 0);
+  f.report(f.sibling, 100, 0);
+  f.drive(0);
+  f.router.neuron.reportedBinaryVersionIOGeneration = f.router.neuron.ioGeneration;
+  suite.expect(replay(f.router).equals("RWOO"_ctv), "ingress_weights_replay_gives_the_first_rings_their_weights");
+  // A version that another connection reported says nothing about this one.
+  f.router.neuron.ioGeneration += 1;
+  suite.expect(replay(f.router).equals("ROO"_ctv), "ingress_weights_wait_for_the_version_of_this_stream");
+  suite.expect(replay(f.lost).equals("ROO"_ctv), "ingress_weights_never_reach_an_older_neuron");
+}
+
+static void testIngressWeightsWaitForANewMastersReports(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  f.brain.recoveringPersistedNeuronInventory = true;
+  f.brain.recoveredNeuronPairingsUnified = false;
+  f.report(f.replica, 700, 0);
+  f.report(f.sibling, 100, 0);
+  f.drive(0);
+  suite.expect(!f.sent(), "ingress_weights_wait_for_every_inventory");
+  f.brain.recoveringPersistedNeuronInventory = false;
+  f.drive(1'000);
+  suite.expect(f.sent() && f.factor(f.sibling) > 1300, "ingress_weights_start_when_every_copy_has_reported");
+
+  // It loses the role and gets it back: nothing it knew counts any more.
+  f.brain.weAreMaster = false;
+  f.drive(2'000);
+  f.brain.weAreMaster = true;
+  int64_t now = 100'000;
+  bool early = false;
+  for (const int64_t start = now; now < start + 90'000; now += 1'000)
+  {
+    f.report(f.replica, 400, now);
+    f.drive(now);
+    early = early || f.sent();
+  }
+  suite.expect(!early, "ingress_weights_of_a_new_master_wait_for_a_silent_copy");
+  f.drive(now);
+  suite.expect(f.sent() && f.table.empty(), "ingress_weights_of_a_new_master_replace_the_former_table_in_the_end");
+
+  // Copies that a new master finds are old: an empty one gets its full share.
+  f.brain.weAreMaster = false;
+  f.drive(now += 1'000);
+  f.brain.weAreMaster = true;
+  f.report(f.replica, 700, now);
+  f.report(f.sibling, 0, now);
+  f.drive(now);
+  suite.expect(f.sent() && f.factor(f.sibling) == 1536, "ingress_weights_of_a_new_master_treat_the_copies_it_finds_as_old");
+
+  // One that starts later begins with a fair share.
+  f.sibling.state = ContainerState::scheduled;
+  f.sibling.runtimeReady = f.sibling.ingressOpen = false;
+  f.sibling.ingressShares.clear();
+  f.sibling.ingressOpenSinceMs.reset();
+  f.drive(now += 60'000);
+  f.sibling.state = ContainerState::healthy;
+  f.sibling.runtimeReady = true;
+  uint32_t most = 0;
+  for (const int64_t start = now; now < start + 160'000; now += 1'000)
+  {
+    f.report(f.replica, 700, now);
+    f.report(f.sibling, 0, now);
+    f.drive(now);
+    (void)f.sent();
+    if (now == start + 15'000) most = f.factor(f.sibling);
+  }
+  suite.expect(most <= ProdigyIngressFactor::neutral + 4 * ProdigyIngressBalance::step && f.factor(f.sibling) == 1536,
+               "ingress_weights_new_copy_starts_slowly");
+}
+
 static void testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -69537,6 +69785,10 @@ static void runNewFlowRingWithdrawalTests(TestSuite& suite)
   testNewFlowRingWithdrawsReplicaOnNeuronBootChange(suite);
   testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(suite);
   testReplayNamesTheWormholeContainersThatRemain(suite);
+  testIngressLoadReportsStayInMemory(suite);
+  testIngressWeightsFollowTheLoads(suite);
+  testIngressWeightsReachANewStreamBeforeTheWormholes(suite);
+  testIngressWeightsWaitForANewMastersReports(suite);
   testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
 }
 

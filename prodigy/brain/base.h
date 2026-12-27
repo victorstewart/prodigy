@@ -2242,6 +2242,8 @@ public:
   // False while a new master still collects the machines' inventories.
   virtual bool knowsEveryWormholeContainer(void) const { return true; }
   void appendNeuronWormholeContainers(Machine *machine);
+  // The current shares of new connections, if this master has any.
+  virtual void appendNeuronIngressWeights(Machine *) {}
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

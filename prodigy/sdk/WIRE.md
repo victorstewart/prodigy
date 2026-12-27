@@ -441,6 +441,8 @@ Payload length must be a multiple of 16 bytes.
 
 One frame carries at most 1024 pairs. The Neuron closes the stream on a larger one. Every SDK's publish and queue calls split more pairs into several frames, in order; the functions that build a single frame do not.
 
+Prodigy reads the metric `runtime.ingress.load.<udp|tcp>.<containerPort>` itself: how full the container is for that public port, in thousandths. It steers new connections by it and keeps no history of it. See [Shares of new connections](../docs/reference/configuration.md#shares-of-new-connections).
+
 #### `credentialsRefresh`
 
 Payload: empty, or raw `CredentialApplyAck` encoded with `PRDCAC01` (a resumption-only acknowledgement carries no TLS identity results)

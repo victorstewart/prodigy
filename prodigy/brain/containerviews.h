@@ -1,6 +1,7 @@
 #pragma once
 
 #include <prodigy/debug.h>
+#include <prodigy/ingress.weights.h>
 
 class DeploymentWork;
 
@@ -203,6 +204,24 @@ public:
   // accepts a current process. Not replicated: a successor master derives the
   // same verdict from its own machine-loss and inventory observations.
   bool switchboardAdmissionWithheld = false;
+  // Per wormhole: how full this copy says that port is, and the share of new
+  // connections the master gave it (prodigy/ingress.weights.h). Only the master
+  // uses it, and it stays in memory: reports repeat within seconds, and the
+  // Switchboards keep the last table through a failover. Times count from boot.
+  struct IngressShare
+  {
+    uint16_t containerPort = 0;
+    uint8_t layer4 = 0;
+    uint64_t metricKey = 0;
+    uint32_t permille = 0;
+    int64_t reportedAtMs = 0; // 0: never
+    uint16_t factor = ProdigyIngressFactor::neutral;
+  };
+  Vector<IngressShare> ingressShares;
+  // Whether it took new connections at the last look, and since when. Unset
+  // if it never did.
+  bool ingressOpen = false;
+  std::optional<int64_t> ingressOpenSinceMs;
   bool statefulTopologyCutoverReady = false;
   uint32_t statefulTopologyCutoverSourceEpoch = 0;
   uint32_t statefulTopologyCutoverTargetEpoch = 0;
@@ -804,6 +823,49 @@ public:
   {
     return (runtimeReady || wormholeRuntimeFailureSuppressedReady) && state != ContainerState::destroyed &&
            state != ContainerState::destroying;
+  }
+
+  // Whether new connections should come to this copy. One whose retirement is
+  // only planned serves on until its drain.
+  bool takesNewConnections(void) const
+  {
+    return servesPeers() && serviceState() == ContainerState::healthy && replacementTCPDrain == 0 && !switchboardAdmissionWithheld;
+  }
+
+  // One entry for each wormhole, in the same order.
+  Vector<IngressShare>& matchIngressShares(void)
+  {
+    const auto matches = [](const IngressShare& share, const Wormhole& wormhole) {
+      return share.containerPort == wormhole.containerPort && share.layer4 == wormhole.layer4;
+    };
+    if (std::equal(ingressShares.begin(), ingressShares.end(), wormholes.begin(), wormholes.end(), matches)) return ingressShares;
+    Vector<IngressShare> former = std::move(ingressShares);
+    ingressShares.clear();
+    for (const Wormhole& wormhole : wormholes)
+    {
+      IngressShare share = {};
+      share.containerPort = wormhole.containerPort;
+      share.layer4 = wormhole.layer4;
+      share.metricKey = ProdigyMetrics::runtimeIngressLoadKey(wormhole.layer4 == IPPROTO_UDP, wormhole.containerPort);
+      for (const IngressShare& held : former)
+        if (matches(held, wormhole)) share = held;
+      ingressShares.push_back(share);
+    }
+    return ingressShares;
+  }
+
+  // True if the metric is this copy's load on one of its own public ports.
+  // The caller has matched the shares.
+  bool applyIngressLoadMetric(uint64_t metricKey, uint64_t metricValue, int64_t nowMs)
+  {
+    for (IngressShare& share : ingressShares)
+    {
+      if (share.metricKey != metricKey) continue;
+      share.permille = uint32_t(std::min<uint64_t>(metricValue, 1000));
+      share.reportedAtMs = nowMs;
+      return true;
+    }
+    return false;
   }
 
   bool readyForSubscriptionPairingNotifications(void) const override
