@@ -23466,6 +23466,7 @@ LOCAL_RUNTIME
     DeploymentPlan plan {};
     Vector<MothershipDeferredServiceReference> deferredServiceReferences;
 
+    bool sawMachineTypes = false;
     bool sawSubnet = false;
     bool statefulSectionPresent = false;
     String applicationName = {};
@@ -25837,6 +25838,44 @@ LOCAL_RUNTIME
           }
 
           plan.advertisements.push_back(advertisement);
+        }
+      }
+      else if (key.equal("machineTypes"_ctv))
+      {
+        if (sawMachineTypes || !field.value.is_object())
+        {
+          deploymentFailure.assign("machineTypes must occur once as an object"_ctv);
+          return false;
+        }
+        sawMachineTypes = true;
+        bool sawAllowed = false, sawPreferred = false;
+        for (auto subfield : field.value.get_object())
+        {
+          const bool allowed = subfield.key == "allowed";
+          bool& seen = allowed ? sawAllowed : sawPreferred;
+          if ((!allowed && subfield.key != "preferred") || seen || !subfield.value.is_array())
+          {
+            deploymentFailure.assign("machineTypes accepts only allowed and preferred arrays, each at most once"_ctv);
+            return false;
+          }
+          seen = true;
+          auto& names = allowed ? plan.machineTypes.allowed : plan.machineTypes.preferred;
+          for (auto item : subfield.value.get_array())
+          {
+            std::string_view text;
+            if (names.size() == MachineTypePolicy::maximumNames || item.get(text) != simdjson::SUCCESS ||
+                text.empty() || text.size() > prodigyMachineBudgetSchemaMaximumBytes)
+            {
+              deploymentFailure.assign("machineTypes requires up to 16 names per list, each a string of 1 to 256 bytes"_ctv);
+              return false;
+            }
+            names.emplace_back().assign(text);
+          }
+        }
+        if (!plan.machineTypes.valid())
+        {
+          deploymentFailure.assign("machineTypes lists cannot repeat names and preferred must respect allowed"_ctv);
+          return false;
         }
       }
       else if (key.equal("panels"_ctv))
