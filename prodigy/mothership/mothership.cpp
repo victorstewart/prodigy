@@ -25159,7 +25159,7 @@ LOCAL_RUNTIME
             deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
           }
-          if (quicCidKeyRotationHoursWasSet && wormhole.isQuic == false)
+          if (mothershipResolveWormholeQuicCidKeyRotationHours(wormhole, quicCidKeyRotationHoursWasSet) == false)
           {
             basics_log("wormhole.quicCidKeyRotationHours requires wormhole.isQuic\n");
             deploymentFailure.assign("deployment request rejected"_ctv);
