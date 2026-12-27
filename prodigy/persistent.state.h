@@ -5422,6 +5422,18 @@ private:
     return true;
   }
 
+  // A nonzero version in the main store is a reference, never a first boot.
+  bool readReferencedSecrets(const char *columnFamily, const char *baseKey, uint64_t version,
+                             String& serialized, String *failure)
+  {
+    String key;
+    prodigyBuildPersistentSecretRecordKey(baseKey, version, key);
+    if (secretsDb.read(columnFamily, key, serialized, failure)) return true;
+    if (failure && *failure == "record not found"_ctv)
+      failure->snprintf<"the state is there, but its secrets are missing from {}. Restore the state and its matching secrets."_ctv>(secretsPath());
+    return false;
+  }
+
   template <typename SecretsRecord>
   bool loadSecretRecord(
       const char *columnFamily,
@@ -5431,11 +5443,8 @@ private:
       const char *failureMessage,
       String *failure = nullptr)
   {
-    String secretKey = {};
-    prodigyBuildPersistentSecretRecordKey(baseKey, version, secretKey);
-
     String serialized = {};
-    if (secretsDb.read(columnFamily, secretKey, serialized, failure) == false)
+    if (!readReferencedSecrets(columnFamily, baseKey, version, serialized, failure))
     {
       return false;
     }
@@ -5584,9 +5593,7 @@ public:
 
     if (stored.secretVersion != 0)
     {
-      String secretKey = {};
-      prodigyBuildPersistentSecretRecordKey(brainSnapshotKey, stored.secretVersion, secretKey);
-      if (!secretsDb.read(brainColumnFamily, secretKey, secretRecord, failure))
+      if (!readReferencedSecrets(brainColumnFamily, brainSnapshotKey, stored.secretVersion, secretRecord, failure))
       {
         clearSecrets();
         return false;
@@ -5929,21 +5936,12 @@ public:
                 std::memcmp(existingStoredRecord.data() + prefix, serialized.data() + prefix,
                             serialized.size() - prefix) == 0;
     bool ok = true;
-    if (same && previousVersion)
+    // A changed snapshot must not overwrite a broken reference either.
+    if (previousVersion)
     {
-      String key, priorSecrets, secretFailure;
-      prodigyBuildPersistentSecretRecordKey(brainSnapshotKey, previousVersion, key);
-      if (secretsDb.read(brainColumnFamily, key, priorSecrets, &secretFailure))
-        same = prodigyPersistentRawBytesEqual(priorSecrets, serializedSecrets);
-      else
-      {
-        same = false;
-        if (secretFailure.size() && secretFailure != "record not found"_ctv)
-        {
-          if (failure) *failure = secretFailure;
-          ok = false;
-        }
-      }
+      String priorSecrets;
+      ok = readReferencedSecrets(brainColumnFamily, brainSnapshotKey, previousVersion, priorSecrets, failure);
+      same = ok && same && prodigyPersistentRawBytesEqual(priorSecrets, serializedSecrets);
       Vault::secureClearString(priorSecrets);
     }
     else if (same) same = secrets.empty();
