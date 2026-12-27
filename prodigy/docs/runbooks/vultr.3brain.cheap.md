@@ -116,15 +116,15 @@ Not yet validated on a rented server. Use the same file with this machine schema
   "deployable": {
     "logicalCores": 10,
     "memoryMB": 27000,
-    "artifactMB": 85000,
-    "dataMB": 800000
+    "artifactMB": 125000,
+    "dataMB": 1600000
   }
 }
 ```
 
-`deployable` is the most that one new server of this type offers its containers: its cores and memory after Prodigy's own share (2 cores and 4 GiB), the space of `/containers`, and the space of the data mount. The values above are estimates for 12 threads, 32 GB, and a second disk of 960 GB. If any schema of the cluster has no `deployable`, the cluster replaces lost Brains but buys no machine for a workload.
+`deployable` is the most that one new server of this type offers its containers: its cores and memory after Prodigy's own share (2 cores and 4 GiB), the space of `/containers`, and the space of the data mount. The values above are estimates for 12 threads, 32 GB, and two disks of 960 GB. If any schema of the cluster has no `deployable`, the cluster replaces lost Brains but buys no machine for a workload.
 
-`os:2760` is Ubuntu 26.04 LTS, which ships Linux 7.0. Its root is ext4, so the plan must have a second, empty disk of at least 64 GiB. Prodigy formats that disk for `/containers` and `/mnt/prodigy-data`; see [Vultr bare metal](../iaas-adapters.md#vultr-bare-metal).
+`os:2760` is Ubuntu 26.04 LTS, which ships Linux 7.0. Its root is ext4. Prodigy joins the space that the system does not need on all disks into one volume for `/containers` and `/mnt/prodigy-data`, which takes one more restart on the first start; see [Vultr bare metal](../iaas-adapters.md#vultr-bare-metal).
 
 Allow up to an hour for each group of servers, and 20 minutes more for each server that has to restart to join the private network. The first server is created alone, and the others together after it. If creation fails, look for the server IDs that the error names, and check that the servers are gone. `removeCluster` finds servers by their cluster tag, also when the error names none. Bare metal costs far more per hour than the cloud shape above.
 

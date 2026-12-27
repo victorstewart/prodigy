@@ -41345,7 +41345,8 @@ public:
       if (!machine->isThisMachine)
         for (MachineDiskHardwareProfile& disk : machine->hardware.disks) disk.captures.clear();
       // A journaled retirement is durable, and a failure that the machine
-      // itself reported stays true.
+      // itself reported stays true. Failed storage is reported again.
+      if (prodigyStorageFailed(machine->hardwareFailureReport)) machine->hardwareFailureReport.clear();
       if (machine->state == MachineState::healthy || machine->state == MachineState::deploying ||
           machine->hardwareFailureReport.size() > 0 || machineIdentityIsRetiring(*machine)) continue;
       machine->state = MachineState::unknown;
@@ -45010,11 +45011,17 @@ public:
   Vector<ClusterMachine> removalsAwaitingMasterHandoff;
   TimeoutPacket removalMasterHandoff;
   bool removalMasterHandoffArmed = false;
+  bool localStorageFailed = false;
   constexpr static uint64_t removalMasterHandoffDelayMs = 500;
 
   void armMasterHandoffBeforeRemoval(const Vector<ClusterMachine>& removedMachines)
   {
     removalsAwaitingMasterHandoff = removedMachines;
+    armMasterHandoff();
+  }
+
+  void armMasterHandoff(void)
+  {
     if (removalMasterHandoffArmed || Ring::getRingFD() <= 0) return;
     removalMasterHandoffArmed = true;
     removalMasterHandoff.clear();
@@ -45033,6 +45040,61 @@ public:
     String refusal = {};
     if (!weAreMaster || !activeAddMachinesOperations.empty() || bundleUpdateOwnsMachineSet() || !removesThisMachine(removedMachines)) return;
     if (BrainView *target = selectMasterBeforeRemoval(removedMachines, refusal)) (void)handMasterRoleTo(target, "machine-removal");
+  }
+
+  BrainView *selectMasterOverFailedStorage(void)
+  {
+    if (bundleUpdateOwnsMachineSet() || !activeAddMachinesOperations.empty()) return nullptr;
+    return selectMasterHandoffPeer([](const BrainView *peer) { return peer->machine->hardwareFailureReport.empty(); });
+  }
+
+  // Its Neuron listed its containers on the current stream, to this master.
+  bool machineContainersReported(const Machine *machine) const
+  {
+    const auto inventory = containerRetirementInventoryByMachine.find(machine->uuid);
+    return !machine->stateUploadRequestPending && inventory != containerRetirementInventoryByMachine.end() &&
+           inventory->second.authorityEpoch == masterAuthorityEpoch && inventory->second.ioGeneration == machine->neuron.ioGeneration;
+  }
+
+  // Containers can no longer store anything on this machine, though it still
+  // answers. Its Neuron repeats that every minute. Nothing forces the loss
+  // yet, so the machine retires only once every database it hosts keeps a
+  // healthy majority without it, and so do the Brains: several machines that
+  // report this at once retire one after another. A master hands its role
+  // over first, and its successor hears the report again. The only Brain of a
+  // cluster never retires its own machine.
+  void retireMachineWithFailedStorage(Machine *machine, const String& report)
+  {
+    if (!isActiveMaster() || machineIdentityIsRetiring(*machine) || machine->state == MachineState::hardwareFailure ||
+        machine->state == MachineState::decommissioning) return;
+    String wait = {};
+    if (machine->isThisMachine)
+    {
+      const bool handover = selectMasterOverFailedStorage() != nullptr;
+      if (handover) wait.assign("another Brain takes over as master first"_ctv);
+      else wait.assign("no other Brain can take over as master yet"_ctv);
+      localStorageFailed = handover;
+      if (handover) armMasterHandoff();
+    }
+    else if (machine->state != MachineState::healthy || !machineContainersReported(machine)) wait.assign("its containers are not known yet"_ctv);
+    else if (std::any_of(machines.begin(), machines.end(), [&](const Machine *other) {
+               return other != nullptr && other != machine &&
+                      (other->state == MachineState::hardwareFailure || other->state == MachineState::decommissioning || machineIdentityIsRetiring(*other));
+             })) wait.assign("another machine is being retired"_ctv);
+    else if (osUpdateAwaitsBrains(machine, false)) wait.assign("the other Brains are not a majority yet"_ctv);
+    else wait = statefulDrainRefusal(machine, false, false);
+
+    machine->hardwareFailureReport.assign(report);
+    if (wait.size() == 0)
+    {
+      iaas->reportHardwareFailure(machine->uuid, machine->hardwareFailureReport);
+      handleMachineStateChange(machine, MachineState::hardwareFailure);
+      decommissionMachine(machine);
+      return;
+    }
+    machine->hardwareFailureReport.snprintf_add<"; its replacement waits: {}"_ctv>(wait);
+    basics_log("machine storage failure uuid=%llu private4=%u %.*s\n", (unsigned long long)machine->uuid, unsigned(machine->private4),
+               int(machine->hardwareFailureReport.size()), reinterpret_cast<const char *>(machine->hardwareFailureReport.data()));
   }
 
   // Empty when this Brain may carry out the removal itself.
@@ -45060,9 +45122,9 @@ public:
   // majority.  A constructive plan keeps the member until its copy is ready,
   // so it needs no majority without it.  `starting` also refuses while
   // another member's machine is itself not in service, because that member
-  // may leave next.  Forced losses (spot termination, hardware failure) never
-  // ask.
-  String statefulMemberMoveRefusal(const ContainerView *member, bool starting) const
+  // may leave next.  Without `copies` the member leaves before any plan could
+  // copy it.  Forced losses (spot termination, hardware failure) never ask.
+  String statefulMemberMoveRefusal(const ContainerView *member, bool starting, bool copies = true) const
   {
     String reason = {};
     if (member == nullptr || member->machine == nullptr || !ApplicationDeployment::statefulMemberLive(member)) return reason;
@@ -45092,6 +45154,8 @@ public:
             : statefulReseedRequired(other) ? "has a stale store"
             : other->inPlaceUpdateReceiptPending || other->statefulInPlaceUpdateOpen ? "is being updated"
             : !other->runtimeReady ? "is not runtime-ready"
+            : !copies && (other->machine == nullptr || other->machine->state != MachineState::healthy ||
+                          other->machine->hardwareFailureReport.size() > 0) ? "is on a machine that may be lost too"
             : starting && (other->machine == nullptr || other->machine->state != MachineState::healthy) ? "is on a machine that is not in service"
             : nullptr;
         if (weak == nullptr) ++whole;
@@ -45104,7 +45168,7 @@ public:
       uuid.assignItoh(blocker->uuid);
       reason.snprintf<"shard group {itoa} member {} {}"_ctv>(uint64_t(shardGroup), uuid, String(why));
     }
-    else if (!owner->second->plan.moveConstructively && whole * 2 <= statefulShardGroupReplicaCount)
+    else if (!(copies && owner->second->plan.moveConstructively) && whole * 2 <= statefulShardGroupReplicaCount)
     {
       reason.snprintf<"shard group {itoa} would keep {itoa} of {itoa} members, no healthy majority"_ctv>(
           uint64_t(shardGroup), uint64_t(whole), uint64_t(statefulShardGroupReplicaCount));
@@ -45113,13 +45177,13 @@ public:
   }
 
   // The first refusal among the machine's stateful members, or empty.
-  String statefulDrainRefusal(Machine *machine, bool starting) const
+  String statefulDrainRefusal(Machine *machine, bool starting, bool copies = true) const
   {
     for (const auto& [deploymentID, members] : machine->containersByDeploymentID)
     {
       (void)deploymentID;
       for (const ContainerView *member : members)
-        if (String reason = statefulMemberMoveRefusal(member, starting); reason.size() > 0) return reason;
+        if (String reason = statefulMemberMoveRefusal(member, starting, copies); reason.size() > 0) return reason;
     }
     return {};
   }
@@ -46710,6 +46774,10 @@ public:
         {
           removalMasterHandoffArmed = false;
           handOffMasterBeforeRemoval();
+          if (std::exchange(localStorageFailed, false) && weAreMaster)
+          {
+            if (BrainView *target = selectMasterOverFailedStorage()) (void)handMasterRoleTo(target, "storage-failure");
+          }
           break;
         }
       case BrainTimeoutFlags::leavingMachinesRecheck:
@@ -73168,6 +73236,9 @@ public:
           recoverDeploymentsAfterNeuronState();
           traceUpdateSelfWorkerStage("inventory-dispatch-before-update-fence", neuron->machine);
           noteWorkerStateUpload(neuron);
+          // Its storage may work again since it came back. Otherwise it says so.
+          if (neuron->machine->state != MachineState::hardwareFailure && prodigyStorageFailed(neuron->machine->hardwareFailureReport))
+            neuron->machine->hardwareFailureReport.clear();
           maybeQueueUpdateSelfFollowerTransition();
           maybeRelinquishMasterForUpdateSelf();
           if (localBundleInventoryMatches(neuron->machine, reportedMachineContainerUUIDs))
@@ -73192,6 +73263,11 @@ public:
           if (String reason = {}; prodigyOSUpdateNotStarted(report, reason))
           {
             retryOSUpdateNotStarted(machine, reason);
+            break;
+          }
+          if (prodigyStorageFailed(report))
+          {
+            retireMachineWithFailedStorage(machine, report);
             break;
           }
 

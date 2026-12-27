@@ -171,7 +171,7 @@ private:
                 peer.tag = other.tag;
                 peer.linkUp = peerLinkUp;
                 peer.lastHeardMs = peerLinkUp ? 20 : 90'000;
-                ProdigyFleetReplicationProgress progress = {7, 0, own->tag, other.tag, ProdigyCousinStreamState::streaming, 4096, 15};
+                ProdigyFleetReplicationProgress progress = {7, 0, own->tag, other.tag, ProdigyCousinStreamState::streaming, 4096, 90'000};
                 reply.progress.push_back(progress);
               }
           }

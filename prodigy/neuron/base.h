@@ -52,11 +52,14 @@ static inline bool prodigyBGPIPv6ReadinessRetryEligible(
          attempts < prodigyBGPIPv6ReadinessRetryMaximumAttempts;
 }
 
-// A Neuron that could not begin an OS update says so in a
-// NeuronTopic::hardwareFailure report with this prefix: no command ran and the
-// machine is as it was. A Brain older than the prefix takes it for a hardware
-// failure, as it did before.
+// A NeuronTopic::hardwareFailure report with one of these prefixes says that
+// the machine still works, and why its Brain has to act. A Brain older than
+// the prefix takes it for a hardware failure.
+//
+// No update command ran, and the machine is as it was:
 constexpr static char prodigyOSUpdateNotStartedPrefix[] = "OS update not started: ";
+// Containers can no longer store anything here:
+constexpr static char prodigyStorageFailurePrefix[] = "container storage failed: ";
 
 static inline void prodigyOSUpdateNotStartedReport(const String& reason, String& report)
 {
@@ -64,14 +67,31 @@ static inline void prodigyOSUpdateNotStartedReport(const String& reason, String&
   report.append(reason);
 }
 
+static inline void prodigyStorageFailureReport(const String& reason, String& report)
+{
+  report.assign(prodigyStorageFailurePrefix);
+  report.append(reason);
+}
+
+template <uint64_t N>
+static inline bool prodigyReportHasPrefix(const String& report, const char (&prefix)[N])
+{
+  return report.size() >= N - 1 && memcmp(report.data(), prefix, N - 1) == 0;
+}
+
 // Leaves the reason alone in reason when the report is one.
 static inline bool prodigyOSUpdateNotStarted(const String& report, String& reason)
 {
   constexpr uint64_t prefixBytes = sizeof(prodigyOSUpdateNotStartedPrefix) - 1;
-  if (report.size() < prefixBytes || memcmp(report.data(), prodigyOSUpdateNotStartedPrefix, prefixBytes) != 0) return false;
+  if (!prodigyReportHasPrefix(report, prodigyOSUpdateNotStartedPrefix)) return false;
   reason.clear();
   reason.append(report.data() + prefixBytes, report.size() - prefixBytes);
   return true;
+}
+
+static inline bool prodigyStorageFailed(const String& report)
+{
+  return prodigyReportHasPrefix(report, prodigyStorageFailurePrefix);
 }
 
 static inline uint32_t prodigyBGPIPv6ReadinessRetryDelayMs(uint32_t attempts)

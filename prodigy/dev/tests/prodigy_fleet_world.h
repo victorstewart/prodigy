@@ -210,13 +210,14 @@ struct Cluster final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks
     prodigyComputeSHA256Hex(blob, sha256);
     images[text(sha256)] = blob;
   }
-  void wrote(uint8_t toTag, uint64_t behind)
+  void wrote(uint8_t toTag, uint64_t behind, uint64_t oldestMs = 0)
   {
     for (uint32_t group = 0; group < shardGroups; ++group)
     {
       ProdigyFleetReportedProgress& report = written[(group << 8) | toTag];
       report.progress.state = ProdigyCousinStreamState::streaming;
       report.progress.bytesBehind = behind;
+      report.progress.oldestWaitingMs = oldestMs;
       report.reportedAtMs = nowMs();
     }
   }

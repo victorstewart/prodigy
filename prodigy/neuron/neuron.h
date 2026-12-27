@@ -56,6 +56,7 @@
 #include <prodigy/neuron/containers.h>
 #include <prodigy/neuron/primary.balancer.handoff.h>
 #include <prodigy/neuron/runtime.bpf.upgrade.h>
+#include <prodigy/neuron/storage.check.h>
 #include <prodigy/neuron/worker.bundle.exec.carrier.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/bundle.upgrade.h>
@@ -1162,6 +1163,16 @@ protected:
   // Only the worker uses it, and there is one at a time.
   std::shared_ptr<ProdigyDiskWearReader> diskWearReader = std::make_shared<ProdigyDiskWearReader>();
   NeuronWake *diskWearWake = nullptr;
+
+  // Container storage is checked off the ring, because a failing disk can
+  // block whoever touches it.
+  NeuronWake *storageCheckWake = nullptr;
+  std::shared_ptr<ProdigyStorageCheckHandoff> storageCheckHandoff;
+  int64_t storageCheckStartedMs = 0;
+  bool storageCheckHangLogged = false;
+  ProdigyStorageHealth storageHealth;
+  int64_t storageFailureReportedMs = 0;
+  uint64_t storageFailureReportedOn = 0;
 
   struct ContainerMetricSampleState {
 
@@ -3253,6 +3264,87 @@ protected:
     constexpr int64_t maximumDelayMs = 7LL * 24LL * 60LL * 60LL * 1000LL;
     internetBenchmarkWake = new NeuronWake(*this, &Neuron::internetBenchmarkWake, &Neuron::driveInternetBenchmarkNow,
                                            uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
+  }
+
+  // Take the last check's results, start the next one, and report a failure
+  // that stands. A check that hangs holds up only the next one.
+  void driveStorageCheck(void)
+  {
+    const int64_t nowMs = internetBenchmarkClockMs();
+    bool running = storageCheckHandoff != nullptr;
+    if (running)
+    {
+      const std::shared_ptr<ProdigyStorageCheckHandoff> handoff = storageCheckHandoff;
+      std::lock_guard<std::mutex> lock(handoff->mutex);
+      if (handoff->ready)
+      {
+        for (const ProdigyStorageCheckResult& result : handoff->results) storageHealth.note(result);
+        storageCheckHandoff.reset();
+        storageCheckHangLogged = false;
+        running = false;
+      }
+    }
+    if (running && !storageCheckHangLogged && nowMs - storageCheckStartedMs >= 60'000)
+    {
+      storageCheckHangLogged = true;
+      basics_log("neuron container storage check does not return: a disk may be hanging\n");
+    }
+    if (!running)
+    {
+      storageCheckStartedMs = nowMs;
+      startStorageCheckWorker();
+    }
+    reportStorageFailure(nowMs);
+    if (storageCheckWake == nullptr && Ring::getRingFD() > 0)
+    {
+      storageCheckWake = new NeuronWake(*this, &Neuron::storageCheckWake, &Neuron::driveStorageCheck, prodigyStorageCheckIntervalMs);
+    }
+  }
+
+  virtual void startStorageCheckWorker(void)
+  {
+    Vector<String> paths = {};
+    ContainerManager::collectConfiguredContainerStorageMountPaths(paths);
+    paths.push_back(String(ContainerStoreRoot::containers()));
+    auto handoff = std::make_shared<ProdigyStorageCheckHandoff>();
+    storageCheckHandoff = handoff;
+    std::thread([handoff, paths = std::move(paths)]() {
+      Vector<ProdigyStorageCheckResult> results = {};
+      for (const String& path : paths)
+      {
+        ProdigyStorageCheckResult& result = results.emplace_back();
+        result.path.assign(path);
+        result.error = prodigyCheckStorage(path);
+      }
+      std::lock_guard<std::mutex> lock(handoff->mutex);
+      handoff->results = std::move(results);
+      handoff->ready = true;
+    }).detach();
+  }
+
+  // Said again to every new master, and every minute, because the master may
+  // have to wait before it can spare this machine.
+  void reportStorageFailure(int64_t nowMs)
+  {
+    String path = {};
+    int error = 0;
+    if (!storageHealth.failure(path, error) || brain == nullptr || !streamIsActive(brain)) return;
+    if (storageFailureReportedOn == brain->ioGeneration && nowMs - storageFailureReportedMs < prodigyStorageFailureRepeatMs) return;
+    storageFailureReportedOn = brain->ioGeneration;
+    storageFailureReportedMs = nowMs;
+
+    String reason = {};
+    reason.snprintf<"{}: {}"_ctv>(path, String(strerror(error)));
+    for (const MachineDiskHardwareProfile& disk : hardwareProfile.disks)
+    {
+      if (!disk.mountPath.equals(path) || prodigyDiskIsContainerStorageFilesystem(disk)) continue;
+      reason.snprintf_add<", disk {} {} {}"_ctv>(disk.name, disk.model, disk.serial);
+    }
+    String report = {};
+    prodigyStorageFailureReport(reason, report);
+    basics_log("neuron %.*s\n", int(report.size()), reinterpret_cast<const char *>(report.data()));
+    Message::construct(brain->wBuffer, NeuronTopic::hardwareFailure, report);
+    Ring::queueSend(brain);
   }
 
   // Artifact downloads are the Neuron's own bulk link traffic; never measure
@@ -7548,6 +7640,7 @@ public:
     resetDeferredHardwareInventoryRetry();
     abandonNeuronWake(&Neuron::internetBenchmarkWake);
     abandonNeuronWake(&Neuron::diskWearWake);
+    abandonNeuronWake(&Neuron::storageCheckWake);
     asyncOperationLifetime.reset();
     bgpConfigurationRefresh.reset();
     // Cancel HostTask awaiters before their retained containers or this Ring
@@ -8069,6 +8162,7 @@ public:
     const char *devMode = std::getenv("PRODIGY_DEV_MODE");
     diskWearEnabled = devMode == nullptr || std::strcmp(devMode, "1") != 0;
     beginDeferredHardwareInventoryCollection();
+    driveStorageCheck();
   }
 
   void sendOrQueue(NeuronTopic topic, const String& payload)
@@ -11584,6 +11678,9 @@ protected:
       }
     }
     if (streamIsActive(brain)) Ring::queueSend(brain);
+    // A master drops an earlier storage report when it reads this inventory.
+    storageFailureReportedOn = 0;
+    reportStorageFailure(internetBenchmarkClockMs());
   }
 
   // The container may still use a generation that this Neuron has replaced,

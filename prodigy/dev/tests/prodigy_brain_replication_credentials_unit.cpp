@@ -13837,6 +13837,141 @@ static void testOSUpdateWaitsForStatefulGroups(TestSuite& suite)
   }
 }
 
+static void reportStorageFailure(ResumableAddMachinesBrain& brain, Machine& machine)
+{
+  String buffer = {};
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(buffer, NeuronTopic::hardwareFailure,
+      "container storage failed: /mnt/prodigy-data: Input/output error"_ctv));
+}
+
+static void noteContainersReported(OSUpdateStatefulGroupFixture& fx)
+{
+  for (Machine& machine : fx.machines)
+  {
+    auto& inventory = fx.brain.containerRetirementInventoryByMachine[machine.uuid];
+    inventory.authorityEpoch = fx.brain.masterAuthorityEpoch;
+    inventory.ioGeneration = machine.neuron.ioGeneration;
+  }
+}
+
+// A machine whose storage failed still answers, so it retires only when each
+// group on it, and the Brains, keep a majority without it.
+static void testFailedStorageRetiresOneSpareMachineAtATime(TestSuite& suite)
+{
+  for (bool moveConstructively : {false, true})
+  {
+    OSUpdateStatefulGroupFixture fx(moveConstructively);
+    TrackingBrainIaaS iaas = {};
+    fx.brain.iaas = &iaas;
+    fx.brain.holdRuntimePersistence = true;
+    noteContainersReported(fx);
+    Machine& failed = fx.machines[0];
+    fx.members[1]->runtimeReady = false;
+    reportStorageFailure(fx.brain, failed);
+    suite.expect(failed.state == MachineState::healthy && !fx.brain.machineRetirementPersistencePending && iaas.reportHardwareFailureCalls == 0 &&
+                     fx.says(failed.hardwareFailureReport, "Input/output error; its replacement waits: shard group"),
+                 "failed_storage_waits_for_the_rest_of_a_stateful_group");
+    fx.members[1]->runtimeReady = true;
+    reportStorageFailure(fx.brain, failed);
+    suite.expect(failed.state == MachineState::hardwareFailure && fx.brain.machineRetirementPersistencePending &&
+                     iaas.reportHardwareFailureCalls == 1 && iaas.lastReportedHardwareFailureUUID == failed.uuid,
+                 "failed_storage_retires_a_machine_that_every_group_can_spare");
+    reportStorageFailure(fx.brain, failed);
+    suite.expect(iaas.reportHardwareFailureCalls == 1, "repeated_storage_failure_is_handled_once");
+    fx.brain.finishRuntimePersistence(false);
+    fx.brain.iaas = nullptr;
+  }
+  // Two machines report at once. The second is still needed: its group would
+  // keep one copy, and the first machine is not gone yet.
+  for (uint32_t members : {3, 0})
+  {
+    OSUpdateStatefulGroupFixture fx(true, members);
+    TrackingBrainIaaS iaas = {};
+    fx.brain.iaas = &iaas;
+    fx.brain.holdRuntimePersistence = true;
+    noteContainersReported(fx);
+    for (Machine& machine : fx.machines) reportStorageFailure(fx.brain, machine);
+    suite.expect(fx.machines[0].state == MachineState::hardwareFailure && fx.machines[1].state == MachineState::healthy &&
+                     fx.machines[2].state == MachineState::healthy && iaas.reportHardwareFailureCalls == 1 &&
+                     fx.says(fx.machines[1].hardwareFailureReport, "another machine is being retired"),
+                 "machines_with_failed_storage_retire_one_after_another");
+    fx.brain.finishRuntimePersistence(false);
+    fx.brain.iaas = nullptr;
+  }
+  {
+    OSUpdateStatefulGroupFixture fx(true);
+    TrackingBrainIaaS iaas = {};
+    fx.brain.iaas = &iaas;
+    reportStorageFailure(fx.brain, fx.machines[0]);
+    suite.expect(fx.machines[0].state == MachineState::healthy && fx.says(fx.machines[0].hardwareFailureReport, "containers are not known yet"),
+                 "failed_storage_waits_for_the_machines_container_list");
+    noteContainersReported(fx);
+    reportStorageFailure(fx.brain, fx.machines[1]);
+    suite.expect(fx.machines[1].state == MachineState::healthy && iaas.reportHardwareFailureCalls == 0 &&
+                     fx.says(fx.machines[1].hardwareFailureReport, "may be lost too"),
+                 "failed_storage_does_not_count_a_copy_on_another_failed_machine");
+    fx.brain.iaas = nullptr;
+  }
+  {
+    OSUpdateStatefulGroupFixture fx(true, 1);
+    noteContainersReported(fx);
+    TrackingBrainIaaS iaas = {};
+    fx.brain.iaas = &iaas;
+    reportStorageFailure(fx.brain, fx.machines[0]);
+    suite.expect(fx.machines[0].state == MachineState::healthy && iaas.reportHardwareFailureCalls == 0 &&
+                     fx.says(fx.machines[0].hardwareFailureReport, "no healthy majority"),
+                 "failed_storage_never_gives_up_a_lone_member");
+    fx.brain.iaas = nullptr;
+  }
+}
+
+// The machine of a cluster's only Brain stays, and any other master hands its
+// role over before its machine can retire.
+static void testMasterWithFailedStorageHandsOver(TestSuite& suite)
+{
+  for (bool alone : {true, false})
+  {
+    OSUpdateStatefulGroupFixture fx(false);
+    ScopedSocketPair peerSocket = {};
+    if (!suite.require(peerSocket.create(suite, "failed_storage_handoff_creates_peer_socket"), "failed_storage_handoff_socket")) return;
+    TrackingBrainIaaS iaas = {};
+    fx.brain.iaas = &iaas;
+    fx.brain.nBrains = alone ? 1 : 2;
+    fx.brain.hasCompletedInitialMasterElection = true;
+    fx.machines[0].isThisMachine = true;
+    BrainView peer = {};
+    peer.machine = &fx.machines[1];
+    peer.uuid = fx.machines[1].uuid;
+    peer.boottimens = 100;
+    peer.registrationFresh = true;
+    peer.connected = true;
+    peer.isFixedFile = true;
+    peer.fslot = peerSocket.adoptLeftIntoFixedFileSlot();
+    fx.machines[1].runtimeReady = true;
+    fx.machines[1].brain = &peer;
+    fx.brain.brains.insert(&peer);
+    TestNeuron selfNeuron = {};
+    selfNeuron.uuid = fx.machines[0].uuid;
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &selfNeuron;
+    reportStorageFailure(fx.brain, fx.machines[0]);
+    suite.expect(fx.brain.weAreMaster && fx.machines[0].state == MachineState::healthy && iaas.reportHardwareFailureCalls == 0 &&
+                     fx.brain.localStorageFailed == !alone &&
+                     fx.says(fx.machines[0].hardwareFailureReport, alone ? "no other Brain can take over" : "another Brain takes over"),
+                 "failed_storage_never_retires_the_masters_own_machine");
+    TimeoutPacket packet = {};
+    packet.flags = uint64_t(BrainTimeoutFlags::removalMasterHandoff);
+    fx.brain.dispatchTimeout(&packet);
+    uint128_t successor = 0;
+    suite.expect(fx.brain.weAreMaster == alone && extractQueuedRelinquishTarget(peer, successor) == !alone,
+                 "a_master_with_failed_storage_hands_its_role_over");
+    thisNeuron = previousNeuron;
+    fx.brain.brains.erase(&peer);
+    fx.machines[1].brain = nullptr;
+    fx.brain.iaas = nullptr;
+  }
+}
+
 // The local master hands off only to let its own machine update, so it stays
 // master while that update has to wait.
 static void testOSUpdateLocalMasterWaitsForStatefulGroup(TestSuite& suite)
@@ -13967,6 +14102,8 @@ static void testOSUpdateDrains(TestSuite& suite)
   testOSUpdateDrainWaitsForCurrentStream(suite);
   testOSUpdateWaitsForStatefulGroups(suite);
   testOSUpdateLocalMasterWaitsForStatefulGroup(suite);
+  testFailedStorageRetiresOneSpareMachineAtATime(suite);
+  testMasterWithFailedStorageHandsOver(suite);
 }
 
 static void testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(TestSuite& suite)

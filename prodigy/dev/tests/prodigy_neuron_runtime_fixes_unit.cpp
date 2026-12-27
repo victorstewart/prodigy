@@ -180,6 +180,10 @@ static bool runRingUntil(const std::function<bool()>& done, uint64_t guardMs)
 // whose network restore outcome the test chooses. Nothing touches the host.
 class RetainedRestoreNeuron final : public Neuron {
 public:
+  using Neuron::internetBenchmarkClockMs;
+  using Neuron::queueNeuronStateUpload;
+  using Neuron::reportStorageFailure;
+  using Neuron::storageHealth;
   String root = {};
   bool restore = false;
   // Whether a failed restore blames the container itself (else the host).
@@ -289,6 +293,13 @@ public:
   }
 
   void attachIdleBrain(void) { brain = new NeuronBrainControlStream(); }
+  // Connected, with a send under way, so further messages only queue.
+  void attachBusyBrain(void)
+  {
+    attachIdleBrain();
+    brain->fslot = 1;
+    brain->isFixedFile = brain->connected = brain->pendingSend = true;
+  }
   String brainOutput(void) const
   {
     String sent = {};
@@ -1328,6 +1339,56 @@ static void testHardwareFailureReportCarriesPayload(TestSuite& suite)
                              message->topic, message->args, message->terminal()),
                "the hardware failure frame passes Brain's validator");
   neuron.detachBrain();
+}
+
+// A failure stands after three checks in a row, and only what a filesystem
+// answers after its disk failed counts.
+static void testFailedContainerStorageIsReported(TestSuite& suite)
+{
+  RetainedRestoreNeuron neuron = {};
+  neuron.attachBusyBrain();
+  const auto rounds = [&](int error, uint32_t count) {
+    for (uint32_t index = 0; index < count; ++index) neuron.storageHealth.note({"/mnt/prodigy-data"_ctv, error});
+    neuron.reportStorageFailure(1'000);
+    return neuron.brainOutput();
+  };
+  suite.expect(rounds(ENOSPC, 5).empty() && rounds(EROFS, 5).empty(), "a full or never writable mount is not a failed disk");
+  suite.expect(rounds(EIO, 2).empty() && rounds(0, 1).empty() && rounds(EIO, 2).empty(), "storage that works again is not a failed disk");
+  const String sent = rounds(EIO, 1);
+  Message *message = reinterpret_cast<Message *>(const_cast<uint8_t *>(sent.data()));
+  String report = {};
+  if (sent.size() >= sizeof(Message))
+  {
+    uint8_t *args = message->args;
+    Message::extractToString(args, report);
+  }
+  suite.expect(report.size() > 0 && prodigyStorageFailed(report) && message->topic == uint16_t(NeuronTopic::hardwareFailure) &&
+                   ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+               "three storage errors in a row are reported to Brain");
+  const uint64_t once = neuron.brainOutput().size();
+  neuron.reportStorageFailure(2'000);
+  const uint64_t again = neuron.brainOutput().size();
+  neuron.reportStorageFailure(1'000 + prodigyStorageFailureRepeatMs);
+  suite.expect(again == once && neuron.brainOutput().size() > once, "a storage failure is repeated every minute");
+  neuron.brain->wBuffer.clear();
+  neuron.queueNeuronStateUpload();
+  const String upload = neuron.brainOutput();
+  suite.expect(std::string_view(reinterpret_cast<const char *>(upload.data()), upload.size()).find("container storage failed: ") != std::string_view::npos,
+               "a storage failure follows every inventory");
+  neuron.brain->wBuffer.clear();
+  neuron.reportStorageFailure(neuron.internetBenchmarkClockMs() + prodigyStorageFailureRepeatMs);
+  suite.expect(!neuron.brainOutput().empty(), "a storage failure is still repeated after an inventory");
+  neuron.detachBrain();
+
+  char root[] = "/tmp/prodigy-storage-check-XXXXXX";
+  if (!suite.require(mkdtemp(root) != nullptr, "storage check directory")) return;
+  const std::string mount = root;
+  suite.expect(prodigyCheckStorage(String(root)) == 0 && ::access((mount + "/.prodigy").c_str(), F_OK) != 0,
+               "a mount without container storage is not written to");
+  std::filesystem::create_directory(mount + "/.prodigy");
+  suite.expect(prodigyCheckStorage(String(root)) == 0 && std::filesystem::file_size(mount + "/.prodigy/storage-check") == 4096,
+               "container storage is checked with a flushed write");
+  std::filesystem::remove_all(mount);
 }
 
 // A container frame larger than any container topic allows is refused when
@@ -2567,6 +2628,7 @@ int main()
   testGrownStorageKeepsItsDeviceLayout(suite);
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
   testHardwareFailureReportCarriesPayload(suite);
+  testFailedContainerStorageIsReported(suite);
   testOversizedContainerFrameIsRefused(suite);
   testUnauthenticatedAcceptKeepsBrainStream(suite);
   testRuntimeBPFJournalRecordsItsBoot(suite);
