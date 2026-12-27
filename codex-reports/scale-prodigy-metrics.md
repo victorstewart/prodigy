@@ -1,8 +1,8 @@
 # Brain snapshots and metric history
 
-**Result** — Partly done. Linux qualification remains open.
+**Result** — Partly done. All seven Linux suites passed after the fixture fixes. All seven rule reversals failed as expected. Tick timing remains deferred.
 
-**Branch** — prodigy `codex/scale-prodigy-metrics`, base `2142fe61378ff58065106170e8e5b00d5acb2c89`, last implementation commit `1e6635ad`.
+**Branch** — prodigy `codex/scale-prodigy-metrics`, base `2142fe61378ff58065106170e8e5b00d5acb2c89`, last production commit `1e6635ad`, last test commit `e5cb239b`.
 
 ## Findings and changes
 
@@ -22,7 +22,149 @@ On macOS arm64, `git diff --check 2142fe61` exited 0 with no output. `git grep -
 
 ## Not done and recommendation
 
-Another session owns the one Linux guest. Neither the seven unit programs at the parent and branch, nor the seven mutation runs, nor the 1,000 and 10,000 container charge and tick measurements have run yet. Run focused persistence and replication selectors and obtain idle-machine timings before deciding whether to replace the per-tick scan. No performance claim. No other bugs observed outside this scope.
+Tick timings at 1,000 and 10,000 containers are reserved for a separate idle-machine turn. Use them to decide whether to replace the scan. No performance claim or unrelated issue.
+
+## Linux verification
+
+On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. Each revision used a separate source archive under `$B/src` and a separate build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
+
+```sh
+export CC=clang CXX=clang++ CMAKE_BUILD_PARALLEL_LEVEL=6 CARGO_BUILD_JOBS=6 MAKEFLAGS=-j6 DEPOS_LINUX_ISOLATION=host
+cmake -S "$B/src/prodigy/dev" -B "$B/build" -GNinja \
+  -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics \
+  -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$B/lb" -DDEPOS_ROOT="$B/depos-root" \
+  -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$B/release-depofiles" \
+  -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release -DPROJECT_ENABLE_TESTS=ON \
+  -DPRODIGY_DEV_BASICS_SOURCE_MODE=LOCAL
+# In each test namespace, from "$B/build", with the unit name in $unit.
+# A suffix after ".unit" or "_unit" gives PRODIGY_TEST_ONLY. Otherwise it was unset.
+bash "$B/src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$B/build/$unit"
+```
+
+```sh
+suite="prodigy_async_persistence_unit prodigy_runtime_persistence_unit prodigy_brain_replication_credentials_unit prodigy_deployments_unit prodigy_metrics_unit prodigy_brain_async_authority_unit prodigy_brain_master_uuid_unit"
+# b0 d70301cf
+ninja -C "$B/build" -j6 -k0 $suite
+ninja -C "$B/build" -j6 -k0 prodigy_pingpong_container_artifact
+# main0 0e3aa595
+ninja -C "$B/build" -j6 -k0 $suite prodigy_pingpong_container_artifact
+# b0base 2142fe61
+ninja -C "$B/build" -j6 -k0 prodigy_brain_replication_credentials_unit prodigy_pingpong_container_artifact
+# b0 fix e5cb239b
+ninja -C "$B/build" -j6 -k0 prodigy_brain_replication_credentials_unit
+```
+
+The first unrestricted six-job build stalled under memory pressure and was interrupted (137). No tests ran in that guest. The above configurations and builds all exited 0 on the retry. `nm -C "$B/build/$unit" | grep -wE '(mi_malloc|malloc)$'` showed matching symbol addresses for all seven branch programs. Test output summaries follow. The fix prefix identifies the focused reruns and final affected suite.
+
+```text
+main0 prodigy_async_persistence_unit exit=0
+main0 prodigy_runtime_persistence_unit exit=0
+main0 prodigy_brain_replication_credentials_unit exit=0
+main0 prodigy_deployments_unit exit=0
+main0 prodigy_metrics_unit exit=0
+main0 prodigy_brain_async_authority_unit exit=0
+ASYNC_AUTHORITY_RESULT failed_scenarios=0
+main0 prodigy_brain_master_uuid_unit exit=0
+b0base prodigy_brain_replication_credentials_unit.credential-fixture-repairs exit=1
+FAIL: replicate_metrics_snapshot_imports_samples
+b0base prodigy_brain_replication_credentials_unit.authority-persistence-retry exit=1
+FAIL: authority_persistence_tls_retry_keeps_live_publication_closed_until_durable
+FAIL: authority_persistence_tls_retry_durability_precedes_lifecycle_publication
+FAIL: authority_persistence_tls_durable_retry_allows_exact_live_epoch_publication
+AUTHORITY_PERSISTENCE_RETRY_RESULT failed_assertions=3
+b0base prodigy_brain_replication_credentials_unit exit=1
+FAIL: replicate_metrics_snapshot_imports_samples
+FAIL: authority_persistence_tls_retry_keeps_live_publication_closed_until_durable
+FAIL: authority_persistence_tls_retry_durability_precedes_lifecycle_publication
+FAIL: authority_persistence_tls_durable_retry_allows_exact_live_epoch_publication
+b0 prodigy_async_persistence_unit exit=0
+b0 prodigy_runtime_persistence_unit exit=0
+b0 prodigy_brain_replication_credentials_unit exit=1
+FAIL: replicate_metrics_snapshot_imports_samples
+FAIL: authority_persistence_tls_retry_keeps_live_publication_closed_until_durable
+FAIL: authority_persistence_tls_retry_durability_precedes_lifecycle_publication
+FAIL: authority_persistence_tls_durable_retry_allows_exact_live_epoch_publication
+b0 prodigy_deployments_unit exit=0
+b0 prodigy_metrics_unit exit=0
+b0 prodigy_brain_async_authority_unit exit=0
+ASYNC_AUTHORITY_RESULT failed_scenarios=0
+b0 prodigy_brain_master_uuid_unit exit=0
+b0 prodigy_runtime_persistence_unit.metric-history-bounds exit=0
+b0 prodigy_runtime_persistence_unit.container-health-save exit=0
+b0 prodigy_brain_replication_credentials_unit.mesh-pairing-authority exit=0
+MESH_PAIRING_AUTHORITY_RESULT passed=247 failed=0
+b0 prodigy_brain_replication_credentials_unit.credential-fixture-repairs exit=1
+FAIL: replicate_metrics_snapshot_imports_samples
+b0 prodigy_brain_replication_credentials_unit.authority-persistence-retry exit=1
+FAIL: authority_persistence_tls_retry_keeps_live_publication_closed_until_durable
+FAIL: authority_persistence_tls_retry_durability_precedes_lifecycle_publication
+FAIL: authority_persistence_tls_durable_retry_allows_exact_live_epoch_publication
+AUTHORITY_PERSISTENCE_RETRY_RESULT failed_assertions=3
+b0 fix-prodigy_brain_replication_credentials_unit.credential-fixture-repairs exit=0
+b0 fix-prodigy_brain_replication_credentials_unit.authority-persistence-retry exit=0
+AUTHORITY_PERSISTENCE_RETRY_RESULT failed_assertions=0
+b0 fix-prodigy_brain_replication_credentials_unit exit=0
+ProdigyBrain snapshots leave out metric history: series=2800 samples=2800 charge=72574256 limit=67108864
+ProdigyBrain snapshots again hold metric history: series=1800 samples=1800 charge=46580112 limit=50331648
+```
+
+All four failures reproduced at the feature base and none at its parent. Both fixture mismatches date to 2142fe61 (2026-12-27), fixed in e5cb239b. The filter check ran after a cull removed its CPU plan, so the follower correctly accepted both recent keys. The authority check constructed an unrecorded healthy container. The next tick queued a health write ahead of the expected receipt. The test now restores the plan for filtering and starts the authority case with health already recorded. No assertions or production behavior changed.
+
+### Rule checks
+
+Each run used a separate disposable source copy. Recompiled the affected unit with the compilation database flags plus `-O0 -g0 -fno-lto`, then linked with its Ninja link command and the replacement object, keeping the installed fixtures intact. The first scratch link recipe stopped before compiling because the object path in the database was absolute. Normalizing it to Ninja's relative path fixed the recipe. The original source blob was restored and matched with `git hash-object` after each change. `git diff --check 2142fe61` exited 0. The changes were to allow the entire budget, remove the lower re-entry threshold, retain all keys, always retain the maximum window, ignore lost health, omit retry and allow a second pending save, respectively.
+
+```sh
+# Temporary scripts, with $D the disposable copy and $n the rule number.
+python3 mutate.py "$D/src" "$n"
+python3 relink.py "$B/build" "$D/src" "$unit" "$D/$unit"
+# Runtime persistence for 1–4 metric-history-bounds, 5 container-health-save.
+# Replication for 6–7 mesh-pairing-authority.
+PRODIGY_TEST_ONLY="$selector" bash "$D/src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$D/$unit"
+```
+
+```text
+1 budget share exit=1
+FAIL: metric_budget_does_not_alternate_near_its_limit
+2 hysteresis exit=1
+FAIL: metric_budget_does_not_alternate_near_its_limit
+3 key filter exit=1
+FAIL: metric_history_leaves_out_keys_that_nobody_reads
+FAIL: metric_history_leaves_out_empty_histogram_buckets
+FAIL: metric_history_import_and_trim_apply_each_retention
+4 retention exit=1
+FAIL: follower_metric_ingestion_expires_history_before_snapshot_without_autoscaling
+FAIL: follower_metric_retention_preserves_recent_instance_and_fleet_samples
+FAIL: metric_save_and_trim_continue_after_the_clock_steps_back
+FAIL: metric_retention_is_twice_the_longest_lookback_within_its_bounds
+FAIL: metric_history_import_and_trim_apply_each_retention
+5 loss of health exit=1
+FAIL: lost_container_health_reaches_the_store_without_metrics
+6 retry after failure exit=1
+FAIL: container_records_retry_a_failed_save
+7 single in-flight save exit=1
+FAIL: container_records_keep_one_save_in_flight
+FAIL: container_records_settle_under_the_new_master
+```
+
+### Snapshot charges
+
+Used the existing scale fixture in another disposable runtime unit, with transport enrollments and no stateful serving authorities. One detached snapshot per case, first with no metrics, then with one CPU series per container. Charge excludes boot state. The initial private flag was refused (exit 2, no test ran). Registered the scratch selector and reran.
+
+```sh
+python3 charge.py "$D/src"
+python3 relink.py "$B/build" "$D/src" "$unit" "$D/$unit"
+PRODIGY_TEST_ONLY=private-snapshot-charge bash "$D/src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$D/$unit"
+```
+
+```text
+SNAPSHOT_CHARGE containers=1000 captured=1000 deployments=100 plans=100 machines=50 inputSeries=0 includedSeries=0 historyOmitted=0 retainedBytes=11940753
+SNAPSHOT_CHARGE containers=1000 captured=1000 deployments=100 plans=100 machines=50 inputSeries=1000 includedSeries=1000 historyOmitted=0 retainedBytes=37803825
+SNAPSHOT_CHARGE containers=10000 captured=10000 deployments=1000 plans=1000 machines=500 inputSeries=0 includedSeries=0 historyOmitted=0 retainedBytes=119045265
+SNAPSHOT_CHARGE containers=10000 captured=10000 deployments=1000 plans=1000 machines=500 inputSeries=10000 includedSeries=0 historyOmitted=1 retainedBytes=119044897
+exit=0
+```
 
 ## Second reading
 
