@@ -441,6 +441,11 @@ Payload length must be a multiple of 16 bytes.
 
 One frame carries at most 1024 pairs. The Neuron closes the stream on a larger one. Every SDK's publish and queue calls split more pairs into several frames, in order; the functions that build a single frame do not.
 
+A metric key is the 64-bit FNV-1a hash of the metric's name with the offset basis `1469598103934665603`, which is one digit shorter than the usual one; `runtime.users.connected` has the key `0x0634e4ece47afe6e`. An application chooses its own names, and a plan's scalers read them. Prodigy itself reads two that an application may report if it wants the effect. Report them at least every 10 seconds, zero included: a copy that has been silent for about 35 seconds counts as unknown.
+
+- `runtime.users.connected`: the people connected to this container. With a plan that says how many one copy may hold, they decide the number of copies (see [Scaling on connected people](../docs/reference/configuration.md#scaling-on-connected-people)).
+- `runtime.ingress.load.udp.<port>` and `runtime.ingress.load.tcp.<port>`, one for each container port of a wormhole, with the port in decimal: how full this container is for that port, in thousandths of its own limit. Copies that are emptier than the others behind the same public port then get more of its new connections. A container that never reports it keeps an equal share.
+
 #### `credentialsRefresh`
 
 Payload: empty, or raw `CredentialApplyAck` encoded with `PRDCAC01` (a resumption-only acknowledgement carries no TLS identity results)
