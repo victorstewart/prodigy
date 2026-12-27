@@ -461,6 +461,9 @@ public:
   // then it takes nothing new, and what it runs moves off it. Zero otherwise.
   int64_t leavingUntilMs = 0;
   bool leavesWithLoss = false;
+  // It takes over from this other machine and keeps room for all that the
+  // other one still runs (prodigy/brain/machine.replace.h). Zero otherwise.
+  uint128_t keepsRoomForUUID = 0;
   uint32_t hardRebootAttempts = 0;
   int64_t lastHardRebootMs = 0;
   // Reboot requests the provider refused since this machine was escalated.

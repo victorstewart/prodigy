@@ -21,6 +21,9 @@ public:
   // From here on the machine should be replaced: the maker rates the drive
   // for 100 percent.
   static constexpr uint32_t wornPercent = 80;
+  // From here on Prodigy replaces a machine that it rented itself
+  // (prodigy/brain/machine.replace.h).
+  static constexpr uint32_t replacePercent = 90;
   static constexpr uint32_t soonDays = 30;
   // The reason when a drive gave no answer, which it may give next time.
   static constexpr std::string_view silent = "the drive did not answer";
@@ -266,9 +269,12 @@ static inline String prodigyListDiskWear(std::string text, const std::vector<std
   return String(text + rest(entries.size() - shown) + std::string(closing));
 }
 
+static constexpr std::string_view prodigyReplaceMachineText = ". Replace the machine";
+
 // The detail of a machine's issue about its drives, or empty when all is
 // well. The operator app knows the issues by their first words.
-static inline String prodigyDescribeDisksThatAre(bool (MachineDiskWear::*state)(void) const, std::string_view opening, const MachineHardwareProfile& hardware, uint32_t limit)
+static inline String prodigyDescribeDisksThatAre(bool (MachineDiskWear::*state)(void) const, std::string_view opening, const MachineHardwareProfile& hardware, uint32_t limit,
+                                                 std::string_view closing)
 {
   std::vector<std::string> drives;
   MachineDiskWear wear = {};
@@ -279,17 +285,26 @@ static inline String prodigyDescribeDisksThatAre(bool (MachineDiskWear::*state)(
     drive.snprintf<"{} has {}"_ctv>(disk.name, prodigyDescribeDiskWear(wear));
     drives.emplace_back(reinterpret_cast<const char *>(drive.data()), drive.size());
   }
-  return drives.empty() ? String() : prodigyListDiskWear(std::string(opening), drives, "drive", ". Replace the machine", limit);
+  return drives.empty() ? String() : prodigyListDiskWear(std::string(opening), drives, "drive", closing, limit);
 }
 
-static inline String prodigyDescribeWornDisks(const MachineHardwareProfile& hardware, uint32_t limit)
+// `closing` says what happens to the machine.
+static inline String prodigyDescribeWornDisks(const MachineHardwareProfile& hardware, uint32_t limit, std::string_view closing = prodigyReplaceMachineText)
 {
-  return prodigyDescribeDisksThatAre(&MachineDiskWear::worn, "Nearly worn out: ", hardware, limit);
+  return prodigyDescribeDisksThatAre(&MachineDiskWear::worn, "Nearly worn out: ", hardware, limit, closing);
 }
 
-static inline String prodigyDescribeFailingDisks(const MachineHardwareProfile& hardware, uint32_t limit)
+static inline String prodigyDescribeFailingDisks(const MachineHardwareProfile& hardware, uint32_t limit, std::string_view closing = prodigyReplaceMachineText)
 {
-  return prodigyDescribeDisksThatAre(&MachineDiskWear::failing, "Failing: ", hardware, limit);
+  return prodigyDescribeDisksThatAre(&MachineDiskWear::failing, "Failing: ", hardware, limit, closing);
+}
+
+static inline bool prodigyDisksWornOrFailing(const MachineHardwareProfile& hardware)
+{
+  MachineDiskWear wear = {};
+  return std::any_of(hardware.disks.begin(), hardware.disks.end(), [&](const MachineDiskHardwareProfile& disk) {
+    return prodigyDiskWear(disk, wear) && (wear.worn() || wear.failing());
+  });
 }
 
 // The drives of a machine that should tell their wear but do not, such as

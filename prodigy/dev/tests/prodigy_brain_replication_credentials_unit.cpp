@@ -1235,6 +1235,7 @@ public:
   Vector<Machine *> inventorySnapshots;
   String inventoryReadFailure;
   Vector<String> destroyedCloudIDs;
+  String destroyFailure;
   ResumableAddMachinesBrain *observedBrain = nullptr;
   const Vector<ClusterMachine> *observedAsyncQueuedMachines = nullptr;
   bool sawPendingOperationDuringSpin = false;
@@ -1435,7 +1436,8 @@ public:
   void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
   {
     (void)coro;
-    failure.clear();
+    failure.assign(destroyFailure);
+    if (!failure.empty()) return;
     destroyCalls += 1;
     if (cloudID.empty() == false)
     {
@@ -46892,6 +46894,11 @@ struct ProdigyDeploymentTargetTestAccess {
     deployment.verticalResizeUnobservedMembers.insert(uuid);
   }
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
+  static bool canGrowInPlace(const ApplicationDeployment& deployment, const ApplicationConfig& next)
+  {
+    bytell_hash_map<Machine *, uint32_t> perMachine = {};
+    return deployment.verticalHeadroom(next, perMachine);
+  }
   static void beginDecommissioning(ApplicationDeployment& deployment) { deployment.beginDecommissioningForRollForward(); }
   static bool finishRollout(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
 };
@@ -58676,7 +58683,7 @@ static void testBrainKeepsDiskWearInMemory(TestSuite& suite)
   hardware.disks[0].captures.push_back(MachineToolCapture {.tool = "fio"_ctv, .phase = "benchmark"_ctv, .output = "raw"_ctv, .attempted = true, .succeeded = true});
   brain.applyMachineHardwareProfile(&machine, hardware);
   const auto unchanged = [&] { return brain.authoritativeTopology.version == version && machine.state == MachineState::healthy && machine.memoryMB_available == held; };
-  suite.expect(told(worn).equals("Nearly worn out: sda has 85% of its rated writes used. Replace the machine"_ctv) && told(failing).size() == 0, "brain_disk_wear_opens_an_issue");
+  suite.expect(told(worn).equals("Nearly worn out: sda has 85% of its rated writes used. Replace the machine. Prodigy can't: the cluster has no machine type for it"_ctv) && told(failing).size() == 0, "brain_disk_wear_opens_an_issue");
   suite.expect(unchanged(), "brain_disk_wear_leaves_the_machine_alone");
   suite.expect(brain.authoritativeTopology.machines.size() == 1 && brain.authoritativeTopology.machines[0].hardware.disks.size() == 1 &&
                    brain.authoritativeTopology.machines[0].hardware.disks[0].captures.empty(), "brain_disk_wear_is_not_durable");
@@ -58713,7 +58720,7 @@ static void testBrainKeepsDiskWearInMemory(TestSuite& suite)
   wear.unreliable = true;
   prodigySetDiskWear(restarted.disks[0], wear);
   brain.applyMachineHardwareProfile(&machine, restarted);
-  suite.expect(told(worn).size() > 0 && told(failing).equals("Failing: sda has 85% of its rated writes used, the drive warns that it is no longer reliable. Replace the machine"_ctv),
+  suite.expect(told(worn).size() > 0 && told(failing).equals("Failing: sda has 85% of its rated writes used, the drive warns that it is no longer reliable. Replace the machine. Prodigy can't: the cluster has no machine type for it"_ctv),
                "brain_disk_wear_failing_is_an_issue_of_its_own");
 
   // Another master restores the machine without its wear. The open issues
@@ -64190,6 +64197,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/launch_failure_tests.h>
 #include <prodigy/dev/tests/async_cleanup_tests.h>
 #include <prodigy/dev/tests/async_add_machines_tests.h>
+#include <prodigy/dev/tests/machine_replacement_tests.h>
 #include <prodigy/dev/tests/async_add_machines_recovery_tests.h>
 #include <prodigy/dev/tests/bundle_update_membership_tests.h>
 #include <prodigy/dev/tests/async_tls_lifecycle_tests.h>
@@ -71395,6 +71403,7 @@ int main(void)
         "machine-inventory-topology-reconciliation",
         "machine-loss-remediation",
         "machine-purchase-status",
+        "machine-replacement",
         "machine-schema-persistence",
         "machine-leave",
         "managed-machine-demand",
@@ -72924,6 +72933,13 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "machine-replacement") == 0)
+  {
+    testMachineReplacement(suite);
+    if (createdRing) Ring::shutdownForExec();
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "disk-wear") == 0)
   {
     testNeuronPublishesDiskWear(suite);
@@ -73210,6 +73226,7 @@ int main(void)
   testSuspendableAddMachinesStreamsCreatedBootstrapDuringSpin(suite);
   testSuspendableResumeQueuesAdoptedBootstrapOnOwner(suite);
   testLostManagedBrainIsReplacedOnceItsRetirementSettles(suite);
+  testMachineReplacement(suite);
   testElectionDuringARetirementKeepsTheProvider(suite);
   testReconcileManagedMachineSchemasSkipsEmptySchemaState(suite);
   testImportedTlsFactoryValidationRejectsBrokenPem(suite);

@@ -50,6 +50,17 @@ struct BrainMachineLeave {
     if (released) brain.retryManagedDeploymentSupply();
   }
 
+  // The same for one machine that Prodigy itself gives back
+  // (prodigy/brain/machine.replace.h).
+  void empty(Machine& machine, ProdigyLeavingMachine& entry)
+  {
+    machine.leavingUntilMs = Time::msSinceBoot() + ProdigyMachinesLeave::leaseMs;
+    entry = {};
+    entry.machineUUID = machine.uuid;
+    advance(entry, {});
+    brain.armLeavingMachinesRecheck();
+  }
+
   // Ends every lease that ran out. True while any is left.
   bool recheck(void)
   {
