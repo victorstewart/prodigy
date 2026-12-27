@@ -8115,9 +8115,11 @@ public:
     verticalLastEffectiveResizeMs = observedAtMs;
     lastShardGrowthObservationMs = observedAtMs;
     statefulShardGrowthHeldSinceMs = 0;
-    coresWithoutRoom = roomWaits = stepWithoutRoom = {};
+    coresWithoutRoom = stepWithoutRoom = {};
     lastHorizontalScalerEvaluationsMs.clear();
     lastVerticalScalerEvaluationsMs.clear();
+    cpuRuleBelow.clear();
+    deferredStepMask = 0;
     for (size_t i = 0; i < plan.horizontalScalers.size(); ++i)
       lastHorizontalScalerEvaluationsMs.emplace_back(observedAtMs);
     for (size_t i = 0; i < plan.verticalScalers.size(); ++i)
@@ -11030,7 +11032,15 @@ private:
         lastScalerStates.emplace_back(scaler.name, value, queryTimeMs);
         lastEvaluationsMs[i] = queryTimeMs;
         if (scaler.direction == Scaler::Direction::upscale && scaler.threshold > 0)
+        {
           observeGrowthRule(i, scaler, value);
+          if constexpr (std::is_same_v<Scaler, VerticalScaler>)
+            if (plan.isStateful && scaler.resource == ScalingDimension::cpu)
+            {
+              while (cpuRuleBelow.size() <= i) cpuRuleBelow.push_back(0);
+              cpuRuleBelow[i] = value < scaler.threshold;
+            }
+        }
         if (scaler.threshold > 0 && value < scaler.threshold)
           if (auto *pressure = pressureFor(scaler)) ++pressure->below;
 
@@ -11145,12 +11155,19 @@ private:
     if (plan.isStateful)
     {
       // A rule that only cools down, or has no sample, says nothing about the load.
-      const uint64_t cpuMask = ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
-      bool cpuRuleRead = false;
-      for (size_t i = 0; i < plan.verticalScalers.size() && i < lastVerticalScalerEvaluationsMs.size(); ++i)
-        cpuRuleRead |= plan.verticalScalers[i].resource == ScalingDimension::cpu && scalerActs(plan.verticalScalers[i]) &&
-            plan.verticalScalers[i].direction == Scaler::Direction::upscale && lastVerticalScalerEvaluationsMs[i] == queryTimeMs;
-      if (cpuRuleRead && (fired & cpuMask) == 0) coresWithoutRoom = {};
+      bool allCoresLow = true;
+      for (size_t i = 0; i < plan.verticalScalers.size(); ++i)
+      {
+        const auto& scaler = plan.verticalScalers[i];
+        if (scaler.resource == ScalingDimension::cpu && scalerActs(scaler) &&
+            scaler.direction == Scaler::Direction::upscale && scaler.threshold > 0 &&
+            (i >= cpuRuleBelow.size() || !cpuRuleBelow[i]))
+        {
+          allCoresLow = false;
+          break;
+        }
+      }
+      if (allCoresLow) coresWithoutRoom = {};
       if (fired == 0)
       {
         statefulShardGrowthHeldSinceMs = 0;
@@ -11394,19 +11411,43 @@ private:
       if (auto more = inPlace; (more.storageMB = nextConfig.storageMB) != live.storageMB && fitsInPlace(more)) inPlace = more;
       if (auto more = withCores(inPlace); more.nLogicalCores != live.nLogicalCores && fitsInPlace(more)) inPlace = more;
     }
-    const bool stepped = whole || statefulStepGrows(inPlace);
+    // Record shortages before a resize can change live and before a move
+    // or an unsettled neighbour can defer this evaluation.
+    const bool coresShort = coresGrow && inPlace.nLogicalCores < wanted.nLogicalCores;
+    const bool coresLastingShort = coresShort && coresWithoutRoom.seen(nowMs, scalerPauseMs()) >= coreShortageRequestMs;
+    uint64_t blocked = 0;
+    if (coresShort) blocked |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
+    if (inPlace.memoryMB < wanted.memoryMB) blocked |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
+    if (inPlace.storageMB < wanted.storageMB) blocked |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
+
+    // A partial resize makes our own members temporarily ineligible to
+    // move. Give the skipped resource the next turn when it fires again.
+    const bool priority = (deferredStepMask & blocked) != 0 && statefulRefusalMovesMember() &&
+        !failedVersionsHoldMembers() && !statefulDeferredScaleIntentPending();
+    deferredStepMask &= ~fired;
+    const bool stepped = !priority && (whole || statefulStepGrows(inPlace));
+    if (priority)
+    {
+      if (inPlace.memoryMB == wanted.memoryMB) wanted.memoryMB = live.memoryMB;
+      if (inPlace.storageMB == wanted.storageMB) wanted.storageMB = live.storageMB;
+    }
     if (stepped)
     {
       // Covered targets wait for the serving authority's durable peer
       // acknowledgement; it applies them. Only an uncovered store resizes here.
-      if (thisBrain->prepareStatefulServingResourceAdjustment(this, inPlace) ==
-          BrainBase::StatefulServingResourceAdjustmentAdmission::ready)
+      const bool grantsCores = inPlace.nLogicalCores > live.nLogicalCores;
+      const auto admission = thisBrain->prepareStatefulServingResourceAdjustment(this, inPlace);
+      if (admission == BrainBase::StatefulServingResourceAdjustmentAdmission::ready)
       {
         committed = true;
         (void)fitsInPlace(inPlace);
         commitVerticalInPlace(inPlace, containersPerMachine, nowMs);
       }
-      if (inPlace.nLogicalCores > live.nLogicalCores) coresWithoutRoom = {};
+      if (admission != BrainBase::StatefulServingResourceAdjustmentAdmission::rejected)
+      {
+        if (grantsCores) coresWithoutRoom = {};
+        deferredStepMask |= blocked;
+      }
       if (whole) return;
     }
     // A moved member would seed from a group that a failed successor's
@@ -11446,12 +11487,18 @@ private:
         shortfall = false;
         if (selectMemberRelocations(size, source, destination, pending, &shortfall))
         {
-          committed = thisBrain->prepareMemberRelocations(this, source, destination, size, pending);
-          return;
+          if (!memberMoves())
+          {
+            committed = thisBrain->prepareMemberRelocations(this, source, destination, size, pending);
+            return;
+          }
+          // A busy move slot can postpone the move, but the same bounded
+          // wait as for other moves must still allow a capacity request.
+          shortfall = true;
+          break;
         }
         if (!shortfall) return;
       }
-    const bool coresShort = coresGrow && plan.config.nLogicalCores < wanted.nLogicalCores;
     if (coresShort)
     {
       if ((sizes.size() && makeRoomForStep(withCores(larger), nowMs)) || makeRoomForStep(withCores(plan.config), nowMs)) return;
@@ -11460,7 +11507,6 @@ private:
       if (makeRoomForStep(size, nowMs)) return;
     if (stepped || (sizes.empty() && !coresShort)) return;
     reportStepWithoutRoom(coresShort, nowMs);
-    const bool coresLastingShort = coresShort && coresWithoutRoom.seen(nowMs, scalerPauseMs()) >= coreShortageRequestMs;
     if (shortfall) requestStatefulShortfall(larger);
     // More load can pass again. Memory and storage never do. Each machine
     // that did not help has to prove itself needed anew.
@@ -11496,6 +11542,8 @@ private:
 
   // A rule asks for cores that no move of members makes room for.
   Lasting coresWithoutRoom;
+  Vector<uint8_t> cpuRuleBelow;
+  uint64_t deferredStepMask = 0;
   static constexpr int64_t coreShortageRequestMs = 30 * 60 * 1000;
   // Room for a step cannot be judged for good, because a store is changing.
   Lasting roomWaits;
