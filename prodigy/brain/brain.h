@@ -73,6 +73,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
 #include <prodigy/brain/mothership.management.runtime.h>
+#include <prodigy/brain/fleet.issues.h>
 #include <prodigy/brain/fleet.state.h>
 #include <prodigy/brain/fleet.wake.h>
 #include <prodigy/operator.monitoring.h>
@@ -40315,6 +40316,12 @@ public:
         detail.snprintf<"{itoa} of {itoa} containers healthy"_ctv>(healthy, wanted);
         add(Kind::applicationDegraded, applicationID, 2 * 60 * 1000, name, detail);
       }
+    }
+    if (fleet.control.member())
+    {
+      ProdigyFleetStatus status = {};
+      fleet.control.status(status);
+      prodigyFleetIssues(*this, status, conditions);
     }
     Vector<FleetGrowthShortage> shortages;
     fleetGrowth->shortages(shortages);

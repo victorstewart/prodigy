@@ -164,6 +164,7 @@ private:
             reply.rosterGeneration = roster.generation;
             reply.advertisingSlice = true;
             reply.advertisingShared = own->state == ProdigyFleetClusterState::serving;
+            if (!reply.advertisingShared) reply.sharedReason.assign("not serving"_ctv);
             for (const ProdigyFleetCluster& other : roster.clusters)
               if (other.tag != own->tag)
               {

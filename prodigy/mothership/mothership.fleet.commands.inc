@@ -462,8 +462,8 @@
         basics_log(" failure=%s\n", view.failure.c_str());
         continue;
       }
-      basics_log(" rosterGeneration=%llu advertisingSlice=%u advertisingShared=%u\n", (unsigned long long)view.status.rosterGeneration,
-                 unsigned(view.status.advertisingSlice), unsigned(view.status.advertisingShared));
+      basics_log(" rosterGeneration=%llu advertisingSlice=%u advertisingShared=%u sharedReason=\"%s\"\n", (unsigned long long)view.status.rosterGeneration,
+                 unsigned(view.status.advertisingSlice), unsigned(view.status.advertisingShared), view.status.sharedReason.c_str());
       for (ProdigyFleetPeerStatus& peer : view.status.peers)
       {
         uint32_t streams = 0, copying = 0, behind = 0, waiting = 0;

@@ -117,6 +117,8 @@ int main(void)
     expect(exitCode == 0 && has(output, "clusters=2 applications=2") && has(output, "slice=2602:fac0:2::/48 state=joining removing=0 pathMTU=1450") &&
                has(output, "bytesBehind=4096 oldestWaitingMs=90000"), "status_shows_clusters_and_streams", output);
 
+    expect(has(output, "advertisingSlice=1 advertisingShared=0 sharedReason=\"not serving\"\n"), "status_explains_shared_advertising", output);
+
     output = run("reserveApplicationID two '{\"applicationName\":\"Gamma\"}'");
     expect(exitCode == 0, "an_application_is_reserved", output);
     output = run("reserveApplicationID one '{\"applicationName\":\"Gamma\"}'");

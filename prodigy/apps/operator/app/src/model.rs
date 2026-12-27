@@ -570,6 +570,10 @@ impl Issue {
         self.detail.starts_with("Unknown wear: ")
     }
 
+    fn out_of_reach(&self) -> bool {
+        self.detail.starts_with("Out of reach: ")
+    }
+
     pub fn title(&self) -> String {
         match self.kind.as_str() {
             "machineBudget" => {
@@ -579,6 +583,7 @@ impl Issue {
                 let word = words.get(count as usize).map_or_else(|| count.to_string(), |word| (*word).to_owned());
                 format!("{name} needs {word} more machine{}", if count == 1 { "" } else { "s" })
             }
+            "machineUnavailable" if self.out_of_reach() => format!("{} can't be reached", self.subject),
             "machineUnavailable" if self.awaits_update() => format!("{} could not start its OS update", self.subject),
             "machineUnavailable" if self.updates_stopped() => format!("{} {}", self.subject, if self.open() { "are stopped" } else { "were stopped" }),
             "machineUnavailable" => format!("{} stopped answering", self.subject),
@@ -590,6 +595,7 @@ impl Issue {
             "machineHardware" if self.wear_unknown() => format!("{} can't be read on some machines", self.subject),
             "machineHardware" => format!("Hardware failed in {}", self.subject),
             "deploymentFailed" => format!("{} failed", self.subject),
+            "applicationDegraded" if self.detail.starts_with("Behind: ") => format!("{} is behind", self.subject),
             "applicationDegraded" => format!("{} {} short of containers", self.subject, if self.open() { "is" } else { "was" }),
             "credential" => match self.detail.as_str() {
                 "Expires soon" => format!("{} expires soon", self.subject),
@@ -609,7 +615,7 @@ impl Issue {
                     _ => format!("The budget for {schema} machines is used up."),
                 }
             }
-            "machineUnavailable" if !self.awaits_update() && !self.updates_stopped() => "Its containers move to other machines while it is away.".into(),
+            "machineUnavailable" if !self.out_of_reach() && !self.awaits_update() && !self.updates_stopped() => "Its containers move to other machines while it is away.".into(),
             "credential" => "Replace it before the app that uses it stops working.".into(),
             _ => sentence(&self.detail),
         }
@@ -706,6 +712,12 @@ mod tests {
         assert_eq!(issue("deploymentFailed", "Links version 18", "It crashed").text(), "It crashed.");
         assert_eq!(issue("credential", "Push credential apple", "Expired").title(), "Push credential apple expired");
         assert_eq!(issue("machineUnavailable", "10.0.0.5", "Not answering, state missing").title(), "10.0.0.5 stopped answering");
+        let peer = issue("machineUnavailable", "Cluster east", "Out of reach: timed out");
+        assert_eq!(peer.title(), "Cluster east can't be reached");
+        assert_eq!(peer.text(), "Out of reach: timed out.");
+        let stream = issue("applicationDegraded", "Inventory to east", "Behind: 16 min, 4096 bytes");
+        assert_eq!(stream.title(), "Inventory to east is behind");
+        assert_eq!(stream.text(), "Behind: 16 min, 4096 bytes.");
         let update = issue("machineUnavailable", "10.0.0.5", "OS update not started, trying again: disk full");
         assert_eq!(update.title(), "10.0.0.5 could not start its OS update");
         assert_eq!(update.text(), "OS update not started, trying again: disk full.");

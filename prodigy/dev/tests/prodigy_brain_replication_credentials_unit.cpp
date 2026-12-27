@@ -15757,6 +15757,59 @@ static void testOSUpdateNotStartedKeepsTheMachine(TestSuite& suite)
                "os_update_not_started_returns_the_machine_when_updates_end");
 }
 
+static void testFleetOperatorIssues(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  FleetGrowthLink link;
+  FleetStores stores(brain, &link);
+  constexpr uint16_t id = 4321;
+  brain.reservedApplicationNamesByID.insert_or_assign(id, "Inventory"_ctv);
+  ApplicationDeployment deployment = {};
+  deployment.plan.fleet.scope = DeploymentFleetScope::every;
+  deployment.plan.fleet.replicate = true;
+  brain.deploymentsByApp.insert_or_assign(id, &deployment);
+
+  using State = ProdigyCousinStreamState;
+  ProdigyFleetStatus status = {};
+  status.tag = 1;
+  auto& peer = status.peers.emplace_back();
+  peer.tag = 2;
+  peer.lastFailure.assign("timed out"_ctv);
+  constexpr uint64_t minute = 60 * 1000;
+  status.progress.push_back({id, 0, 1, 2, State::streaming, 4096, 16 * minute});
+  status.progress.push_back({id, 1, 1, 2, State::waiting, 256, 17 * minute});
+  status.progress.push_back({id, 2, 2, 1, State::behind, 0, 0});
+  Vector<OperatorIssueTracker::Condition> issues = {};
+  const auto count = [&] {
+    issues.clear();
+    prodigyFleetIssues(brain, status, issues);
+    return issues.size();
+  };
+  suite.expect(count() == 1 && issues[0].kind == OperatorIssue::Kind::machineUnavailable && issues[0].subject == "Cluster denver"_ctv &&
+               issues[0].detail == "Out of reach: timed out"_ctv && issues[0].holdMs == 5 * minute, "fleet_down_suppresses_waiting_streams");
+  peer.linkUp = true;
+  suite.expect(count() == 1 && issues[0].kind == OperatorIssue::Kind::applicationDegraded && issues[0].applicationID == id &&
+               issues[0].subject == "Inventory to denver"_ctv && issues[0].detail == "Behind: 17 min, 256 bytes"_ctv &&
+               issues[0].holdMs == 5 * minute, "fleet_only_the_worst_group_is_reported");
+  status.progress[0].state = State::behind;
+  suite.expect(count() == 1 && issues[0].detail == "Behind: its history was let go, it takes a copy"_ctv, "fleet_missing_history_matters_most");
+  status.progress[0].state = State::copying;
+  status.progress[1].oldestWaitingMs = 15 * minute;
+  suite.expect(count() == 0, "fleet_recovery_clears_the_issues_even_during_a_copy");
+  status.progress[0].state = State::streaming;
+  suite.expect(count() == 1 && issues[0].detail == "Behind: 16 min, 4096 bytes"_ctv, "fleet_streaming_can_fall_behind");
+  deployment.plan.fleet.replicate = false;
+  suite.expect(count() == 0, "fleet_a_store_no_longer_replicated_is_ignored");
+  deployment.plan.fleet.replicate = true;
+  deployment.plan.fleet.scope = DeploymentFleetScope::named;
+  deployment.plan.fleet.tags.push_back(1);
+  suite.expect(count() == 0, "fleet_a_target_no_longer_in_the_plan_is_ignored");
+  deployment.plan.fleet.tags.push_back(2);
+  brain.deploymentsByApp.erase(id);
+  suite.expect(count() == 0, "fleet_a_withdrawn_application_is_ignored");
+}
+
 // Which cluster keeps a store from growing, and how many machines it lacks.
 static void testFleetGrowthShortageIsAnOperatorIssue(TestSuite& suite)
 {
@@ -37177,6 +37230,11 @@ static void testBrainRunsItsFleet(TestSuite& suite)
   });
   control.wBuffer.clear();
   suite.expect(reported, "fleet_status_is_reported");
+  Vector<OperatorIssueTracker::Condition> conditions = {};
+  brain.collectOperatorIssueConditions(conditions);
+  suite.expect(std::any_of(conditions.begin(), conditions.end(), [](const auto& issue) {
+    return issue.kind == OperatorIssue::Kind::machineUnavailable && issue.subject == "Cluster second"_ctv && issue.holdMs == 5 * 60 * 1000;
+  }), "fleet_peer_out_of_reach_reaches_the_operator");
 
   // The loss of the machine's connection takes its routes back.
   brain.fleet.control.machineGone(machine.uuid);
@@ -73231,6 +73289,7 @@ int main(void)
   testOSUpdateFailures(suite);
   testOSUpdateTakeover(suite);
   testOSUpdateNotStartedKeepsTheMachine(suite);
+  testFleetOperatorIssues(suite);
   testFleetGrowthShortageIsAnOperatorIssue(suite);
   testOSUpdateBrainPeerCloseMarksExpectedReboot(suite);
   testOSUpdateBrainRegistrationCompletesHardRebootedPeer(suite);
