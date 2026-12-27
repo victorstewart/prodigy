@@ -21,6 +21,7 @@
 
 #include <simdjson.h>
 
+#include <prodigy/fleet.client.h>
 #include <prodigy/fleet.release.h>
 #include <services/vault.h>
 
@@ -585,6 +586,13 @@ public:
     }
     if (!mothershipFleetScopeFitsPlan(request.scope, request.plan, failure) || !open(applicationID, failure) || !sharedStateFits(request, failure))
       return Outcome::refused;
+    // Each client is led to any one of the clusters. Every deployment brings the
+    // whole plan, so this holds for one that narrows the scope as well.
+    if (request.scope.scope != DeploymentFleetScope::every && prodigyFleetPlanUsesSharedAddress(request.plan, identity.roster))
+    {
+      failure.assign(prodigyFleetSharedAddressNeedsEveryCluster);
+      return Outcome::refused;
+    }
     if (answers.empty())
     {
       fail(failure, "no cluster of the fleet can be reached");

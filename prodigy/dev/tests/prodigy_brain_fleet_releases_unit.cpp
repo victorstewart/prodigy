@@ -11,9 +11,6 @@
 #include <functional>
 #include <memory>
 
-// clang 18 leaves this one out, though loadStress uses it.
-template bool ApplicationDeployment::scalerActs<VerticalScaler>(const VerticalScaler&) const;
-
 static int failures = 0;
 static void expect(bool ok, const char *name)
 {
@@ -46,6 +43,12 @@ public:
     ++persisted;
     return true;
   }
+  // No machine but this one has a Brain.
+  bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
+  {
+    topology = {};
+    return true;
+  }
   void lead(uint64_t epoch)
   {
     weAreMaster = true;
@@ -76,6 +79,9 @@ static DeploymentPlan planOf(uint16_t applicationID, uint64_t versionID)
   plan.config.storageMB = 128;
   plan.config.memoryMB = 256;
   plan.config.nLogicalCores = 1;
+  plan.config.msTilHealthy = 10'000;
+  plan.config.sTilHealthcheck = 15;
+  plan.config.sTilKillable = 30;
   plan.minimumSubscriberCapacity = 1;
   plan.stateless.nBase = 2;
   plan.stateless.maxPerRackRatio = 1.0f;
@@ -114,6 +120,7 @@ struct Fixture {
       machine.private4 = 0x0a000001 + index;
       machine.rack = &rack;
       machine.state = MachineState::healthy;
+      machine.lifetime = MachineLifetime::owned;
       machine.runtimeReady = true;
       machine.ownedLogicalCores = machine.totalLogicalCores = 8;
       machine.nLogicalCores_available = 8;
@@ -452,7 +459,7 @@ static void takesReleases(void)
 {
   FleetFixture fx;
   Brain& brain = fx.brain;
-  const String image = "not a container image"_ctv;
+  const String image = "a container image"_ctv;
 
   ProdigyFleetCredentials credentials = {};
   ApiCredential& key = credentials.credentials.emplace_back();
@@ -485,11 +492,11 @@ static void takesReleases(void)
   const ApplicationApiCredentialSet& set = brain.apiCredentialSetsByApp[app];
   expect(set.credentials.size() == 1 && set.credentials[0].material.equals("secret"_ctv) && set.credentials[0].generation == 7, "with_the_material_and_generation_of_the_fleet");
   expect(brain.isApplicationIDReserved(app), "its_name_is_reserved");
-  // The Brain checks the image as it does for a deployment of this cluster.
+  // The credentials have no way to reach a running container: the Brain's own
+  // check refuses that, as it does for a deployment of this cluster.
   expect(fx.until([&] {
     return fx.row() != nullptr && fx.row()->state == ProdigyFleetReleaseState::refused && !fx.row()->detail.empty();
-  }), "an_image_that_is_none_is_refused");
-  if (fx.row() != nullptr) std::printf("  state %s: %s\n", prodigyFleetReleaseStateName(fx.row()->state), String(fx.row()->detail).c_str());
+  }), "what_the_brain_refuses_is_reported");
   expect(brain.activeMotherships.size() == 1 && brain.deployments.empty(), "and_leaves_nothing_behind");
 
   ProdigyFleetPull pull = {};
@@ -511,6 +518,44 @@ static void takesReleases(void)
   fx.start();
   expect(brain.fleetReleases->releases.catalogue.entries.size() == 2 && fx.row() != nullptr && fx.row()->credentialsGeneration == 1,
          "a_restarted_brain_has_all_of_it");
+}
+
+static void startsReleases(void)
+{
+  FleetFixture fx;
+  Brain& brain = fx.brain;
+  fx.join();
+  for (Machine& machine : fx.machines) seedPlacementInventory(machine, 4096, 4096);
+  auto publish = [&](uint64_t generation, const String& image) {
+    ProdigyFleetPublish request = {};
+    request.entries.push_back(fx.sign(ProdigyFleetEntryKind::release, generation, releaseOf(planOf(app, 0), image, generation)));
+    request.artifact.assign(image);
+    ProdigyFleetPublishReply reply = {};
+    return fx.ask(MothershipTopic::publishFleetRelease, request, reply) && reply.success;
+  };
+  String image = prodigyDiscombobulatorBlobHeaderText();
+  image.append("the first image"_ctv);
+  expect(publish(1, image), "a_first_release_is_taken");
+  expect(fx.until([&] { return brain.deployments.size() == 1; }), "its_deployment_starts");
+  if (brain.deployments.empty())
+  {
+    if (fx.row() != nullptr) std::printf("  state %s: %s\n", prodigyFleetReleaseStateName(fx.row()->state), String(fx.row()->detail).c_str());
+    return;
+  }
+  const uint64_t first = brain.deployments.begin()->first;
+  const DeploymentPlan& plan = brain.deployments.begin()->second->plan;
+  String sha256 = {};
+  prodigyComputeSHA256Hex(image, sha256);
+  expect(plan.config.applicationID == app && plan.config.versionID != 0 && plan.fleet.scope == DeploymentFleetScope::every &&
+         plan.config.containerBlobSHA256.equals(sha256) && ContainerStore::contains(first), "with_its_plan_and_image");
+  expect(fx.until([&] { return fx.row() != nullptr && fx.row()->state == ProdigyFleetReleaseState::rolling; }), "it_is_rolling");
+  expect(brain.activeMotherships.size() == 1, "the_request_is_over");
+  brain.servedDeploymentIDs.insert(first);
+  expect(fx.until([&] { return fx.row()->state == ProdigyFleetReleaseState::healthy && fx.row()->runningGeneration == 1; }), "it_is_healthy_once_it_has_served");
+
+  // Another master finds it and starts nothing twice.
+  fx.start();
+  expect(!fx.until([&] { return brain.deployments.size() != 1; }) && fx.row()->state == ProdigyFleetReleaseState::healthy, "a_restarted_brain_starts_nothing_twice");
 }
 
 static void refusesClients(void)
@@ -539,6 +584,7 @@ int main(void)
   removes();
   changesMaster();
   takesReleases();
+  startsReleases();
   refusesClients();
   std::printf(failures == 0 ? "prodigy_brain_fleet_releases_unit: all passed\n" : "prodigy_brain_fleet_releases_unit: %d failed\n", failures);
   return failures == 0 ? 0 : 1;

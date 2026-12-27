@@ -374,9 +374,52 @@ static void losesTheImage(void)
   expect(deploy(station, request(blob, R"({"clusters":"every"})")) == Outcome::finished && station.images >= 2, "an_image_lost_with_its_cluster_is_sent_again");
 }
 
+// Clients reach a shared address in whichever cluster is nearest to them.
+static void sharesAnAddress(void)
+{
+  World world(3);
+  Station station(world);
+  const String blob = image('s', 5'000);
+  world.mothership.roster.aggregate = IPPrefix("2602:fac0::", true, 40);
+  auto reachedAt = [&](const char *fleet, auto&& address) {
+    MothershipFleetDeploy::Request value = request(blob, fleet);
+    Wormhole& wormhole = value.plan.wormholes.emplace_back();
+    wormhole.externalPort = 443;
+    address(wormhole);
+    return value;
+  };
+  auto shared = [](Wormhole& wormhole) {
+    wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+    wormhole.routablePrefixUUID = prodigyFleetSharedIPv6UUID;
+  };
+  auto literal = [&](Wormhole& wormhole) {
+    IPPrefix slice = {};
+    expect(prodigyFleetSlice(world.mothership.roster.aggregate, 0, slice), "the_fleet_has_a_shared_slice");
+    wormhole.source = ExternalAddressSource::distributableSubnet;
+    wormhole.externalAddress = slice.network;
+  };
+  auto own = [](Wormhole& wormhole) {
+    wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+    wormhole.routablePrefixUUID = 0x77;
+  };
+  String failure = {};
+  auto refuses = [&](const char *fleet, auto&& address) {
+    const uint32_t before = station.publishes;
+    failure.clear();
+    return deploy(station, reachedAt(fleet, address), &failure) == Outcome::refused && failure.equals(prodigyFleetSharedAddressNeedsEveryCluster) && station.publishes == before;
+  };
+  expect(refuses(R"({"clusters":["c1","c2"]})", shared) && station.disk.empty(), "a_shared_address_needs_every_cluster");
+  expect(refuses(R"({"clusters":{"count":3}})", shared), "a_number_of_clusters_is_not_every_cluster");
+  expect(refuses(R"({"clusters":["c1"]})", literal), "a_shared_address_is_known_by_its_value");
+  expect(deploy(station, reachedAt(R"({"clusters":"every"})", shared)) == Outcome::finished, "every_cluster_may_share_it");
+  expect(refuses(R"({"clusters":["c1","c2"]})", shared) && world[3].stops == 0, "a_later_release_cannot_leave_a_cluster_and_keep_the_address");
+  expect(deploy(station, reachedAt(R"({"clusters":["c1","c2"]})", own)) == Outcome::finished, "it_can_once_the_address_is_given_up");
+}
+
 int main(void)
 {
   sections();
+  sharesAnAddress();
   deploysEverywhere();
   asksFirst();
   stopsAndRetries();

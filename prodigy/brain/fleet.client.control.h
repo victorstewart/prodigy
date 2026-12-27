@@ -193,7 +193,7 @@ inline bool BrainFleetClients::usesSharedAddress(const DeploymentPlan& plan) con
 inline bool BrainFleetClients::admits(const DeploymentPlan& plan, String& failure) const
 {
   if (plan.fleet.scope == DeploymentFleetScope::every || !usesSharedAddress(plan)) return true;
-  failure.assign("a wormhole at a shared fleet address requires a deployment to every cluster"_ctv);
+  failure.assign(prodigyFleetSharedAddressNeedsEveryCluster);
   return false;
 }
 

@@ -63,6 +63,26 @@ static inline void prodigyFleetSharedPrefixes(const ProdigyFleetRoster& roster, 
   if (roster.sharedIPv4.cidr != 0) prefixes.push_back(roster.sharedIPv4);
 }
 
+static constexpr auto prodigyFleetSharedAddressNeedsEveryCluster = "a wormhole at a shared fleet address requires a deployment to every cluster"_ctv;
+
+// Whether clients reach the application at an address that every cluster has.
+static inline bool prodigyFleetPlanUsesSharedAddress(const DeploymentPlan& plan, const ProdigyFleetRoster& roster)
+{
+  Vector<IPPrefix> prefixes;
+  prodigyFleetSharedPrefixes(roster, prefixes);
+  for (const Wormhole& wormhole : plan.wormholes)
+  {
+    if (wormhole.source == ExternalAddressSource::registeredRoutablePrefix)
+    {
+      if (prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID)) return true;
+      continue;
+    }
+    for (const IPPrefix& prefix : prefixes)
+      if (prefix.network.is6 == wormhole.externalAddress.is6 && prefix.containsAddress(wormhole.externalAddress)) return true;
+  }
+  return false;
+}
+
 // Brings the shared entries of a cluster's routable prefixes in step with the
 // roster; null for a cluster in no fleet. Returns whether `subnets` changed.
 //

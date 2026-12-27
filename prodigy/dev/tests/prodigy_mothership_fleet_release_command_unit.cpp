@@ -352,6 +352,7 @@ int main(void)
       std::lock_guard guard(sites.mutex);
       return sites.world[tag].admissions;
     };
+    expect(!registerCluster("fleet", sites.doors[1]), "no_cluster_takes_the_word_for_all_of_them");
     bool ready = true;
     for (uint8_t tag = 1; tag <= 3; ++tag) ready = ready && registerCluster("c" + std::to_string(tag), sites.doors[tag]);
     std::string output = run("deploy fleet " + plan(R"({"clusters":"every"})") + " " + blob("one"));

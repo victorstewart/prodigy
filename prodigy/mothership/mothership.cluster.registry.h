@@ -6416,6 +6416,11 @@ public:
                      const BGPOriginPolicyLock *heldPolicyLock = nullptr, bool *mayBeStored = nullptr)
   {
     if (mayBeStored) *mayBeStored = false;
+    if (cluster.name.equal("fleet"_ctv))
+    {
+      if (failure) failure->assign("a cluster cannot be named fleet: commands use that word for all clusters of a fleet"_ctv);
+      return false;
+    }
     BGPOriginPolicyLock ownedPolicyLock = {};
     if (heldPolicyLock == nullptr)
     {
