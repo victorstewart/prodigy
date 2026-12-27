@@ -39,9 +39,15 @@ Diff check exited 0. Another session holds the only Linux slot. Builds, pre-edit
 
 - `prodigy/types.h:2729` requires odd voting membership of at least three for additions. The requested intermediate four is illegal. Recommend explicit nonvoting catch-up and a reviewed atomic voting swap. No handoff, 3 to 4 to 3 test or majority relaxation here.
 - The base can lose a rental on master change between topology removal and retirement persistence. Before enabling that path, integrate and verify the drain branch's cases 1 and 3 for ownership, deletion and budget, 2 and 7 for Brain counts and majority, and 4 through 6 and 8 for resumed drains, capacity and diagnostics. The machine type command refuses a rented target today. It does not promise successful deletion. Its conservative projection holds while a removal is outstanding.
-- No automatic rollback of completed orders or removals. Stop the active invocation before cancellation. Separate membership requests have no retirement identity, so racing a second operator's cancellation against a removal already authorized by the first cannot be made atomic with that protocol. Recommend a conditional membership operation if simultaneous commands must be supported.
+- No automatic rollback of completed orders or removals. Stop the active invocation before cancellation. The revised command checks the mark at admission of each drain and removal. Cancellation cannot undo a removal already admitted.
 - Runtime inventory with missing provider capabilities can understate possible placements. The check does not invent GPU, NIC or ingress promises. No full test Brain interruption replay or member-failure simulation yet.
 
 ## Other bugs seen
 
-The ordinary drain helper accepts a structurally valid failure response without a positive empty confirmation. The retirement caller requires both success and an explicit empty state. The existing general path was left alone.
+At prodigy/mothership/mothership.machine.leave.h:129–146 the ordinary drain helper accepts a structurally valid failure response without a positive empty confirmation. The retirement caller requires both success and an explicit empty state. The existing general path was left alone.
+
+## Second reading
+
+The independent review found a gap between checking and sending a drain or removal in 4b92575a (2026-12-27). a844d744 routes these through the master with a conditional check of the retiring worker, reusing the existing drain and membership owners. It also permits a rented worker capacity check. Execution remains blocked for rented targets and a type containing a Brain still fails the check for lack of a safe replacement sequence.
+
+The search in 23eb7c52 (2026-12-27) could spend its entire budget enumerating interchangeable free hosts. d377298b, the final code commit, proves a lower bound for one unavoidable rental and includes a twelve-member regression. More complex cases can still be inconclusive. Repeated the documentation and gate commands above with identical output. `git diff --check 32186daf HEAD` exited 0. No C++ execution.
