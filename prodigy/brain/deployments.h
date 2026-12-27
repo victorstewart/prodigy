@@ -15888,6 +15888,7 @@ public:
     Vector<ContainerView *> leaveByRelocation;
     Vector<ContainerView *> drainedContainers;
     bytell_hash_set<ContainerView *> seenContainers;
+    std::optional<uint32_t> movingShardGroup;
     String unproven = {};
 
     if (scheduledHealthyWaitersOnly)
@@ -16047,6 +16048,22 @@ public:
               leaveByRelocation.push_back(container);
               skippedScheduledContainers.push_back(container);
               break;
+            }
+
+            // This member stops before its replacement starts. Whether the
+            // rest of its group can spare it is known now, but not any more
+            // once another group has moved. So one group moves at a time, and
+            // the next drain check asks again for the others.
+            if (failed == false && plan.isStateful && plan.moveConstructively == false && container->state != ContainerState::planned &&
+                isDecommissioning() == false)
+            {
+              if (movingShardGroup ? *movingShardGroup != container->shardGroup
+                                   : !toSchedule.empty() || !waitingOnContainers.empty() || currentlyExecutingWork != nullptr || machineWaits > 0)
+              {
+                skippedScheduledContainers.push_back(container);
+                break;
+              }
+              movingShardGroup = container->shardGroup;
             }
 
             ContainerView *moving = failed ? memberMovingBehind(container) : nullptr;

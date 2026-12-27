@@ -2508,6 +2508,8 @@ static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachin
                                        uint32_t shardGroup = 0);
 
 struct ProdigyDeploymentTargetTestAccess {
+  static uint32_t& machineWaits(ApplicationDeployment& deployment) { return deployment.machineWaits; }
+
   static void stepInPlace(ApplicationDeployment& deployment, const ApplicationConfig& next, const bytell_hash_map<Machine *, uint32_t>& perMachine)
   {
     deployment.commitVerticalInPlace(next, perMachine, Time::now<TimeResolution::ms>());
@@ -8876,6 +8878,81 @@ static void testStatefulMoveWithoutAReplacementKeepsTheMember(TestSuite& suite, 
   suite.expect(replacement != nullptr && countQueuedNeuronTopic(*drained, NeuronTopic::killContainer) == 1 &&
                    f.earlier[0]->state == ContainerState::destroying,
                "stateful_move_without_a_replacement_is_tried_again");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A plan that stops a member before its replacement starts. A machine that
+// hosts members of two groups gives up one of them, and the other one only when
+// the first group is whole again.
+static void testDrainMovesOneShardGroupAtATime(TestSuite& suite)
+{
+  GrowthFixture f(suite, StatefulWriterMode::allMasters);
+  ApplicationDeployment& deployment = *f.deployment;
+  deployment.plan.moveConstructively = false;
+  deployment.nShardGroups = 2;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 6;
+  Machine *drained = f.earlier[0]->machine;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    const uint32_t host = index == 0 ? 0 : index + 2;
+    auto *member = new ContainerView();
+    member->uuid = 0x19701300 + index;
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = deployment.plan.config.applicationID;
+    member->machine = &f.machines[host];
+    member->isStateful = true;
+    member->shardGroup = 1;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    member->fragment = uint8_t(30 + index);
+    member->explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, member->applicationID, 1);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(1, member);
+    deployment.countPerMachine[&f.machines[host]] += 1;
+    deployment.countPerRack[&f.racks[host]] += 1;
+    deployment.racksByShardGroup[1].insert(&f.racks[host]);
+    f.brain.containers.insert_or_assign(member->uuid, member);
+    f.machines[host].upsertContainerIndexEntry(member->deploymentID, member);
+  }
+  const auto serving = [&](uint32_t group) {
+    uint32_t count = 0;
+    deployment.containersByShardGroup.forEntries(group, [&](const ContainerView *member) { count += member->state == ContainerState::healthy; });
+    return count;
+  };
+  const auto whole = [&] { return (serving(0) == 3) + (serving(1) == 3); };
+  drained->state = MachineState::updatingOS;
+  // An earlier move can still wait for a machine.
+  ProdigyDeploymentTargetTestAccess::machineWaits(deployment) = 1;
+  deployment.drainMachine(drained, false);
+  bool inTurn = f.ready && whole() == 2 && f.killsQueued() == 0;
+  ProdigyDeploymentTargetTestAccess::machineWaits(deployment) = 0;
+  for (uint32_t moved = 1; moved <= 2; ++moved)
+  {
+    deployment.drainMachine(drained, false);
+    inTurn = inTurn && f.stopping().size() == 1 && whole() == 1 && serving(0) + serving(1) == 5 && f.killsQueued() == moved;
+    // Asked again before the first one has moved.
+    deployment.drainMachine(drained, false);
+    inTurn = inTurn && f.stopping().size() == 1 && whole() == 1 && f.killsQueued() == moved;
+    for (ContainerView *member : f.stopping()) deployment.containerDestroyed(member);
+    deployment.drainMachine(drained, false);
+    inTurn = inTurn && whole() == 1 && f.killsQueued() == moved && drained->indexedContainerCount() == 2 - moved;
+    for (ContainerView *member : std::vector<ContainerView *>(deployment.containers.begin(), deployment.containers.end()))
+      if (member->state == ContainerState::scheduled) f.healthy(member);
+    inTurn = inTurn && whole() == 2;
+  }
+  suite.expect(inTurn, "drain_moves_one_shard_group_at_a_time");
+  suite.expect(drained->indexedContainerCount() == 0 && deployment.containers.size() == 6 && deployment.nHealthyBase == 6 && deployment.toSchedule.empty() &&
+                   deployment.waitingOnContainers.empty(),
+               "drain_moves_every_shard_group");
+  // A machine that is lost has lost them all.
+  Machine *lost = &f.machines[3];
+  const uint32_t hosted = lost->indexedContainerCount();
+  lost->state = MachineState::hardwareFailure;
+  deployment.drainMachine(lost, true);
+  suite.expect(hosted > 0 && lost->indexedContainerCount() == 0, "lost_machine_is_drained_at_once");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -21899,6 +21976,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
                         [=](TestSuite& local) { testMoveFollowsAReplacementThatMoves(local, event); });
   expectChildScenario(suite, "failed_replacement_is_gone_before_the_newer_version", testFailedReplacementIsGoneBeforeTheNewerVersionStarts);
   expectChildScenario(suite, "compaction_move_with_a_newer_version", testCompactionMoveWithANewerVersionStillMakesRoom);
+  expectChildScenario(suite, "drain_moves_one_shard_group_at_a_time", testDrainMovesOneShardGroupAtATime);
   for (StatefulMoveLoss loss : {StatefulMoveLoss::cannotStart, StatefulMoveLoss::cannotStartNeuronRestarts, StatefulMoveLoss::cannotStartHostLost,
                                 StatefulMoveLoss::machineLost})
     expectChildScenario(suite, "stateful_move_without_a_replacement_keeps_the_member",
