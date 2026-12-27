@@ -35,7 +35,7 @@ mothership drainFleetCluster home
 mothership serveFleetCluster home
 ```
 
-A draining cluster stops taking clients at the shared addresses and goes on copying data. `serveFleetCluster` takes it back. The last cluster that takes clients is drained only with `--force`.
+A draining cluster stops taking clients at the shared addresses and goes on copying data. Clients that are already connected over QUIC stay with it until its application closes their connections, which it should do within 30 seconds of being told that its cluster is draining. `serveFleetCluster` takes it back. The last cluster that takes clients is drained only with `--force`.
 
 ## Remove a cluster
 
@@ -43,7 +43,7 @@ A draining cluster stops taking clients at the shared addresses and goes on copy
 mothership removeFleetCluster home
 ```
 
-A cluster that is up is drained first. It leaves once the others have all the writes it held when it stopped taking clients. Clients may go on writing in the other clusters. You can interrupt the command: the next Mothership command goes on with the removal, and so does the same command.
+A cluster that is up is drained first. It leaves once the others have all the writes it held half a minute after it stopped taking clients. That takes at least a minute. Clients may go on writing in the other clusters. You can interrupt the command: the next Mothership command goes on with the removal, and so does the same command.
 
 A cluster that is gone leaves without waiting. Mothership takes a cluster for gone when it cannot reach it and no other cluster that it can reach has heard from it for a minute. If you know better, `--now` removes the cluster without looking at it. Writes that the others do not have yet are then lost to them.
 

@@ -293,12 +293,14 @@ public:
   // A Brain that has just become master may not have heard the others yet.
   static constexpr int64_t goneHoldMs = 30 * 1000;
   // Every store repeats its progress at least every 30 seconds, so this long a
-  // look leaves none out, also after a change of master.
-  static constexpr int64_t drainedHoldMs = 35 * 1000;
+  // look leaves none out, also after a change of master. The rest is for
+  // clients that were connected at the drain: their packets go on reaching the
+  // cluster, and an application needs about half a minute to send them away.
+  static constexpr int64_t drainedHoldMs = 65 * 1000;
   // While clients write in the other clusters, a write of theirs is always on
   // its way through the one that leaves. So no write may have waited longer
   // than this through all of the time above: then the others have everything
-  // it held when it stopped taking clients.
+  // it held half a minute after it stopped taking clients.
   static constexpr uint64_t drainedWaitMs = 30 * 1000;
   static constexpr int64_t removalLookMs = 3 * 1000;
 
