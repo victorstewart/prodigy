@@ -9260,24 +9260,27 @@ public:
   {
     Vector<Machine *> retiring;
     Vector<ClusterMachine> unknown;
+    Vector<std::unique_ptr<Machine>> recorded;
     for (const ClusterMachine& removedMachine : removedMachines)
     {
       Machine *machine = findRemovedMachine(removedMachine);
-      if (machine == nullptr)
+      if (machine == nullptr) unknown.push_back(removedMachine);
+      // Inventory defaults to adopted. Stage the durable identity first so
+      // alias collection can include the inventory object without losing proof
+      // of ownership, even on a restart after an older topology-only removal.
+      if (machine == nullptr || retirementDeletesProviderMachine(removedMachine))
       {
-        unknown.push_back(removedMachine);
-        continue;
+        if (recordedMachineCanRetire(removedMachine))
+          recorded.push_back(retiringMachineFromRecord(removedMachine));
+        else continue;
+        if (machine == nullptr || !retiredMachineIdentitiesMatch(removedMachine, *machine)) continue;
       }
       // Until its retirement such a machine keeps its containers, and the
       // terminal state keeps new ones away.
       if (machine->state != MachineState::hardwareFailure) machine->state = MachineState::decommissioning;
-      if (!machineIdentityIsRetiring(*machine)) retiring.push_back(machine);
+      if (!retirementDeletesProviderMachine(removedMachine) && !machineIdentityIsRetiring(*machine))
+        retiring.push_back(machine);
     }
-    // A master that took over after the topology lost these machines has no
-    // object for them.
-    Vector<std::unique_ptr<Machine>> recorded;
-    for (const ClusterMachine& machine : unknown)
-      if (recordedMachineCanRetire(machine)) recorded.push_back(retiringMachineFromRecord(machine));
     PersistenceCompletion settled = [this, unknown = std::move(unknown), completion](bool durable) {
       if (durable)
         for (const ClusterMachine& machine : unknown) stopClusterMachineBootstrap(machine);
@@ -9306,7 +9309,13 @@ public:
     for (const auto& machine : recorded)
     {
       uint64_t identityID = 0;
-      if (machineIdentityIsRetiring(*machine) == false) (void)stageMachineDecommission(machine.get(), identityID);
+      if (!machineIdentityIsRetiring(*machine) && !stageMachineDecommission(machine.get(), identityID))
+      {
+        retiredMachineIdentities = std::move(previousRetirements);
+        nextRetiredMachineIdentityID = previousNextIdentityID;
+        completion(AddMachinesSettlement::deferred);
+        return;
+      }
     }
     std::function<void()> restoreOperation = pendingAddMachinesOperationRestorer(operationID);
     (void)stagePendingAddMachinesOperationRemoval(operationID);
@@ -9720,7 +9729,10 @@ public:
     for (const ClusterMachine& removedMachine : operation.request.removedMachines)
     {
       auto it = std::remove_if(mergedTopology.machines.begin(), mergedTopology.machines.end(), [&](const ClusterMachine& existing) {
-        return existing.sameIdentityAs(removedMachine);
+        // A rented server stays in the topology until the retirement journal
+        // has quorum. Never apply an old creation record to an adopted member.
+        return existing.sameIdentityAs(removedMachine) && !retirementDeletesProviderMachine(existing) &&
+               !retirementDeletesProviderMachine(removedMachine);
       });
       mergedTopology.machines.erase(it, mergedTopology.machines.end());
     }
@@ -36948,17 +36960,19 @@ public:
     return machine;
   }
 
-  // Whether a request's record of a removed machine is enough to retire it. A
-  // record that would delete a VM, has no identity of its own, or meets a
-  // current member is not.
+  // Only the exact created member may still be present. A legacy
+  // operation may already have committed a topology without it.
   bool recordedMachineCanRetire(const ClusterMachine& record) const
   {
-    if (retirementDeletesProviderMachine(record) || retiredClusterMachineHasStableIdentity(record) == false ||
-        clusterMachineIdentityIsRetiring(record) || clusterMachineMatchesThisBrain(record)) return false;
+    if (!retiredClusterMachineHasStableIdentity(record) || clusterMachineIdentityIsRetiring(record) ||
+        clusterMachineMatchesThisBrain(record)) return false;
     ClusterTopology topology = {};
     return loadAuthoritativeClusterTopology(topology) &&
            std::none_of(topology.machines.begin(), topology.machines.end(), [&](const ClusterMachine& member) {
-             return retiredMachineIdentitiesMatch(member, record) || retiredMachineIdentitiesConflict(member, record);
+             if (retiredMachineIdentitiesConflict(member, record)) return true;
+             if (!retiredMachineIdentitiesMatch(member, record)) return false;
+             return !retirementDeletesProviderMachine(record) || !retirementDeletesProviderMachine(member) ||
+                    !member.cloud.cloudID.equals(record.cloud.cloudID);
            });
   }
 
@@ -61233,7 +61247,6 @@ public:
       Vector<ClusterMachine> startedMachines;
       Vector<ClusterMachine> streamedBootstrapQueuedMachines;
       std::vector<Machine *> createdProvisionedSnapshots;
-      Vector<ClusterMachine> removedMachinesToDecommission;
       bool requireSynchronousBootstrap = (capturedResponse != nullptr && mothership == nullptr);
       bool bootstrapCanSuspend = (canSuspendRemoteBootstrap() && requireSynchronousBootstrap == false);
       // AEGIS material is an authority-state receipt, not speculative
@@ -61921,25 +61934,19 @@ public:
 
       if (response.failure.size() == 0)
       {
+        // Journal the topology's ownership and provider ID, never a
+        // caller-supplied claim about an adopted or unknown server.
+        Vector<ClusterMachine> removals;
         for (const ClusterMachine& removedMachine : request.removedMachines)
         {
-          bool removedAny = false;
           auto it = std::remove_if(targetTopology.machines.begin(), targetTopology.machines.end(), [&](const ClusterMachine& existingMachine) {
-            if (existingMachine.sameIdentityAs(removedMachine) == false)
-            {
-              return false;
-            }
-
-            removedAny = true;
+            if (!existingMachine.sameIdentityAs(removedMachine)) return false;
+            removals.push_back(existingMachine);
             return true;
           });
-
-          if (removedAny)
-          {
-            targetTopology.machines.erase(it, targetTopology.machines.end());
-            removedMachinesToDecommission.push_back(removedMachine);
-          }
+          targetTopology.machines.erase(it, targetTopology.machines.end());
         }
+        request.removedMachines = std::move(removals);
       }
 
       if (response.failure.size() == 0)
@@ -62599,8 +62606,8 @@ public:
                          (unsigned long long)pendingAddMachinesOperationID);
             PRODIGY_DEBUG_FLUSH();
             const auto settlement = co_await ProdigyHostCompletion<AddMachinesSettlement>(
-                [this, pendingAddMachinesOperationID, &removedMachinesToDecommission](auto completion) {
-              settlePendingAddMachinesOperationAsync(pendingAddMachinesOperationID, removedMachinesToDecommission, std::move(completion));
+                [this, pendingAddMachinesOperationID, &request](auto completion) {
+              settlePendingAddMachinesOperationAsync(pendingAddMachinesOperationID, request.removedMachines, std::move(completion));
             });
             if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
             if (settlement == AddMachinesSettlement::deferred) armAddMachinesRetry();

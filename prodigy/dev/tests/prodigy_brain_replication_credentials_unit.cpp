@@ -53929,13 +53929,13 @@ static void testResumedAddMachinesRetiresRemovedMachine(TestSuite& suite)
 static void testSettlementRecordsRetirements(TestSuite& suite)
 {
   using Source = ClusterMachineSource;
-  enum Case { firstAttempt, resumed, failedWrite, busyJournal };
-  for (Case mode : {firstAttempt, resumed, failedWrite, busyJournal})
+  enum Case { firstAttempt, resumed, failedWrite, busyJournal, rented };
+  for (Case mode : {firstAttempt, resumed, failedWrite, busyJournal, rented})
   {
     ReturningMachineFixture f;
     ResumableAddMachinesBrain& brain = f.brain;
     f.join(0x5261, Source::adopted, "vm-kept"_ctv);
-    f.join(0x5262, Source::adopted, "vm-a"_ctv);
+    f.join(0x5262, mode == rented ? Source::created : Source::adopted, "vm-a"_ctv);
     f.join(0x5263, Source::adopted, "vm-b"_ctv);
     AddMachines request = {}, response = {};
     request.clusterUUID = brain.brainConfig.clusterUUID;
@@ -53973,6 +53973,10 @@ static void testSettlementRecordsRetirements(TestSuite& suite)
       return UINT32_MAX;
     };
     const uint32_t recorded = settle();
+    if (mode == rented)
+      suite.expect(std::any_of(brain.authoritativeTopology.machines.begin(), brain.authoritativeTopology.machines.end(),
+                               [](const ClusterMachine& machine) { return machine.uuid == 0x5262 && machine.source == Source::created; }),
+                   "rented_machine_remains_until_retirement_is_durable");
     if (mode == busyJournal)
     {
       suite.expect(recorded == UINT32_MAX && response.success && pending.size() == 1 && brain.retiredMachineIdentities.empty() &&
@@ -53994,7 +53998,7 @@ static void testSettlementRecordsRetirements(TestSuite& suite)
     f.settle("vm-kept"_ctv);
     suite.expect(pending.empty() && brain.authoritativeTopology.machines.size() == 1 && brain.findMachineByUUIDForTest(0x5262) == nullptr &&
                      brain.findMachineByUUIDForTest(0x5263) == nullptr && brain.findMachineByUUIDForTest(0x5261) != nullptr &&
-                     brain.retiredMachineIdentities.empty() && f.iaas.destroyCalls == 0,
+                     brain.retiredMachineIdentities.empty() && f.iaas.destroyCalls == (mode == rented ? 1 : 0),
                  "settled_retirements_finish_once");
   }
 }
@@ -54045,20 +54049,29 @@ static void testRetirementEndsWithoutMachineObject(TestSuite& suite)
 static void testResumedSettlementRetiresUnknownMachine(TestSuite& suite)
 {
   using Source = ClusterMachineSource;
-  enum Case { ownMachine, createdVM, sameMemberAgain };
-  for (Case mode : {ownMachine, createdVM, sameMemberAgain})
+  enum Case { ownMachine, createdVM, rediscoveredVM, adoptedVM, sameMemberAgain, reusedCreatedVM };
+  for (Case mode : {ownMachine, createdVM, rediscoveredVM, adoptedVM, sameMemberAgain, reusedCreatedVM})
   {
     ReturningMachineFixture f;
     ResumableAddMachinesBrain& brain = f.brain;
     f.join(0x5281, Source::adopted, "vm-kept"_ctv);
     ProdigyPendingAddMachinesOperation operation = {};
     operation.operationID = 1;
-    ClusterMachine removed = f.member(0x5282, mode == createdVM ? Source::created : Source::adopted, mode == ownMachine ? String() : String("vm-removed"));
+    const bool destroy = mode == createdVM || mode == rediscoveredVM;
+    const bool reused = mode == sameMemberAgain || mode == reusedCreatedVM;
+    ClusterMachine removed = f.member(0x5282, destroy || mode == reusedCreatedVM ? Source::created : Source::adopted,
+                                      mode == ownMachine ? String() : String("vm-removed"));
     if (mode == ownMachine) { removed.hasCloud = false; removed.backing = ClusterMachineBacking::owned; removed.cloud = {}; }
     operation.request.removedMachines.push_back(removed);
     operation.plannedTopology.machines.push_back(f.member(0x5281, Source::adopted, "vm-kept"_ctv));
+    if (mode == rediscoveredVM)
+    {
+      // Inventory found the server but has no record of who created it.
+      f.join(0x5282, Source::adopted, "vm-removed"_ctv);
+      brain.authoritativeTopology.machines.pop_back();
+    }
     // The same VM is a member under another UUID by now.
-    if (mode == sameMemberAgain) f.join(0x5283, Source::adopted, "vm-removed"_ctv);
+    if (reused) f.join(0x5283, Source::adopted, "vm-removed"_ctv);
     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(operation);
     brain.masterAuthorityRuntimeState.nextPendingAddMachinesOperationID = 2;
     brain.persistLocalRuntimeState();
@@ -54068,12 +54081,12 @@ static void testResumedSettlementRetiresUnknownMachine(TestSuite& suite)
     recorded = uint32_t(brain.retiredMachineIdentities.size());
     ProdigyMachineRetirementJournal journal = {};
     const bool decoded = brain.decodeMachineRetirementJournal(brain.masterAuthorityRuntimeState, journal);
-    suite.expect(decoded && recorded == (mode == ownMachine ? 1 : 0) && journal.retirements.size() == recorded,
-                 mode == ownMachine ? "resumed_settlement_records_an_unknown_machine" : "resumed_settlement_spares_an_uncertain_identity");
+    suite.expect(decoded && recorded == (reused ? 0 : 1) && journal.retirements.size() == recorded,
+                 reused ? "resumed_settlement_spares_an_uncertain_identity" : "resumed_settlement_records_an_unknown_machine");
     f.settle(""_ctv);
     suite.expect(brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() && brain.retiredMachineIdentities.empty() &&
-                     brain.findMachineByUUIDForTest(0x5281) != nullptr && f.iaas.destroyCalls == 0 &&
-                     brain.authoritativeTopology.machines.size() == (mode == sameMemberAgain ? 2 : 1),
+                     brain.findMachineByUUIDForTest(0x5281) != nullptr && f.iaas.destroyCalls == (destroy ? 1 : 0) &&
+                     brain.authoritativeTopology.machines.size() == (reused ? 2 : 1),
                  "resumed_settlement_of_an_unknown_machine_ends");
   }
 }
