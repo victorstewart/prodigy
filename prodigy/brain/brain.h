@@ -20971,41 +20971,100 @@ public:
     return true;
   }
 
-  // A container answers every QUIC wormhole of one port from one server, which
-  // issues its connection IDs under one key. So an IPv4 and an IPv6 wormhole of
-  // a port have the same keys, those of the first one, and a client keeps its
-  // connection when it moves from one family to the other.
-  bool ensureWormholeQuicCidKeyStates(Vector<Wormhole>& wormholes, int64_t nowMs, bool allowRotation)
+  // The QUIC wormholes that must issue connection IDs from one key set, this
+  // one included. Switchboard holds one set per portal, a public address and
+  // port that several live versions serve during a rollout. A container answers
+  // all wormholes of one of its ports from one server, which has one set, so a
+  // client also keeps its connection when it moves from IPv6 to IPv4. Both
+  // rules chain: the IPv4 portal of a new version is tied to the IPv6 portal of
+  // the old one through the port that they share.
+  struct QuicKeyGroup {
+    Vector<const Wormhole *> live;     // of live versions, the newest first
+    Vector<const Wormhole *> proposed; // of a plan that is not live yet
+  };
+
+  QuicKeyGroup quicKeyGroup(const DeploymentPlan& plan, const Wormhole& wormhole) const
   {
-    bool changed = false;
-    for (uint32_t index = 0; index < wormholes.size(); ++index)
+    struct Candidate {
+      const DeploymentPlan *plan;
+      const Wormhole *wormhole;
+      bool live, tied;
+    };
+    Vector<Candidate> candidates;
+    bool planIsLive = false;
+    auto add = [&](const DeploymentPlan& holder, bool live) {
+      for (const Wormhole& candidate : holder.wormholes)
+        if (wormholeUsesQuicCidEncryption(candidate)) candidates.push_back(Candidate {&holder, &candidate, live, &candidate == &wormhole});
+    };
+    if (auto head = deploymentsByApp.find(plan.config.applicationID); head != deploymentsByApp.end())
+      for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
+        for (const ApplicationDeployment *holder = live; holder != nullptr; holder = holder->failedRemnant)
+        {
+          planIsLive = planIsLive || &holder->plan == &plan;
+          add(holder->plan, true);
+        }
+    if (!planIsLive) add(plan, false);
+
+    for (bool grew = true; grew;)
     {
-      Wormhole& wormhole = wormholes[index];
-      const Wormhole *first = nullptr;
-      for (uint32_t earlier = 0; earlier < index && first == nullptr; ++earlier)
-        if (wormholeUsesQuicCidEncryption(wormholes[earlier]) && wormholeUsesQuicCidEncryption(wormhole) &&
-            wormholesShareTarget(wormholes[earlier], wormhole)) first = &wormholes[earlier];
-      if (first == nullptr)
-      {
-        changed |= ensureWormholeQuicCidKeyState(wormhole, nowMs, allowRotation);
-        continue;
-      }
-      const Wormhole::QuicCidKeyState& source = first->quicCidKeyState;
-      Wormhole::QuicCidKeyState& state = wormhole.quicCidKeyState;
-      if (wormhole.hasQuicCidKeyState && state.activeKeyIndex == source.activeKeyIndex && state.rotatedAtMs == source.rotatedAtMs &&
-          state.keyMaterialByIndex[0] == source.keyMaterialByIndex[0] && state.keyMaterialByIndex[1] == source.keyMaterialByIndex[1]) continue;
-      const uint32_t rotationHours = state.rotationHours;
-      state = source;
-      state.rotationHours = rotationHours;
-      wormhole.hasQuicCidKeyState = true;
-      changed = true;
+      grew = false;
+      for (Candidate& candidate : candidates)
+        for (const Candidate& member : candidates)
+        {
+          if (candidate.tied || !member.tied) continue;
+          candidate.tied = candidate.plan == member.plan
+              ? wormholesShareTarget(*candidate.wormhole, *member.wormhole)
+              : candidate.wormhole->externalPort == member.wormhole->externalPort &&
+                  !wormholeSwitchboardAddress(*member.wormhole).isNull() &&
+                  wormholeSwitchboardAddress(*candidate.wormhole).equals(wormholeSwitchboardAddress(*member.wormhole));
+          grew = grew || candidate.tied;
+        }
     }
-    return changed;
+    QuicKeyGroup group;
+    for (const Candidate& candidate : candidates)
+      if (candidate.tied) (candidate.live ? group.live : group.proposed).push_back(candidate.wormhole);
+    return group;
   }
 
-  bool prepareDeploymentPlanWormholeQuicCidState(DeploymentPlan& plan, int64_t nowMs)
+  // Gives each QUIC wormhole of a plan the key set of its group, and rotates
+  // that once for the whole group, when the longest interval in it has passed.
+  // Of different sets the group takes the one minted last, which is the one
+  // Switchboard was given last. A set that is in use comes before that of a
+  // plan that is not live yet.
+  bool prepareDeploymentPlanWormholeQuicCidState(DeploymentPlan& plan, int64_t nowMs, bool allowRotation = false)
   {
-    return ensureWormholeQuicCidKeyStates(plan.wormholes, nowMs, false);
+    bool changed = false;
+    for (Wormhole& wormhole : plan.wormholes)
+    {
+      if (wormholeUsesQuicCidEncryption(wormhole) == false) continue;
+      const QuicKeyGroup group = quicKeyGroup(plan, wormhole);
+      const Wormhole::QuicCidKeyState *latest = nullptr;
+      bool due = allowRotation;
+      for (const auto *members : {&group.live, &group.proposed})
+      {
+        if (latest != nullptr) break;
+        for (const Wormhole *member : *members)
+        {
+          if (member->hasQuicCidKeyState == false) continue;
+          const Wormhole::QuicCidKeyState& keys = member->quicCidKeyState;
+          if (latest == nullptr || keys.rotatedAtMs > latest->rotatedAtMs) latest = &keys;
+          due = due && nowMs >= keys.rotatedAtMs && uint64_t(nowMs - keys.rotatedAtMs) >= wormholeQuicCidRotationIntervalMs(*member);
+        }
+      }
+      Wormhole::QuicCidKeyState& state = wormhole.quicCidKeyState;
+      if (latest != nullptr && latest != &state &&
+          (wormhole.hasQuicCidKeyState == false || state.activeKeyIndex != latest->activeKeyIndex || state.rotatedAtMs != latest->rotatedAtMs ||
+           state.keyMaterialByIndex[0] != latest->keyMaterialByIndex[0] || state.keyMaterialByIndex[1] != latest->keyMaterialByIndex[1]))
+      {
+        const uint32_t rotationHours = state.rotationHours;
+        state = *latest;
+        state.rotationHours = rotationHours;
+        wormhole.hasQuicCidKeyState = true;
+        changed = true;
+      }
+      changed = ensureWormholeQuicCidKeyState(wormhole, nowMs, due) || changed;
+    }
+    return changed;
   }
 
   void applyReplicatedDeploymentPlanLiveState(const DeploymentPlan& plan)
@@ -21966,14 +22025,7 @@ public:
       return false;
     }
 
-    const bool prepared = prepareDeploymentPlanWormholeQuicCidState(deployment->plan, nowMs);
-    const bool rotated = ensureWormholeQuicCidKeyStates(deployment->plan.wormholes, nowMs, allowRotation);
-    if (!prepared && !rotated)
-    {
-      return false;
-    }
-
-    return publishDeploymentWormholeState(deployment);
+    return prepareDeploymentPlanWormholeQuicCidState(deployment->plan, nowMs, allowRotation) && publishDeploymentWormholeState(deployment);
   }
 
   void refreshAllDeploymentWormholeQuicCidState(bool allowRotation)

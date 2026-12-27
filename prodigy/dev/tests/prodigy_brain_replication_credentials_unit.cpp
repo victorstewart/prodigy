@@ -17310,9 +17310,195 @@ static void testQuicWormholeRotationAndNoopPaths(TestSuite& suite)
   suite.expect(!brain.refreshDeploymentWormholeQuicCidState(&deployment, nowMs, true), "quic_wormholes_of_one_port_settle");
   const uint8_t activeBefore = states[0].quicCidKeyState.activeKeyIndex;
   nowMs += 60 * 60 * 1000;
+  (void)brain.refreshDeploymentWormholeQuicCidState(&deployment, nowMs, true);
+  suite.expect(same(0, 1) && states[0].quicCidKeyState.activeKeyIndex == activeBefore,
+               "quic_wormholes_of_one_port_wait_for_the_longest_interval");
+  nowMs += int64_t(48) * 60 * 60 * 1000;
   suite.expect(brain.refreshDeploymentWormholeQuicCidState(&deployment, nowMs, true) && same(0, 1) &&
                    states[1].quicCidKeyState.activeKeyIndex != activeBefore,
                "quic_wormholes_of_one_port_rotate_together");
+}
+
+static bool quicCidKeysMatch(const Wormhole& lhs, const Wormhole& rhs)
+{
+  return lhs.hasQuicCidKeyState && rhs.hasQuicCidKeyState &&
+         lhs.quicCidKeyState.activeKeyIndex == rhs.quicCidKeyState.activeKeyIndex &&
+         lhs.quicCidKeyState.rotatedAtMs == rhs.quicCidKeyState.rotatedAtMs &&
+         lhs.quicCidKeyState.keyMaterialByIndex[0] == rhs.quicCidKeyState.keyMaterialByIndex[0] &&
+         lhs.quicCidKeyState.keyMaterialByIndex[1] == rhs.quicCidKeyState.keyMaterialByIndex[1];
+}
+
+static Wormhole makeRolloutQuicWormhole(void)
+{
+  Wormhole wormhole = {};
+  wormhole.name = "api"_ctv;
+  wormhole.externalAddress = IPAddress("203.0.113.200", false);
+  wormhole.externalPort = 443;
+  wormhole.containerPort = 8443;
+  wormhole.layer4 = IPPROTO_UDP;
+  wormhole.isQuic = true;
+  return wormhole;
+}
+
+// Switchboard holds one key set per portal, and both versions serve it during a
+// rollout. If they do not issue connection IDs from the same keys, whichever
+// version was published last cuts every phone that is connected to the other.
+static void testLiveVersionsShareQuicCidKeys(TestSuite& suite)
+{
+  constexpr int64_t hourMs = 60 * 60 * 1000;
+  struct Case {
+    const char *name;
+    uint32_t olderHours, newerHours;      // rotation interval of each version
+    int64_t olderAgeHours, newerAgeHours; // time since each key set was minted
+    bool sameKeys;
+    bool rotates;
+  };
+  const Case cases[] = {
+      {"rotation_due", 24, 24, 25, 25, true, true},
+      {"rotation_not_due", 24, 24, 23, 23, true, false},
+      {"longer_interval_decides", 24, 1, 2, 2, true, false},
+      // An earlier Prodigy gave each version its own keys. The last minted set
+      // was published last, so it is the one Switchboard holds.
+      {"newer_version_minted_last", 24, 24, 20, 1, false, false},
+      {"older_version_rotated_last", 24, 24, 1, 20, false, false},
+  };
+  for (const Case& entry : cases)
+  {
+    auto named = [&](const char *check) { return std::string("live_versions_quic_keys_") + entry.name + "_" + check; };
+    TestBrain brain = {};
+    NoopBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+
+    ApplicationDeployment older = {}, newer = {}, unrelated = {};
+    older.plan = makeDeploymentPlan(52'002, 1);
+    newer.plan = makeDeploymentPlan(52'002, 2);
+    unrelated.plan = makeDeploymentPlan(52'003, 1);
+    Wormhole wormhole = makeRolloutQuicWormhole();
+    wormhole.quicCidKeyState.rotationHours = entry.olderHours;
+    (void)brain.ensureWormholeQuicCidKeyState(wormhole, nowMs - entry.olderAgeHours * hourMs, false);
+    older.plan.wormholes.push_back(wormhole);
+    if (entry.sameKeys == false) wormhole.hasQuicCidKeyState = false;
+    wormhole.quicCidKeyState.rotationHours = entry.newerHours;
+    (void)brain.ensureWormholeQuicCidKeyState(wormhole, nowMs - entry.newerAgeHours * hourMs, false);
+    newer.plan.wormholes.push_back(wormhole);
+    // Another portal of the same version, and another application.
+    wormhole.externalPort = 444;
+    wormhole.containerPort = 8444;
+    wormhole.hasQuicCidKeyState = false;
+    (void)brain.ensureWormholeQuicCidKeyState(wormhole, nowMs, false);
+    newer.plan.wormholes.push_back(wormhole);
+    unrelated.plan.wormholes.push_back(wormhole);
+    unrelated.plan.wormholes[0].hasQuicCidKeyState = false;
+    (void)brain.ensureWormholeQuicCidKeyState(unrelated.plan.wormholes[0], nowMs, false);
+
+    older.next = &newer;
+    newer.previous = &older;
+    for (ApplicationDeployment *version : {&older, &newer, &unrelated})
+    {
+      brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+      brain.deploymentPlans.insert_or_assign(version->plan.config.deploymentID(), version->plan);
+    }
+    brain.deploymentsByApp.insert_or_assign(older.plan.config.applicationID, &newer);
+    brain.deploymentsByApp.insert_or_assign(unrelated.plan.config.applicationID, &unrelated);
+
+    const Wormhole before = entry.olderAgeHours < entry.newerAgeHours ? older.plan.wormholes[0] : newer.plan.wormholes[0];
+    const Wormhole otherPortal = newer.plan.wormholes[1];
+    const Wormhole otherApplication = unrelated.plan.wormholes[0];
+    brain.refreshAllDeploymentWormholeQuicCidState(true);
+
+    const Wormhole& after = newer.plan.wormholes[0];
+    suite.expect(quicCidKeysMatch(older.plan.wormholes[0], after), named("are_the_same"));
+    const uint8_t active = before.quicCidKeyState.activeKeyIndex;
+    suite.expect(after.quicCidKeyState.keyMaterialByIndex[active] == before.quicCidKeyState.keyMaterialByIndex[active],
+                 named("keep_the_key_of_connected_phones"));
+    suite.expect((after.quicCidKeyState.activeKeyIndex != active) == entry.rotates && quicCidKeysMatch(before, after) == !entry.rotates,
+                 named(entry.rotates ? "rotate_once" : "do_not_rotate"));
+    suite.expect(older.plan.wormholes[0].quicCidKeyState.rotationHours == entry.olderHours &&
+                     after.quicCidKeyState.rotationHours == entry.newerHours,
+                 named("keep_each_declared_interval"));
+    suite.expect(quicCidKeysMatch(otherPortal, newer.plan.wormholes[1]) && quicCidKeysMatch(otherApplication, unrelated.plan.wormholes[0]) &&
+                     quicCidKeysMatch(newer.plan.wormholes[1], unrelated.plan.wormholes[0]) == false,
+                 named("leave_other_portals_alone"));
+    suite.expect(equalSerializedObjects(brain.deploymentPlans[older.plan.config.deploymentID()].wormholes[0], older.plan.wormholes[0]) &&
+                     equalSerializedObjects(brain.deploymentPlans[newer.plan.config.deploymentID()].wormholes[0], after),
+                 named("are_recorded_for_both"));
+
+    const uint32_t persisted = brain.persistCalls;
+    brain.refreshAllDeploymentWormholeQuicCidState(true);
+    suite.expect(brain.persistCalls == persisted, named("settle_in_one_pass"));
+    brain.deploymentsByApp.clear();
+    brain.deployments.clear();
+    brain.deploymentPlans.clear();
+  }
+}
+
+// A version may add the other address family to a port that a live version
+// serves already. Its container has one key set for both, so the new portal
+// takes the set of the portal that phones are connected to, whichever of them
+// the plan lists first, and all of them rotate together.
+static void testLiveVersionsShareQuicCidKeysAcrossFamilies(TestSuite& suite)
+{
+  constexpr int64_t hourMs = 60 * 60 * 1000;
+  for (const bool newFamilyFirst : {false, true})
+  {
+    auto named = [&](const char *check) { return std::string("two_family_versions_quic_keys_") + (newFamilyFirst ? "new_first_" : "new_last_") + check; };
+    TestBrain brain = {};
+    NoopBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+
+    Wormhole ipv4 = makeRolloutQuicWormhole(), ipv6 = ipv4;
+    ipv6.externalAddress = IPAddress("2001:db8::200", true);
+    ApplicationDeployment oldest = {}, older = {}, newer = {};
+    oldest.plan = makeDeploymentPlan(52'004, 1);
+    older.plan = makeDeploymentPlan(52'004, 2);
+    newer.plan = makeDeploymentPlan(52'004, 3);
+    oldest.plan.wormholes.push_back(ipv4);
+    older.plan.wormholes.push_back(newFamilyFirst ? ipv6 : ipv4);
+    older.plan.wormholes.push_back(newFamilyFirst ? ipv4 : ipv6);
+    // Shares only the IPv6 portal, and so the IPv4 one through the version before.
+    newer.plan.wormholes.push_back(ipv6);
+
+    (void)brain.prepareDeploymentPlanWormholeQuicCidState(oldest.plan, nowMs - 25 * hourMs);
+    brain.deployments.insert_or_assign(oldest.plan.config.deploymentID(), &oldest);
+    brain.deploymentsByApp.insert_or_assign(oldest.plan.config.applicationID, &oldest);
+    const Wormhole before = oldest.plan.wormholes[0];
+
+    (void)brain.prepareDeploymentPlanWormholeQuicCidState(older.plan, nowMs - hourMs);
+    suite.expect(quicCidKeysMatch(before, older.plan.wormholes[0]) && quicCidKeysMatch(before, older.plan.wormholes[1]) &&
+                     quicCidKeysMatch(before, oldest.plan.wormholes[0]),
+                 named("take_the_live_set"));
+    oldest.next = &older;
+    older.previous = &oldest;
+    brain.deployments.insert_or_assign(older.plan.config.deploymentID(), &older);
+    brain.deploymentsByApp.insert_or_assign(older.plan.config.applicationID, &older);
+
+    (void)brain.prepareDeploymentPlanWormholeQuicCidState(newer.plan, nowMs);
+    suite.expect(quicCidKeysMatch(before, newer.plan.wormholes[0]), named("follow_a_shared_port"));
+    older.next = &newer;
+    newer.previous = &older;
+    brain.deployments.insert_or_assign(newer.plan.config.deploymentID(), &newer);
+    brain.deploymentsByApp.insert_or_assign(newer.plan.config.applicationID, &newer);
+
+    brain.refreshAllDeploymentWormholeQuicCidState(true);
+    const Wormhole& after = newer.plan.wormholes[0];
+    suite.expect(quicCidKeysMatch(after, oldest.plan.wormholes[0]) && quicCidKeysMatch(after, older.plan.wormholes[0]) &&
+                     quicCidKeysMatch(after, older.plan.wormholes[1]),
+                 named("stay_the_same"));
+    const uint8_t active = before.quicCidKeyState.activeKeyIndex;
+    suite.expect(after.quicCidKeyState.activeKeyIndex != active &&
+                     after.quicCidKeyState.keyMaterialByIndex[active] == before.quicCidKeyState.keyMaterialByIndex[active],
+                 named("rotate_once"));
+    const uint32_t persisted = brain.persistCalls;
+    brain.refreshAllDeploymentWormholeQuicCidState(true);
+    suite.expect(brain.persistCalls == persisted, named("settle_in_one_pass"));
+    brain.deploymentsByApp.clear();
+    brain.deployments.clear();
+    brain.deploymentPlans.clear();
+  }
 }
 
 static void testWormholeAddressLeasesReserveAndConflict(TestSuite& suite)
@@ -17361,12 +17547,14 @@ static void testSpinApplicationWormholeExternalPortChange(TestSuite& suite)
     uint16_t externalPort;
     uint16_t containerPort;
     bool admitted;
+    bool quic = false;
   };
   const Case cases[] = {
       {"moved_port", DeploymentState::running, 8444, 8443, false},
       {"same_port", DeploymentState::running, 443, 8443, true},
       {"own_container_port", DeploymentState::running, 8444, 9443, true},
       {"failed_predecessor", DeploymentState::failed, 8444, 8443, true},
+      {"same_quic_port", DeploymentState::running, 443, 8443, true, true},
   };
   for (const Case& entry : cases)
   {
@@ -17404,8 +17592,10 @@ static void testSpinApplicationWormholeExternalPortChange(TestSuite& suite)
     wormhole.externalAddress = IPAddress("203.0.113.200", false);
     wormhole.externalPort = 443;
     wormhole.containerPort = 8443;
-    wormhole.layer4 = IPPROTO_TCP;
+    wormhole.layer4 = entry.quic ? IPPROTO_UDP : IPPROTO_TCP;
+    wormhole.isQuic = entry.quic;
     livePlan.wormholes.push_back(wormhole);
+    (void)brain.prepareDeploymentPlanWormholeQuicCidState(livePlan, Time::now<TimeResolution::ms>() - 1000);
     const uint16_t applicationID = livePlan.config.applicationID;
     const uint64_t liveID = livePlan.config.deploymentID();
 
@@ -17422,6 +17612,7 @@ static void testSpinApplicationWormholeExternalPortChange(TestSuite& suite)
 
     DeploymentPlan successor = livePlan;
     successor.config.versionID = 2;
+    successor.wormholes[0] = wormhole;
     successor.wormholes[0].externalPort = entry.externalPort;
     successor.wormholes[0].containerPort = entry.containerPort;
     const uint64_t successorID = successor.config.deploymentID();
@@ -17456,6 +17647,14 @@ static void testSpinApplicationWormholeExternalPortChange(TestSuite& suite)
     suite.expect(refusals == (entry.admitted ? 0u : 1u), named(entry.admitted ? "is_not_refused" : "is_refused_once"));
     suite.expect(brain.routableResourceLeaseRuntimeState.size() == 1 && brain.routableResourceLeaseRuntimeState[0] == lease,
                  named("keeps_the_shared_lease"));
+    if (entry.quic)
+    {
+      const auto admitted = brain.deployments.find(successorID);
+      suite.expect(admitted != brain.deployments.end() &&
+                       quicCidKeysMatch(livePlan.wormholes[0], admitted->second->plan.wormholes[0]) &&
+                       quicCidKeysMatch(livePlan.wormholes[0], live->plan.wormholes[0]),
+                   named("issues_connection_ids_from_the_live_keys"));
+    }
     if (entry.admitted == false)
     {
       suite.expect(stringContainsText(refusal, "invalid plan: wormhole api maps container port 8443 to external port 8444, "
@@ -70549,6 +70748,7 @@ int main(void)
         "primary-balancer-journal-path",
         "private-retained-workload-collector",
         "qualified-live-master-conflict",
+        "quic-cid-keys",
         "recovered-fleet-routing",
         "recovered-wormhole-replay",
         "replicated-metadata-persistence",
@@ -70701,6 +70901,16 @@ int main(void)
     TestSuite suite = {};
     testNeuronWormholeRuntimeChecks(suite);
     std::printf("NEURON_WORMHOLES_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "quic-cid-keys") == 0)
+  {
+    TestSuite suite = {};
+    testQuicWormholeRotationAndNoopPaths(suite);
+    testLiveVersionsShareQuicCidKeys(suite);
+    testLiveVersionsShareQuicCidKeysAcrossFamilies(suite);
+    testSpinApplicationWormholeExternalPortChange(suite);
+    std::printf("QUIC_CID_KEYS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "private-retained-workload-collector") == 0)
@@ -72255,6 +72465,8 @@ int main(void)
   testSwitchboardOverlayWaitsForAuthoritativeIdentities(suite);
   testQuicWormholeStateRefreshReplaysToNeuronsFollowersAndContainers(suite);
   testQuicWormholeRotationAndNoopPaths(suite);
+  testLiveVersionsShareQuicCidKeys(suite);
+  testLiveVersionsShareQuicCidKeysAcrossFamilies(suite);
   testWormholeAddressLeasesReserveAndConflict(suite);
   testSpinApplicationWormholeExternalPortChange(suite);
   testSpinApplicationDuplicatePublicTLSName(suite);
