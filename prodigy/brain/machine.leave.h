@@ -174,6 +174,25 @@ private:
     return false;
   }
 
+  // Its plan stops no member before the next one serves, and this store cannot
+  // start one beside the three of a group that has a serving record.
+  String storeThatStays(const Machine *machine) const
+  {
+    String reason = {};
+    for (const auto& [uuid, member] : brain.containers)
+    {
+      (void)uuid;
+      if (member == nullptr || member->machine != machine || !ApplicationDeployment::statefulMemberLive(member)) continue;
+      const auto owner = brain.deployments.find(member->deploymentID);
+      if (owner == brain.deployments.end() || owner->second == nullptr || owner->second->statefulRefusalMovesMember() ||
+          !owner->second->plan.isStateful || !brain.statefulMembersLeaveByRelocation(owner->second->plan)) continue;
+      reason.snprintf<"{} moves a member only while it serves, which it cannot do with a single writer or with GPUs"_ctv>(
+          brain.operatorApplicationName(owner->second->plan.config.applicationID));
+      break;
+    }
+    return reason;
+  }
+
   // Several machines can leave at once, but a shard group gives up one member
   // at a time. The one that was named first goes first.
   const ProdigyLeavingMachine *sharesGroupWithEarlier(const ProdigyLeavingMachine& entry, const Machine *machine, const ProdigyMachinesLeave& reply) const
@@ -253,6 +272,7 @@ private:
         entry.state = ProdigyMachineLeaveState::noRoom;
         say(entry, "no other machine has room for what it runs"_ctv);
       }
+      else say(entry, storeThatStays(machine));
       return;
     }
     // The master may be empty too: the removal gives its role away first.

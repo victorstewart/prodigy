@@ -86,6 +86,8 @@ struct ProdigyMachineReplacementWatch {
   uint64_t generation = 0;
   // When this master first saw the new machine in service.
   int64_t servesSinceMs = 0;
+  // Since when this master misses it, though it could reach it.
+  int64_t missedSinceMs = 0;
   // Why it does not go on now, or empty, and since when (wall clock).
   String waits;
   int64_t waitsSinceMs = 0;
@@ -126,6 +128,15 @@ static inline ProdigyMachineReplacementRow prodigyReadMachineReplacement(const P
       replacement.valid()) return ProdigyMachineReplacementRow::known;
   replacement = {};
   return ProdigyMachineReplacementRow::unreadable;
+}
+
+// Nothing but a replacement that waits to order a machine: the cluster has only
+// its own machines, and nothing is under way.
+static inline bool prodigyOnlyMachineReplacementWaits(const ProdigyMasterAuthorityRuntimeState& state)
+{
+  ProdigyMachineReplacement replacement = {};
+  return state.taskExecutions.size() == 1 && prodigyReadMachineReplacement(state, replacement) == ProdigyMachineReplacementRow::known &&
+         !replacement.holdsTwoMachines();
 }
 
 // In memory only: the caller commits it.

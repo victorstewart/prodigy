@@ -32,6 +32,8 @@ struct BrainMachineReplacement {
   // An install is tried again every few minutes, and a machine that does not
   // answer is restarted. One that needs longer than this is given up.
   static constexpr int64_t arrivalLimitMs = 6 * hourMs;
+  // Time in which nobody could reach it does not count against it.
+  static constexpr int64_t missedLimitMs = hourMs;
   // The Neuron reads the drives as soon as it runs, up to a minute for each.
   static constexpr int64_t wearLimitMs = 10 * minuteMs;
   static constexpr int64_t orderAgainMs = hourMs;
@@ -321,7 +323,7 @@ private:
                text(record.newCloudID).c_str(), (unsigned long long)record.orderID, unsigned(record.step), record.setbacks,
                text(record.setback).c_str());
     rests();
-    brain.machineReplacementWatch.servesSinceMs = 0;
+    brain.machineReplacementWatch.servesSinceMs = brain.machineReplacementWatch.missedSinceMs = 0;
     brain.machineReplacementWatch.fewestContainers = UINT32_MAX;
     brain.machineReplacementWatch.progressMs = 0;
     brain.machineReplacementWatch.generation = state().generation + 1;
@@ -386,19 +388,27 @@ private:
   {
     const ClusterMachine *worn = nullptr;
     uint32_t most = 0;
+    // One that has to wait for the operator holds up no other.
+    String data = {};
+    bool lasting = false;
     for (const ClusterMachine& member : topology.machines)
     {
       const Machine *machine = brain.findMachineByUUID(member.uuid);
       const uint32_t used = machine != nullptr ? usedPercent(*machine) : 0;
       if (used < MachineDiskWear::replacePercent || refusal(member, topology).size() > 0) continue;
-      if (worn != nullptr && (used < most || (used == most && worn->uuid < member.uuid))) continue;
+      bool lasts = false;
+      const String kept = keptData(machine, "the worn machine"_ctv, lasts);
+      if (worn != nullptr && (kept.empty() != data.empty() ? data.empty() : used < most || (used == most && worn->uuid < member.uuid))) continue;
       worn = &member;
       most = used;
+      data = kept;
+      lasting = lasts;
     }
     if (worn == nullptr) return rests();
     const String name = shortened(Brain::operatorMachineName(*brain.findMachineByUUID(worn->uuid)));
     brain.machineReplacementWatch.name = name;
     if (const String why = unrest(topology); why.size() > 0) return waits(why);
+    if (data.size() > 0) return waits(data, lasting);
 
     Record record = {};
     record.wornUUID = worn->uuid;
@@ -424,6 +434,8 @@ private:
     // While an order is open, a change of the master can leave its outcome
     // unknown. This one would have to come later anyway.
     if (brain.clusterMachineMatchesThisBrain(*worn)) return handOver(record, topology, *worn);
+    bool lasting = false;
+    if (const String data = keptData(machine, "the worn machine"_ctv, lasting); data.size() > 0) return waits(data, lasting);
 
     AddMachines request = {};
     Brain::ManagedAddMachinesWork work = {};
@@ -470,7 +482,7 @@ private:
       {
         if (operation->lastFailure.empty()) return waits("the provider has not delivered the new machine"_ctv);
         String why = {};
-        why.snprintf<"it is not known whether order {itoa} bought a machine. See listMachinePurchases, then run resolveMachinePurchase"_ctv>(record.orderID);
+        why.snprintf<"it is not known whether order {itoa} bought a machine. See listMachinePurchases, then run resolveMachinePurchase. Until then the cluster rents nothing else"_ctv>(record.orderID);
         return waits(why, true);
       }
       const auto admission = brain.pendingProvisioningAcknowledgements.find(record.orderID);
@@ -506,7 +518,7 @@ private:
       return orderAgain(record, "the order brought no machine"_ctv, false);
     }
     if (find(topology, record.newCloudID) != nullptr) return waits("the new machine has not finished joining"_ctv);
-    if (nowMs() - record.stepSinceMs >= arrivalLimitMs) return abandonOrder(record, *operation);
+    if (missedLongEnough(record)) return abandonOrder(record, *operation);
     String why = {};
     if (operation->lastFailure.empty()) why.assign("Prodigy is being installed on the new machine"_ctv);
     else why.snprintf<"Prodigy could not be installed on the new machine yet: {}"_ctv>(operation->lastFailure);
@@ -577,6 +589,16 @@ private:
         std::move(undo));
   }
 
+  // Whether the new machine is overdue for a master that could have reached it:
+  // not for one that was just elected, nor for a lone Brain that may be cut off.
+  bool missedLongEnough(const Record& record) const
+  {
+    int64_t& since = brain.machineReplacementWatch.missedSinceMs;
+    const int64_t bootMs = Time::msSinceBoot();
+    if (since == 0 || brain.loneBrainMayBeCutOff()) since = bootMs;
+    return nowMs() - record.stepSinceMs >= arrivalLimitMs && bootMs - since >= missedLimitMs;
+  }
+
   void check(Record& record, const ClusterTopology& topology)
   {
     if (gone(topology, record.wornCloudID)) return keepNew(record, topology);
@@ -589,10 +611,11 @@ private:
     if (!prodigyMachineServes(machine))
     {
       watch.servesSinceMs = 0;
-      if (nowMs() - record.stepSinceMs < arrivalLimitMs) return waits("the new machine is not in service yet"_ctv);
+      if (!missedLongEnough(record)) return waits("the new machine is not in service yet"_ctv);
       goTo(Step::giveBack, record, "it did not come into service"_ctv);
       return save("returns the new machine", record);
     }
+    watch.missedSinceMs = 0;
     if (watch.servesSinceMs == 0) watch.servesSinceMs = Time::msSinceBoot();
     if (machine->hardwareFailureReport.size() > 0) return waits("the new machine reported failed hardware"_ctv);
 
@@ -606,12 +629,17 @@ private:
       goTo(Step::giveBack, record, why);
       return save("returns the new machine", record);
     }
-    // An install goes on without a disk that it could not add.
-    if (const Machine *worn = brain.findMachineByUUID(record.wornUUID); worn != nullptr && machine->hasCurrentStorageInventory() &&
-        machine->storageCapacity.dataMB < worn->storageReserved.dataMB)
+    // An install goes on without a disk that it could not add. What former
+    // members left on the worn machine does not move.
+    if (const Machine *worn = brain.findMachineByUUID(record.wornUUID); worn != nullptr && machine->hasCurrentStorageInventory())
     {
-      goTo(Step::giveBack, record, "it has too little storage for what the worn machine holds"_ctv);
-      return save("returns the new machine", record);
+      int64_t movesMB = worn->storageReserved.dataMB;
+      for (uint32_t storageMB : worn->statefulCopyStorageMB) movesMB -= prodigyContainerStorageBackingMB(storageMB);
+      if (machine->storageCapacity.dataMB < movesMB)
+      {
+        goTo(Step::giveBack, record, "it has too little storage for what the worn machine holds"_ctv);
+        return save("returns the new machine", record);
+      }
     }
     // Drives that do not tell would not tell on the next machine either.
     if (!wearComplete(*machine) && Time::msSinceBoot() - watch.servesSinceMs < wearLimitMs) return waits("the drives of the new machine have not been read yet"_ctv);
@@ -719,10 +747,44 @@ private:
     Vector<Machine *> leaving = {};
     leaving.push_back(machine);
     if (const String refused = brain.machineRemovalRefusal(leaving); refused.size() > 0) return waits(refused);
+    bool lasting = false;
+    if (const String data = keptData(machine, which, lasting); data.size() > 0) return waits(data, lasting);
     basics_log("machine replacement returns machine=%s worn=%d\n", text(cloudID).c_str(), int(worn));
     rests();
     brain.handleMachineStateChange(machine, MachineState::decommissioning);
     brain.decommissionMachine(machine);
+  }
+
+  // Data that a former member left on this machine and that Prodigy does not
+  // delete by itself, because it may be nowhere else (Brain::statefulCopyHold).
+  // Most reasons end soon, such as a group that is not whole yet. The others
+  // end only when the operator deletes the data: `lasting`.
+  String keptData(const Machine *machine, const String& which, bool& lasting) const
+  {
+    String why = {};
+    lasting = false;
+    const auto *listing = brain.currentStatefulCopyListing(machine);
+    if (listing == nullptr && prodigyMachineServes(machine) && Brain::acceptsStatefulCopies(machine))
+    {
+      why.snprintf<"{} has not told yet what data former containers left there"_ctv>(which);
+      return why;
+    }
+    const auto kept = [&](const ProdigyStatefulCopyName& copy, int64_t endedAtMs) {
+      const String hold = brain.statefulCopyHold(machine->uuid, copy);
+      if (hold.empty()) return false;
+      lasting = nowMs() - endedAtMs >= hourMs;
+      const String next(std::string_view(lasting ? ", extract or delete it" : ""));
+      why.snprintf<"{} still has data of {} shard group {itoa}{}: {}"_ctv>(
+          which, brain.operatorApplicationName(uint16_t(copy.deploymentID >> 48)), uint64_t(copy.shardGroup), next, hold);
+      return true;
+    };
+    if (listing != nullptr)
+      for (const ProdigyStatefulCopy& copy : listing->list.copies)
+        if (!copy.deleting && kept({copy.containerUUID, copy.deploymentID, copy.shardGroup}, copy.sinceMs)) return why;
+    for (const ProdigyStatefulCopyRecord& record : brain.statefulCopyRecords)
+      if (record.machineUUID == machine->uuid && !brain.containers.contains(record.containerUUID) &&
+          kept({record.containerUUID, record.deploymentID, record.shardGroup}, record.endedAtMs)) return why;
+    return why;
   }
 
   // What only this machine still holds, or empty. The provider deletes its

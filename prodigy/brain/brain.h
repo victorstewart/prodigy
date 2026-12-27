@@ -15897,7 +15897,7 @@ public:
     if (!record.allMasters && stale.advertiseClient) return {"it still has the client role", true};
     if (!owner->second->canReplaceStaleMember(&view))
       return {"its deployment is still being changed", !owner->second->failedVersionsHoldMembers()};
-    if (!relocationMachineServes(view.machine, true))
+    if (!relocationMachineServes(view.machine))
       return {"its machine cannot confirm that it stops", machineReturnsOrGoesMissing(view.machine)};
     return {};
   }
@@ -15978,7 +15978,7 @@ public:
     if (owner.state != DeploymentState::running || memberRelocation(view.deploymentID) || deploymentLaunchFenced(view.deploymentID) ||
         !owner.statefulShardGroupGrowthReady() || !owner.canReplaceStaleMember(&view)) return "its deployment is still being changed";
     if (std::any_of(owner.containers.begin(), owner.containers.end(), [](const ContainerView *member) {
-          return member && (member->drainAwaitingCapacity || !relocationMachineServes(member->machine, false));
+          return member && (member->drainAwaitingCapacity || !prodigyMachineReadyForScheduling(member->machine));
         })) return "a machine of its deployment is being drained";
     return nullptr;
   }
@@ -16816,11 +16816,12 @@ public:
         });
   }
 
-  // An OS update, or its removal, drains the machine that the predecessor leaves.
-  static bool relocationMachineServes(const Machine *machine, bool predecessor)
+  // A member of a moving group serves on while its machine is drained, for a
+  // removal, an OS update or a replacement. It can be the next one to move.
+  static bool relocationMachineServes(const Machine *machine)
   {
-    return (predecessor ? prodigyMachineServes(machine) : prodigyMachineReadyForScheduling(machine)) ||
-        (predecessor && machine != nullptr && machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued &&
+    return prodigyMachineServes(machine) ||
+        (machine != nullptr && machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued &&
          machine->runtimeReady && neuronControlStreamActive(machine));
   }
 
@@ -16892,7 +16893,7 @@ public:
       if (!container || !container->machine || !machines.contains(container->machine) ||
           !brainConfig.configBySlug.contains(container->machine->slug) || container->plannedWork ||
           container->lifetime != ApplicationLifetime::base || container->state != ContainerState::healthy ||
-          !container->runtimeReady || !relocationMachineServes(container->machine, container == source) ||
+          !container->runtimeReady || !relocationMachineServes(container->machine) ||
           !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container))
         return false;
       // Every member serves at the plan's grant, except a source whose
@@ -17739,7 +17740,7 @@ public:
       auto *container = live->second;
       if (!container->machine || container->machine->uuid != member.machineUUID ||
           container->shardGroup != member.shardGroup || container->state != ContainerState::healthy ||
-          !container->runtimeReady || !prodigyMachineServes(container->machine) ||
+          !container->runtimeReady || !relocationMachineServes(container->machine) ||
           !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container) ||
           container->machine->memoryMB_available < 0 || !container->machine->storageReservationsFit() ||
           !relocationResourcesObserved(*deployment, move, *container)) return false;
@@ -17795,13 +17796,13 @@ public:
   {
     if (move.phase != StatefulWorkerTopologyUpgradePhase::relocatingMember || recoveringPersistedNeuronInventory)
       return false;
-    if (Machine *destination = findMachineByUUID(move.relocationMachineUUID);
-        !destination || !machines.contains(destination) || destination->state == MachineState::decommissioning)
-      return true;
+    Machine *destination = findMachineByUUID(move.relocationMachineUUID);
+    if (!destination || !machines.contains(destination) || destination->state == MachineState::decommissioning) return true;
     auto replacement = containers.find(move.replacementContainerUUID);
     if (replacement != containers.end() && replacement->second != nullptr &&
         replacement->second->state != ContainerState::destroyed) return false;
-    return admitted || relocationMemberGone(move);
+    // A machine that began to leave meanwhile takes no replacement any more.
+    return admitted || relocationMemberGone(move) || destination->leavingUntilMs != 0;
   }
 
   bool abortMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
@@ -17855,7 +17856,7 @@ public:
     return container->machine && container->machine->uuid == member.machineUUID &&
         container->shardGroup == member.shardGroup && container->state == ContainerState::healthy &&
         container->runtimeReady &&
-        relocationMachineServes(container->machine, member.containerUUID == move.relocationSourceUUID) &&
+        relocationMachineServes(container->machine) &&
         statefulServingResourceObservationSupported(container->machine) && !statefulReseedRequired(container) &&
         (member.isSource || relocationResourcesObserved(deployment, move, *container));
   }

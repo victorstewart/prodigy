@@ -2196,7 +2196,8 @@ struct ElectedMasterOfThree
 
 // What happens to a move after its cutover, while its source has yet to stop.
 enum class AfterCutover : uint8_t { none, sourceLost, sourceLostRecorded, survivorLost, survivorAwaited, replacementLost, majorityLost,
-                                    awaitedBeforeIt, queued, brainLost, rollout, rolloutBesideIt, survivorStale, survivorStaleBeforeIt };
+                                    awaitedBeforeIt, queued, brainLost, rollout, rolloutBesideIt, survivorStale, survivorStaleBeforeIt,
+                                    survivorLeaves, survivorUpdates, destinationLeaves };
 
 static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
                                     Machine *machines, AfterCutover event)
@@ -2226,7 +2227,20 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
   for (auto *each : deployment.containers) each->reconcileMeshAgainstState(false); // They offer a seed.
   (void)brain.refreshStatefulServingMachineCapacity({&machines[0], &machines[1], &machines[2], &spare});
   ContainerView *source = brain.containers.find(sourceUUID)->second;
+  // Two machines of the deployment are drained, or one that runs two members.
+  if (event == AfterCutover::survivorLeaves) machines[2].leavingUntilMs = INT64_MAX;
+  if (event == AfterCutover::survivorUpdates) machines[2].state = MachineState::updatingOS;
   (void)brain.prepareMemberRelocations(&deployment, source, &spare, deployment.plan.config, {});
+  if (event == AfterCutover::destinationLeaves)
+  {
+    suite.require(brain.memberRelocation(id) != nullptr, "cutover_fixture_has_a_planned_move");
+    spare.leavingUntilMs = INT64_MAX;
+    settle();
+    suite.expect(!brain.memberRelocation(id) && deployment.containers.size() == 3 && source->state == ContainerState::healthy &&
+                     !countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer), "move_to_a_machine_that_leaves_is_given_up");
+    spare.leavingUntilMs = 0;
+    return;
+  }
   if (event == AfterCutover::brainLost)
   {
     brain.finishRuntimePersistence(true);
@@ -2402,6 +2416,19 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
     suite.expect(successor->statefulGroupMajorityRefusal(replacement).size() > 0, "replaced_source_is_no_part_of_a_majority");
     unready->state = ContainerState::healthy;
     unready->runtimeReady = true;
+    return;
+  }
+  if (event == AfterCutover::survivorLeaves || event == AfterCutover::survivorUpdates)
+  {
+    from.neuron.wBuffer.clear();
+    settle();
+    suite.expect(countQueuedNeuronFrames(from.neuron, NeuronTopic::killContainer) == 1, "source_is_stopped_beside_a_machine_that_is_drained");
+    (void)brain.noteContainerRetirementTerminal(sourceUUID, &from.neuron);
+    settle();
+    suite.expect(!brain.memberRelocation(id) && !brain.containers.contains(sourceUUID) && deployment.containers.size() == 3 &&
+                     deployment.state == DeploymentState::running, "move_ends_beside_a_machine_that_is_drained");
+    machines[2].leavingUntilMs = 0;
+    machines[2].state = MachineState::healthy;
     return;
   }
   if (event == AfterCutover::survivorStale)
@@ -3596,6 +3623,7 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
                        AfterCutover::survivorAwaited, AfterCutover::replacementLost, AfterCutover::majorityLost,
                        AfterCutover::awaitedBeforeIt, AfterCutover::brainLost,
                        AfterCutover::rollout, AfterCutover::rolloutBesideIt, AfterCutover::survivorStale,
-                       AfterCutover::survivorStaleBeforeIt})
+                       AfterCutover::survivorStaleBeforeIt, AfterCutover::survivorLeaves, AfterCutover::survivorUpdates,
+                       AfterCutover::destinationLeaves})
       testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, false, false, after);
 }
