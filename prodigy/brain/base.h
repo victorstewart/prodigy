@@ -1280,6 +1280,8 @@ public:
   // No member can start beside the three of its group: one that may not stop
   // first leaves its machine only through a relocation.
   virtual bool statefulMembersLeaveByRelocation(const DeploymentPlan&) const { return false; }
+  // Whether the store can give up this member now, wherever it goes.
+  virtual bool memberMayRelocate(ApplicationDeployment *, const ContainerView *) const { return true; }
   virtual bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&)
   {
     return false;

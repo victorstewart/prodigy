@@ -714,7 +714,8 @@ public:
     return projected.freshStorageFit(request.storageMB, budget);
   }
 
-  bool storageGrowthFits(const ApplicationConfig& current, const ApplicationConfig& target, int64_t count) const
+  bool storageGrowthFits(const ApplicationConfig& current, const ApplicationConfig& target, int64_t count,
+                         const StoragePools *planned = nullptr) const
   {
     if (!count) return true;
     const int64_t artifactGrowth = int64_t(target.filesystemMB) - current.filesystemMB;
@@ -729,13 +730,15 @@ public:
       // use the original width, never the wider split of a fresh grant.
       // Only Neuron can verify the actual retained devices on a new roster.
       StoragePools projected = storageReserved;
+      if (planned) projected.adjust(*planned, 1);
       projected.adjustData(current.storageMB, -count);
       projected.adjustData(target.storageMB, count, current.storageMB);
       if (!projected.mountsFit()) return false;
     }
-    return hasCurrentStorageInventory() &&
-           (artifactGrowth <= 0 || storageReserved.artifactMB + count * artifactGrowth <= storageCapacity.artifactMB) &&
-           (dataGrowth <= 0 || storageReserved.dataMB + count * dataGrowth <= storageCapacity.dataMB);
+    const int64_t artifactMB = storageReserved.artifactMB + (planned ? planned->artifactMB : 0);
+    const int64_t dataMB = storageReserved.dataMB + (planned ? planned->dataMB : 0);
+    return hasCurrentStorageInventory() && (artifactGrowth <= 0 || artifactMB + count * artifactGrowth <= storageCapacity.artifactMB) &&
+           (dataGrowth <= 0 || dataMB + count * dataGrowth <= storageCapacity.dataMB);
   }
 
   bool storageReservationsFit() const

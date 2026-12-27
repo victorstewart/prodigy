@@ -8115,6 +8115,7 @@ public:
     verticalLastEffectiveResizeMs = observedAtMs;
     lastShardGrowthObservationMs = observedAtMs;
     statefulShardGrowthHeldSinceMs = 0;
+    coresWithoutRoom = roomWaits = stepWithoutRoom = {};
     lastHorizontalScalerEvaluationsMs.clear();
     lastVerticalScalerEvaluationsMs.clear();
     for (size_t i = 0; i < plan.horizontalScalers.size(); ++i)
@@ -8798,6 +8799,7 @@ public:
     const auto& live = plan.config;
     constexpr int64_t smallestUsefulStepMB = 64;
     const int64_t smallest = resource == ScalingDimension::cpu ? 1 : std::min<int64_t>(diff, smallestUsefulStepMB);
+    bool undecided = false;
     for (int64_t step = diff; step >= smallest; step /= 2)
     {
       auto next = live;
@@ -8832,8 +8834,17 @@ public:
       }
       // Anything but a placement shortfall is not a verdict on capacity.
       if (!shortfall) return false;
+      RoomMove move = {};
+      const RoomVerdict verdict = planRoom(next, move);
+      if (verdict == RoomVerdict::moves && move.member)
+      {
+        diff = step;
+        return false;
+      }
+      undecided |= verdict == RoomVerdict::waits || otherStoresChange();
     }
-    return true;
+    if (undecided && memberMoves()) roomWaits = {};
+    return !undecided || roomWaits.seen(roomJudgedAtMs, scalerPauseMs()) >= roomWaitMs;
   }
 
   // The base is the plan's recorded floor, never the config a master first
@@ -10252,12 +10263,18 @@ private:
   void awaitVerticalResizeObservation(const ApplicationConfig& previous, int64_t observedAtMs)
   {
     // Both direct commits and steady authority restore install plan.config here.
-    // A resize shortage prices memory and storage together, never CPU alone.
-    if (const auto *demand = machineCapacityDemand(ApplicationLifetime::base, MachineCapacityDemand::Purpose::resize);
-        demand &&
-        (previous.memoryMB < demand->memoryMB || previous.storageMB < demand->storageMB) &&
-        plan.config.memoryMB >= demand->memoryMB && plan.config.storageMB >= demand->storageMB)
-      clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::resize);
+    // A resize shortage prices memory and storage together, or cores alone. A
+    // rule may have lowered the cores since a shortage of memory was priced.
+    if (const auto *demand = machineCapacityDemand(ApplicationLifetime::base, MachineCapacityDemand::Purpose::resize))
+    {
+      const bool grown = previous.memoryMB < demand->memoryMB || previous.storageMB < demand->storageMB;
+      auto cpuCovers = [&](const ApplicationConfig& config) {
+        return applicationRequiredIsolatedCores(config) >= demand->cores && applicationRequestedCPUMillis(config) >= demand->sharedCPUMillis;
+      };
+      if ((grown || (!cpuCovers(previous) && cpuCovers(plan.config))) &&
+          plan.config.memoryMB >= demand->memoryMB && plan.config.storageMB >= demand->storageMB)
+        clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::resize);
+    }
 
     if (plan.verticalScalers.empty()) return;
     uint64_t changed = 0;
@@ -11127,6 +11144,13 @@ private:
 
     if (plan.isStateful)
     {
+      // A rule that only cools down, or has no sample, says nothing about the load.
+      const uint64_t cpuMask = ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
+      bool cpuRuleRead = false;
+      for (size_t i = 0; i < plan.verticalScalers.size() && i < lastVerticalScalerEvaluationsMs.size(); ++i)
+        cpuRuleRead |= plan.verticalScalers[i].resource == ScalingDimension::cpu && scalerActs(plan.verticalScalers[i]) &&
+            plan.verticalScalers[i].direction == Scaler::Direction::upscale && lastVerticalScalerEvaluationsMs[i] == queryTimeMs;
+      if (cpuRuleRead && (fired & cpuMask) == 0) coresWithoutRoom = {};
       if (fired == 0)
       {
         statefulShardGrowthHeldSinceMs = 0;
@@ -11233,6 +11257,7 @@ private:
   // a larger authorized shape is a request, never a ceiling.
   void growStatefulStore(uint64_t fired, int64_t cpuDiff, int64_t memoryDiff, int64_t storageDiff, int64_t nowMs)
   {
+    roomJudgedAtMs = nowMs;
     if (heldMemberBlocks(std::string_view("a vertical step or shard growth"))) return;
     bool ceilingFired = false;
     for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
@@ -11347,41 +11372,219 @@ private:
       const bool& committed;
       ~RestoredResizeReservations() { if (!committed) owner->releaseRestoredResizeReservations(members); }
     } release {this, restored, committed};
+    // Every resource that has room everywhere steps in place now: one without
+    // room holds back only itself.
+    ApplicationConfig inPlace = live, wanted = nextConfig;
     bytell_hash_map<Machine *, uint32_t> containersPerMachine;
-    if (verticalHeadroom(nextConfig, containersPerMachine))
+    auto fitsInPlace = [&](const ApplicationConfig& config) {
+      containersPerMachine.clear();
+      return verticalHeadroom(config, containersPerMachine);
+    };
+    auto withCores = [&](ApplicationConfig config) {
+      config.nLogicalCores = nextConfig.nLogicalCores;
+      config.sharedCPUMillis = nextConfig.sharedCPUMillis;
+      return config;
+    };
+    const bool coresGrow = nextConfig.nLogicalCores > live.nLogicalCores;
+    const bool whole = fitsInPlace(nextConfig);
+    if (whole) inPlace = nextConfig;
+    else
+    {
+      if (auto more = inPlace; (more.memoryMB = nextConfig.memoryMB) != live.memoryMB && fitsInPlace(more)) inPlace = more;
+      if (auto more = inPlace; (more.storageMB = nextConfig.storageMB) != live.storageMB && fitsInPlace(more)) inPlace = more;
+      if (auto more = withCores(inPlace); more.nLogicalCores != live.nLogicalCores && fitsInPlace(more)) inPlace = more;
+    }
+    const bool stepped = whole || statefulStepGrows(inPlace);
+    if (stepped)
     {
       // Covered targets wait for the serving authority's durable peer
       // acknowledgement; it applies them. Only an uncovered store resizes here.
-      if (thisBrain->prepareStatefulServingResourceAdjustment(this, nextConfig) ==
+      if (thisBrain->prepareStatefulServingResourceAdjustment(this, inPlace) ==
           BrainBase::StatefulServingResourceAdjustmentAdmission::ready)
       {
         committed = true;
-        commitVerticalInPlace(nextConfig, containersPerMachine, nowMs);
+        (void)fitsInPlace(inPlace);
+        commitVerticalInPlace(inPlace, containersPerMachine, nowMs);
       }
-      return;
+      if (inPlace.nLogicalCores > live.nLogicalCores) coresWithoutRoom = {};
+      if (whole) return;
     }
-
     // A moved member would seed from a group that a failed successor's
     // member shares: wait until the corrected version owns that member.
     if (failedVersionsHoldMembers()) return;
     // Moving a member seeds its replacement before the source retires: only a
     // plan that moves constructively allows it.
-    if (!plan.moveConstructively || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
-        applicationRequiredWholeGPUs(live) || statefulDeferredScaleIntentPending())
+    if (!statefulRefusalMovesMember() || statefulDeferredScaleIntentPending())
     {
       autoscaleTrace("autoscale verticalInPlace denied deploymentID=%llu memMB=%u->%u storMB=%u->%u\n",
                      (unsigned long long)live.deploymentID(), unsigned(live.memoryMB), unsigned(nextMemoryMB),
                      unsigned(live.storageMB), unsigned(nextStorageMB));
       return;
     }
-    ContainerView *source = nullptr;
-    Machine *destination = nullptr;
-    Vector<ProdigyMemberRelocationReservation> pending;
     if (holdForCredentials()) return;
+    // Cores never change in a move, so a store that lacks only cores waits for room beside its members.
+    ApplicationConfig larger = plan.config;
+    larger.memoryMB = std::max(larger.memoryMB, wanted.memoryMB);
+    larger.storageMB = std::max(larger.storageMB, wanted.storageMB);
+    // When both do not fit together, one of them still can.
+    Vector<ApplicationConfig> sizes;
+    if (larger.memoryMB != plan.config.memoryMB || larger.storageMB != plan.config.storageMB) sizes.push_back(larger);
+    if (larger.memoryMB != plan.config.memoryMB && larger.storageMB != plan.config.storageMB)
+    {
+      sizes.push_back(larger);
+      sizes.back().storageMB = plan.config.storageMB;
+      sizes.push_back(larger);
+      sizes.back().memoryMB = plan.config.memoryMB;
+    }
     bool shortfall = false;
-    if (selectMemberRelocations(nextConfig, source, destination, pending, &shortfall))
-      committed = thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending);
-    else if (shortfall) requestStatefulShortfall(nextConfig);
+    if (!stepped)
+      for (const ApplicationConfig& size : sizes)
+      {
+        ContainerView *source = nullptr;
+        Machine *destination = nullptr;
+        Vector<ProdigyMemberRelocationReservation> pending;
+        shortfall = false;
+        if (selectMemberRelocations(size, source, destination, pending, &shortfall))
+        {
+          committed = thisBrain->prepareMemberRelocations(this, source, destination, size, pending);
+          return;
+        }
+        if (!shortfall) return;
+      }
+    const bool coresShort = coresGrow && plan.config.nLogicalCores < wanted.nLogicalCores;
+    if (coresShort)
+    {
+      if ((sizes.size() && makeRoomForStep(withCores(larger), nowMs)) || makeRoomForStep(withCores(plan.config), nowMs)) return;
+    }
+    for (const ApplicationConfig& size : sizes)
+      if (makeRoomForStep(size, nowMs)) return;
+    if (stepped || (sizes.empty() && !coresShort)) return;
+    reportStepWithoutRoom(coresShort, nowMs);
+    const bool coresLastingShort = coresShort && coresWithoutRoom.seen(nowMs, scalerPauseMs()) >= coreShortageRequestMs;
+    if (shortfall) requestStatefulShortfall(larger);
+    // More load can pass again. Memory and storage never do. Each machine
+    // that did not help has to prove itself needed anew.
+    else if (coresLastingShort)
+    {
+      coresWithoutRoom = {};
+      requestStatefulShortfall(withCores(plan.config));
+    }
+  }
+
+  // How long a state has lasted. It ends when it is reset, or when it was not
+  // seen again within the pause: no evaluation may have looked meanwhile.
+  struct Lasting {
+    int64_t sinceMs = 0;
+    int64_t seenMs = 0;
+
+    int64_t seen(int64_t nowMs, int64_t pauseMs)
+    {
+      if (sinceMs == 0 || nowMs < seenMs || nowMs - seenMs > pauseMs) sinceMs = nowMs;
+      seenMs = nowMs;
+      return nowMs - sinceMs;
+    }
+  };
+
+  // Longer than any regular pause between two readings of a rule.
+  int64_t scalerPauseMs(void) const
+  {
+    int64_t seconds = int64_t(configuredAutoscalePeriodSeconds());
+    for (const VerticalScaler& scaler : plan.verticalScalers)
+      seconds = std::max(seconds, int64_t(scaler.minEvaluationIntervalSeconds));
+    return std::max<int64_t>(10 * 60, 3 * seconds) * 1000;
+  }
+
+  // A rule asks for cores that no move of members makes room for.
+  Lasting coresWithoutRoom;
+  static constexpr int64_t coreShortageRequestMs = 30 * 60 * 1000;
+  // Room for a step cannot be judged for good, because a store is changing.
+  Lasting roomWaits;
+  static constexpr int64_t roomWaitMs = 30 * 60 * 1000;
+  // A step was reported as having no room.
+  Lasting stepWithoutRoom;
+
+public:
+  // When the evaluation that asks for room runs. Prices use the same time.
+  int64_t roomJudgedAtMs = 0;
+  // Members that a move for room placed, and when.
+  Vector<std::pair<uint128_t, int64_t>> membersMovedForRoom;
+  static constexpr int64_t coreMoveIntervalMs = 24 * 60 * 60 * 1000;
+  // Members whose move for room the serving authority refused, and when.
+  Vector<std::pair<uint128_t, int64_t>> roomMovesRefused;
+  static constexpr int64_t refusedMoveIntervalMs = 60 * 60 * 1000;
+
+  static bool memberMarkedWithin(const Vector<std::pair<uint128_t, int64_t>>& marks, uint128_t member, int64_t nowMs, int64_t intervalMs)
+  {
+    return std::any_of(marks.begin(), marks.end(), [&](const auto& mark) {
+      return mark.first == member && nowMs >= mark.second && nowMs - mark.second < intervalMs;
+    });
+  }
+
+  static void markMember(Vector<std::pair<uint128_t, int64_t>>& marks, uint128_t member, int64_t nowMs, int64_t intervalMs)
+  {
+    std::erase_if(marks, [&](const auto& mark) {
+      return mark.first == member || nowMs < mark.second || nowMs - mark.second >= intervalMs;
+    });
+    marks.push_back({member, nowMs});
+  }
+
+  // Start the next move that makes room for this step, or wait for the change
+  // of another store that has to end first. One move at a time in the whole
+  // cluster: every move reads a whole copy from a member that serves. False
+  // when no moves of members make the room.
+  bool makeRoomForStep(const ApplicationConfig& next, int64_t nowMs)
+  {
+    roomJudgedAtMs = nowMs;
+    RoomMove move = {};
+    bool waits = memberMoves();
+    // A copy is on its way: judge again once it has arrived and settled.
+    if (waits) roomWaits = {};
+    else
+    {
+      const RoomVerdict verdict = planRoom(next, move);
+      // A store that never settles does not stop this one: after a while its
+      // copies count as fixed, and the room is made or bought without it.
+      const bool changing = verdict == RoomVerdict::waits || otherStoresChange();
+      if (!changing) roomWaits = {};
+      waits = changing && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs;
+      if (!waits && (verdict != RoomVerdict::moves || !move.member)) return false;
+    }
+    String name;
+    name.assign("stateful.makingRoom"_ctv);
+    lastScalerStates.emplace_back(name, 1.0, nowMs);
+    if (waits) return true;
+    ApplicationDeployment *owner = move.owner;
+    const uint128_t source = move.member->uuid, from = move.member->machine->uuid, to = move.destination->uuid;
+    if (!thisBrain->prepareMemberRelocations(owner, move.member, move.destination, owner->plan.config, {}))
+    {
+      // The next evaluation plans without this member.
+      markMember(owner->roomMovesRefused, source, nowMs, refusedMoveIntervalMs);
+      return true;
+    }
+    if (next.nLogicalCores > plan.config.nLogicalCores) coresWithoutRoom = {};
+    if (const auto *relocation = thisBrain->memberRelocation(owner->plan.config.deploymentID()))
+      markMember(owner->membersMovedForRoom, relocation->replacementContainerUUID, nowMs, coreMoveIntervalMs);
+    String memberText = {}, fromText = {}, toText = {}, message = {};
+    memberText.assignItoh(source);
+    fromText.assignItoh(from);
+    toText.assignItoh(to);
+    message.snprintf<"member {} of deployment {itoa} moves from machine {} to {}, so that this store can grow"_ctv>(
+        memberText, owner->plan.config.deploymentID(), fromText, toText);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    return true;
+  }
+
+private:
+  void reportStepWithoutRoom(bool cores, int64_t nowMs)
+  {
+    String name;
+    name.assign("stateful.stepWithoutRoom"_ctv);
+    lastScalerStates.emplace_back(name, 1.0, nowMs);
+    if (stepWithoutRoom.seen(nowMs, scalerPauseMs()) > 0) return;
+    String message = {}, resource = {};
+    resource.assign(std::string_view(cores ? "cores" : "memory or storage"));
+    message.snprintf<"a rule asks for more {}, but no machine that holds a member has room, and moving members makes none"_ctv>(resource);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
   }
 
   bool statefulCPUStepRefusalReported = false;
@@ -22582,21 +22785,262 @@ public:
     return true;
   }
 
+  // Machines hold copies of several stores. A step of one store that has room
+  // everywhere but on one machine needs only that machine to lose a copy, of
+  // this store or of another, to a machine with room: one seed, where moving
+  // every blocked member would take one empty machine for each.
+  struct RoomHost {
+    Machine *machine = nullptr;                               // none for a machine that would be rented
+    const ProdigyMachineDeployableCapacity *shape = nullptr;  // that machine's shape
+    MachineResourcesDelta planned = {};                       // what the moves decided so far take and leave
+    uint32_t members = 0;                                     // of the store that steps
+  };
+
+  struct RoomLeft { int64_t cores = 0, sharedCPUMillis = 0, memoryMB = 0, storageMB = 0, artifactMB = 0, dataMB = 0; };
+
+  static RoomLeft roomLeft(const RoomHost& host)
+  {
+    const Machine *machine = host.machine;
+    const auto& planned = host.planned;
+    const int64_t overcommit = prodigyActiveSharedCPUOvercommitPermille();
+    const int64_t sharedBefore = machine ? int64_t(machine->sharedCPUMillisCommitted) : 0;
+    const int64_t sharedAfter = std::max<int64_t>(0, sharedBefore - planned.sharedCPUMillis);
+    auto sharedCores = [&](int64_t millis) { return int64_t(prodigyRoundUpDivideU64(uint64_t(millis), uint64_t(overcommit))); };
+    RoomLeft left = {};
+    left.cores = (machine ? machine->nLogicalCores_available : int64_t(host.shape->logicalCores)) + planned.nLogicalCores -
+        (sharedCores(sharedAfter) - sharedCores(sharedBefore));
+    left.sharedCPUMillis = (machine ? machine->sharedCPUMillis_available : int64_t(host.shape->logicalCores) * overcommit) +
+        planned.sharedCPUMillis + int64_t(planned.nLogicalCores) * overcommit;
+    left.memoryMB = (machine ? machine->memoryMB_available : int64_t(host.shape->memoryMB)) + planned.nMemoryMB;
+    left.storageMB = (machine ? machine->storageMB_available : int64_t(host.shape->artifactMB) + host.shape->dataMB) + planned.nStorageMB;
+    left.artifactMB = (machine ? machine->storageCapacity.artifactMB - machine->storageReserved.artifactMB
+                               : int64_t(host.shape->artifactMB)) - planned.storageReserved.artifactMB;
+    left.dataMB = (machine ? machine->storageCapacity.dataMB - machine->storageReserved.dataMB : int64_t(host.shape->dataMB)) -
+        planned.storageReserved.dataMB;
+    return left;
+  }
+
+  // The share that the scarcest of cores, memory and data storage has left.
+  static double roomShare(const RoomHost& host)
+  {
+    const RoomLeft left = roomLeft(host);
+    const Machine *machine = host.machine;
+    auto share = [](int64_t free, uint64_t all) { return all ? double(free) / double(all) : free > 0 ? 1.0 : 0.0; };
+    auto offered = [](uint32_t owned, uint32_t total) { return owned ? owned : total; };
+    return std::min({share(left.cores, machine ? offered(machine->ownedLogicalCores, machine->totalLogicalCores) : host.shape->logicalCores),
+                     share(left.memoryMB, machine ? offered(machine->ownedMemoryMB, machine->totalMemoryMB) : host.shape->memoryMB),
+                     share(left.dataMB, uint64_t(std::max<int64_t>(0, machine ? machine->storageCapacity.dataMB : int64_t(host.shape->dataMB))))});
+  }
+
+  // Whether every member of this store on the host can take the step there.
+  bool roomForStep(const RoomHost& host, const ApplicationConfig& next) const
+  {
+    const auto& live = plan.config;
+    if (!host.members) return true;
+    const int64_t count = host.members;
+    const RoomLeft left = roomLeft(host);
+    auto fits = [&](int64_t growth, int64_t free) { return growth <= 0 || growth * count <= free; };
+    const bool shared = applicationUsesSharedCPUs(live);
+    const int64_t dataGrowth = int64_t(prodigyContainerStorageBackingMB(next.storageMB)) - prodigyContainerStorageBackingMB(live.storageMB);
+    return (shared ? fits(int64_t(applicationRequestedCPUMillis(next)) - applicationRequestedCPUMillis(live), left.sharedCPUMillis)
+                   : fits(int64_t(next.nLogicalCores) - live.nLogicalCores, left.cores)) &&
+        fits(int64_t(next.totalMemoryMB()) - live.totalMemoryMB(), left.memoryMB) &&
+        fits(int64_t(next.totalStorageMB()) - live.totalStorageMB(), left.storageMB) &&
+        (host.machine ? host.machine->storageGrowthFits(live, next, count, &host.planned.storageReserved) : fits(dataGrowth, left.dataMB));
+  }
+
+  // A store whose copies may move one by one, new copy first.
+  bool membersMoveForRoom(void) const
+  {
+    return plan.isStateful && statefulRefusalMovesMember() && nShardGroups != 0 && operatorCancellationOwnsTransition == false &&
+        containers.size() == size_t(statefulShardGroupReplicaCount) * nShardGroups;
+  }
+
+  bool movesSettled(void) const
+  {
+    if (state != DeploymentState::running || previous || next || failedVersionsHoldMembers() || deployingNewShardGroup ||
+        statefulWorkerTopologyUpgradePending || statefulDeferredScaleIntentPending() || !verticalResizeUnobservedMembers.empty() ||
+        !unlaunchedPlannerReservationsQuiescent() || thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
+        thisBrain->memberRelocation(plan.config.deploymentID()) || !thisBrain->statefulScaleTargetSettled(plan.config)) return false;
+    return std::all_of(containers.begin(), containers.end(), [](const ContainerView *member) {
+      return member && member->machine && member->state == ContainerState::healthy && member->runtimeReady && !member->plannedWork;
+    });
+  }
+
+  // Whether another store is changing. Its copies stay where they are until
+  // it has settled, and it can still take or leave room.
+  bool otherStoresChange(void) const
+  {
+    return std::any_of(thisBrain->deployments.begin(), thisBrain->deployments.end(), [&](const auto& entry) {
+      const ApplicationDeployment *owner = entry.second;
+      return owner && owner != this && owner->plan.isStateful && owner->state != DeploymentState::failed &&
+          owner->state != DeploymentState::decommissioning && !owner->movesSettled();
+    });
+  }
+
+  // Whether a member of any store is being replaced on another machine.
+  static bool memberMoves(void)
+  {
+    return std::any_of(thisBrain->deployments.begin(), thisBrain->deployments.end(), [](const auto& entry) {
+      return entry.second && thisBrain->memberRelocation(entry.first);
+    });
+  }
+
+  enum class RoomVerdict : uint8_t { moves, waits, none };
+
+  struct RoomMove {
+    ApplicationDeployment *owner = nullptr;
+    ContainerView *member = nullptr;
+    Machine *destination = nullptr;
+  };
+
+  // Which moves, one after the other, let this store take the step on every
+  // machine that holds one of its members. Each move takes a copy at its
+  // present size from a machine that blocks the step, and blocks no other.
+  // Copies of a store that is changing stay where they are. `waits` means that
+  // this store has to settle first. `rented` machines of `shape` count as
+  // empty ones, to price a request.
+  RoomVerdict planRoom(const ApplicationConfig& next, RoomMove& first, const ProdigyMachineDeployableCapacity *shape = nullptr,
+                       uint32_t rented = 0)
+  {
+    first = {};
+    if (!thisBrain || !plan.isStateful) return RoomVerdict::none;
+    if (!unlaunchedPlannerReservationsQuiescent() || thisBrain->memberRelocation(plan.config.deploymentID()) ||
+        deployingNewShardGroup) return RoomVerdict::waits;
+    const int64_t nowMs = roomJudgedAtMs;
+    bytell_hash_map<const ApplicationDeployment *, bool> settled;
+    auto movesNow = [&](ApplicationDeployment *owner) {
+      auto [it, inserted] = settled.emplace(owner, false);
+      if (inserted) it->second = owner->membersMoveForRoom() && owner->movesSettled();
+      return it->second;
+    };
+
+    Vector<Machine *> machines;
+    for (Machine *machine : thisBrain->machines)
+    {
+      if (!machine || !machine->uuid) return RoomVerdict::waits;
+      machines.push_back(machine);
+    }
+    std::sort(machines.begin(), machines.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
+    Vector<RoomHost> hosts;
+    for (Machine *machine : machines) hosts.push_back({machine, nullptr});
+    for (uint32_t index = 0; index < rented; ++index) hosts.push_back({nullptr, shape});
+    bytell_hash_map<const Machine *, RoomHost *> hostOf;
+    for (RoomHost& host : hosts)
+      if (host.machine) hostOf.insert_or_assign(host.machine, &host);
+    for (const ContainerView *member : containers)
+    {
+      if (!member || member->state == ContainerState::destroyed) continue;
+      auto host = hostOf.find(member->machine);
+      if (host == hostOf.end()) return RoomVerdict::waits;
+      ++host->second->members;
+    }
+
+    bytell_hash_map<const ContainerView *, RoomHost *> moved;
+    // The moves run one after the other, so a planned one has left its old
+    // machine and rack. The member itself still runs beside its replacement.
+    auto takes = [&](RoomHost& host, ApplicationDeployment *owner, ContainerView *member) -> bool {
+      const auto& config = owner->plan.config;
+      const ContainerView *leaves = nullptr;
+      const Rack *rack = host.machine ? host.machine->rack : nullptr;
+      bool holdsGroup = false;
+      uint32_t onRack = 0;
+      owner->containersByShardGroup.forEntries(member->shardGroup, [&](ContainerView *sibling) {
+        if (!sibling || sibling->state == ContainerState::destroyed) return;
+        const auto move = moved.find(sibling);
+        const Machine *at = move != moved.end() ? move->second->machine : sibling->machine;
+        if (move != moved.end() ? move->second == &host : at && at == host.machine) holdsGroup = true;
+        else if (host.machine && sibling->machine == host.machine) leaves = sibling;
+        onRack += rack && at && at->rack == rack;
+      });
+      if (holdsGroup || onRack >= owner->maxReplicasPerRackForShardGroup(member->shardGroup)) return false;
+      if (!host.machine)
+      {
+        const RoomLeft left = roomLeft(host);
+        return (owner == this || config.requiredIsaFeatures.empty()) && config.architecture == plan.config.architecture &&
+            left.artifactMB >= int64_t(config.filesystemMB) && left.dataMB >= prodigyContainerStorageBackingMB(config.storageMB) &&
+            nFitOntoResources(nullptr, std::max<int64_t>(0, left.cores), std::max<int64_t>(0, left.sharedCPUMillis),
+                              std::max<int64_t>(0, left.memoryMB), std::max<int64_t>(0, left.storageMB), {}, 1, &config) == 1;
+      }
+      return owner->memberRelocationDestinationEligible(host.machine) &&
+          !owner->machineHostsLiveShardGroupMember(host.machine, member->shardGroup, leaves) &&
+          nFitOnMachine(owner, host.machine, 1, host.planned, &config, false, false) == 1;
+    };
+    auto shift = [&](RoomHost& host, const ApplicationDeployment *owner, int64_t count) {
+      prodigyApplyPlannedMachineScalarDelta(host.planned, owner->plan.config, count);
+      if (owner == this) host.members = uint32_t(int64_t(host.members) + count);
+    };
+
+    // Enough destinations for a good choice; a large fleet has many more.
+    constexpr size_t widest = 16;
+    // A step in memory or storage soon needs the next one: a move that leaves
+    // either machine nearly full again is not worth a seed.
+    const bool lasts = next.memoryMB > plan.config.memoryMB || next.storageMB > plan.config.storageMB;
+    constexpr double least = 1.0 / 32;
+    for (size_t step = 0; step <= hosts.size() * 2; ++step)
+    {
+      auto blocked = std::find_if(hosts.begin(), hosts.end(), [&](const RoomHost& host) { return !roomForStep(host, next); });
+      if (blocked == hosts.end()) return RoomVerdict::moves;
+      if (!blocked->machine) return RoomVerdict::none;
+      Vector<RoomHost *> destinations;
+      for (RoomHost& host : hosts)
+        if (&host != &*blocked && roomForStep(host, next)) destinations.push_back(&host);
+      std::stable_sort(destinations.begin(), destinations.end(), [](auto a, auto b) { return roomShare(*a) > roomShare(*b); });
+
+      RoomMove best = {};
+      RoomHost *bestHost = nullptr;
+      std::tuple<bool, int64_t, int64_t> bestScore = {};
+      for (const auto& [id, indexed] : blocked->machine->containersByDeploymentID)
+      {
+        const auto found = thisBrain->deployments.find(id);
+        if (found == thisBrain->deployments.end() || !found->second || !movesNow(found->second)) continue;
+        ApplicationDeployment *owner = found->second;
+        for (ContainerView *member : indexed)
+        {
+          if (!member || member->machine != blocked->machine || !owner->containers.contains(member) || moved.contains(member)) continue;
+          // Load swings between stores. A step in cores alone does not send
+          // the same copy to and fro after it.
+          if ((!lasts && memberMarkedWithin(owner->membersMovedForRoom, member->uuid, nowMs, coreMoveIntervalMs)) ||
+              memberMarkedWithin(owner->roomMovesRefused, member->uuid, nowMs, refusedMoveIntervalMs) ||
+              !thisBrain->memberMayRelocate(owner, member)) continue;
+          size_t tried = 0;
+          for (RoomHost *host : destinations)
+          {
+            if (tried == widest) break;
+            if (!takes(*host, owner, member)) continue;
+            ++tried;
+            RoomHost from = *blocked, to = *host;
+            shift(from, owner, -1);
+            shift(to, owner, 1);
+            if (!roomForStep(to, next)) continue;
+            const bool relieved = roomForStep(from, next);
+            const double share = std::min(roomShare(from), roomShare(to));
+            if (lasts && relieved && share < least) continue;
+            // The best balance; among equals the copy that is quickest to seed.
+            const std::tuple score {relieved, int64_t(share * 16), -int64_t(member->runtime_storageMB) - member->runtime_memoryMB};
+            if (bestHost && score <= bestScore) continue;
+            best = {owner, member, host->machine};
+            bestHost = host;
+            bestScore = score;
+          }
+        }
+      }
+      if (!bestHost) return RoomVerdict::none;
+      shift(*blocked, best.owner, -1);
+      shift(*bestHost, best.owner, 1);
+      moved.insert_or_assign(best.member, bestHost);
+      if (!first.member) first = best;
+    }
+    return RoomVerdict::none;
+  }
+
   // Re-price a proven shortfall using whole-member capacity on each
   // additional machine. This is never authority to place on pending supply.
   bool statefulScaleCapacityFits(const ApplicationConfig& target, uint32_t machineCount, uint32_t membersPerMachine)
   {
     const auto& live = plan.config;
-    if (!thisBrain || !plan.isStateful || !machineCount || !membersPerMachine ||
-        state != DeploymentState::running || previous || next || hasCommittedPlacementPolicy() ||
-        !plan.whiteholes.empty() || !plan.wormholes.empty() ||
-        target.deploymentID() != live.deploymentID() || target.nLogicalCores != live.nLogicalCores ||
-        target.sharedCPUMillis != live.sharedCPUMillis || target.filesystemMB != live.filesystemMB ||
-        statefulWorkerTopologyUpgradePending || statefulDeferredScaleIntentPending() ||
-        !verticalResizeUnobservedMembers.empty() || !unlaunchedPlannerReservationsQuiescent() ||
-        !thisBrain->statefulServingRecoveryReady() || thisBrain->deploymentLaunchFenced(live.deploymentID()) ||
-        thisBrain->memberRelocation(live.deploymentID()) ||
-        !statefulShardGroupGrowthReady() || !completePlacementInventory()) return false;
+    if (!machineCount || !membersPerMachine || !statefulScaleAdmissible(target) ||
+        target.nLogicalCores != live.nLogicalCores || target.sharedCPUMillis != live.sharedCPUMillis) return false;
 
     if (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB)
     {
@@ -22617,8 +23061,44 @@ public:
     return matchStatefulPlacements(hosts, groups, unused, false, machineCount, membersPerMachine) == TopologyFit::ready;
   }
 
+  bool statefulScaleAdmissible(const ApplicationConfig& target)
+  {
+    const auto& live = plan.config;
+    return !(!thisBrain || !plan.isStateful ||
+        state != DeploymentState::running || previous || next || hasCommittedPlacementPolicy() ||
+        !plan.whiteholes.empty() || !plan.wormholes.empty() ||
+        target.deploymentID() != live.deploymentID() || target.filesystemMB != live.filesystemMB ||
+        statefulWorkerTopologyUpgradePending || statefulDeferredScaleIntentPending() ||
+        !verticalResizeUnobservedMembers.empty() || !unlaunchedPlannerReservationsQuiescent() ||
+        !thisBrain->statefulServingRecoveryReady() || thisBrain->deploymentLaunchFenced(live.deploymentID()) ||
+        thisBrain->memberRelocation(live.deploymentID()) ||
+        !statefulShardGroupGrowthReady() || !completePlacementInventory());
+  }
+
+  // Whether the step fits after moves of single members once this many
+  // machines of the shape are rented. Usually one is enough.
+  bool rentedMachinesMakeRoom(const ApplicationConfig& target, const ProdigyMachineDeployableCapacity& shape, uint32_t machineCount)
+  {
+    RoomMove first = {};
+    return machineCount && statefulStepGrows(target) && statefulRefusalMovesMember() && statefulScaleAdmissible(target) &&
+        planRoom(target, first, &shape, machineCount) == RoomVerdict::moves;
+  }
+
+  bool statefulStepGrows(const ApplicationConfig& target) const
+  {
+    const auto& live = plan.config;
+    return target.memoryMB != live.memoryMB || target.storageMB != live.storageMB || target.nLogicalCores != live.nLogicalCores;
+  }
+
   void requestStatefulShortfall(const ApplicationConfig& target)
   {
+    // The funding owner prices every approved machine type, and there one
+    // machine can be enough: single members move to it, not whole groups.
+    if (statefulStepGrows(target) && statefulRefusalMovesMember())
+    {
+      if (statefulScaleAdmissible(target)) thisBrain->requestStatefulScaleCapacity(this, target, 1);
+      return;
+    }
     // With one slot per existing group, three new machines suffice for
     // every possible residual. The funding owner rechecks each real width.
     for (uint32_t count = 1; count <= statefulShardGroupReplicaCount; ++count)
