@@ -110,11 +110,20 @@ static bool prodigySyncFleetRows(BPFProgram *program, StringType auto&& mapName,
       if (std::none_of(rows.begin(), rows.end(), [&](const auto& row) { return row.first == key; })) stale.push_back(key);
     }
     for (uint32_t tag : stale) synced = (bpf_map_delete_elem(fd, &tag) == 0 || errno == ENOENT) && synced;
+    // These maps allocate as they grow, from a small reserve that the kernel refills a moment later. Until then it
+    // answers ENOMEM. The next refresh is far away, so wait for the reserve, but never more than 20 ms for all rows.
+    uint32_t waits = 10;
     for (const auto& [tag, row] : rows)
     {
       Row held;
       if (bpf_map_lookup_elem(fd, &tag, &held) == 0 && std::memcmp(&held, &row, sizeof(row)) == 0) continue;
-      synced = bpf_map_update_elem(fd, &tag, &row, BPF_ANY) == 0 && synced;
+      bool written = bpf_map_update_elem(fd, &tag, &row, BPF_ANY) == 0;
+      for (; !written && errno == ENOMEM && waits > 0; --waits)
+      {
+        ::usleep(2'000);
+        written = bpf_map_update_elem(fd, &tag, &row, BPF_ANY) == 0;
+      }
+      synced = written && synced;
     }
   });
   return synced;
