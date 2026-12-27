@@ -36164,8 +36164,13 @@ public:
     // the adopted default, so one of those cannot undo it.
     if (candidateIdentity.source == ClusterMachineSource::created) identity.source = candidateIdentity.source;
     // Keep the complete billing identity when a sparse inventory alias arrives.
-    if (identity.cloud.schema.empty() || (candidateIdentity.source == ClusterMachineSource::created &&
-                                         !candidateIdentity.cloud.schema.empty()))
+    const bool fillsIdentity = candidateIdentity.source == ClusterMachineSource::created &&
+        !candidateIdentity.cloud.schema.empty() && !candidateIdentity.cloud.providerMachineType.empty() &&
+        (identity.cloud.providerMachineType.empty() ||
+         (candidateIdentity.kind == MachineConfig::MachineKind::vm && identity.vmImageURI.empty() &&
+          !candidateIdentity.vmImageURI.empty() && candidateIdentity.cloud.schema.equals(identity.cloud.schema) &&
+          candidateIdentity.cloud.providerMachineType.equals(identity.cloud.providerMachineType)));
+    if (identity.cloud.schema.empty() || fillsIdentity)
     {
       identity.lifetime = candidateIdentity.lifetime;
       identity.cloud.schema = candidateIdentity.cloud.schema;

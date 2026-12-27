@@ -24544,6 +24544,16 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     suite.expect(grown.mergeRetiredMachineIdentity(record, snapshot) &&
                      grown.managedMachineSchemaMatchesClusterMachine(record.machine, expected),
                  "retirement_merge_recovers_the_managed_machine_type_and_image");
+    auto sparse = snapshot;
+    sparse.cloud.providerMachineType.clear();
+    sparse.vmImageURI.clear();
+    suite.expect(grown.mergeRetiredMachineIdentity(record, sparse) &&
+                     grown.managedMachineSchemaMatchesClusterMachine(record.machine, expected),
+                 "retirement_sparse_alias_keeps_provider_type_and_image");
+    auto priced = grown.authoritativeTopology;
+    priced.machines[1].vmImageURI = expected.vmImageURI;
+    suite.expect(grown.managedMachineSchemaUsage(priced, expected, used, reserved) && used == 2,
+                 "retirement_with_a_required_image_still_counts_after_a_sparse_alias");
     record.destroyHeldForData = true;
     suite.expect(says(grow(4, workerConfig.slug), "last copy") && nothingOrdered(1),
                  "grow_machines_explains_a_retirement_held_for_data");
