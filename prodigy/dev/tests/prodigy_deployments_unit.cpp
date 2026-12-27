@@ -23268,6 +23268,7 @@ int main(void)
 
     RecordingCloudflareDNSProvider cloudflareTXT = {};
     txt.provider = "cloudflare"_ctv;
+    txt.zone = "zone-123"_ctv;
     credential.material = "token"_ctv;
     credential.metadata.clear();
     cloudflareTXT.responses.push_back("{\"result\":[{\"id\":\"old\",\"type\":\"TXT\",\"name\":\"_acme-challenge.api.example.com.\",\"content\":\"old-token\"}]}"_ctv);

@@ -332,7 +332,8 @@ static void testUpsertWritesChangedTTL(TestSuite& suite,
 {
    ProdigyDNSRecordBinding record = {};
    record.provider.assign(providerName);
-   record.zone = "example.com"_ctv;
+   // Cloudflare looks a domain up first; its own zones have IDs.
+   record.zone = record.provider.equal("cloudflare"_ctv) ? "zone-123"_ctv : "example.com"_ctv;
    record.name = "api.example.com."_ctv;
    record.type = "A"_ctv;
    record.values.push_back("203.0.113.10"_ctv);
