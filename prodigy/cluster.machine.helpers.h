@@ -5,6 +5,7 @@
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/neuron/base.h>
 #include <prodigy/peer.address.helpers.h>
+#include <prodigy/moved.addresses.h>
 #include <networking/includes.h>
 #include <services/prodigy.h>
 #include <prodigy/types.h>
@@ -1134,7 +1135,8 @@ static inline bool prodigyMachineHardwareInventoryReady(const MachineHardwarePro
 
 // Inventory this Brain received from the machine's live Neuron. A profile
 // restored from the authoritative topology is last-known state for reports
-// and never satisfies a readiness gate.
+// and for the routes to a machine that is away. It never satisfies a readiness
+// gate.
 static inline bool prodigyMachineLiveHardwareInventoryReady(const Machine& machine)
 {
   return machine.hardwareRestoredFromTopology == false && prodigyMachineHardwareInventoryReady(machine.hardware);
@@ -1169,7 +1171,7 @@ static inline const MachineNicHardwareProfile *prodigyFindMachineNicByAssignedAd
     *matchedSubnet = nullptr;
   }
 
-  if (address.isNull() || prodigyMachineLiveHardwareInventoryReady(machine) == false)
+  if (address.isNull() || prodigyMachineHardwareInventoryReady(machine.hardware) == false)
   {
     return nullptr;
   }
@@ -1203,7 +1205,7 @@ static inline const MachineNicHardwareProfile *prodigyFindMachineNicContainingAd
     *matchedSubnet = nullptr;
   }
 
-  if (address.isNull() || prodigyMachineLiveHardwareInventoryReady(machine) == false)
+  if (address.isNull() || prodigyMachineHardwareInventoryReady(machine.hardware) == false)
   {
     return nullptr;
   }
@@ -1330,17 +1332,17 @@ static inline void prodigySeedMachineHardwareFromClusterMachine(Machine& machine
   }
 }
 
-// True when the only difference is the Internet benchmark section: a Neuron
-// republishing its profile after a benchmark refresh.
-static inline bool prodigyMachineHardwareDiffersOnlyInInternetBenchmark(const MachineHardwareProfile& current, const MachineHardwareProfile& incoming)
+// True when the only difference is the network section: a Neuron republishing
+// its profile after an Internet benchmark or a change of its addresses.
+static inline bool prodigyMachineHardwareDiffersOnlyInNetwork(const MachineHardwareProfile& current, const MachineHardwareProfile& incoming)
 {
-  if (current.network.internet == incoming.network.internet)
+  if (current.network == incoming.network)
   {
     return false;
   }
 
   MachineHardwareProfile comparable = incoming;
-  comparable.network.internet = current.network.internet;
+  comparable.network = current.network;
   return comparable == current;
 }
 
@@ -1403,13 +1405,12 @@ static inline void prodigyApplyHardwareProfileToMachine(
       (hardware.network.internet.attempted == false && machine.hardware.network.internet.attempted);
 
   if (prodigyMachineLiveHardwareInventoryReady(machine) &&
-      prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine.hardware, hardware))
+      prodigyMachineHardwareDiffersOnlyInNetwork(machine.hardware, hardware))
   {
     // Capacity is unchanged, so live resource accounting must survive.
-    if (retainInternetBenchmark == false)
-    {
-      machine.hardware.network.internet = hardware.network.internet;
-    }
+    MachineInternetBenchmarkProfile internet = retainInternetBenchmark ? machine.hardware.network.internet : hardware.network.internet;
+    machine.hardware.network = hardware.network;
+    machine.hardware.network.internet = std::move(internet);
     machine.hasInternetAccess = prodigyMachineHardwareHasInternetAccess(machine.hardware);
     return;
   }

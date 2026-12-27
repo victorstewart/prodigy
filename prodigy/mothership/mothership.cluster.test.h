@@ -162,6 +162,18 @@ static inline bool mothershipParseTestPublicIngressPrefixes(const String& value,
 // machine's number can exceed machineCount once another machine was removed.
 static constexpr uint32_t mothershipVirtualDatacenterMachineSlotsMax = 128;
 
+// A binding names its machine by the address that the provider made it with.
+// After faultTestCluster renumber the machine holds the counterpart of that.
+static inline String mothershipTestMachineOriginalIPv4(const MothershipProdigyCluster& cluster, const String& address)
+{
+  uint32_t host = 0;
+  const uint32_t domain = uint32_t(cluster.datacenterFragment) - 1;
+  if (mothershipParseCanonicalIPv4(address, host) == false || (host >> 8) != (0x0a0100u | domain)) return address;
+  String original = {};
+  original.snprintf<"10.0.{itoa}.{itoa}"_ctv>(domain, host & 0xffu);
+  return original;
+}
+
 static inline bool mothershipTestPublicIngressBindingsValid(
     const MothershipProdigyCluster& cluster, const Vector<MothershipTestPublicIngressBinding>& bindings)
 {

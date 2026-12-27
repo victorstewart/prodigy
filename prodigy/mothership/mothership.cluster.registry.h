@@ -670,6 +670,17 @@ static inline bool mothershipLocalMembershipCleanupRecordValid(
   return true;
 }
 
+// Another machine of this record that an SSH connection cannot tell from this
+// one, also if it is done: a wipe there proves nothing about either of them.
+// Not so if this command `wiped` both at the addresses that they have now.
+static inline const MothershipProdigyClusterMachine *mothershipCleanupTwin(const MothershipLocalMembershipCleanupRecord& record, const MothershipProdigyClusterMachine& machine, const Vector<uint128_t>& wiped)
+{
+  const auto isWiped = [&](uint128_t uuid) { return std::find(wiped.begin(), wiped.end(), uuid) != wiped.end(); };
+  for (const auto& entry : record.machines)
+    if (entry.machine.uuid != machine.uuid && mothershipIsSameSSHEndpoint(entry.machine.ssh, machine.ssh) && (isWiped(entry.machine.uuid) && isWiped(machine.uuid)) == false) return &entry.machine;
+  return nullptr;
+}
+
 static inline bool mothershipLocalMembershipCleanupIntentEqual(
     MothershipLocalMembershipCleanupRecord left,
     MothershipLocalMembershipCleanupRecord right)
@@ -1821,7 +1832,7 @@ private:
     return false;
   }
 
-  static bool validateUniqueClusterMachineIdentities(const MothershipProdigyCluster& cluster, String *failure = nullptr)
+  static bool validateUniqueClusterMachineIdentities(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& onRecord, String *failure = nullptr)
   {
     for (uint32_t index = 0; index < cluster.machines.size(); ++index)
     {
@@ -1833,6 +1844,10 @@ private:
         ClusterMachine otherMachine = {};
         mothershipFillAdoptedClusterMachine(cluster.machines[other], otherMachine);
         if (machine.sameIdentityAs(otherMachine) == false)
+        {
+          continue;
+        }
+        if (mothershipAreDifferentMembers(machine, onRecord, otherMachine, onRecord))
         {
           continue;
         }
@@ -1850,14 +1865,15 @@ private:
     return true;
   }
 
-  static void collectClaimedClusterMachines(const MothershipProdigyCluster& cluster, Vector<ClusterMachine>& claimedMachines)
+  static void collectClaimedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& onRecord, Vector<ClusterMachine>& claimedMachines)
   {
     claimedMachines.clear();
 
     auto appendUnique = [&](const ClusterMachine& claimedMachine) -> void {
       for (const ClusterMachine& existingMachine : claimedMachines)
       {
-        if (existingMachine.sameIdentityAs(claimedMachine))
+        if (existingMachine.sameIdentityAs(claimedMachine) &&
+            mothershipAreDifferentMembers(existingMachine, onRecord, claimedMachine, onRecord) == false)
         {
           return;
         }
@@ -2310,7 +2326,8 @@ private:
     return true;
   }
 
-  static bool normalizeClusterForStorage(MothershipProdigyCluster& cluster, String *failure)
+  // `declared` holds the machines that this cluster's stored record declares.
+  static bool normalizeClusterForStorage(MothershipProdigyCluster& cluster, String *failure, const Vector<MothershipProdigyClusterMachine>& declared = {})
   {
     if (cluster.name.size() == 0)
     {
@@ -3042,7 +3059,7 @@ private:
       }
     }
 
-    if (validateUniqueClusterMachineIdentities(cluster, failure) == false)
+    if (validateUniqueClusterMachineIdentities(cluster, mothershipMachinesOnRecord(cluster.topology, declared), failure) == false)
     {
       return false;
     }
@@ -5940,13 +5957,22 @@ public:
           return false;
         }
     }
-    if (normalizeClusterForStorage(candidate, failure) == false)
+    MothershipProdigyCluster record = {};
+    String recordFailure = {};
+    if (getCluster(candidate.name, record, &recordFailure) == false && recordFailure.equal("record not found"_ctv) == false)
+    {
+      if (failure) *failure = recordFailure;
+      return false;
+    }
+    if (record.clusterUUID != candidate.clusterUUID) record.machines.clear();
+    if (normalizeClusterForStorage(candidate, failure, record.machines) == false)
     {
       return false;
     }
 
     Vector<ClusterMachine> candidateClaims = {};
-    collectClaimedClusterMachines(candidate, candidateClaims);
+    const Vector<ClusterMachine> candidateRecord = mothershipMachinesOnRecord(candidate.topology, record.machines);
+    collectClaimedClusterMachines(candidate, candidateRecord, candidateClaims);
     if (candidateClaims.empty())
     {
       normalizedCluster = std::move(candidate);
@@ -5971,12 +5997,14 @@ public:
       }
 
       Vector<ClusterMachine> existingClaims = {};
-      collectClaimedClusterMachines(existingCluster, existingClaims);
+      const Vector<ClusterMachine> existingRecord = mothershipMachinesOnRecord(existingCluster.topology, existingCluster.machines);
+      collectClaimedClusterMachines(existingCluster, existingRecord, existingClaims);
       for (const ClusterMachine& candidateMachine : candidateClaims)
       {
         for (const ClusterMachine& existingMachine : existingClaims)
         {
-          if (candidateMachine.sameIdentityAs(existingMachine) == false)
+          if (candidateMachine.sameIdentityAs(existingMachine) == false ||
+              mothershipAreDifferentMembers(candidateMachine, candidateRecord, existingMachine, existingRecord))
           {
             continue;
           }
@@ -6234,6 +6262,9 @@ public:
       if (failure) failure->assign("cluster removal already committed"_ctv);
       return false;
     }
+    // The stored record decides nothing here: a caller that changed the
+    // machines may have used it already, and it is older than that change.
+    (void)mothershipFollowMovedAdoptedMachines(stored.machines, stored.topology);
     if (hadExistingCluster && stored.clusterUUID == 0)
     {
       stored.clusterUUID = existingCluster.clusterUUID;
@@ -6678,7 +6709,12 @@ public:
     current.lastRefreshFailure = observed.lastRefreshFailure;
     // The Brain raises the version with every change: a lower one was read
     // before the topology another command stored meanwhile.
-    if (includesTopology && observed.topology.version >= current.topology.version) current.topology = observed.topology;
+    if (includesTopology && observed.topology.version >= current.topology.version)
+    {
+      const MothershipProdigyCluster record = current;
+      current.topology = observed.topology;
+      (void)mothershipFollowMovedAdoptedMachines(current.machines, current.topology, &record, true);
+    }
     return upsertClusterWithBGPOriginPolicyMode(current, false, &policyLock, storedCluster, failure);
   }
 
@@ -6784,6 +6820,8 @@ public:
       if (failure) failure->assign("cluster identity or removal state changed"_ctv);
       return false;
     }
+    // Nothing can correct an address once the removal is committed.
+    (void)mothershipTakeMemberAddresses(current, cluster.topology);
     current.removalCommitted = true;
     current.removalCloudIDs = ids;
     current.removalElasticPrefixes = cluster.removalElasticPrefixes;

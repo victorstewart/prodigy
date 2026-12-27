@@ -435,14 +435,23 @@ static inline bool prodigyOverlayPeerOnLink(const Machine& local, const Machine&
   const MachineNicHardwareProfile *localNic = sourceAddress
       ? prodigyFindMachineNicByAssignedAddress(local, *sourceAddress, &localSubnet)
       : prodigyFindMachineNicContainingAddress(local, address, &localSubnet);
+  const MachineNicSubnetHardwareProfile *remoteSubnet = nullptr;
+  const MachineNicHardwareProfile *remoteNic = prodigyFindMachineNicByAssignedAddress(remote, address, &remoteSubnet);
   if (localNic == nullptr || localSubnet == nullptr || localSubnet->address.is6 == false ||
-      localSubnet->subnet.containsAddress(address) == false ||
-      prodigyFindMachineNicByAssignedAddress(remote, address) == nullptr)
+      localSubnet->subnet.containsAddress(address) == false || remoteNic == nullptr)
   {
     return false;
   }
 
-  switch (prodigyKernelOnLinkIPv6RouteForSubnet(local.hardware.network, *localNic, *localSubnet))
+  MachineNicSubnetKernelOnLinkRoute route = prodigyKernelOnLinkIPv6RouteForSubnet(local.hardware.network, *localNic, *localSubnet);
+  // The topology keeps no route table. For a machine that is known only from
+  // there, the peer in the same subnet tells what its own table says.
+  if (route == MachineNicSubnetKernelOnLinkRoute::unknown && local.hardwareRestoredFromTopology &&
+      remoteSubnet->subnet.equals(localSubnet->subnet))
+  {
+    route = prodigyKernelOnLinkIPv6RouteForSubnet(remote.hardware.network, *remoteNic, *remoteSubnet);
+  }
+  switch (route)
   {
     case MachineNicSubnetKernelOnLinkRoute::present:
       return true;
@@ -2283,7 +2292,7 @@ public:
   }
 
   bool beginInternalControlTransport(ProdigyTransportTLSStream *stream, bool server,
-      ProdigyTransportCredentialNodeRole peerRole, uint128_t expectedPeerUUID)
+      ProdigyTransportCredentialNodeRole peerRole, uint128_t expectedPeerUUID, bool provisional = false)
   {
     if (stream == nullptr) return false;
     const auto refuseRevokedCredential = [](const ProdigyTransportCredentialEnrollmentOperation& operation) {
@@ -2323,7 +2332,8 @@ public:
     }
     auto handshakeLedger = masterAuthorityRuntimeState.transportCredentialEnrollments;
     auto localEnrollment = *local;
-    if (peerRole == ProdigyTransportCredentialNodeRole::brain && !weAreMaster && masterAuthorityRuntimeStateDurable &&
+    // A stranger's stream must not decide which credential the next one tries.
+    if (!provisional && peerRole == ProdigyTransportCredentialNodeRole::brain && !weAreMaster && masterAuthorityRuntimeStateDurable &&
         durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation)
       for (const auto& operation : masterAuthorityRuntimeState.transportCredentialEnrollmentOperations)
         if (operation.lifecycle() && operation.valid() && operation.predecessor == localEnrollment &&
@@ -2349,11 +2359,15 @@ public:
     String encoded = {};
     if (!prodigyRenderTransportCredentialPrelude(localPrelude, encoded)) return false;
     return stream->beginTransportAEGISWithPrelude(server, localUUID, encoded,
-        [this, localUUID, peerRole, expectedPeerUUID, handshakeLedger = std::move(handshakeLedger)](const String& claimed, std::array<uint8_t, 32>& psk,
+        [this, server, localUUID, peerRole, expectedPeerUUID, handshakeLedger = std::move(handshakeLedger)](const String& claimed, std::array<uint8_t, 32>& psk,
                                                     String& context, uint128_t& peerUUID) {
           ProdigyTransportCredentialPrelude peer = {};
-          if (!prodigyParseTransportCredentialPrelude(claimed, peer) || peer.role != peerRole ||
-              (expectedPeerUUID != 0 && peer.nodeUUID != expectedPeerUUID)) return false;
+          if (!prodigyParseTransportCredentialPrelude(claimed, peer) || peer.role != peerRole) return false;
+          if (expectedPeerUUID != 0 && peer.nodeUUID != expectedPeerUUID)
+          {
+            if (peerRole == ProdigyTransportCredentialNodeRole::brain) noteBrainPeerAddressDisputed(expectedPeerUUID, peer.nodeUUID, server);
+            return false;
+          }
           String purpose = {};
           if (peerRole == ProdigyTransportCredentialNodeRole::brain) purpose.assign("brain-brain"_ctv);
           else purpose.assign("brain-neuron"_ctv);
@@ -2770,6 +2784,11 @@ public:
   // either re-adopt it or ask Neuron to resolve that exact UUID.
   bytell_hash_set<uint128_t> machinesAwaitingPostCloseInventory;
   bool recoveredNeuronPairingsUnified = false;
+  int64_t inventoryFenceSinceMs = 0; // Time::msSinceBoot when the fence closed
+  bool routesSentInsideFence = false;
+  // How long the machines have to connect to a new master before it takes one
+  // that has not for one that is away.
+  static constexpr int64_t inventoryFenceConnectMs = 2'000;
 
   struct PendingUpgradeAdmissionObservation {
     uint64_t receiptVersion = 0;
@@ -2928,6 +2947,14 @@ public:
   bytell_hash_map<BrainView *, TimeoutPacket *> brainLivenessWaiters;
   bytell_hash_map<BrainView *, TimeoutPacket *> brainHandshakeWaiters;
   bytell_hash_map<BrainView *, int> pendingAcceptedBrainSlots;
+  std::vector<std::unique_ptr<ProvisionalBrainPeer>> provisionalBrainPeers;
+  Vector<ProdigyInterfaceAddress> interfaceAddresses;
+  int64_t interfaceAddressesReadMs = 0;
+  bool interfaceAddressesKnown = false;
+  // The recorded addresses of this machine that no interface holds now.
+  Vector<ClusterMachinePeerAddress> lostLocalPeerAddresses;
+  bool allLocalPeerAddressesLost = false;
+  bool dialsForLostAddresses = false;
   Vector<BrainView *> retiredBrainPeers; // see dropRetiredBrainPeers
   // A rejected artifact is deliberately not entered in deploymentPlans: the
   // selected-master reconciliation request must continue to describe it as
@@ -4696,6 +4723,15 @@ public:
     }
   }
 
+  // A row enters the record only once it is durable, so it stays valid while a
+  // later revision, such as the one that opens a new master's term, is not yet.
+  bool machineFragmentRecorded(const Machine *machine) const
+  {
+    const ProdigyMachineFragmentAssignment *assignment = findMachineFragmentAssignment(
+        masterAuthorityRuntimeState.machineFragmentAssignments, machine->uuid);
+    return assignment != nullptr && assignment->fragment == machine->fragment;
+  }
+
   bool projectMachineFragmentAssignment(Machine *machine)
   {
     if (machine == nullptr || machine->uuid == 0)
@@ -5082,6 +5118,10 @@ public:
     {
       return MachineFragmentAssignmentPersistence::rejected;
     }
+    if (machineFragmentRecorded(machine))
+    {
+      return MachineFragmentAssignmentPersistence::durable;
+    }
     if (machineFragmentAssignmentContinuationPending &&
         deferredMachineFragmentAssignmentEpoch == masterAuthorityEpoch &&
         deferredMachineFragmentAssignmentUUID != 0 &&
@@ -5102,12 +5142,6 @@ public:
     if (captureLiveMachineFragmentAssignmentsForCommit(assignments, changed) == false)
     {
       return MachineFragmentAssignmentPersistence::rejected;
-    }
-    if (!changed && masterAuthorityRuntimeStateDurable &&
-        durableMasterAuthorityRuntimeStateGeneration ==
-            masterAuthorityRuntimeState.generation)
-    {
-      return MachineFragmentAssignmentPersistence::durable;
     }
     if (usesAsyncMasterAuthorityPersistence())
     {
@@ -22023,6 +22057,8 @@ public:
     persistedMachineStateUploadPlansByMachine.clear();
     persistedInventoryConfirmedAbsentContainers.clear();
     recoveredNeuronPairingsUnified = false;
+    inventoryFenceSinceMs = Time::msSinceBoot();
+    routesSentInsideFence = false;
   }
 
   bool replicatedWormholeRuntimeStateValid(const BrainReplicatedContainerRuntimeState& state,
@@ -29140,6 +29176,16 @@ public:
     return localDigest != nullptr && localDigest->size() > 0 && installedBundleDigest.equals(*localDigest);
   }
 
+  // What only a Neuron of this Brain's own bundle answers.
+  void askNeuronOfOwnBundle(NeuronView *neuron)
+  {
+    Message::construct(neuron->wBuffer, NeuronTopic::machineHardwareInventoryFailure);
+    Message::construct(neuron->wBuffer, NeuronTopic::containerCredentialFailing);
+    Message::construct(neuron->wBuffer, NeuronTopic::containerControlAbsent);
+    neuron->answersMonitoring = true;
+    if (neuronControlStreamActive(neuron->machine)) Ring::queueSend(neuron);
+  }
+
   Machine *localMachineForHardwareProfile(void)
   {
     Machine *machine = nullptr;
@@ -29324,7 +29370,8 @@ public:
     const uint128_t selfUUID = selfBrainUUID();
     if (selfUUID != 0 && brain->uuid != 0)
     {
-      return selfUUID < brain->uuid;
+      // Nobody can dial a machine at addresses that it no longer holds.
+      return selfUUID < brain->uuid || allLocalPeerAddressesLost;
     }
 
     Vector<ClusterMachinePeerAddress> localCandidates = {};
@@ -31571,6 +31618,276 @@ public:
     return true;
   }
 
+  BrainView *findBrainViewByProvenAddress(const ScopedPeerAddress& source) const
+  {
+    for (BrainView *peer : brains)
+      if (peer != nullptr && peer->retired == false && peer->addressProof.proven.known() && peer->addressProof.proven.equals(source)) return peer;
+    return nullptr;
+  }
+
+  static bool brainPeerAddressRecorded(const BrainView *peer, const ScopedPeerAddress& source)
+  {
+    if (peer->peerAddress.equals(source.address)) return true;
+    if (source.address.is6 == false && peer->private4 != 0 && peer->private4 == source.address.v4) return true;
+    return std::any_of(peer->peerAddresses.begin(), peer->peerAddresses.end(), [&](const ClusterMachinePeerAddress& candidate) {
+      IPAddress address = {};
+      return ClusterMachine::parseIPAddressLiteral(candidate.address, address) && address.equals(source.address);
+    });
+  }
+
+  static ScopedPeerAddress brainPeerStreamAddress(const BrainView *peer)
+  {
+    if (peer->currentStreamAccepted) return peer->addressProof.acceptedFrom;
+    return peer->addressProof.dialed.known() ? peer->addressProof.dialed : ScopedPeerAddress {peer->peerAddress, 0};
+  }
+
+  bool brainPeerStreamVerified(BrainView *peer) const
+  {
+    return peerSocketActive(peer) && peer->registrationFresh &&
+        (peer->transportEncryptionEnabled() == false || (peer->isTransportNegotiated() && peer->tlsPeerVerified));
+  }
+
+  ScopedPeerAddress unrecordedMachineAddress(const Machine& machine) const override
+  {
+    BrainView *peer = machine.isBrain && machine.uuid != 0 ? findBrainViewByUUID(machine.uuid) : nullptr;
+    if (peer == nullptr || peer->retired || brainPeerStreamVerified(peer) == false) return {};
+    const ScopedPeerAddress source = brainPeerStreamAddress(peer);
+    return brainPeerAddressRecorded(peer, source) ? ScopedPeerAddress {} : source;
+  }
+
+  bool refreshInterfaceAddresses(int64_t maxAgeMs)
+  {
+    const int64_t nowMs = Time::msSinceBoot();
+    if (interfaceAddressesReadMs != 0 && nowMs - interfaceAddressesReadMs < maxAgeMs) return interfaceAddressesKnown;
+    interfaceAddressesReadMs = nowMs;
+    interfaceAddressesKnown = thisNeuron != nullptr && thisNeuron->collectInterfaceAddresses(interfaceAddresses);
+    return interfaceAddressesKnown;
+  }
+
+  // Holds a stream from an address that names no member, so that it can prove
+  // one. Only a neighbour on the machine's own network gets that chance: every
+  // Brain has had the root from which all credentials derive, so a removed
+  // Brain's copy could still name a member that is enrolled, and the recorded
+  // address is what keeps it out. From elsewhere that stays so.
+  bool holdProvisionalBrainPeer(const ScopedPeerAddress& source, int fslot)
+  {
+    if (fslot < 0 || thisNeuron == nullptr || Ring::getRingFD() <= 0 || internalTransportAEGISRequired() == false) return false;
+    // A router that masquerades hides who is behind it.
+    if (source.address.is6 == false && source.address.v4 == thisNeuron->gateway4.v4) return false;
+    String uplink = {};
+    uplink.assign(thisNeuron->eth.name);
+    if (refreshInterfaceAddresses(1'000) == false ||
+        prodigySourceIsOnLink(interfaceAddresses, uplink, localBrainPeerAddresses, source.address, source.scope) == false) return false;
+
+    // A member needs a few round trips. The newest stream always gets a
+    // place, so that strangers who hold all of them cannot keep it out.
+    uint32_t held = 0;
+    ProvisionalBrainPeer *oldest = nullptr;
+    for (const auto& peer : provisionalBrainPeers)
+    {
+      if (Ring::socketIsClosing(peer.get())) continue;
+      if (peer->source.equals(source))
+      {
+        Ring::queueClose(peer.get());
+        continue;
+      }
+      held += 1;
+      if (oldest == nullptr) oldest = peer.get();
+    }
+    if (held >= ProvisionalBrainPeer::limit) Ring::queueClose(oldest);
+
+    auto peer = std::make_unique<ProvisionalBrainPeer>();
+    peer->fslot = fslot;
+    peer->isFixedFile = true;
+    peer->isNonBlocking = true;
+    peer->source = source;
+    peer->acceptedMs = Time::msSinceBoot();
+    if (beginInternalControlTransport(peer.get(), true, ProdigyTransportCredentialNodeRole::brain, 0, true) == false)
+    {
+      peer->fslot = -1;
+      peer->isFixedFile = false;
+      return false;
+    }
+    basics_log("brain accept held for proof fslot=%d held=%u\n", fslot, held);
+    RingDispatcher::installMultiplexee(peer.get(), this);
+    if (peer->needsTransportTLSSendKick()) Ring::queueSend(peer.get());
+    Ring::queueRecv(peer.get());
+    Ring::submitPending();
+    provisionalBrainPeers.push_back(std::move(peer));
+    return true;
+  }
+
+  ProvisionalBrainPeer *provisionalBrainPeer(void *socket) const
+  {
+    for (const auto& peer : provisionalBrainPeers) if (static_cast<void *>(peer.get()) == socket) return peer.get();
+    return nullptr;
+  }
+
+  void expireProvisionalBrainPeers(int64_t nowMs)
+  {
+    for (const auto& peer : provisionalBrainPeers)
+      if (Ring::socketIsClosing(peer.get()) == false && nowMs - peer->acceptedMs >= ProvisionalBrainPeer::deadlineMs)
+        Ring::queueClose(peer.get());
+  }
+
+  // Either direction can finish the proof: ours is complete only once our own
+  // confirmation was written.
+  void advanceProvisionalBrainPeer(ProvisionalBrainPeer *peer)
+  {
+    if (peer->tlsPeerVerified)
+    {
+      noteBrainPeerAddressProven(peer->tlsPeerUUID, peer->source);
+      Ring::queueClose(peer);
+      return;
+    }
+    if (peer->needsTransportTLSSendKick() && peer->pendingSend == false) Ring::queueSend(peer);
+    if (peer->pendingRecv == false) Ring::queueRecv(peer);
+  }
+
+  void receiveFromProvisionalBrainPeer(ProvisionalBrainPeer *peer, int result)
+  {
+    if (peer->pendingRecv == false) return;
+    peer->pendingRecv = false;
+    if (Ring::socketIsClosing(peer)) return;
+    if (result <= 0 || uint64_t(result) > peer->rBuffer.remainingCapacity() || peer->decryptTransportTLS(uint32_t(result)) == false)
+    {
+      Ring::queueClose(peer);
+      return;
+    }
+    advanceProvisionalBrainPeer(peer);
+  }
+
+  void noteProvisionalBrainPeerSent(ProvisionalBrainPeer *peer, int result)
+  {
+    if (peer->pendingSend == false) return;
+    const uint32_t submitted = peer->pendingSendBytes;
+    peer->pendingSend = false;
+    peer->pendingSendBytes = 0;
+    if (result > 0 && uint32_t(result) <= submitted) peer->consumeSentBytes(uint32_t(result), false);
+    peer->noteSendCompleted();
+    if (Ring::socketIsClosing(peer)) return;
+    if (result <= 0 || uint32_t(result) > submitted)
+    {
+      Ring::queueClose(peer);
+      return;
+    }
+    advanceProvisionalBrainPeer(peer);
+  }
+
+  static void renderPeerAddress(const ScopedPeerAddress& source, String& text)
+  {
+    if (ClusterMachine::renderIPAddressLiteral(source.address, text) == false) text.assign("unknown"_ctv);
+  }
+
+  // A member proved its credential from `source`. Remembers where it answers,
+  // unless its verified stream elsewhere is alive: that one stays, and if it
+  // still delivers later, two machines hold the same identity.
+  void noteBrainPeerAddressProven(uint128_t uuid, const ScopedPeerAddress& source)
+  {
+    BrainView *member = uuid != 0 && uuid != selfBrainUUID() ? findBrainViewByUUID(uuid) : nullptr;
+    if (member == nullptr || member->retired) return;
+    String text = {};
+    renderPeerAddress(source, text);
+    if (unlistedBrainSeenMs != 0 && unlistedBrainAddress.equals(text)) unlistedBrainSeenMs = 0;
+
+    auto& proof = member->addressProof;
+    const bool recorded = brainPeerAddressRecorded(member, source);
+    if (recorded == false && brainPeerStreamVerified(member) && brainPeerStreamAddress(member).equals(source) == false)
+    {
+      if (proof.rivalMs != 0 && proof.rivalTransportEpoch == member->transportEpoch) return;
+      proof.rival = source;
+      proof.rivalTransportEpoch = member->transportEpoch;
+      proof.rivalMs = Time::msSinceBoot();
+      return;
+    }
+    // One address is one member's: whoever proved itself there last.
+    for (BrainView *other : brains)
+      if (other != nullptr && other != member && other->addressProof.proven.equals(source)) other->addressProof.proven = {};
+    if (proof.disputed.equals(source)) proof.disputed = {};
+    if ((recorded && findBrainViewByPeerAddress(source.address) == member) || proof.proven.equals(source)) return;
+    proof.proven = source;
+    std::fprintf(stderr, "brain peer address proven node=%016llx%016llx address=%s recorded=%s\n",
+                 (unsigned long long)(uuid >> 64), (unsigned long long)uuid, text.c_str(),
+                 member->peerAddressText.size() > 0 ? member->peerAddressText.c_str() : "none");
+  }
+
+  // The stream for `expected` named another member. That is no failure of
+  // `expected`: the next stream from there proves itself first, and for a
+  // while this Brain does not dial there. Members that exchanged addresses
+  // would otherwise cut each other's streams off again and again.
+  void noteBrainPeerAddressDisputed(uint128_t expected, uint128_t named, bool accepted)
+  {
+    BrainView *member = findBrainViewByUUID(expected);
+    if (member == nullptr || (named != selfBrainUUID() && findBrainViewByUUID(named) == nullptr) || member->currentStreamAccepted != accepted) return;
+    if (accepted)
+    {
+      member->addressProof.disputed = member->addressProof.acceptedFrom;
+      return;
+    }
+    member->addressProof.misdialed = member->addressProof.dialed;
+    member->addressProof.misdialedMs = Time::msSinceBoot();
+  }
+
+  void refuseRivalBrainPeerAddress(BrainView *member)
+  {
+    auto& proof = member->addressProof;
+    const int64_t nowMs = Time::msSinceBoot();
+    const bool sameStream = proof.rivalTransportEpoch == member->transportEpoch;
+    if (sameStream && nowMs - proof.rivalMs < int64_t(brainPeerHeartbeatIntervalMs)) return;
+    proof.rivalMs = 0;
+    if (sameStream == false || (proof.rivalReportedMs != 0 && nowMs - proof.rivalReportedMs < 60'000)) return;
+    proof.rivalReportedMs = nowMs;
+    String current = {}, refused = {};
+    renderPeerAddress(brainPeerStreamAddress(member), current);
+    renderPeerAddress(proof.rival, refused);
+    std::fprintf(stderr, "ERROR brain identity in use twice node=%016llx%016llx address=%s refused=%s: "
+                 "two machines hold the credential of one member; stop the one that does not belong\n",
+                 (unsigned long long)(member->uuid >> 64), (unsigned long long)member->uuid, current.c_str(), refused.c_str());
+  }
+
+  // A Brain whose address changed is unreachable at the recorded one, so it
+  // dials every member itself, also those that otherwise dial it.
+  void noteLostLocalPeerAddresses(void)
+  {
+    if (localBrainPeerAddresses.empty() || refreshInterfaceAddresses(5'000) == false) return;
+    Vector<ClusterMachinePeerAddress> lost = {};
+    for (const ClusterMachinePeerAddress& recorded : localBrainPeerAddresses)
+    {
+      IPAddress address = {};
+      if (ClusterMachine::parseIPAddressLiteral(recorded.address, address) &&
+          std::none_of(interfaceAddresses.begin(), interfaceAddresses.end(), [&](const auto& held) { return held.address.equals(address); }))
+        lost.push_back(recorded);
+    }
+    if (lost.size() != lostLocalPeerAddresses.size())
+      std::fprintf(stderr, "brain local addresses recorded=%u lost=%u\n", unsigned(localBrainPeerAddresses.size()), unsigned(lost.size()));
+    allLocalPeerAddressesLost = lost.size() == localBrainPeerAddresses.size();
+    lostLocalPeerAddresses = std::move(lost);
+  }
+
+  void dialPeersFromChangedAddress(void)
+  {
+    noteLostLocalPeerAddresses();
+    if (allLocalPeerAddressesLost == false && dialsForLostAddresses == false) return;
+    dialsForLostAddresses = allLocalPeerAddressesLost;
+    for (BrainView *peer : brains)
+    {
+      if (peer == nullptr || peer->retired) continue;
+      if (allLocalPeerAddressesLost)
+      {
+        if (peer->weConnectToIt || rawStreamIsActive(peer) || Ring::socketIsClosing(peer) || peer->connectAttemptPending() ||
+            brainReconnectWaiters.contains(peer)) continue;
+        peer->weConnectToIt = true;
+        armOutboundPeerReconnect(peer);
+      }
+      else if (peer->weConnectToIt && shouldWeConnectToBrain(peer) == false)
+      {
+        // connectHandler drops a dial that nobody owns.
+        if (peer->connectAttemptPending()) dialsForLostAddresses = true;
+        else peer->weConnectToIt = false;
+      }
+    }
+  }
+
   void acceptHandler(void *socket, int fslot) override
   {
     if (socket == (void *)&brainSocket)
@@ -31588,21 +31905,29 @@ public:
           return;
         }
 
-        BrainView *brain = nullptr;
-        brain = findBrainViewByPeerAddress(remoteAddress);
+        ScopedPeerAddress source = {remoteAddress, 0};
+        if (prodigyAddressIsLinkLocal6(remoteAddress))
+          source.scope = reinterpret_cast<const struct sockaddr_in6 *>(&brain_saddr)->sin6_scope_id;
+
+        BrainView *brain = findBrainViewByProvenAddress(source);
+        if (brain == nullptr) brain = findBrainViewByPeerAddress(remoteAddress);
 
         if (brain == nullptr && remoteAddress.is6 == false)
         {
           brain = findBrainViewByPrivate4(remoteAddress.v4);
         }
 
-        if (brain && brain->retired == false)
+        const bool heldForProof = brain != nullptr && brain->retired == false && brain->addressProof.disputed.known() &&
+            brain->addressProof.disputed.equals(source) && holdProvisionalBrainPeer(source, fslot);
+        if (heldForProof == false && brain && brain->retired == false)
         {
           if (peerSocketActive(brain))
           {
             uint128_t updateSelfPeerKey = updateSelfPeerTrackingKey(brain);
             bool expectedUpdateFollowerReconnect = (weAreMaster && updateSelfState == UpdateSelfState::waitingForFollowerReboots && updateSelfPeerKey != 0 && updateSelfFollowerBootNsByPeerKey.contains(updateSelfPeerKey));
-            bool replaceActivePeerWithAcceptedStream = shouldReplaceActivePeerWithAcceptedStream(brain, expectedUpdateFollowerReconnect);
+            // An address that no topology records never displaces a working stream.
+            bool replaceActivePeerWithAcceptedStream = shouldReplaceActivePeerWithAcceptedStream(brain, expectedUpdateFollowerReconnect) &&
+                (brainPeerAddressRecorded(brain, source) || brainPeerStreamVerified(brain) == false);
             if (replaceActivePeerWithAcceptedStream)
             {
               PRODIGY_DEBUG_LOG(
@@ -31633,8 +31958,10 @@ public:
               // Connector ownership only decides who should initiate. If a known
               // peer has already established a live socket, keep that single
               // stream and drop only true duplicates.
-              // Keep a single active accepted stream per peer.
-              Ring::queueCloseRaw(fslot);
+              // Keep a single active accepted stream per peer. One from an
+              // address that this stream does not use can be another member.
+              if (brainPeerStreamAddress(brain).equals(source) || holdProvisionalBrainPeer(source, fslot) == false)
+                Ring::queueCloseRaw(fslot);
               brain_saddrlen = sizeof(brain_saddr);
               Ring::queueAccept(&brainSocket, reinterpret_cast<struct sockaddr *>(&brain_saddr), &brain_saddrlen, SOCK_NONBLOCK | SOCK_CLOEXEC);
               return;
@@ -31656,6 +31983,7 @@ public:
             else
             {
               pendingAcceptedBrainSlots.insert_or_assign(brain, fslot);
+              brain->addressProof.acceptedFrom = source;
               brain->connected = false;
               if (Ring::socketIsClosing(brain) == false)
               {
@@ -31669,15 +31997,16 @@ public:
           }
           else
           {
+            brain->addressProof.acceptedFrom = source;
             (void)activateAcceptedBrainPeer(brain, fslot);
           }
         }
-        else
+        else if (heldForProof == false)
         {
           basics_log("brain accept unknown peer address=%s fslot=%d\n", remoteAddressText.c_str(), fslot);
           unlistedBrainAddress = remoteAddressText;
           unlistedBrainSeenMs = Time::msSinceBoot();
-          Ring::queueCloseRaw(fslot); // we could put even better protections in here later.... maybe crypto keys
+          if (holdProvisionalBrainPeer(source, fslot) == false) Ring::queueCloseRaw(fslot);
         }
       }
 
@@ -31917,6 +32246,7 @@ public:
         bool reconnecting = neuron->hadSuccessfulConnection;
         neuron->connected = true;
         neuron->hadSuccessfulConnection = true;
+        neuron->heardMs = Time::msSinceBoot();
         basics_log("brain neuron connect ok stream=%p uuid=%llu private4=%u fd=%d fslot=%d tlsConfigured=%d\n",
                    static_cast<void *>(neuron),
                    (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
@@ -32074,8 +32404,13 @@ public:
                      machinePrivate4, result, neuron->fslot, attemptNumber, attemptBudget);
         }
         queueCloseIfActive(neuron, "connect failed", result);
+        // Its machine is up, only the Neuron is not.
+        if (result == -ECONNREFUSED) neuron->heardMs = Time::msSinceBoot();
 
-        if (neuron->connectAttemptFailed())
+        // The close above dials again either way. A machine that never served
+        // has nothing to lose.
+        if (neuron->connectAttemptFailed() &&
+            (loneBrainMayBeCutOff() == false || (neuron->machine && neuron->machine->state == MachineState::deploying)))
         {
           if (neuron->machine)
           {
@@ -32135,7 +32470,8 @@ public:
           // we've failed out on connection tries
           // only master brain
 
-          if (sshMachine)
+          // Or else the soft watchdog escalates once the network is proven.
+          if (sshMachine && (sshMachine->softWatchdog == nullptr || loneBrainMayBeCutOff() == false))
           {
             handleMachineStateChange(sshMachine, MachineState::unresponsive);
           }
@@ -32663,14 +32999,14 @@ public:
     // pendingConnect but before its close CQE retires the fixed-file slot. That
     // socket is not a live connection and must not consume the only durable
     // reconnect waiter.
+    // What the transport has negotiated says nothing about this: only a
+    // connect sets connected, and every close clears it.
     const bool inertDisconnectedGeneration =
         rawStreamIsActive(neuron) &&
         neuron->connected == false &&
         neuron->connectAttemptPending() == false &&
         neuron->pendingSend == false &&
-        neuron->pendingRecv == false &&
-        neuron->isTransportNegotiated() == false &&
-        neuron->tlsPeerVerified == false;
+        neuron->pendingRecv == false;
     if (inertDisconnectedGeneration && Ring::socketIsClosing(neuron) == false)
     {
       abandonSocketGeneration(neuron, "reconnect found an inert disconnected generation");
@@ -32720,6 +33056,10 @@ public:
       return;
     }
     neuron->reconnectAfterClose = true;
+    // Nobody was dialed yet, so the usual dials still have to fit.
+    if (const int64_t delayMs = neuronControlReconnectDelayMs(neuron); neuron->attemptDeadlineMs > 0)
+      neuron->attemptDeadlineMs = std::max<int64_t>(neuron->attemptDeadlineMs,
+          Time::now<TimeResolution::ms>() + delayMs * (1 + int64_t(neuron->nDefaultAttemptsBudget)));
     armNeuronReconnectWaiterIfAbsent(neuron, neuronControlReconnectDelayMs(neuron), "neuron-control-setup-failed", true, true);
   }
 
@@ -33351,6 +33691,7 @@ public:
     flushCommittedAuthorityReplies();
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
+    sendRoutesInsideFence();
     fleet.tick();
     tickFleetReleases();
     fleetStores.tick();
@@ -33416,6 +33757,7 @@ public:
     // The last older Neuron can also leave: its stream closes or its machine
     // is retired, and no registration follows.
     if (weAreMaster) resumeInPlaceRolloutsHeldForNeuronVersions();
+    watchLoneBrainsNetwork();
     driveStatefulCopies();
     offerFreedMachineCapacity();
     retryLostShardGrowths();
@@ -33455,6 +33797,8 @@ public:
     if (authorityWriterStallLimitMs && stepDownForStalledAuthorityWriter(Time::msSinceBoot())) return;
     if (stepDownForNonDurableLegacyAuthority(Time::msSinceBoot())) return;
     dropRetiredBrainPeers();
+    expireProvisionalBrainPeers(Time::msSinceBoot());
+    dialPeersFromChangedAddress();
     if (promotionPending)
     {
       // During promotion only replication and peer liveness may progress.
@@ -33865,6 +34209,13 @@ public:
       co_return;
     }
 
+    if (provisionalBrainPeer(socket) != nullptr)
+    {
+      RingDispatcher::eraseMultiplexee(socket);
+      std::erase_if(provisionalBrainPeers, [&](const auto& peer) { return static_cast<void *>(peer.get()) == socket; });
+      co_return;
+    }
+
     if (brains.contains(static_cast<BrainView *>(socket)))
     {
       BrainView *brain = static_cast<BrainView *>(socket);
@@ -34102,6 +34453,7 @@ public:
         discardPersistedMachineStateUploadInventory(machine);
         machine->neuron.bootstrapRegistrationGeneration = 0;
         machine->neuron.bootstrapHardwareGeneration = 0;
+        machine->neuron.answersMonitoring = false;
         initialBootstrapReleaseStarted = false;
         restoredContainerInventoryReplayByMachine.erase(machine->uuid);
         missingOwnerInventoryObservationGeneration.erase(machine->uuid);
@@ -34188,6 +34540,9 @@ public:
       }
       else
       {
+        // What the closed stream had proven must not outlast it: this Brain can
+        // become the master again and dial with the same view.
+        neuron->ProdigyArtifactStream::reset();
         cancelNeuronReconnectWaiter(neuron, "close-neuron-disarm");
         disarmNeuronControlReconnect(neuron);
       }
@@ -35313,7 +35668,38 @@ public:
     // fragment before routing resumes. Pairing unification is the point where
     // every identity is authoritative; it replays the full state, overlay
     // included, to every live Switchboard.
-    return recoveringPersistedNeuronInventory == false || recoveredNeuronPairingsUnified;
+    return recoveringPersistedNeuronInventory == false || recoveredNeuronPairingsUnified || everyMachineInReachReported();
+  }
+
+  // The fence stays closed for as long as a machine is away, and one that
+  // crashed with the former master may stay away for long. Once every other
+  // machine has reported, the durable record of the missing one completes the
+  // routes: a config built now takes none from the machines that serve.
+  bool everyMachineInReachReported(void) const
+  {
+    if (weAreMaster == false || recoveringPersistedNeuronInventory == false || persistedMachineInventoryUploaded.empty() ||
+        Time::msSinceBoot() - inventoryFenceSinceMs < inventoryFenceConnectMs) return false;
+    return std::all_of(machines.begin(), machines.end(), [this](Machine *machine) {
+      if (machine == nullptr || machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning) return true;
+      if (machine->fragment == 0) return false;
+      if (persistedMachineInventoryUploaded.contains(machine->uuid)) return true;
+      return neuronControlStreamActive(machine) == false && machine->hardware.inventoryComplete;
+    });
+  }
+
+  // What is addressed to the master (the management endpoint, the fleet link)
+  // goes to the former master's machine until the others hold a new route.
+  // Sent again when a machine connects late or returns with other addresses:
+  // until it has reported, no route to it is published.
+  void sendRoutesInsideFence(void)
+  {
+    if (recoveringPersistedNeuronInventory == false || recoveredNeuronPairingsUnified) return;
+    if (everyMachineInReachReported() == false) routesSentInsideFence = false;
+    else if (routesSentInsideFence == false)
+    {
+      routesSentInsideFence = true;
+      sendNeuronSwitchboardOverlayRoutes();
+    }
   }
 
   void requestNeuronPersistedInventory(Machine *machine)
@@ -35499,15 +35885,7 @@ public:
           {
             return;
           }
-          const ProdigyMachineFragmentAssignment *assignment =
-              findMachineFragmentAssignment(
-                  masterAuthorityRuntimeState.machineFragmentAssignments,
-                  machineUUID);
-          if (masterAuthorityRuntimeStateDurable &&
-              durableMasterAuthorityRuntimeStateGeneration ==
-                  masterAuthorityRuntimeState.generation &&
-              assignment != nullptr && assignment->fragment == fragment &&
-              machine->fragment == fragment)
+          if (machine->fragment == fragment && machineFragmentRecorded(machine))
           {
             // An inline fixture or an already-durable retry can finish in this
             // turn. Consume its general continuation and drain the next machine.
@@ -36234,7 +36612,7 @@ public:
       return;
     }
 
-    bool updatedTopology = false;
+    bool updatedTopology = false, movedAddresses = false;
     Vector<uint64_t> submittedGenerations = {};
     for (auto mutation = pendingMachineHardwareTopologyMutations.begin();
          mutation != pendingMachineHardwareTopologyMutations.end();)
@@ -36248,7 +36626,14 @@ public:
         continue;
       }
 
-      prodigyApplyHardwareProfileToClusterMachine(*clusterMachine, mutation->hardware,
+      String moves = {};
+      if (prodigyFollowMovedMachineAddresses(*clusterMachine, mutation->hardware, moves, &topology.machines))
+      {
+        movedAddresses = true;
+        std::fprintf(stderr, "brain machine address changed node=%016llx%016llx%s\n",
+                     (unsigned long long)(clusterMachine->uuid >> 64), (unsigned long long)clusterMachine->uuid, moves.c_str());
+      }
+      prodigyApplyHardwareProfileToClusterMachine(*clusterMachine, prodigyInventoryWithLostRecordedAddresses(*clusterMachine, mutation->hardware),
                                                   brainConfig.machineReservedResources);
       if (brainConfig.runtimeEnvironment.test.enabled)
       {
@@ -36273,6 +36658,7 @@ public:
       return;
     }
 
+    if (movedAddresses) prodigyNormalizeClusterTopologyPeerAddresses(topology);
     prodigyStripMachineHardwareCapturesFromClusterTopology(topology);
     topology.version += 1;
     machineHardwareTopologyPersistencePending = true;
@@ -36280,7 +36666,7 @@ public:
     const uint64_t epoch = masterAuthorityEpoch;
     persistAuthoritativeClusterTopologyAsync(
         topology,
-        [this, lifetime, epoch, topology, submittedGenerations = std::move(submittedGenerations)](bool durable) mutable {
+        [this, lifetime, epoch, topology, movedAddresses, submittedGenerations = std::move(submittedGenerations)](bool durable) mutable {
           if (lifetime.expired()) return;
           machineHardwareTopologyPersistencePending = false;
           const bool current = durable && isActiveMaster() && masterAuthorityEpoch == epoch;
@@ -36311,6 +36697,16 @@ public:
           String serializedTopology = {};
           BitseryEngine::serialize(serializedTopology, topology);
           queueBrainReplication(BrainTopic::replicateClusterTopology, serializedTopology);
+          if (movedAddresses)
+          {
+            restoreBrainsFromClusterTopology(topology);
+            restoreMachinesFromClusterTopology(topology);
+            sendNeuronSwitchboardOverlayRoutes();
+          }
+          // The followers take these from the topology just sent.
+          else
+            for (const ClusterMachine& member : topology.machines)
+              if (BrainView *peer = member.isBrain ? brainPeerForTopologyMember(member) : nullptr) learnBrainLinkLocalAddresses(peer, member);
           startPendingMachineHardwareTopologyPersistence();
         });
   }
@@ -36420,19 +36816,24 @@ public:
 
     // A live report always replaces a restored profile, even an identical one.
     bool changed = (machine->hardware != reported) || machine->hardwareRestoredFromTopology;
-    const bool benchmarkOnly = changed && prodigyMachineLiveHardwareInventoryReady(*machine) &&
-        prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine->hardware, reported);
+    const bool networkOnly = changed && prodigyMachineLiveHardwareInventoryReady(*machine) &&
+        prodigyMachineHardwareDiffersOnlyInNetwork(machine->hardware, reported);
+    // Routes to a machine whose profile was only restored go to the gateway.
+    const bool newAddresses = changed && prodigyMachineHardwareInventoryReady(reported) &&
+        (machine->hardwareRestoredFromTopology || !prodigyInventoriesListSameAddresses(machine->hardware, reported));
     if (changed)
     {
       prodigyApplyHardwareProfileToMachine(*machine, reported, brainConfig.machineReservedResources);
     }
+    // Every other machine wraps its packets to these addresses.
+    if (newAddresses) sendNeuronSwitchboardOverlayRoutes();
     // Applying a live inventory resets gross capacity. Restore all pending
     // and materialized debits before advertising or spending any of it.
     bool configuredCapacityChanged = false;
     const auto configIt = brainConfig.configBySlug.find(machine->slug);
     if (brainConfig.runtimeEnvironment.test.enabled && configIt != brainConfig.configBySlug.end())
       configuredCapacityChanged = applyConfiguredMachineCapacity(machine, configIt->second, true);
-    else if (changed && !benchmarkOnly && prodigyMachineLiveHardwareInventoryReady(*machine))
+    else if (changed && !networkOnly && prodigyMachineLiveHardwareInventoryReady(*machine))
       configuredCapacityChanged = applyConfiguredMachineCapacity(machine, MachineConfig {}, false);
 
     if (newGPUs) awaitPlacementOnNewGPUs();
@@ -36691,6 +37092,7 @@ public:
 
     brain->fslot = slot;
     brain->isFixedFile = true;
+    brain->addressProof.dials += 1;
     return true;
   }
 
@@ -36741,6 +37143,19 @@ public:
 
     Vector<ClusterMachinePeerAddress> localCandidates = {};
     collectLocalBrainPeerSourceCandidates(localCandidates);
+    // A lost address can no longer be bound, and may be another member's by now.
+    localCandidates.erase(std::remove_if(localCandidates.begin(), localCandidates.end(), [&](const ClusterMachinePeerAddress& candidate) {
+          return std::any_of(lostLocalPeerAddresses.begin(), lostLocalPeerAddresses.end(),
+                             [&](const auto& lost) { return lost.address.equals(candidate.address); });
+        }), localCandidates.end());
+
+    // Another member, or this machine itself, answers there by now.
+    auto leadsElsewhere = [&](const IPAddress& candidateAddress) -> bool {
+      const auto& proof = brain->addressProof;
+      return (proof.misdialedMs != 0 && Time::msSinceBoot() - proof.misdialedMs < BrainPeerAddressProof::misdialedForMs && proof.misdialed.address.equals(candidateAddress)) ||
+          (lostLocalPeerAddresses.empty() == false &&
+           std::any_of(interfaceAddresses.begin(), interfaceAddresses.end(), [&](const auto& held) { return held.address.equals(candidateAddress); }));
+    };
 
     auto isLocalCandidate = [&](const IPAddress& candidateAddress) -> bool {
       for (const ClusterMachinePeerAddress& localCandidate : localCandidates)
@@ -36758,7 +37173,13 @@ public:
     IPAddress peerAddress = {};
     String peerAddressText = {};
     ClusterMachinePeerAddress selectedPeerCandidate = {};
-    if (brain->peerAddresses.empty() == false)
+    const ScopedPeerAddress linkLocal = nextLinkLocalBrainPeerAddress(brain);
+    if (linkLocal.known())
+    {
+      peerAddress = linkLocal.address;
+      (void)ClusterMachine::renderIPAddressLiteral(peerAddress, peerAddressText);
+    }
+    else if (brain->peerAddresses.empty() == false)
     {
       uint32_t candidateIndex = brain->peerAddressIndex;
       if (candidateIndex >= brain->peerAddresses.size())
@@ -36774,7 +37195,8 @@ public:
       {
         uint32_t index = (candidateIndex + offset) % uint32_t(brain->peerAddresses.size());
         IPAddress candidateAddress = {};
-        if (ClusterMachine::parseIPAddressLiteral(brain->peerAddresses[index].address, candidateAddress) == false || isLocalCandidate(candidateAddress))
+        if (ClusterMachine::parseIPAddressLiteral(brain->peerAddresses[index].address, candidateAddress) == false ||
+            isLocalCandidate(candidateAddress) || leadsElsewhere(candidateAddress))
         {
           continue;
         }
@@ -36795,6 +37217,7 @@ public:
         brain->peerAddress = {};
         brain->peerAddressText.clear();
         brain->daddrLen = 0;
+        brain->addressProof.dials += 1;
         return;
       }
     }
@@ -36840,7 +37263,8 @@ public:
     {
       selectedPeerCandidate.address.assign(peerAddressText);
     }
-    if (selectedPeerCandidate.address.size() > 0)
+    // The kernel chooses the source on a link.
+    if (selectedPeerCandidate.address.size() > 0 && linkLocal.known() == false)
     {
       IPAddress sourceAddress = {};
       if (prodigyResolvePreferredLocalSourceAddress(localCandidates, selectedPeerCandidate, sourceAddress, &sourceAddressText))
@@ -36860,7 +37284,26 @@ public:
                  unsigned(localCandidates.size()),
                  unsigned(brain->peerAddresses.size()));
     }
-    brain->setDaddr(peerAddress, uint16_t(ReservedPorts::brain));
+    brain->addressProof.dialed = {peerAddress, linkLocal.scope};
+    setBrainPeerDestination(brain, brain->addressProof.dialed);
+  }
+
+  // Every second dial after two that failed goes to a link-local address of
+  // the member's NICs. It reaches a member on this machine's own network when
+  // both lost their recorded addresses, as after a new router. Only the
+  // member that ordinarily dials does so: two such dials would cross.
+  ScopedPeerAddress nextLinkLocalBrainPeerAddress(const BrainView *brain) const
+  {
+    const auto& proof = brain->addressProof;
+    if (proof.dials < 2 || proof.dials % 2 != 0 || proof.linkLocal.empty() || thisNeuron == nullptr || thisNeuron->eth.ifidx <= 0 ||
+        brain->uuid == 0 || selfBrainUUID() == 0 || selfBrainUUID() > brain->uuid) return {};
+    return {proof.linkLocal[(proof.dials / 2 - 1) % proof.linkLocal.size()], uint32_t(thisNeuron->eth.ifidx)};
+  }
+
+  virtual void setBrainPeerDestination(BrainView *brain, const ScopedPeerAddress& peer) const
+  {
+    brain->setDaddr(peer.address, uint16_t(ReservedPorts::brain));
+    if (peer.scope != 0) brain->daddr<struct sockaddr_in6>()->sin6_scope_id = peer.scope;
   }
 
   Machine *findMachineByIdentity(uint128_t uuid, uint32_t private4, const Vector<ClusterMachinePeerAddress> *peerAddresses = nullptr, const IPAddress *peerAddress = nullptr, const String *peerAddressText = nullptr) const
@@ -38808,6 +39251,13 @@ public:
         true);
   }
 
+  // A provider's network gives no machine another one's link-local address.
+  static void learnBrainLinkLocalAddresses(BrainView *brain, const ClusterMachine& member)
+  {
+    if (member.backing == ClusterMachineBacking::cloud) brain->addressProof.linkLocal.clear();
+    else prodigyCollectMachineLinkLocalAddresses(member.hardware, brain->addressProof.linkLocal);
+  }
+
   bool restoreBrainsFromClusterTopology(const ClusterTopology& topology)
   {
     bool restoredAny = false;
@@ -38888,6 +39338,7 @@ public:
         brain->gatewayPrivate4 = thisNeuron->gateway4.v4;
       }
       brain->creationTimeMs = clusterMachine.creationTimeMs;
+      learnBrainLinkLocalAddresses(brain, clusterMachine);
       brain->retired = false;
       linkBrainViewToMachine(findMachineByIdentity(clusterMachine.uuid, resolvedPrivate4, &peerAddresses, havePeerAddress ? &peerAddress : nullptr, havePeerAddress ? &peerAddressText : nullptr));
       synchronizeBrainUUIDToMachine(brain);
@@ -39676,7 +40127,7 @@ public:
       // A restored profile came from topology and must never be written back
       // over a newer one.
       if (knownMachine && machine->hardwareRestoredFromTopology == false &&
-          durableHardware.inventoryComplete && clusterMachine.hardware != durableHardware)
+          durableHardware.inventoryComplete && clusterMachine.hardware != prodigyInventoryWithLostRecordedAddresses(clusterMachine, durableHardware))
       {
         machinesWithHardwareToReplay.push_back(machine);
       }
@@ -40429,6 +40880,8 @@ public:
                (unsigned long long)(thisNeuron->uuid >> 64),
                (unsigned long long)thisNeuron->uuid);
 
+    noteLostLocalPeerAddresses();
+    dialsForLostAddresses = allLocalPeerAddressesLost;
     for (BrainView *brain : brains)
     {
       initializeBrainPeerIfNeeded(brain);
@@ -42027,6 +42480,10 @@ public:
       RingDispatcher::eraseMultiplexee(&mothershipUnixSocket);
       abandonSocketGeneration(&mothershipUnixSocket);
     }
+    // Without its Neuron's stream, a machine's inventory is only the last known
+    // one. The next master can record a newer one, also newer addresses, and a
+    // later promotion here must not write this one back over it.
+    for (Machine *machine : machines) if (machine && !machine->isThisMachine) machine->hardwareRestoredFromTopology = true;
     // Only the active master may hold neuron control sockets.
     for (NeuronView *nv : neurons)
     {
@@ -42341,7 +42798,6 @@ public:
 #endif
     // The unix control socket is armed above: the endpoint can now serve.
     reconcileMothershipManagementEndpoint();
-    fleet.control.reconcile();
     // Before anything can miss a machine that is only rebooting for its update.
     for (BrainView *peer : brains)
       if (peer != nullptr) peer->issuedOSUpdatesFollowed = false;
@@ -42362,6 +42818,8 @@ public:
       restoredContainerInventoryReplayByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
+      inventoryFenceSinceMs = Time::msSinceBoot();
+      routesSentInsideFence = false;
     }
     else if (recoveringPersistedNeuronInventory)
     {
@@ -42420,6 +42878,10 @@ public:
     // survived the handoff, so no retained container is orphaned by a duplicate
     // durable plan ID or an older persisted predecessor.
     for (uint16_t applicationID : recoveredApplicationIDs) rebuildApplicationChain(applicationID);
+
+    // Only now, or the fleet's first round would take the deployments that are
+    // not known yet for deployments that do not exist.
+    fleet.control.reconcile();
 
     // An adoption belongs to the authority term that made it.
     adoptedBrainMachineCarrierUUIDs.clear();
@@ -42545,16 +43007,16 @@ public:
       if (reconnectArmedByClose == false)
       {
         nv->recreateSocket();
+        // A promoted master gives a machine that already completed its
+        // first boot the steady-state reconnect window, not the
+        // creation-aware bootstrap allowance: a former master's machine
+        // that is gone for good must enter remediation promptly.
+        nv->attemptForMs(BrainBase::machineInitialConnectAttemptTimeMs(
+            machineRemediationCreationTimeMs(machine),
+            nv->connectTimeoutMs,
+            nv->nDefaultAttemptsBudget));
         if (installNeuronControlSocketFromBrain(nv))
         {
-          // A promoted master gives a machine that already completed its
-          // first boot the steady-state reconnect window, not the
-          // creation-aware bootstrap allowance: a former master's machine
-          // that is gone for good must enter remediation promptly.
-          nv->attemptForMs(BrainBase::machineInitialConnectAttemptTimeMs(
-              machineRemediationCreationTimeMs(machine),
-              nv->connectTimeoutMs,
-              nv->nDefaultAttemptsBudget));
           nv->attemptConnect();
           PRODIGY_DEBUG_LOG(
                        "prodigy debug neuron-control-connect-submit source=self-elect uuid=%llu private4=%u fd=%d fslot=%d pendingConnect=%d pendingSend=%d pendingRecv=%d daddrLen=%u\n",
@@ -46901,7 +47363,7 @@ public:
     }
   }
 
-  void armOSUpdateCommandWatchdog(Machine *machine)
+  void armOSUpdateCommandWatchdog(Machine *machine, int64_t delayMs = 0)
   {
     if (machine == nullptr || machines.contains(machine) == false)
     {
@@ -46915,7 +47377,7 @@ public:
     timeout->identifier = machine->uuid;
     timeout->originator = machine;
     timeout->dispatcher = this;
-    timeout->setTimeoutMs(osUpdateWindowMs(machine, normalizedOSUpdateCommandRebootDeadlineMs()));
+    timeout->setTimeoutMs(delayMs > 0 ? delayMs : osUpdateWindowMs(machine, normalizedOSUpdateCommandRebootDeadlineMs()));
     RingDispatcher::installMultiplexee(timeout, this);
     Ring::queueTimeout(timeout);
     machine->osUpdateCommandWatchdog = timeout;
@@ -47261,6 +47723,11 @@ public:
     if (machine->state != MachineState::updatingOS) return;
     if (neuronControlStreamActive(machine) == false)
     {
+      if (loneBrainMayBeCutOff())
+      {
+        armOSUpdateCommandWatchdog(machine, loneBrainLooksAgainMs);
+        return;
+      }
       // It may be going down for its reboot right now: that has its own watchdog.
       handleMachineStateChange(machine, MachineState::missing);
       return;
@@ -47777,6 +48244,10 @@ public:
             stopOSUpdates(machine, osUpdateReturnedOn(machine));
             returnMachineAfterFailedOSUpdate(machine);
           }
+          else if (loneBrainMayBeCutOff())
+          {
+            armMachineHardRebootWatchdog(machine, loneBrainLooksAgainMs);
+          }
           else if (extendBareMetalReturn(machine))
           {
             armMachineHardRebootWatchdog(machine, prodigyBrainHardRebootReconnectWindowMs);
@@ -47877,6 +48348,12 @@ public:
             }
           }
 
+          if (loneBrainMayBeCutOff())
+          {
+            armMachineSoftWatchdog(machine, loneBrainLooksAgainMs);
+            break;
+          }
+
           basics_log("machine soft escalation timeout uuid=%llu private4=%u state=%u creationTimeMs=%lld\n",
                      (unsigned long long)machine->uuid,
                      unsigned(machine->private4),
@@ -47934,8 +48411,16 @@ public:
           if (machine && isActiveMaster() && machine->state == MachineState::hardRebooting &&
               machine->osUpdateCommandIssued == false && machine->hardRebootWatchdog != nullptr)
           {
-            if (machineHasCurrentAuthenticatedBrainReturn(machine) || neuronControlStreamActive(machine) ||
-                queueMachineHardReboot(machine) == false)
+            if (loneBrainMayBeCutOff())
+            {
+              // Its time to return starts once the reboot can be asked for
+              // again. Else it would end with the doubt, before the next retry.
+              cancelMachineHardRebootWatchdog(machine);
+              armMachineHardRebootWatchdog(machine);
+              armMachineHardRebootRetry(machine);
+            }
+            else if (machineHasCurrentAuthenticatedBrainReturn(machine) || neuronControlStreamActive(machine) ||
+                     queueMachineHardReboot(machine) == false)
             {
               armMachineHardRebootRetry(machine);
             }
@@ -48076,6 +48561,70 @@ public:
     neuron->resetResult = 0;
     neuron->resetSiteFunction = nullptr;
     neuron->resetSiteLine = 0;
+  }
+
+  // The master of several Brains gives up its role when it loses the others. A
+  // lone Brain has nobody to tell it that its own network is gone, and would
+  // give up every machine. So it keeps an eye on whom it hears. These are in
+  // milliseconds since boot, and 0 when nobody was heard lately.
+  int64_t loneBrainHearsMachinesSinceMs = 0;
+  int64_t loneBrainHearsGatewaySinceMs = 0;
+  int64_t loneBrainHeardMachineMs = 0;
+  int64_t loneBrainAskedMs = 0;
+  bool loneBrainDoubtsItself = false;
+  static constexpr uint32_t loneBrainLooksAgainMs = 5'000;
+
+  // Called every second.
+  void watchLoneBrainsNetwork(void)
+  {
+    if (nBrains != 1 || weAreMaster == false)
+    {
+      loneBrainHearsMachinesSinceMs = loneBrainHearsGatewaySinceMs = 0;
+      return;
+    }
+    const int64_t nowMs = Time::msSinceBoot();
+    bool others = false;
+    for (Machine *machine : machines)
+      if (machine != nullptr && machine->isThisMachine == false)
+      {
+        others = true;
+        loneBrainHeardMachineMs = std::max(loneBrainHeardMachineMs, machine->neuron.heardMs);
+      }
+    const auto note = [&](int64_t& sinceMs, int64_t heardMs, int64_t freshMs) {
+      if (heardMs == 0 || nowMs - heardMs >= freshMs) sinceMs = 0;
+      else if (sinceMs == 0) sinceMs = nowMs;
+    };
+    // Machines are asked every five seconds below, and the gateway every
+    // thirty, or five while it is silent.
+    note(loneBrainHearsMachinesSinceMs, loneBrainHeardMachineMs, 3 * loneBrainLooksAgainMs);
+    note(loneBrainHearsGatewaySinceMs, thisNeuron != nullptr ? thisNeuron->gatewayAnsweredMs : 0, 70'000);
+    if (const bool doubts = others && loneBrainHearsMachinesSinceMs == 0; doubts != loneBrainDoubtsItself)
+    {
+      loneBrainDoubtsItself = doubts;
+      std::fprintf(stderr, doubts ? "brain hears no other machine: it may be the one that is cut off, so it gives none up\n"
+                                  : "brain hears another machine again\n");
+    }
+    if (nowMs - loneBrainHeardMachineMs < loneBrainLooksAgainMs || nowMs - loneBrainAskedMs < loneBrainLooksAgainMs) return;
+    loneBrainAskedMs = nowMs;
+    for (Machine *machine : machines)
+      if (machine != nullptr && machine->isThisMachine == false && neuronControlStreamActive(machine) &&
+          machine->neuron.bootstrapRegistrationGeneration == machine->neuron.ioGeneration &&
+          machine->neuron.reportedBinaryVersion >= ProdigyMachineLoadMinimumVersion)
+      {
+        Message::construct(machine->neuron.wBuffer, NeuronTopic::machineLoad);
+        Ring::queueSend(&machine->neuron);
+      }
+  }
+
+  // Asked before every step that gives a machine up. A machine that stays
+  // silent after the network returned gets as long as any other to come back.
+  // The gateway alone proves less: it can be on this side of the break.
+  bool loneBrainMayBeCutOff(void) const override
+  {
+    if (nBrains != 1) return false;
+    const int64_t nowMs = Time::msSinceBoot(), aloneMs = int64_t(prodigyBrainLoneSilenceSeconds) * 1000;
+    if (loneBrainHearsMachinesSinceMs != 0 && nowMs - loneBrainHearsMachinesSinceMs >= int64_t(prodigyBrainNeuronSilenceSeconds) * 1000) return false;
+    return loneBrainHearsGatewaySinceMs == 0 || nowMs - loneBrainHearsGatewaySinceMs < aloneMs || nowMs - loneBrainHeardMachineMs < aloneMs;
   }
 
   // A Neuron stream's close records why, and where, before it is queued.
@@ -48915,6 +49464,12 @@ public:
 
   void recvHandler(void *socket, int result) override
   {
+    if (ProvisionalBrainPeer *peer = provisionalBrainPeer(socket); peer != nullptr)
+    {
+      receiveFromProvisionalBrainPeer(peer, result);
+      return;
+    }
+
     Mothership *activeMothership = activeMothershipFromSocket(socket);
     if (brains.contains(static_cast<BrainView *>(socket)))
     {
@@ -48971,6 +49526,7 @@ public:
         }
 
         brain->notePeerMessageReceived();
+        if (brain->addressProof.rivalMs != 0) refuseRivalBrainPeerAddress(brain);
 
         bool parseFailed = false;
         brain->extractMessages<Message>([&](Message *message, bool& stop) -> void {
@@ -49123,6 +49679,7 @@ public:
 
       if (result > 0)
       {
+        neuron->heardMs = Time::msSinceBoot();
         basics_log("brain neuron recv result uuid=%llu private4=%u result=%d fd=%d fslot=%d tlsNegotiated=%d peerVerified=%d pendingSend=%d pendingRecv=%d wbytes=%u queued=%llu rbytes=%llu\n",
                    (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
                    unsigned(neuron->machine ? neuron->machine->private4 : 0u),
@@ -49494,6 +50051,12 @@ public:
 
   void sendHandler(void *socket, int result) override
   {
+    if (ProvisionalBrainPeer *peer = provisionalBrainPeer(socket); peer != nullptr)
+    {
+      noteProvisionalBrainPeerSent(peer, result);
+      return;
+    }
+
     Mothership *activeMothership = activeMothershipFromSocket(socket);
     if (result <= 0 && activeMothership != nullptr && weAreMaster)
     {
@@ -59986,6 +60549,7 @@ public:
           if (internalTransportAEGISRequired() && bv->uuid != bv->tlsPeerUUID)
           { queueBrainCloseIfActive(bv, "registration-credential-identity", -EACCES); break; }
           bv->registrationFresh = true;
+          bv->addressProof.dials = 0;
           if (!peerRegistrationWasFresh || bv->uuid != previousPeerUUID || bv->boottimens != previousPeerBootNs)
             bv->clearAuthorityElectionObservation();
           bv->masterClaimMs = Time::msSinceBoot();
@@ -71761,6 +72325,11 @@ public:
               neuron->verifiedInstalledBundleAuthorityEpoch = authorityEpoch;
             }
             neuron->artifactChunksEnabled = !localDigest->empty() && localDigest->equals(peerDigest);
+            // This Brain may not have known its own bundle yet when the Neuron
+            // registered. One that only changes its credential takes no
+            // questions, and has not registered in full.
+            if (neuron->artifactChunksEnabled && neuron->answersMonitoring == false &&
+                neuron->bootstrapRegistrationGeneration == generation) askNeuronOfOwnBundle(neuron);
             if (neuron->machine && updateSelfWorkerMachineUUIDs.contains(neuron->machine->uuid))
               noteWorkerRegistration(neuron, peerDigest);
             else if (!updateSelfWorkerBundleTransition.empty())
@@ -72634,6 +73203,7 @@ public:
           uint8_t *args = message->args;
 
           Machine *machine = neuron->machine;
+          neuron->dialsUnanswered = 0;
           bool needsStateRefresh = machineNeedsNeuronStateRefresh(machine);
           const int64_t previousNeuronBootTimeMs = machine->neuronBootTimeMs;
 
@@ -72718,14 +73288,7 @@ public:
             noteWorkerRegistration(neuron, installedBundleDigest);
           if (neuronAcceptsHardwareInventoryFailureRequest(installedBundleDigest))
           {
-            Message::construct(neuron->wBuffer, NeuronTopic::machineHardwareInventoryFailure);
-            Message::construct(neuron->wBuffer, NeuronTopic::containerCredentialFailing);
-            Message::construct(neuron->wBuffer, NeuronTopic::containerControlAbsent);
-            neuron->answersMonitoring = true;
-            if (neuronControlStreamActive(machine))
-            {
-              Ring::queueSend(neuron);
-            }
+            askNeuronOfOwnBundle(neuron);
           }
           // A digest-matching post-exec registration proves the intended
           // bundle is running, but the fresh Neuron still needs the brain's
@@ -73713,6 +74276,7 @@ public:
             persistedMachineStateUploadPlansByMachine.insert_or_assign(
                 neuron->machine->uuid, std::move(acceptedStateUploadPlans));
             persistedMachineInventoryUploaded.insert(neuron->machine->uuid);
+            routesSentInsideFence = false;
             neuron->machine->inventoryAcceptedEpoch = masterAuthorityEpoch;
             if (lostFormerMasterUUID == neuron->machine->uuid) lostFormerMasterUUID = 0;
             ContainerRetirementInventory retirementInventory = {};

@@ -916,6 +916,168 @@ then
    exit 0
 fi
 
+# A machine without a Brain loses its power or its network for good. It closes
+# no connection, so only its silence tells. Its container must move.
+#   worker_goes_silent         the cluster has three Brains
+#   lone_brain_loses_a_worker  it has one, which hears the other machines and so
+#                              knows that it is not cut off itself
+run_worker_goes_silent_case()
+{
+   local case_name="$1" brains=3 prefix="${tmpdir}/$1"
+   matrix_case_selected "${case_name}" || return 0
+   [[ "${case_name}" == worker_goes_silent ]] || brains=1
+   # One copy at most for each machine: with two, the workers beside the one
+   # that serves the public endpoint could all stay empty.
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" 5 1 256 64 "1.0" "0.19" 0 1 true true
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   run_harness_case "${case_name}" 600 \
+      --brains="${brains}" \
+      --machines=6 \
+      --fault-mode=link \
+      --fault-targets=deployed-worker \
+      --fault-start=2 \
+      --fault-duration=0 \
+      --post-fault-window=2 \
+      --expect-loss-noticed-within=100 \
+      --expect-master-available=1 \
+      --expect-master-change=0 \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-ping-after-fault=1 \
+      --deploy-report-application="${stateless_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-after-permanent-fault=1 \
+      --deploy-report-min-healthy=5 \
+      --deploy-report-final-healthy-min=5 \
+      --deploy-report-min-target=5
+   rg '^(FAULT_|POST_FAULT_|DEPLOY_PLACEMENT|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${tmpdir}/${case_name}.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == worker_goes_silent || "${ONLY_CASE}" == lone_brain_loses_a_worker ]]
+then
+   run_worker_goes_silent_case "${ONLY_CASE}"
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# A cluster with one Brain, whose machine loses its network for longer than it
+# takes to give up a silent machine and to retire it. It must take itself for
+# the one that is cut off: every machine and container is still there after.
+run_lone_brain_loses_its_network_case()
+{
+   local prefix="${tmpdir}/lone_brain_loses_its_network"
+   matrix_case_selected lone_brain_loses_its_network || return 0
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" 4 1 256 64 "1.0" "0.25" 0 1 true true
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   run_harness_case lone_brain_loses_its_network 900 \
+      --brains=1 \
+      --machines=4 \
+      --fault-mode=link \
+      --fault-targets=master \
+      --fault-start=2 \
+      --fault-duration=160 \
+      --expect-same-containers=1 \
+      --expect-master-available=1 \
+      --expect-master-change=0 \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-ping-after-fault=1 \
+      --deploy-report-application="${stateless_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-min-healthy=4 \
+      --deploy-report-final-healthy-min=4 \
+      --deploy-report-min-target=4 \
+      --deploy-report-max-crashes-max=0
+   rg '^(FAULT_|POST_FAULT_|DEPLOY_PLACEMENT|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${tmpdir}/lone_brain_loses_its_network.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == lone_brain_loses_its_network ]]
+then
+   run_lone_brain_loses_its_network_case
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# Machines get other addresses while an application serves on the public
+# endpoint. The cluster must record them, and no container may restart. Only a
+# Brain with an AEGIS credential can prove itself from an unrecorded address.
+#   machine_addresses_change_together   a new router renumbers every machine,
+#                                       so no recorded address is left
+#   machine_addresses_change_on_master  only the master's machine moves
+#   machine_addresses_change_on_worker  only a machine without a Brain moves
+run_machine_addresses_case()
+{
+   local case_name="$1" targets="" prefix="${tmpdir}/$1"
+   matrix_case_selected "${case_name}" || return 0
+   case "${case_name#machine_addresses_change_}" in
+      together) targets=all ;;
+      on_master) targets=master ;;
+      on_worker) targets=4 ;;
+   esac
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" 4 1 256 64 "1.0" "0.25" 0 1 true true
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   run_harness_case "${case_name}" 600 \
+      --machines=4 \
+      --internal-transport-profile=aegis-x25519-v1 \
+      --fault-mode=renumber \
+      --fault-targets="${targets}" \
+      --fault-start=2 \
+      --fault-duration=0 \
+      --expect-master-available=1 \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-ping-after-fault=1 \
+      --deploy-report-application="${stateless_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-after-permanent-fault=1 \
+      --deploy-report-min-healthy=4 \
+      --deploy-report-final-healthy-min=4 \
+      --deploy-report-min-target=4 \
+      --deploy-report-max-crashes-max=0
+   rg '^(FAULT_|POST_FAULT_|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${tmpdir}/${case_name}.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == machine_addresses_change_* ]]
+then
+   case "${ONLY_CASE}" in
+      machine_addresses_change_together|machine_addresses_change_on_master|machine_addresses_change_on_worker) ;;
+      *)
+         echo "FAIL: unknown --only-case ${ONLY_CASE}"
+         exit 2
+         ;;
+   esac
+   run_machine_addresses_case "${ONLY_CASE}"
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
 # Clients of the public endpoint while a fault is on: four that keep their
 # connection to one container and four that open a new one five times a second.
 #   public_traffic_master_crash          the master's machine is lost for good

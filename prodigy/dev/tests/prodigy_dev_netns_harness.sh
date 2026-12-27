@@ -94,6 +94,8 @@ expect_master_available=-1
 expect_master_change=-1
 expect_master_change_during_fault=-1
 expect_peer_recovery=-1
+expect_loss_noticed_within=0
+expect_same_containers=0
 expect_full_brain_registration=0
 deploy_plan_json=
 deploy_container_zstd=
@@ -279,7 +281,7 @@ do
          key="${key//-/_}"
          printf -v "${key}" '%s' "${1#*=}"
          ;;
-      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--test-storage-device-count=*|--test-storage-device-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-container-log-receipt=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-report-after-permanent-fault=*|--deploy-skip-probe=*|--deploy-public-endpoint=*|--deploy-report-application=*|--deploy-report-state=*|--deploy-report-deployment=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
+      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--test-storage-device-count=*|--test-storage-device-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-loss-noticed-within=*|--expect-same-containers=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-container-log-receipt=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-report-after-permanent-fault=*|--deploy-skip-probe=*|--deploy-public-endpoint=*|--deploy-report-application=*|--deploy-report-state=*|--deploy-report-deployment=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -441,7 +443,7 @@ fi
    fail "--deploy-report-deployment must be primary, second, third or fourth"
 [[ -z "${deploy_report_deployment}" || ( -n "${deploy_report_application}" && "${deploy_report_version_id}" == 0 ) ]] ||
    fail "--deploy-report-deployment requires --deploy-report-application and excludes --deploy-report-version-id"
-for value in "${test_os_update_cadence_ms}" "${test_os_update_command_reboot_deadline_ms}" "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${test_storage_device_count}" "${test_storage_device_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_wait_timeout}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
+for value in "${test_os_update_cadence_ms}" "${test_os_update_command_reboot_deadline_ms}" "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${test_storage_device_count}" "${test_storage_device_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_wait_timeout}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${expect_loss_noticed_within}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
 do
    unsigned "${value}" || fail "numeric option is invalid: ${value}"
 done
@@ -454,7 +456,12 @@ then
 fi
 [[ "${runner_mode}" == oneshot || "${runner_mode}" == persistent ]] || fail "runner mode must be oneshot or persistent"
 [[ "${brain_bootstrap_family}" =~ ^(ipv4|private6|public6|multihome6)$ ]] || fail "brain bootstrap family is invalid"
-[[ "${fault_mode}" =~ ^(link|crash|flap)$ ]] || fail "fault mode is invalid"
+[[ "${fault_mode}" =~ ^(link|crash|flap|renumber)$ ]] || fail "fault mode is invalid"
+[[ "${expect_loss_noticed_within}" == 0 || ( -n "${fault_targets}" && "${fault_mode}" == link && "${fault_duration}" == 0 ) ]] ||
+   fail "--expect-loss-noticed-within requires a permanent link fault"
+[[ "${expect_same_containers}" == 0 || ( "${expect_same_containers}" == 1 && -n "${fault_targets}" && "${fault_duration}" -gt 0 ) ]] ||
+   fail "--expect-same-containers requires a fault that ends"
+[[ "${fault_mode}" != renumber || "${fault_duration}" == 0 ]] || fail "new addresses stay, so --fault-mode=renumber has no duration"
 for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${update_continuity_probe}" "${fault_start_on_ready}" "${expect_full_brain_registration}" "${deploy_expect_accept}" "${deploy_second_expect_accept}" "${deploy_third_expect_accept}" "${deploy_fourth_expect_accept}" "${deploy_ping_all}" "${deploy_ping_after_fault}" "${deploy_report_after_permanent_fault}" "${deploy_skip_probe}" "${deploy_public_endpoint}" "${deploy_report_version_min}" "${deploy_mesh_require_all}" "${expect_os_update_recovery}"
 do
    boolean "${value}" || fail "boolean option is invalid: ${value}"
@@ -1058,7 +1065,7 @@ master_index_from_report()
    awk '
       /^[[:space:]]*Machine:/ {
          machine = 0
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value))
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value))
             machine = value[1] - 9
       }
       /^[[:space:]]*lifecycle / && /currentMaster=1/ {
@@ -1074,10 +1081,28 @@ brain_indices_from_report()
 {
    awk '
       /^[[:space:]]*Machine:/ && /role=brain/ {
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value))
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value))
             print value[1] - 9
       }
    ' "$1" | sort -n
+}
+
+# One line per machine: index, role, uuid, master, ready, containers or "-".
+traffic_machines()
+{
+   awk '
+      function flush() { if (index_ > 0) print index_, role, uuid, master, ready, containers }
+      /^[[:space:]]*Machine: / {
+         flush(); index_ = 0; role = "worker"; uuid = "-"; master = 0; ready = 0; containers = "-"
+         if ($0 ~ / role=brain /) role = "brain"
+         if (match($0, /10[.][01][.]0[.][0-9]+/)) index_ = substr($0, RSTART + 7, RLENGTH - 7) - 9
+         next
+      }
+      /^[[:space:]]*identity uuid=/ { uuid = $2; sub(/^uuid=/, "", uuid); next }
+      /^[[:space:]]*lifecycle / { if (/ currentMaster=1 /) master = 1; if (/ runtimeReady=1 /) ready = 1; next }
+      /^[[:space:]]*placement containers=[^ ]/ { containers = $2; sub(/^containers=/, "", containers) }
+      END { flush() }
+   ' "$1"
 }
 
 deployed_indices_from_report()
@@ -1085,7 +1110,7 @@ deployed_indices_from_report()
    awk '
       /^[[:space:]]*Machine:/ {
          machine = 0
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value))
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value))
             machine = value[1] - 9
       }
       /^[[:space:]]*placement / && /containers=[^ ]/ {
@@ -1373,7 +1398,7 @@ machine_index_for_uuid()
    awk -v want="$2" '
       /^[[:space:]]*Machine:/ {
          machine = 0
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value)) machine = value[1] - 9
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value)) machine = value[1] - 9
       }
       /^[[:space:]]*identity uuid=/ && match($0, /uuid=(0x[0-9a-fA-F]+)/, id) && id[1] == want && machine > 0 {
          print machine; found = 1; exit
@@ -2603,6 +2628,9 @@ resolve_fault_targets()
          [[ "${probe_indices}" != *",${selected},"* ]] || return 1
          echo "${selected}"
          ;;
+      all)
+         seq -s, 1 "${machines}"
+         ;;
       master)
          [[ -n "${master}" ]] || return 1
          echo "${master}"
@@ -2635,6 +2663,14 @@ resolve_fault_targets()
          [[ -n "${one}" ]] || return 1
          echo "${one}"
          ;;
+      deployed-worker)
+         # The same without a Brain, whose heartbeats would tell on it.
+         local worker
+         worker="$(comm -23 <(deployed_indices_from_report "${report}" | sort) <(brain_indices_from_report "${report}" | sort) |
+            awk -v ingress="${public_ingress_index}" '$1 != ingress { print; exit }')"
+         [[ -n "${worker}" ]] || return 1
+         echo "${worker}"
+         ;;
       *)
          [[ "${specification}" =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
          local index
@@ -2646,6 +2682,73 @@ resolve_fault_targets()
          echo "${specification}"
          ;;
    esac
+}
+
+# After --fault-mode=renumber: every machine is healthy again, and the cluster
+# records each renumbered one at its new address and no longer at the old one.
+wait_machines_renumbered()
+{
+   local targets="$1" started="$2" report="${tmpdir}/renumbered.log" index attempt
+   for attempt in $(seq 1 900)
+   do
+      sleep 0.2
+      if cluster_report "${report}" &&
+         [[ "$(report_healthy_count "${report}")" -ge "${machines}" && "$(report_ready_count "${report}")" -ge "${machines}" ]]
+      then
+         for index in ${targets//,/ }
+         do
+            grep -Eq "^[[:space:]]*Machine: .*[^0-9.]10[.]1[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+            ! grep -Eq "[^0-9.]10[.]0[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+         done
+         echo "FAULT_RENUMBERED machines=${targets} recoveredMs=$(( $(date +%s%3N) - started ))"
+         return 0
+      fi
+   done
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
+}
+
+# After a permanent --fault-mode=link: the machine closed no connection and only
+# went silent. The master must stop calling it healthy.
+wait_machines_noticed()
+{
+   local targets="$1" started="$2" report="${tmpdir}/noticed.log" index
+   while [[ $(( $(date +%s%3N) - started )) -lt $((expect_loss_noticed_within * 1000)) ]]
+   do
+      sleep 0.2
+      cluster_report "${report}" || continue
+      for index in ${targets//,/ }
+      do
+         grep -Eq "^[[:space:]]*Machine: state=[a-zA-Z]+ .*[^0-9.]10[.]0[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+         ! grep -Eq "^[[:space:]]*Machine: state=healthy .*[^0-9.]10[.]0[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+      done
+      echo "FAULT_NOTICED machines=${targets} noticedMs=$(( $(date +%s%3N) - started ))"
+      return 0
+   done
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
+}
+
+# After a fault that nothing may be moved for: every machine is still a member,
+# and holds the containers that it held before.
+wait_same_containers()
+{
+   local report="${tmpdir}/same-containers.log" before attempt
+   before="$(traffic_machines "$1" | awk '{ print $1, $3, $6 }' | sort -n)"
+   [[ "$(grep -c . <<< "${before}")" -eq "${machines}" ]] || return 1
+   for attempt in $(seq 1 150)
+   do
+      if cluster_report "${report}" && [[ "$(traffic_machines "${report}" | awk '{ print $1, $3, $6 }' | sort -n)" == "${before}" ]]
+      then
+         echo "FAULT_SAME_CONTAINERS machines=${machines}"
+         return 0
+      fi
+      sleep 0.2
+   done
+   echo "before the fault:" >&2
+   echo "${before}" >&2
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
 }
 
 # Work for the new master while the faulted machine stays down. Mothership is
@@ -2709,6 +2812,8 @@ then
    duration_ms=$((fault_duration * 1000))
    down_ms=$((fault_down * 1000))
    up_ms=$((fault_up * 1000))
+   # A renumber happens once and takes no times.
+   [[ "${fault_mode}" != renumber ]] || down_ms=0 up_ms=0
    fault_log="${tmpdir}/fault.log"
    fault_started="$(date +%s%3N)"
    mothership_locked_retry "${fault_log}" "${mothership_bin}" faultTestCluster "${cluster_name}" "${fault_mode}" "${resolved_fault_targets}" "${duration_ms}" "${fault_cycles}" "${down_ms}" "${up_ms}" &
@@ -2743,10 +2848,23 @@ then
       fail "Mothership fault operation failed"
    }
    sed -n '1,80p' "${fault_log}"
+   if [[ "${fault_mode}" == renumber ]]
+   then
+      wait_machines_renumbered "${resolved_fault_targets}" "${fault_started}" || fail "the cluster did not follow the machines to their new addresses"
+   fi
+   if [[ "${expect_loss_noticed_within}" -gt 0 ]]
+   then
+      wait_machines_noticed "${resolved_fault_targets}" "${fault_started}" ||
+         fail "the master did not notice the silent machine within ${expect_loss_noticed_within} seconds"
+   fi
 
    if [[ "${fault_duration}" -gt 0 ]]
    then
       wait_cluster_healthy || fail "cluster did not recover after transient fault"
+      if [[ "${expect_same_containers}" == 1 ]]
+      then
+         wait_same_containers "${fault_report}" || fail "the cluster did not keep every machine and container through the fault"
+      fi
    elif [[ "${post_fault_window}" -gt 0 ]]
    then
       sleep 0.2
@@ -3073,24 +3191,6 @@ traffic_clock_ms()
    python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
 }
 
-# One line per machine: index, role, uuid, master, ready, containers or "-".
-traffic_machines()
-{
-   awk '
-      function flush() { if (index_ > 0) print index_, role, uuid, master, ready, containers }
-      /^[[:space:]]*Machine: / {
-         flush(); index_ = 0; role = "worker"; uuid = "-"; master = 0; ready = 0; containers = "-"
-         if ($0 ~ / role=brain /) role = "brain"
-         if (match($0, /10[.]0[.]0[.][0-9]+/)) index_ = substr($0, RSTART + 7, RLENGTH - 7) - 9
-         next
-      }
-      /^[[:space:]]*identity uuid=/ { uuid = $2; sub(/^uuid=/, "", uuid); next }
-      /^[[:space:]]*lifecycle / { if (/ currentMaster=1 /) master = 1; if (/ runtimeReady=1 /) ready = 1; next }
-      /^[[:space:]]*placement containers=[^ ]/ { containers = $2; sub(/^containers=/, "", containers) }
-      END { flush() }
-   ' "$1"
-}
-
 # A container's hexadecimal UUID as the test container names itself.
 traffic_member()
 {
@@ -3285,11 +3385,12 @@ run_traffic_worker_link()
    sleep 12
    resets="$(neuron_stream_resets "${stream}")"
    # A Neuron ends a silent control stream after 30 s. A shorter fault leaves
-   # the stream as it was, and nothing reconnects.
-   inject_fault link "${worker}" 40000 0 0 0 || { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not take the worker's link down"; }
+   # the stream as it was, and nothing reconnects. After 40 s of silence the
+   # master may take the machine for lost and move its container.
+   inject_fault link "${worker}" 36000 0 0 0 || { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not take the worker's link down"; }
    down="$(fault_event_ms "link .*link=vp${worker} state=down .*")" && up="$(fault_event_ms "link .*link=vp${worker} state=up .*")" ||
       fail "the provider recorded no link fault of the worker"
-   # The master finds the dead stream when it next writes to it. Clients of the
+   # The master finds the dead stream when it next writes or probes. Clients of the
    # worker's own container come back first; then a log request, which goes to
    # every Neuron, makes it write.
    polled="$(traffic_clock_ms)"

@@ -82,12 +82,18 @@ static inline bool prodigySSHDeadlineRemaining(ProdigySSHDeadline deadline, int&
 static inline void prodigyCloseBlockingSSHSession(LIBSSH2_SESSION *& session, int& fd);
 static inline bool prodigyCloseBlockingSSHSessionUntil(LIBSSH2_SESSION *& session, int& fd, ProdigySSHDeadline deadline, String *failure = nullptr);
 
+// Accepts a link-local address with its interface, as in fe80::1%en0.
 static inline bool prodigyOpenNumericConnectedSocket(const String& address, uint16_t port, int& fdOut)
 {
   fdOut = -1;
 
-  String addressText = {};
+  String addressText = {}, interface = {};
   addressText.assign(address);
+  if (const char *text = addressText.c_str(), *separator = std::strchr(text, '%'); separator != nullptr)
+  {
+    interface.assign(separator + 1);
+    addressText.resize(uint64_t(separator - text));
+  }
 
   struct sockaddr_storage destination = {};
   socklen_t destinationLength = 0;
@@ -104,6 +110,7 @@ static inline bool prodigyOpenNumericConnectedSocket(const String& address, uint
     destination6->sin6_family = AF_INET6;
     destination6->sin6_port = htons(port);
     destinationLength = sizeof(*destination6);
+    if (interface.empty() == false && (destination6->sin6_scope_id = ::if_nametoindex(interface.c_str())) == 0) return false;
   }
   else
   {

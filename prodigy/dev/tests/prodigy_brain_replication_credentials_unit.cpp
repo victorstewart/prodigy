@@ -440,6 +440,11 @@ public:
     masterAuthorityApplyCalls += 1;
   }
 
+  bool installNeuronControlSocketForTest(NeuronView *neuron)
+  {
+    return BrainBase::installNeuronControlSocket(neuron);
+  }
+
   void queueBrainPeerLargePayloadKeepaliveForTest(BrainView *brain)
   {
     queueBrainPeerLargePayloadKeepalive(brain);
@@ -1578,6 +1583,9 @@ public:
     return restartFailedContainerOrReport(container);
   }
 
+  // The host's own interfaces must not decide a test.
+  bool collectInterfaceAddresses(Vector<ProdigyInterfaceAddress>&) override { return false; }
+
   NoopNeuronIaaS localIaaS;
   bool failAcceptedBrainTransportTLSForTest = false;
   bool liveContainerInventoryCompleteForTest = true;
@@ -2008,7 +2016,7 @@ public:
   void seedDeferredHardwareInventoryReadyForTest(const MachineHardwareProfile& hardware, const String& serialized, bool gpusOnly = false)
   {
     DeferredHardwareInventoryResult result = {};
-    result.gpusOnly = gpusOnly;
+    if (gpusOnly) result.part = DeferredInventoryPart::gpus;
     result.hardware = hardware;
     result.serializedHardwareProfile = serialized;
 
@@ -3694,6 +3702,7 @@ static bool pullClusterStatusReportForTest(TestBrain& brain, ClusterStatusReport
   (void)brain.activateMothershipConnection(&mothership);
   String buffer;
   brain.mothershipHandler(&mothership, buildMothershipMessage(buffer, MothershipTopic::pullClusterReport));
+  brain.activeMotherships.erase(&mothership);
 
   if (mothership.wBuffer.size() < sizeof(Message))
   {
@@ -11860,6 +11869,54 @@ static void testClusterReportUsesCurrentInstallAndLocalUpdateAuthority(TestSuite
     promotionBrain.neurons.clear();
   }
 
+  // A Brain that just started learns its own digest after its Neurons
+  // registered. What only its own bundle answers is asked for then.
+  {
+    ScopedRing ownBundleRing = {};
+    TestBrain startedBrain = {};
+    startedBrain.weAreMaster = true;
+    startedBrain.masterAuthorityEpoch = 29;
+    String executable, directory, bundle, ownDigest;
+    (void)prodigyResolveCurrentExecutablePath(executable);
+    prodigyDirname(executable, directory);
+    prodigyResolveInstalledBundlePathForRoot(directory, bundle);
+    // A build that makes no bundle has none beside its tests.
+    const int placed = ::open(bundle.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (placed >= 0)
+    {
+      (void)!::write(placed, "bundle", 6);
+      ::close(placed);
+    }
+    (void)prodigyResolveInstalledBundleDigestForExecutable(executable, ownDigest);
+    for (const auto& [same, registered] : {std::pair(true, true), std::pair(false, true), std::pair(true, false)})
+    {
+      Machine machine = {};
+      machine.uuid = uint128_t(0x7716);
+      auto& neuron = machine.neuron;
+      neuron.machine = &machine;
+      neuron.connected = neuron.isFixedFile = true;
+      neuron.fslot = 53;
+      neuron.ioGeneration = 44;
+      neuron.bootstrapRegistrationGeneration = registered ? 44 : 0;
+      startedBrain.neurons.insert(&neuron);
+      startedBrain.establishNeuronArtifactCapability(&neuron,
+          same ? ownDigest : "0000000000000000000000000000000000000000000000000000000000000000"_ctv);
+      suite.expect(ownDigest.size() == 64 && pumpArtifactIOForTest([&] { return !neuron.artifactCapabilityPending; }) &&
+                       neuron.artifactChunksEnabled == same && neuron.answersMonitoring == (same && registered) &&
+                       (neuron.wBuffer.size() > 0) == (same && registered),
+                   !same       ? "neuron_of_another_bundle_is_not_asked"
+                   : registered ? "neuron_of_our_bundle_is_asked_once_our_own_digest_is_known"
+                                : "neuron_that_changes_its_credential_is_not_asked");
+      startedBrain.neurons.erase(&neuron);
+    }
+    if (placed >= 0) (void)::unlink(bundle.c_str());
+    if (startedBrain.artifactIO)
+    {
+      (void)quiesceArtifactIOForTest(startedBrain.artifactIO.get());
+      startedBrain.artifactIO.reset();
+    }
+  }
+
   // A promotion measures every inherited Neuron in one Ring turn, and the
   // worker has fewer jobs than a cluster has machines. The rest must wait for
   // a job: closing their streams would unschedule healthy machines.
@@ -12000,6 +12057,38 @@ static void testDeploymentReplicationBackpressureRejectsOversizedPeer(TestSuite&
                "deployment_replication_backpressure_keeps_peer_connected_for_oversized_rejection");
   suite.expect(follower.wBuffer.outstandingBytes() == 0,
                "deployment_replication_backpressure_does_not_queue_oversized_buffer");
+}
+
+static void testNeuronControlConnectionNoticesSilentMachine(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  TestBrain brain;
+  NeuronView neuron = {};
+  // A reconnect resets the stream, and the socket's settings with it.
+  for (int dial = 0; dial < 2; ++dial)
+  {
+    neuron.ProdigyArtifactStream::reset();
+    neuron.setIPVersion(AF_INET);
+    neuron.setDaddr("127.0.0.1"_ctv, uint16_t(ReservedPorts::neuron));
+    const int observed = ::dup(neuron.fd);
+    suite.expect(observed >= 0 && brain.installNeuronControlSocketForTest(&neuron), "neuron_control_dial_is_installed");
+    const auto option = [&](int level, int name) {
+      int value = -1;
+      socklen_t bytes = sizeof(value);
+      return getsockopt(observed, level, name, &value, &bytes) == 0 ? value : -1;
+    };
+    suite.expect(option(SOL_SOCKET, SO_KEEPALIVE) > 0 && option(SOL_TCP, TCP_KEEPIDLE) == int(prodigyBrainNeuronProbeSeconds) &&
+                     option(SOL_TCP, TCP_KEEPINTVL) == int(prodigyBrainNeuronProbeSeconds),
+                 "neuron_control_dial_probes_an_idle_machine");
+    suite.expect(option(SOL_TCP, TCP_USER_TIMEOUT) == int(prodigyBrainNeuronSilenceSeconds * 1000),
+                 "neuron_control_dial_gives_up_on_a_silent_machine");
+    ::close(observed);
+    if (neuron.isFixedFile) Ring::queueCloseRaw(neuron.fslot);
+    Ring::submitPending();
+    neuron.isFixedFile = false;
+    neuron.fslot = -1;
+    neuron.fd = -1;
+  }
 }
 
 static void testLargePayloadPeerKeepaliveUsesFixedFileSocketCommand(TestSuite& suite)
@@ -17357,12 +17446,104 @@ static void testSwitchboardOverlayWaitsForAuthoritativeIdentities(TestSuite& sui
   target.fragment = 0x000203u;
   suite.expect(!overlayQueued(true) && !overlayQueued(false),
                "switchboard_overlay_withheld_until_every_identity_is_authoritative");
+  {
+    // The former master's machine crashed with it and stays away.
+    Machine away = {};
+    away.uuid = uint128_t(0x7703);
+    away.slug.assign("overlay-away"_ctv);
+    away.neuron.machine = &away;
+    brain.machines.insert(&away);
+    brain.machinesByUUID.insert_or_assign(away.uuid, &away);
+    const auto sentInsideFence = [&] {
+      target.neuron.wBuffer.clear();
+      brain.sendRoutesInsideFence();
+      return target.neuron.wBuffer.size() > 0;
+    };
+    brain.persistedMachineInventoryUploaded.insert(target.uuid);
+    suite.expect(!sentInsideFence(), "switchboard_overlay_withheld_while_an_absent_machine_has_no_recorded_identity");
+    away.fragment = 0x000205u;
+    suite.expect(!sentInsideFence(), "switchboard_overlay_withheld_while_an_absent_machine_has_no_recorded_hardware");
+    away.hardware.inventoryComplete = true;
+    brain.inventoryFenceSinceMs = Time::msSinceBoot();
+    suite.expect(!sentInsideFence(), "switchboard_overlay_withheld_while_an_absent_machine_may_still_connect");
+    brain.inventoryFenceSinceMs -= TestBrain::inventoryFenceConnectMs;
+    away.neuron.isFixedFile = away.neuron.connected = true;
+    away.neuron.fslot = 9;
+    suite.expect(!sentInsideFence(), "switchboard_overlay_withheld_until_a_connected_machine_reports");
+    away.neuron.isFixedFile = away.neuron.connected = false;
+    away.neuron.fslot = -1;
+    brain.persistedMachineInventoryUploaded.erase(target.uuid);
+    suite.expect(!sentInsideFence(), "switchboard_overlay_withheld_until_the_receiver_reports");
+    target.neuron.connected = false;
+    suite.expect(!brain.everyMachineInReachReported(), "nobody_in_reach_is_no_report");
+    target.neuron.connected = true;
+    brain.persistedMachineInventoryUploaded.insert(target.uuid);
+    suite.expect(sentInsideFence() && overlayQueued(false), "switchboard_overlay_published_while_a_known_machine_is_away");
+    suite.expect(!sentInsideFence(), "switchboard_overlay_published_once_inside_the_fence");
+    // It returns, with other addresses perhaps, while a third stays away.
+    away.neuron.isFixedFile = away.neuron.connected = true;
+    away.neuron.fslot = 9;
+    away.neuron.pendingSend = true;
+    suite.expect(!sentInsideFence(), "switchboard_overlay_withheld_until_a_machine_that_returned_reports");
+    brain.persistedMachineInventoryUploaded.insert(away.uuid);
+    suite.expect(sentInsideFence() && !sentInsideFence(), "switchboard_overlay_published_again_for_a_machine_that_returned");
+    away.neuron.wBuffer.clear();
+    away.neuron.isFixedFile = away.neuron.connected = away.neuron.pendingSend = false;
+    away.neuron.fslot = -1;
+    target.neuron.wBuffer.clear();
+    brain.persistedMachineInventoryUploaded.clear();
+    brain.machinesByUUID.erase(away.uuid);
+    brain.machines.erase(&away);
+  }
   brain.recoveredNeuronPairingsUnified = true;
   suite.expect(overlayQueued(true) && overlayQueued(false),
                "switchboard_overlay_published_once_identities_are_authoritative");
   brain.recoveringPersistedNeuronInventory = false;
   brain.recoveredNeuronPairingsUnified = false;
   suite.expect(overlayQueued(true), "switchboard_overlay_published_outside_inventory_recovery");
+  {
+    // Another machine reports its inventory.
+    Machine source = {};
+    source.uuid = uint128_t(0x7702);
+    source.fragment = 0x000204u;
+    source.slug.assign("overlay-source"_ctv);
+    source.neuron.machine = &source;
+    brain.machines.insert(&source);
+    brain.machinesByUUID.insert_or_assign(source.uuid, &source);
+    MachineHardwareProfile hardware = {};
+    hardware.inventoryComplete = true;
+    hardware.cpu.logicalCores = 8;
+    hardware.memory.totalMB = 16'384;
+    MachineNicHardwareProfile nic = {};
+    nic.name.assign("eth0"_ctv);
+    MachineNicSubnetHardwareProfile entry = {};
+    entry.address = IPAddress("fd00:10::15", true);
+    entry.subnet = IPPrefix("fd00:10::", true, 64);
+    nic.subnets.push_back(entry);
+    hardware.network.nics.push_back(nic);
+    const auto reported = [&] {
+      target.neuron.wBuffer.clear();
+      brain.applyMachineHardwareProfile(&source, hardware);
+      bool queued = false;
+      forEachMessageInBuffer(target.neuron.wBuffer, [&](Message *message) {
+        queued = queued || NeuronTopic(message->topic) == NeuronTopic::configureSwitchboardOverlayRoutes;
+      });
+      return queued;
+    };
+    suite.expect(reported(), "switchboard_overlay_published_for_a_first_inventory");
+    hardware.collectedAtMs = 7;
+    hardware.memory.totalMB = 32'768;
+    suite.expect(reported() == false, "switchboard_overlay_unchanged_without_new_addresses");
+    hardware.memory.totalMB = 16'384;
+    hardware.network.nics[0].subnets[0].address = IPAddress("fd00:10::16", true);
+    suite.expect(reported(), "switchboard_overlay_published_for_new_addresses_after_a_reboot");
+    suite.expect(reported() == false, "switchboard_overlay_unchanged_by_a_repeated_inventory");
+    source.hardwareRestoredFromTopology = true;
+    suite.expect(reported() && reported() == false, "switchboard_overlay_published_once_when_a_restored_machine_reports");
+    target.neuron.wBuffer.clear();
+    brain.machinesByUUID.erase(source.uuid);
+    brain.machines.erase(&source);
+  }
   target.fragment = 0;
   suite.expect(!overlayQueued(true), "switchboard_overlay_withheld_from_machine_without_fragment");
 
@@ -37363,8 +37544,10 @@ static void testNeuronRelaysFleetClustersAndProgress(TestSuite& suite)
     });
     return count;
   };
+  const uint64_t formerGeneration = neuron.brainStreamForTest()->ioGeneration;
   neuron.replaceBrainControlForPendingLaunchTest();
   neuron.seedBrainStreamForTest(true);
+  suite.expect(neuron.brainStreamForTest()->ioGeneration != formerGeneration, "neuron_brain_connections_never_share_a_generation");
   neuron.brainOutboundForTest().clear();
   report();
   suite.expect(relayed() == 0, "neuron_keeps_cousin_progress_from_a_brain_that_sent_no_fleet");
@@ -37400,7 +37583,7 @@ static void testNeuronRelaysFleetClustersAndProgress(TestSuite& suite)
 // acknowledged by them, and told to the machines and their containers.
 static void testBrainRunsItsFleet(TestSuite& suite)
 {
-  ScopedRing ring;
+  ScopedAsyncMothershipRing ring = {};
   StreamingTestBrain brain = {};
   ScopedSoleBrainTopology topology(brain, 0x4701);
   brain.weAreMaster = true;
@@ -37660,6 +37843,8 @@ static void testBrainRunsItsFleet(TestSuite& suite)
   brain.weAreMaster = false;
   brain.fleet.control.reconcile();
   suite.expect(brain.fleet.control.member() && brain.fleet.control.fleetRoster() == nullptr, "fleet_is_kept_without_the_lead");
+  // The Ring ends with this test, and its fleet may still wait on the kernel.
+  suite.expect(ring.runUntil([&] { return brain.quiesceFleetForBundleExec(); }), "fleet_leaves_nothing_in_the_kernel_for_an_exec");
 
   brain.containers.clear();
   brain.deployments.clear();
@@ -37667,6 +37852,92 @@ static void testBrainRunsItsFleet(TestSuite& suite)
   brain.machinesByUUID.clear();
   brain.machines.clear();
   brain.brains.clear();
+}
+
+// The fleet's first round under a new master. Its plans are only names until
+// the machines have said what they run, which is no reason to send the
+// clients to another cluster.
+static void testNewMasterLearnsBeforeItsFleetDecides(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing ring = {};
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  ScopedSoleBrainTopology topology(brain, 0x4751);
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.iaas = &iaas;
+  brain.brainConfig.clusterUUID = 0x4750;
+  brain.brainConfig.datacenterFragment = 0x21;
+  char socketPath[108] = {};
+  std::snprintf(socketPath, sizeof(socketPath), "/tmp/prodigy-fleet-takeover-%d.sock", int(getpid()));
+  const char *oldSocketPath = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+  const bool hadSocketPath = oldSocketPath != nullptr;
+  const std::string savedSocketPath = hadSocketPath ? oldSocketPath : "";
+  ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath, 1);
+
+  std::array<uint8_t, 32> fleetPrivate = {}, fleetPublic = {};
+  ProdigyManagementStaticKey local = {}, remote = {};
+  suite.require(prodigyFleetGenerateSigningKey(fleetPrivate, fleetPublic) && prodigyManagementGenerateStaticKey(local) &&
+                    prodigyManagementGenerateStaticKey(remote), "fleet_takeover_keys");
+  ProdigyFleetRoster roster = {};
+  roster.fleetUUID = 0x4759;
+  roster.generation = 1;
+  roster.aggregate = IPPrefix("2602:fd00:4700::", true, 40);
+  auto join = [&](uint8_t tag, uint128_t uuid, const char *name, const std::array<uint8_t, 32>& key) {
+    ProdigyFleetCluster cluster = {};
+    cluster.tag = tag;
+    cluster.clusterUUID = uuid;
+    cluster.name.assign(name);
+    cluster.publicKey = key;
+    cluster.state = ProdigyFleetClusterState::serving;
+    roster.clusters.push_back(cluster);
+  };
+  join(0x21, 0x4750, "first", local.publicKey);
+  join(0x22, 0x4760, "second", remote.publicKey);
+  ProdigyFleetState state = {};
+  state.configurationGeneration = 1;
+  state.fleetPublicKey = fleetPublic;
+  state.clusterPrivateKey = local.privateKey;
+  suite.expect(prodigySignFleetRoster(roster, fleetPrivate, state.roster), "fleet_takeover_roster_is_signed");
+  String body = {};
+  BitseryEngine::serialize(body, state);
+  brain.fleet.control.receiveState(0x4752, body);
+  suite.expect(brain.fleet.control.member() && brain.fleet.control.fleetRoster() == nullptr, "fleet_is_known_before_the_takeover");
+
+  DeploymentPlan plan = {};
+  seedDeployRequestPlan(plan, 0x3816);
+  brain.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
+  struct Probe final : public ProdigyFleetLinkUser {
+    Brain& brain;
+    uint32_t rounds = 0;
+    size_t deployments = 0;
+    explicit Probe(Brain& owner) : brain(owner) {}
+    void fleetPeerUp(uint8_t) override {}
+    void fleetPeerDown(uint8_t) override {}
+    bool fleetMessage(uint8_t, ProdigyFleetTopic, const String&) override { return true; }
+    void fleetTick(int64_t) override
+    {
+      if (++rounds == 1) deployments = brain.deployments.size();
+    }
+  } probe(brain);
+  brain.fleet.control.useFleetTopic(ProdigyFleetTopic(200), &probe);
+  suite.require(brain.selfElectAsMasterForTest("fleet-takeover"), "fleet_takeover_elects");
+  suite.expect(brain.recoveringPersistedNeuronInventory && brain.fleet.control.fleetRoster() != nullptr, "fleet_starts_during_the_recovery");
+  suite.expect(probe.rounds > 0 && probe.deployments == 1, "fleet_finds_the_deployments_in_its_first_round");
+  ProdigyFleetClientControl& clients = brain.fleetClients.control;
+  clients.setPeersTried(true);
+  (void)clients.tick(Time::msSinceBoot() + ProdigyFleetClientControl::settleMs * 4);
+  suite.expect(!clients.decided() && clients.reason() == ProdigyFleetClientReason::settling, "fleet_decides_nothing_without_the_inventory");
+
+  brain.fleet.control.useFleetTopic(ProdigyFleetTopic(200), nullptr);
+  brain.weAreMaster = false;
+  brain.fleet.control.reconcile();
+  suite.expect(ring.runUntil([&] { return brain.quiesceFleetForBundleExec(); }), "fleet_takeover_leaves_nothing_in_the_kernel");
+  deleteDeploymentsForTest(brain);
+  ::unlink(socketPath);
+  if (hadSocketPath) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocketPath.c_str(), 1);
+  else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+  thisBrain = savedBrain;
 }
 
 static void testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay(TestSuite& suite)
@@ -50209,6 +50480,63 @@ static void testMachineFragmentRegistryDurabilityAndProjection(TestSuite& suite)
                    epochRefresh.usedMachineFragments.contains(epochMachine.fragment),
                "machine_fragment_assignment_fresh_epoch_receipt_publishes_after_stale_callback");
 
+  // A new master's term opens with a revision that is not durable yet. The
+  // numbers it inherited are, and the machine that crashed with the former
+  // master cannot report its own again.
+  TestBrain promoted = {};
+  promoted.weAreMaster = true;
+  promoted.asyncMasterAuthorityPersistence = true;
+  promoted.holdRuntimePersistence = true;
+  promoted.brainConfig.datacenterFragment = 1;
+  promoted.recoveringPersistedNeuronInventory = true;
+  promoted.masterAuthorityRuntimeState.generation = 41;
+  promoted.masterAuthorityRuntimeStateDurable = false;
+  promoted.durableMasterAuthorityRuntimeStateGeneration = 40;
+  Machine crashedMachine = {};
+  crashedMachine.uuid = uint128_t(0x5215000d);
+  crashedMachine.neuron.machine = &crashedMachine;
+  Machine survivingMachine = {};
+  survivingMachine.uuid = uint128_t(0x5215000e);
+  survivingMachine.neuron.machine = &survivingMachine;
+  Machine newcomer = {};
+  newcomer.uuid = uint128_t(0x5215000f);
+  newcomer.fragment = 0x102063;
+  newcomer.neuron.machine = &newcomer;
+  promoted.masterAuthorityRuntimeState.machineFragmentAssignments = {
+      {crashedMachine.uuid, 0x102061},
+      {survivingMachine.uuid, 0x102062},
+  };
+  for (Machine *machine : {&crashedMachine, &survivingMachine, &newcomer})
+  {
+    promoted.machines.insert(machine);
+    promoted.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    promoted.neurons.insert(&machine->neuron);
+  }
+  suite.require(promoted.projectMachineFragmentAssignmentsFromMasterAuthorityState() &&
+                    crashedMachine.fragment == 0x102061 && survivingMachine.fragment == 0x102062,
+                "machine_fragment_promotion_fixture_inherits_recorded_numbers");
+  promoted.assignMachineFragment(&newcomer);
+  promoted.assignMachineFragment(&crashedMachine);
+  promoted.assignMachineFragment(&survivingMachine);
+  suite.expect(crashedMachine.fragment == 0x102061 && survivingMachine.fragment == 0x102062 &&
+                   !crashedMachine.neuron.wBuffer.empty() && !survivingMachine.neuron.wBuffer.empty(),
+               "machine_fragment_promotion_keeps_recorded_numbers_before_its_first_revision_is_durable");
+  suite.expect(promoted.masterAuthorityTransitionCandidatePersistCalls == 1 && newcomer.fragment == 0 &&
+                   newcomer.neuron.wBuffer.empty(),
+               "machine_fragment_promotion_writes_only_the_number_that_is_not_recorded");
+  promoted.finishRuntimePersistence(false);
+  promoted.clearDeferredMachineFragmentAssignment();
+  promoted.deferMachineFragmentAssignmentContinuation(crashedMachine.uuid, crashedMachine.fragment);
+  promoted.retryDeferredMachineFragmentAssignments();
+  suite.expect(crashedMachine.fragment == 0x102061 && !promoted.machineFragmentAssignmentContinuationPending,
+               "machine_fragment_promotion_deferred_retry_ends_at_a_recorded_number");
+  for (Machine *machine : {&crashedMachine, &survivingMachine, &newcomer})
+  {
+    promoted.neurons.erase(&machine->neuron);
+    promoted.machinesByUUID.erase(machine->uuid);
+    promoted.machines.erase(machine);
+  }
+
   TestBrain driftedAsyncSource = {};
   driftedAsyncSource.weAreMaster = true;
   driftedAsyncSource.asyncMasterAuthorityPersistence = true;
@@ -56146,6 +56474,11 @@ static void testBareMetalMachineGetsTimeToReboot(TestSuite& suite)
       suite.expect(iaas.hardRebootCalls == 9 && machine.hardRebootRequestFailures == 9 && machine.hardRebootWatchdog == deadline &&
                        iaas.reportHardwareFailureCalls == 0,
                    "refused_reboot_is_asked_for_again_within_its_first_deadline");
+      const auto brains = std::exchange(brain.nBrains, 1);
+      retry();
+      brain.nBrains = brains;
+      suite.expect(iaas.hardRebootCalls == 9 && waits(), "lone_brain_that_hears_nobody_asks_for_no_reboot");
+      suite.expect(machine.hardRebootWatchdog != deadline, "reboot_that_waited_for_the_network_gets_its_whole_time");
       // Its Neuron answers but has not reported its containers yet.
       iaas.hardRebootFailure.clear();
       machine.neuron.connected = machine.neuron.isFixedFile = true;
@@ -56472,6 +56805,7 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   brain.iaas = &iaas;
   brain.weAreMaster = true;
   brain.nBrains = 1;
+  brain.loneBrainHearsMachinesSinceMs = 1; // its own network is fine
   brain.holdRuntimePersistence = true;
 
   uint128_t rackUUID = uint128_t(0x62027);
@@ -60168,6 +60502,15 @@ static void testFailoverRestoresLastKnownHardwareWithoutPromotion(TestSuite& sui
   prodigySeedMachineHardwareFromClusterMachine(machine, older);
   suite.expect(machine.hardware.cpu.logicalCores == 48 && machine.hardwareRestoredFromTopology == false,
                "failover_topology_restore_never_overwrites_live_hardware");
+
+  // The next master may record newer hardware, and this Brain can be elected
+  // again before the machine's Neuron speaks to it.
+  machine.neuron.connected = false;
+  machine.neuron.fslot = -1;
+  brain.forfeitMasterStatus();
+  prodigySeedMachineHardwareFromClusterMachine(machine, older);
+  suite.expect(machine.hardware.cpu.logicalCores == 16 && machine.hardwareRestoredFromTopology,
+               "failover_former_master_takes_the_hardware_of_the_next_one");
 
   brain.neurons.erase(&machine.neuron);
   brain.machinesByUUID.erase(machine.uuid);
@@ -64905,6 +65248,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/prodigy_brain_async_topology_tests.h>
 #include <prodigy/dev/tests/placement_policy_tests.h>
 #include <prodigy/dev/tests/transport_credential_retirement_tests.h>
+#include <prodigy/dev/tests/brain_address_change_tests.h>
 #include <prodigy/dev/tests/replicated_topology_tests.h>
 #include <prodigy/dev/tests/upgrade_admission_observation_tests.h>
 
@@ -72575,6 +72919,7 @@ int main(void)
     testPendingDesignatedMasterRetriesAfterAuthorityApply(suite);
     testTransportCredentialEnrollmentOwner(suite);
     testTransportCredentialRetirement(suite);
+    testBrainAddressChange(suite);
     testSuspendableResumeQueuesAdoptedBootstrapOnOwner(suite);
     testLostManagedBrainIsReplacedOnceItsRetirementSettles(suite);
     testElectionDuringARetirementKeepsTheProvider(suite);
@@ -72599,6 +72944,7 @@ int main(void)
   testPendingDesignatedMasterRetriesAfterAuthorityApply(suite);
   testTransportCredentialEnrollmentOwner(suite);
   testTransportCredentialRetirement(suite);
+  testBrainAddressChange(suite);
 
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "placement-policy") == 0)
   {
@@ -72850,6 +73196,7 @@ int main(void)
     testAsyncTopologyCallers(suite);
     testReplicatedTopologyBelongsToItsRevision(suite);
     testControlLinksRetryAfterAFailedSetup(suite);
+    testLoneBrainDoubtsTheSilenceOfAll(suite);
     testMasterReachesItsOwnNeuronAtItsNewAddress(suite);
     runAsyncAddMachinesTests(suite);
     testAsyncAddMachinesRecoveryPersistence(suite);
@@ -72942,6 +73289,7 @@ int main(void)
     testAsyncTopologyCallers(suite);
     testReplicatedTopologyBelongsToItsRevision(suite);
     testControlLinksRetryAfterAFailedSetup(suite);
+    testLoneBrainDoubtsTheSilenceOfAll(suite);
     testMasterReachesItsOwnNeuronAtItsNewAddress(suite);
     runAsyncAddMachinesTests(suite);
     testAsyncAddMachinesRecoveryPersistence(suite);
@@ -73159,6 +73507,7 @@ int main(void)
     testNeuronKeepsSingleHolderNoticeForPendingLaunch(suite);
     testNeuronRelaysFleetClustersAndProgress(suite);
     testBrainRunsItsFleet(suite);
+    testNewMasterLearnsBeforeItsFleetDecides(suite);
     testNeuronFreshScheduledStateUploadResumesOrdinarySpin(suite);
     testNeuronStateUploadSkipsExistingLiveContainer(suite);
     testNeuronControlClosePreservesExactOwnersUntilFreshInventory(suite);
@@ -73822,6 +74171,7 @@ int main(void)
   testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(suite);
   testStoreBackedArtifactBulkReservation(suite);
   testStoreBackedArtifactReadDefersWithoutClosingPeer(suite);
+  testNeuronControlConnectionNoticesSilentMachine(suite);
   testLargePayloadPeerKeepaliveUsesFixedFileSocketCommand(suite);
   testAcceptedBrainPeerSetsLargePayloadUserTimeout(suite);
   testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTicket(suite);

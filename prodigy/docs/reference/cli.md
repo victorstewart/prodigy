@@ -103,6 +103,8 @@ If the current master runs on a machine that leaves, it first hands its role to 
 
 If the machine will never return, run `confirmMachineGone <cluster> <machineUUID>` and repeat the command. This is your statement that the machine is gone; a failed connection never counts as one. Nothing was wiped on that machine, so it must not be started or adopted again before you wipe it. A cluster record is removed only when each of its machines was wiped or confirmed gone.
 
+Give each machine its own SSH host key. Mothership follows a machine to a new address by that key, and cannot always do so for copies of one disk image. If an entry in `machines` can then be more than one member, the command changes nothing and names them. Add the `uuid` of the one that you mean, or run `clusterReport` first, which records the current addresses. `removeCluster` names every member that it cannot tell from its copy.
+
 If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.
 
 ### The machine that runs Mothership

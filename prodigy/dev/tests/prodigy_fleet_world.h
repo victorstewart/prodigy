@@ -92,6 +92,7 @@ struct Cluster final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks
   };
   bool inFleet = true;
   bool master = true;
+  bool learning = false; // a new master that has not found its deployments yet
   uint32_t fits = 9;
   bool silent = false; // loses every request
   bool breaks = false; // releases fail here
@@ -161,7 +162,8 @@ struct Cluster final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks
       }
     return Outcome::unknown;
   }
-  Running running(uint16_t) override { return Running {!deployments.empty(), shardGroups}; }
+  Running running(uint16_t) override { return learning ? Running {} : Running {!deployments.empty(), shardGroups}; }
+  bool knowsWhatRuns(uint16_t) override { return !learning; }
   const ApplicationApiCredentialSet *credentials(uint16_t) override { return credentialSet.credentials.empty() ? nullptr : &credentialSet; }
   bool holdsImage(const String& sha256, uint64_t) override { return images.contains(text(sha256)); }
   void readImage(const String& sha256, uint64_t offset, uint64_t bytes, std::function<void(bool, String&&)> completion) override;

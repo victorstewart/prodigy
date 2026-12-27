@@ -3531,6 +3531,16 @@ static inline void prodigyParseEthtoolDriverInfoOutput(const String& output, Mac
   }
 }
 
+static inline bool prodigyCaptureRouteTables(bool is6, Vector<MachineToolCapture>& captures, String& output)
+{
+  String command = {}, inner = {}, phase = {};
+  inner.assign(is6 ? "ip -j -6 route show table all" : "ip -j -4 route show table all");
+  phase.assign(is6 ? "route-show-ipv6" : "route-show-ipv4");
+  prodigyAppendCommandPrefix(command, 4);
+  prodigyAppendMachineHardwareShellSingleQuoted(command, inner);
+  return prodigyRunRecordedLocalCommand("ip"_ctv, phase, command, captures, output);
+}
+
 static inline bool prodigyCollectNicSubnets(Vector<MachineNicHardwareProfile>& nics, Vector<MachineToolCapture>& captures)
 {
   String command = {};
@@ -3546,32 +3556,10 @@ static inline bool prodigyCollectNicSubnets(Vector<MachineNicHardwareProfile>& n
   Vector<ProdigyNicGatewayMapping> defaultGateways = {};
   for (bool is6 : {false, true})
   {
-    String inner = {};
-    inner.append("ip -j "_ctv);
-    if (is6)
-    {
-      inner.append("-6 "_ctv);
-    }
-    else
-    {
-      inner.append("-4 "_ctv);
-    }
-    inner.append("route show table all"_ctv);
-    command.clear();
-    prodigyAppendCommandPrefix(command, 4);
-    prodigyAppendMachineHardwareShellSingleQuoted(command, inner);
-
     String routeOutput = {};
-    if (is6)
+    if (prodigyCaptureRouteTables(is6, captures, routeOutput))
     {
-      if (prodigyRunRecordedLocalCommand("ip"_ctv, "route-show-ipv6"_ctv, command, captures, routeOutput))
-      {
-        prodigyCollectNicDefaultRouteGateways(routeOutput, true, defaultGateways);
-      }
-    }
-    else if (prodigyRunRecordedLocalCommand("ip"_ctv, "route-show-ipv4"_ctv, command, captures, routeOutput))
-    {
-      prodigyCollectNicDefaultRouteGateways(routeOutput, false, defaultGateways);
+      prodigyCollectNicDefaultRouteGateways(routeOutput, is6, defaultGateways);
     }
   }
   if (prodigyPopulateNicSubnetsFromJSON(nics, addressOutput) == false)

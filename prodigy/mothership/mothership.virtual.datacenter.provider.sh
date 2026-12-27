@@ -921,6 +921,97 @@ retain_machine_namespaces()
    ' _ "${runtime}" "${index}" "${machine}"
 }
 
+# Give machines the addresses that a new router hands out: another private IPv4
+# subnet, another unique local IPv6 one, and another public IPv6 address. The
+# link and its link-local address stay. A second call moves them back. The old
+# router leaves with its last machine.
+renumber_machines()
+{
+   local provider="$1" runtime="$2" indices="$3" machine_count="$4"
+   nsenter -t "${provider}" -m -- python3 -I - "pvd-p-${runtime}" "${runtime}" "${indices}" "${machine_count}" <<'RENUMBER'
+import ipaddress, json, os, subprocess, sys, time
+parent, runtime, indices, count = sys.argv[1:]
+
+def run(*command, check=True):
+    return subprocess.run(command, check=check, stdout=subprocess.PIPE, stderr=None if check else subprocess.DEVNULL, text=True).stdout
+def show(namespace, *command):
+    return json.loads(run("ip", "-n", namespace, "-j", *command) or "[]")
+def family(address):
+    return "-6" if address.version == 6 else "-4"
+
+# The counterpart of a provider address, or None for any other address.
+def moved(text):
+    address = ipaddress.ip_address(text)
+    value = int(address)
+    if address.version == 4:
+        return ipaddress.ip_address(value ^ 1 << 16) if address in ipaddress.ip_network("10.0.0.0/15") else None
+    for network, bit in (("fd00:10::/31", 96), ("2001:db8:100::/47", 80), ("2602:fac0:0:12ab:34cd::/111", 16)):
+        if address in ipaddress.ip_network(network):
+            return ipaddress.ip_address(value ^ 1 << bit)
+    return None
+def held(namespace, device):
+    for link in show(namespace, "addr", "show", "dev", device):
+        for entry in link["addr_info"]:
+            if entry["scope"] == "global" and entry["prefixlen"] in (24, 64) and moved(entry["local"]) is not None:
+                yield ipaddress.ip_interface(f'{entry["local"]}/{entry["prefixlen"]}')
+def add(namespace, device, address, prefix):
+    run("ip", "-n", namespace, "addr", "replace", f"{address}/{prefix}", "dev", device, *(["nodad"] if address.version == 6 else []))
+def routes(namespace):
+    for option in ("-4", "-6"):
+        for route in show(namespace, option, "route", "show"):
+            if "gateway" in route and moved(route["gateway"]) is not None:
+                yield option, route
+# Leads `route` through the counterparts of its next hop and its source.
+def reroute(namespace, option, route, destination=None):
+    old = route["dst"]
+    run("ip", "-n", namespace, option, "route", "del", old, "via", route["gateway"], "dev", route["dev"], check=False)
+    extra = ["proto", str(route["protocol"])] if "protocol" in route else []
+    if route.get("prefsrc") and moved(route["prefsrc"]) is not None: extra += ["src", str(moved(route["prefsrc"]))]
+    if "metric" in route: extra += ["metric", str(route["metric"])]
+    for metrics in route.get("metrics", []):
+        if "mtu" in metrics: extra += ["mtu", str(metrics["mtu"])]
+    run("ip", "-n", namespace, option, "route", "replace", destination or old, "via", str(moved(route["gateway"])), "dev", route["dev"], *extra)
+
+machine_namespaces = {index: f"pvd-m{index}-{runtime}" for index in range(1, int(count) + 1)}
+machine_namespaces = {index: name for index, name in machine_namespaces.items() if os.path.exists(f"/run/netns/{name}")}
+targets = [int(index) for index in indices.split(",")]
+if any(index not in machine_namespaces for index in targets): sys.exit("a machine to renumber has no network namespace")
+
+for router in list(held(parent, "vdcbr0")): add(parent, "vdcbr0", moved(str(router.ip)), router.network.prefixlen)
+for key in ("net.ipv4.ip_forward", "net.ipv6.conf.all.forwarding"):
+    run("ip", "netns", "exec", parent, "sysctl", "-q", "-w", f"{key}=1")
+rules = run("ip", "netns", "exec", parent, "iptables", "-t", "nat", "-S", "POSTROUTING").splitlines()
+for rule in rules:
+    words = rule.split()
+    if "-s" not in words: continue
+    source = ipaddress.ip_network(words[words.index("-s") + 1])
+    successor = moved(str(source.network_address))
+    if successor is None: continue
+    words[words.index("-s") + 1] = f"{successor}/{source.prefixlen}"
+    if " ".join(words) not in rules: run("ip", "netns", "exec", parent, "iptables", "-t", "nat", *words)
+
+for index in targets:
+    namespace = machine_namespaces[index]
+    before, led = list(held(namespace, "bond0")), list(routes(namespace))
+    if not before: sys.exit(f"machine {index} holds no provider address")
+    for address in before: run("ip", "-n", namespace, "addr", "del", str(address), "dev", "bond0")
+    for address in before: add(namespace, "bond0", moved(str(address.ip)), address.network.prefixlen)
+    for option, route in led: reroute(namespace, option, route)
+    old = {str(address.ip) for address in before}
+    for option, route in list(routes(parent)):
+        if route["gateway"] not in old: continue
+        own = route["dst"].split("/")[0]
+        reroute(parent, option, route, str(moved(own)) if own in old else None)
+    print("fault-renumber runtime=%s machine=%s from=%s to=%s atMs=%d" % (
+        runtime, index, ",".join(str(address.ip) for address in before),
+        ",".join(str(moved(str(address.ip))) for address in before), time.time() * 1000), flush=True)
+
+used = {address.network for namespace in machine_namespaces.values() for address in held(namespace, "bond0")}
+for router in list(held(parent, "vdcbr0")):
+    if router.network not in used: run("ip", "-n", parent, "addr", "del", str(router), "dev", "vdcbr0")
+RENUMBER
+}
+
 fault_datacenter()
 {
    [[ "$#" -eq 7 && "${EUID}" -eq 0 ]] || return 2
@@ -932,7 +1023,7 @@ fault_datacenter()
    local down_ms="$6"
    local up_ms="$7"
    valid_workspace "${workspace}" || return 2
-   [[ "${mode}" == "link" || "${mode}" == "crash" || "${mode}" == "flap" ]] || return 2
+   [[ "${mode}" == "link" || "${mode}" == "crash" || "${mode}" == "flap" || "${mode}" == "renumber" ]] || return 2
    for value in "${duration_ms}" "${cycles}" "${down_ms}" "${up_ms}"
    do
       [[ "${value}" =~ ^[0-9]+$ && "${value}" -le 3600000 ]] || return 2
@@ -951,6 +1042,12 @@ fault_datacenter()
    local -a machine_pids=()
    mapfile -t machine_pids < "${runtime_path}"
    validate_machine_indices "${indices}" "${#machine_pids[@]}" || return 2
+
+   if [[ "${mode}" == "renumber" ]]
+   then
+      renumber_machines "${provider_pid}" "${runtime_identity}" "${indices}" "${#machine_pids[@]}" >> "${workspace}/fault-events.log" || return 1
+      return 0
+   fi
 
    local index=""
    local cycle=""
@@ -1284,6 +1381,21 @@ def bindings(value):
         result[destination] = gateway
     addresses(','.join(listeners))
     return result
+# A binding names its machine by the address that the machine was made with.
+# faultTestCluster renumber gives the machine another one, in the same place of
+# the counterpart subnet, and the routes follow that one.
+def machine_of(gateway):
+    return f'pvd-m{(int(ipaddress.IPv4Address(gateway)) & 255) - 9}-{runtime}'
+def present(routes):
+    result = {}
+    for destination, gateway in routes.items():
+        if os.path.exists('/run/netns/' + machine_of(gateway)):
+            links = load('ip', 'netns', 'exec', machine_of(gateway), 'ip', '-j', '-4', 'addr', 'show', 'dev', 'bond0')
+            held = {row.get('local') for link in links for row in link.get('addr_info', [])}
+            counterpart = str(ipaddress.IPv4Address(int(ipaddress.IPv4Address(gateway)) ^ 1 << 16))
+            if gateway not in held and counterpart in held: gateway = counterpart
+        result[destination] = gateway
+    return result
 def receipt_text(source, routes):
     return source + '\n' + (routes + '\n' if routes else '')
 def read_receipt():
@@ -1321,8 +1433,8 @@ elif mode == 'cleanup' and prior_receipt is not None:
     previous = lines[0]
     previous_routes = lines[1] if len(lines) == 2 else ''
 previous_addresses, selected_addresses = addresses(previous), addresses(selected)
-old_routes, new_routes = bindings(previous_routes), bindings(selected_routes)
-interrupted_addresses, interrupted = addresses(interrupted_source), bindings(interrupted_routes)
+old_routes, new_routes = present(bindings(previous_routes)), present(bindings(selected_routes))
+interrupted_addresses, interrupted = addresses(interrupted_source), present(bindings(interrupted_routes))
 expected_receipt = receipt_text(previous, previous_routes)
 target_receipt = receipt_text(selected, selected_routes)
 require(runtime.isdigit() and int(runtime) > 1, 'invalid runtime identity')
@@ -1411,7 +1523,10 @@ def nat_set(old, new):
 route = [*prefix, 'ip', '-4', '-N']
 protocol = '242'
 destinations = list(dict.fromkeys([*old_routes, *new_routes, *interrupted]))
-route_attributes = []
+def subnet_of(address):
+    return ipaddress.IPv4Network((address, 24), strict=False)
+def source_of(gateway):
+    return str(subnet_of(gateway).network_address + 1)
 def route_mtu(row):
     metrics = row.get('metrics', {})
     if isinstance(metrics, dict): metrics = [metrics]
@@ -1424,20 +1539,21 @@ if destinations:
     require(len(fallback) == 1 and fallback[0].get('dev') == 'vdcbr0' and
             'gateway' in fallback[0] and 'prefsrc' in fallback[0], 'ingress fallback route differs')
     source = ipaddress.IPv4Address(fallback[0]['prefsrc'])
-    network = ipaddress.IPv4Network((source, 24), strict=False)
+    network = subnet_of(source)
+    counterpart = subnet_of(int(network.network_address) ^ 1 << 16)
     # The first machine takes the fallback until it is removed, then another one.
     require(source == network.network_address + 1 and
             10 <= int(ipaddress.IPv4Address(fallback[0]['gateway'])) - int(network.network_address) <= 254,
             'ingress fallback subnet differs')
     mtu = route_mtu(fallback[0])
     require(mtu == int(expected_mtu), 'ingress fallback route MTU differs')
-    route_attributes = ['dev', 'vdcbr0', 'src', str(source), 'mtu', str(mtu)]
     for gateway in set(old_routes.values()) | set(new_routes.values()) | set(interrupted.values()):
-        require(10 <= int(ipaddress.IPv4Address(gateway)) - int(network.network_address) <= 254,
+        require(subnet_of(gateway) in (network, counterpart) and
+                10 <= int(ipaddress.IPv4Address(gateway)) - int(subnet_of(gateway).network_address) <= 254,
                 'ingress next hop is outside the owned VDC')
     for gateway in set(new_routes.values()):
-        index = int(ipaddress.IPv4Address(gateway)) - int(network.network_address) - 9
-        child = 'pvd-m' + str(index) + '-' + runtime
+        index = int(ipaddress.IPv4Address(gateway)) - int(subnet_of(gateway).network_address) - 9
+        child = machine_of(gateway)
         child_links = load('ip', 'netns', 'exec', child, 'ip', '-j', '-4', 'addr', 'show', 'dev', 'bond0')
         parent_links = load(*prefix, 'ip', '-j', 'link', 'show', 'dev', 'vp'+str(index))
         require(len(child_links) == 1 and len(parent_links) == 1 and parent_links[0].get('master') == 'vdcbr0' and
@@ -1451,8 +1567,8 @@ def current_route(destination):
     if not rows: return None
     row = rows[0]
     require(len(rows) == 1 and row.get('dev') == 'vdcbr0' and str(row.get('protocol')) == protocol and
-            row.get('prefsrc') == str(source) and route_mtu(row) == mtu and
-            'gateway' in row and not row.get('multipath') and row.get('metric', 0) == 0,
+            'gateway' in row and row.get('prefsrc') == source_of(row['gateway']) and route_mtu(row) == mtu and
+            not row.get('multipath') and row.get('metric', 0) == 0,
             f'foreign or conflicting ingress route for {destination}')
     return row['gateway']
 def audit_routes(expected):
@@ -1469,7 +1585,7 @@ def set_route(destination, current, desired):
         run(*route, 'route', 'del', destination, 'table', 'main', 'proto', protocol, 'via', current, 'dev', 'vdcbr0')
     else:
         run(*route, 'route', 'replace' if current else 'add', destination, 'table', 'main', 'proto', protocol,
-            'via', desired, *route_attributes)
+            'via', desired, 'dev', 'vdcbr0', 'src', source_of(desired), 'mtu', str(mtu))
 def fsync_receipt_directory():
     fd = os.open(receipt.parent, os.O_RDONLY | os.O_DIRECTORY)
     try: os.fsync(fd)
@@ -1586,9 +1702,13 @@ configure_public_ingress_source()
    # Serialize just this policy. The lifecycle owner already holds its own lock
    # during stop, so this is deliberately separate from the workspace stop lock.
    exec {lock_fd}>"${workspace}/virtual-datacenter.public-ingress-source.lock"
-   flock -n "${lock_fd}" || return 1
+   flock -n "${lock_fd}" || { exec {lock_fd}>&-; return 1; }
+   local status=0
    { declare -p public_ingress_mtu; declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary public_ingress_policy; printf '\npublic_ingress_policy "$@"\n'; } |
-      timeout --foreground 25s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${runtime}" "${previous}" "${selected}" "${previous_bindings}" "${selected_bindings}" "${6:-}"
+      timeout --foreground 25s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${runtime}" "${previous}" "${selected}" "${previous_bindings}" "${selected_bindings}" "${6:-}" || status=$?
+   # A caller may change the policy again from the same process.
+   exec {lock_fd}>&-
+   return "${status}"
 }
 
 repair_transport()
@@ -4781,7 +4901,7 @@ release_machine_mount()
 # to another one, a Brain if there is any, before that machine goes.
 move_site_gateway_from()
 {
-   local index="$1" next=0 candidate="" address=""
+   local index="$1" next=0 candidate="" router4="" router6=""
    [[ "${fake_boundary}" == "1" && "${index}" -eq "${site_gateway}" ]] || return 0
    for candidate in $(seq 1 "${machine_count}")
    do
@@ -4790,9 +4910,15 @@ move_site_gateway_from()
       break
    done
    [[ "${next}" -ne 0 ]] || return 1
-   address="$(printf '%x' "$((9 + next))")"
-   ip netns exec "${parent_ns}" ip route replace 198.18.0.0/16 via "${private4_prefix}.$((9 + next))" dev vdcbr0 src "${private4_prefix}.1" mtu "${public_ingress_mtu}" || return 1
-   ip netns exec "${parent_ns}" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via "${private6_prefix}::${address}" dev vdcbr0 || return 1
+   # Its default routes name the router that it has now, also after a renumber.
+   router4="$(ip -n "${child_names[$((next - 1))]}" -4 route show default)" || return 1
+   router6="$(ip -n "${child_names[$((next - 1))]}" -6 route show default)" || return 1
+   [[ "${router4}" =~ via\ ([0-9.]+)\.1\  ]] || return 1
+   router4="${BASH_REMATCH[1]}"
+   [[ "${router6}" =~ via\ ([0-9a-f:]+)::1\  ]] || return 1
+   router6="${BASH_REMATCH[1]}"
+   ip netns exec "${parent_ns}" ip route replace 198.18.0.0/16 via "${router4}.$((9 + next))" dev vdcbr0 src "${router4}.1" mtu "${public_ingress_mtu}" || return 1
+   ip netns exec "${parent_ns}" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via "${router6}::$(printf '%x' "$((9 + next))")" dev vdcbr0 || return 1
    site_gateway="${next}"
 }
 
@@ -4852,7 +4978,10 @@ remove_machine()
    if [[ "${fake_boundary}" == "1" ]]
    then
       ip netns exec "${parent_ns}" ip route del "198.18.0.${host_octet}/32" >/dev/null 2>&1 || true
-      ip netns exec "${parent_ns}" ip -6 route del "2602:fac0:0:12ab:34cd::$(printf '%x' "${host_octet}")/128" >/dev/null 2>&1 || true
+      for path in "" 0:1:
+      do
+         ip netns exec "${parent_ns}" ip -6 route del "2602:fac0:0:12ab:34cd:${path:-:}$(printf '%x' "${host_octet}")/128" >/dev/null 2>&1 || true
+      done
    fi
    if ip netns exec "${parent_ns}" ip link show dev "vp${index}" >/dev/null 2>&1
    then

@@ -215,6 +215,9 @@ static void testTestClusterMachineRemoval(TestSuite& suite)
                "test_machine_removal_refuses_only_the_bound_ingress_machine");
   suite.expect(mothershipTestPublicIngressBindingsValid(cluster, cluster.test.fakePublicIngressBindings),
                "ingress_binding_survives_the_removal_of_another_machine");
+  suite.expect(mothershipTestMachineOriginalIPv4(cluster, "10.1.0.14"_ctv) == "10.0.0.14"_ctv && mothershipTestMachineOriginalIPv4(cluster, "10.0.0.14"_ctv) == "10.0.0.14"_ctv &&
+                   mothershipTestMachineOriginalIPv4(cluster, "10.1.1.14"_ctv) == "10.1.1.14"_ctv,
+               "ingress_binding_names_a_renumbered_machine_by_its_first_address");
 }
 
 // The slot comes from the material the provider booted each machine with.
@@ -324,6 +327,15 @@ static void testRegisteredPublicIngressBindings(TestSuite& suite)
                bindings.size() == 2 && bindings[0].machineUUID == 0xabc && bindings[1].machineUUID == 0xabc &&
                bindings[0].nextHopIPv4.equals("10.0.0.11"_ctv) && bindings[1].nextHopIPv4.equals("10.0.0.11"_ctv),
                "public_ingress_both_routes_to_one_registered_worker");
+  {
+    // faultTestCluster renumber gave the worker another address.
+    ClusterStatusReport renumbered = live;
+    for (auto& machine : renumbered.topology.machines)
+      if (machine.uuid == worker.uuid) for (auto& entry : machine.addresses.privateAddresses) if (entry.address.equals("10.0.0.11"_ctv)) entry.address.assign("10.1.0.11"_ctv);
+    for (auto& entry : renumbered.machineReports[0].addresses.privateAddresses) if (entry.address.equals("10.0.0.11"_ctv)) entry.address.assign("10.1.0.11"_ctv);
+    Vector<MothershipTestPublicIngressBinding> same = {};
+    suite.expect(mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, renumbered, same, failure) && same == bindings, "public_ingress_binding_of_a_renumbered_worker_is_the_same");
+  }
 
   live.topology.version = 11;
   suite.expect(!mothershipResolveTestPublicIngressBindings(cluster, addresses, registered, live, rejected, failure) &&

@@ -51,6 +51,9 @@ public:
 
   virtual Outcome outcome(uint64_t deploymentID, String& detail) = 0;
   virtual Running running(uint16_t applicationID) = 0;
+  // False while a new master still learns what runs here, so that nothing can
+  // be concluded from what running() lacks.
+  virtual bool knowsWhatRuns(uint16_t applicationID) = 0;
   virtual const ApplicationApiCredentialSet *credentials(uint16_t applicationID) = 0;
 
   // Images are addressed by digest. An image counts as held when any Brain
@@ -440,6 +443,7 @@ private:
     const ProdigyFleetRelease& release = *held->release;
     const uint64_t generation = held->entry.generation;
     const ProdigyFleetReleaseProgress current = row(applicationID);
+    if (!host.knowsWhatRuns(applicationID)) return false;
     const ProdigyFleetReleasesHost::Running running = host.running(applicationID);
     if (!running.runs)
     {
@@ -521,6 +525,7 @@ private:
     if (current.state == ProdigyFleetReleaseState::stopping)
     {
       // It belongs here again, but part of it is gone. It starts afresh.
+      if (!host.knowsWhatRuns(applicationID)) return false;
       if (host.running(applicationID).runs)
       {
         host.stopApplication(applicationID);

@@ -184,6 +184,8 @@ class TestBrain : public BrainBase {
 public:
   // What decides whether the data that a former member left may be deleted.
   std::vector<uint32_t> emptyStarts;
+  bool mayBeCutOff = false;
+  bool loneBrainMayBeCutOff(void) const override { return mayBeCutOff; }
   std::vector<std::pair<uint64_t, uint64_t>> replacedVersions;
   std::vector<const ContainerView *> stoppedFailedMembers;
   void noteStatefulStoreStartsEmpty(uint16_t, uint32_t shardGroup) override { emptyStarts.push_back(shardGroup); }
@@ -14554,6 +14556,11 @@ static void testSingleHolderPartitionedHolderLosesTheRole(TestSuite& suite)
                "single_holder_stream_loss_is_not_timed_with_the_wall_clock");
   brain.singleHolderStreamLostAtMs.insert_or_assign(partitioned->uuid,
       brain.singleHolderNowMs() - int64_t(prodigyBrainSingleHolderStreamLossGraceMs) - 1);
+  brain.mayBeCutOff = true;
+  brain.reconcileAllSingleHolderServices();
+  suite.expect(singleHolderOf(brain, fx.client) == holder && singleHolderGenerationOf(brain, fx.client) == generation,
+               "single_holder_keeps_the_role_while_a_lone_brain_may_be_cut_off");
+  brain.mayBeCutOff = false;
   const uint32_t holderFramesBefore = uint32_t(singleHolderMachineEvents(*partitioned).size());
   brain.reconcileAllSingleHolderServices();
   ContainerView *next = singleHolderOf(brain, fx.client);

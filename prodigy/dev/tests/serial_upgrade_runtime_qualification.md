@@ -235,7 +235,7 @@ They are useful diagnostics, but not a typed runtime-qualification interface.
    needed to prove the canary and to select the controller fault target.
 
 4. **Digest mismatch fault.** Existing `faultTestCluster` exposes only
-   `link|crash|flap`
+   `link|crash|flap|renumber`
    ([mothership.cpp](../../mothership/mothership.cpp)).
    `recoverTestClusterBundle` cannot replace a Brain in a three-Brain
    cluster: recovery only admits a worker after all Brains

@@ -39,6 +39,8 @@ ip()
    call ip "$@" || return 1
    case "$*" in
       *" link del vp2") rm -f "${tmpdir}/link" ;;
+      "-n pvd-m1-77 -4 route show default") printf 'default via %s.1 dev bond0 \n' "${machine_router4}" ;;
+      "-n pvd-m1-77 -6 route show default") printf 'default via %s::1 dev bond0 metric 1024 pref medium\n' "${machine_router6}" ;;
    esac
 }
 btrfs()
@@ -86,6 +88,8 @@ private6_prefix=fd00:10
 private6_subnet=fd00:10::/64
 fake_boundary=1
 uuid=0xa2
+machine_router4=10.0.0
+machine_router6=fd00:10
 
 setup()
 {
@@ -132,7 +136,7 @@ expect_removed()
          -d "${workspace}/machines/${index}" && -e "${workspace}/machine${index}.storage1.ext4" &&
          -d "${filesystem_root}/machines/${index}" && -d "${cgroup_root}/machine${index}" ]] || fail "$1: touched machine ${index}"
    done
-   ! grep -E 'vp[13]|pvd-m[13]-|machines/(1|3|20)(/|$)|machine[13]($|[^0-9])|198\.18\.0\.1[02]/' "${calls}" || fail "$1: named another machine"
+   ! grep -v 'route show default$' "${calls}" | grep -E 'vp[13]|pvd-m[13]-|machines/(1|3|20)(/|$)|machine[13]($|[^0-9])|198\.18\.0\.1[02]/' || fail "$1: named another machine"
    [[ "$(tr '\n' ' ' < "${runtime_path}")" == "4000101 0 4000103 " ]] || fail "$1: runtime file"
    python3 -I - "${manifest_path}" <<'PY' || fail "$1: manifest"
 import json, sys
@@ -160,6 +164,16 @@ request "${uuid}"
 expect_removed "removal"
 grep -qx "ip netns exec pvd-p-77 ip route replace 198.18.0.0/16 via 10.0.0.10 dev vdcbr0 src 10.0.0.1 mtu 1500" "${calls}" || fail "IPv4 gateway"
 grep -qx "ip netns exec pvd-p-77 ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via fd00:10::a dev vdcbr0" "${calls}" || fail "IPv6 gateway"
+# After a renumber the shared prefixes go to the address that it has now.
+machine_router4=10.1.0
+machine_router6=fd00:11
+setup
+request "${uuid}"
+expect_removed "removal after a renumber"
+grep -qx "ip netns exec pvd-p-77 ip route replace 198.18.0.0/16 via 10.1.0.10 dev vdcbr0 src 10.1.0.1 mtu 1500" "${calls}" || fail "renumbered IPv4 gateway"
+grep -qx "ip netns exec pvd-p-77 ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via fd00:11::a dev vdcbr0" "${calls}" || fail "renumbered IPv6 gateway"
+machine_router4=10.0.0
+machine_router6=fd00:10
 [[ "$(grep 'subvolume delete' "${calls}")" == "btrfs subvolume delete ${filesystem_root}/machines/2/store/data
 btrfs subvolume delete ${filesystem_root}/machines/2/store
 btrfs subvolume delete ${filesystem_root}/machines/2" ]] || fail "inner volumes first"

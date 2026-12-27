@@ -9115,6 +9115,27 @@ public:
         mothershipHydrateTopologyRemoteCandidateSSH(cluster, candidate);
         appendCandidate(candidate);
       }
+
+      // After a new router, no machine may be left at the address recorded
+      // here. One that answers on this network then reports the new ones.
+      Vector<ProdigyInterfaceAddress> interfaces = {};
+      Vector<String> addresses = {};
+      (void)prodigyCollectInterfaceAddresses(interfaces);
+      for (const ClusterMachine& machine : cluster.topology.machines)
+      {
+        if (machine.isBrain == false) continue;
+        MothershipProdigyClusterMachine candidate = {};
+        candidate.ssh = machine.ssh;
+        candidate.addresses = machine.addresses;
+        candidate.isBrain = true;
+        mothershipHydrateTopologyRemoteCandidateSSH(cluster, candidate);
+        mothershipLinkLocalSSHAddresses(machine, candidate.ssh, interfaces, addresses);
+        for (const String& address : addresses)
+        {
+          candidate.ssh.address = address;
+          appendCandidate(candidate);
+        }
+      }
     }
 
     if (remoteMachines.size() == 0)
@@ -11940,21 +11961,13 @@ private:
   }
 
   // The included local member was never declared, so it can lack SSH details.
-  static void populateCleanupMachine(const MothershipProdigyCluster& cluster, const ClusterMachine& member, MothershipProdigyClusterMachine& machine)
-  {
-    mothershipPopulateRemoveMachineFromTopology(member, machine);
-    machine.uuid = member.uuid;
-    machine.rackUUID = member.rackUUID;
-    IPAddress resolved = {};
-    if (machine.ssh.address.empty()) (void)member.resolvePeerAddress(resolved, &machine.ssh.address);
-    if (machine.ssh.user.empty()) machine.ssh.user = cluster.bootstrapSshUser;
-    if (machine.ssh.user.empty()) machine.ssh.user.assign("root"_ctv);
-  }
-
   // False if that cannot be told. isMember then says nothing.
-  bool thisMachineIsLocalMember(const MothershipProdigyCluster& cluster, bool& isMember, String& failure)
+  // uuid gets that of the member that this machine is, or 0 if none is it for
+  // certain.
+  bool thisMachineIsLocalMember(const MothershipProdigyCluster& cluster, bool& isMember, String& failure, uint128_t *uuid = nullptr)
   {
     isMember = false;
+    if (uuid != nullptr) *uuid = 0;
     MothershipThisMachine here = {};
     bool storeInUse = false;
     if (buildLocalClusterMachineProbe(cluster, here.probe, &failure, &storeInUse) == false) return false;
@@ -11974,18 +11987,22 @@ private:
     }
     failure.clear();
     isMember = mothershipThisMachineIsLocalMember(cluster, here);
+    if (uuid != nullptr) *uuid = mothershipThisMachineAmongMembers(cluster.topology.machines, here);
     return true;
   }
 
   // Nothing of this machine may be touched for a cluster whose local member
   // is another one. Ends that member's part in the removal only if it was
-  // confirmed gone.
-  bool settleAbsentLocalMember(MothershipProdigyCluster& cluster, String& failure)
+  // confirmed gone. localMember gets the UUID of this machine, which the wipe
+  // deletes here.
+  bool settleAbsentLocalMember(MothershipProdigyCluster& cluster, uint128_t& localMember, String& failure)
   {
+    localMember = 0;
     bool isMember = false;
     if (mothershipClusterIncludesLocalMachine(cluster) == false) return true;
-    if (thisMachineIsLocalMember(cluster, isMember, failure) == false) return false;
+    if (thisMachineIsLocalMember(cluster, isMember, failure, &localMember) == false) return false;
     if (isMember) return true;
+    localMember = 0;
     ClusterMachine member = {};
     if (mothershipFindIncludedLocalMember(cluster, member) == false)
     {
@@ -12083,15 +12100,37 @@ private:
     return mothershipLocalMembershipDesiredSpecDigest(desiredCluster, digest, failure);
   }
 
+  // The cluster's record of an address counts, also for a declared one. So the
+  // operator reads which address was replaced.
+  static void followMovedDeclaredMachines(Vector<MothershipProdigyClusterMachine>& machines, const ClusterTopology& topology, const MothershipProdigyCluster& record)
+  {
+    const auto text = [](MothershipProdigyClusterMachine machine) -> std::string {
+      std::string addresses = machine.ssh.address.c_str();
+      for (ClusterMachineAddress& address : machine.addresses.privateAddresses)
+        if (address.address.equals(machine.ssh.address) == false) addresses += std::string(" ") + address.address.c_str();
+      return addresses;
+    };
+    const Vector<MothershipProdigyClusterMachine> declared = machines;
+    if (mothershipFollowMovedAdoptedMachines(machines, topology, &record) == false) return;
+    for (uint32_t index = 0; index < machines.size(); ++index)
+    {
+      const std::string before = text(declared[index]), now = text(machines[index]);
+      if (before != now) basics_log("the machine declared at %s is on record in the cluster at %s, which is used\n", before.c_str(), now.c_str());
+    }
+  }
+
   // Wipes every machine of a committed cleanup that is not done yet. One that
   // cannot be wiped does not keep the others from it; failure then names each
-  // of them. left can already hold machines that this command just tried.
+  // of them. left can already hold machines that this command just tried, and
+  // wiped the members that it wiped.
   bool drainCommittedLocalMembershipCleanup(
       MothershipClusterRegistry& registry,
       const MothershipProdigyCluster& cluster,
+      const ClusterTopology& topology,
       MothershipLocalMembershipCleanupRecord pending,
       String& failure,
-      Vector<MothershipUnwipedMachine> left = {})
+      Vector<MothershipUnwipedMachine> left = {},
+      const Vector<uint128_t>& wiped = {})
   {
     if (!pending.membershipCommitted)
     {
@@ -12104,14 +12143,30 @@ private:
       const MothershipProdigyClusterMachine machine = pending.machines[index].machine;
       if (std::any_of(left.begin(), left.end(), [&](const auto& tried) { return tried.machine.uuid == machine.uuid; })) continue;
       String wipeFailure = {};
-      if (!stopAndWipeRemoteProdigyInstance(cluster, machine, wipeFailure))
+      bool resumed = false;
+      if (mothershipCleanupTwin(pending, machine, wiped) != nullptr)
+      {
+        MothershipUnwipedMachine& unwiped = left.emplace_back();
+        unwiped.machine = machine;
+        unwiped.failure.assign("another machine that left has the same address and SSH host key, so Mothership cannot tell which of the two it would wipe; wipe this one by hand, then run confirmMachineGone"_ctv);
+        continue;
+      }
+      if (std::find(wiped.begin(), wiped.end(), machine.uuid) != wiped.end())
+      {
+        if (!registry.completeLocalMembershipCleanupMachine(cluster.clusterUUID, pending.desiredSpecSHA256, index, pending, resumed, &failure)) return false;
+        continue;
+      }
+      const Vector<ClusterMachine> members = mothershipMembersUnderEveryKey(cluster.machines, topology.machines);
+      const ClusterMachine *twin = mothershipMemberWithHostKeyOf(machine, members, wiped);
+      if (twin != nullptr)
+        wipeFailure.snprintf<"the member at {} has the same SSH host key, so Mothership cannot tell which of the two it would wipe; wipe this one by hand, then run confirmMachineGone"_ctv>(twin->ssh.address);
+      if (twin != nullptr || !stopAndWipeRemoteProdigyInstance(cluster, machine, wipeFailure))
       {
         MothershipUnwipedMachine& unwiped = left.emplace_back();
         unwiped.machine = machine;
         unwiped.failure = wipeFailure;
         continue;
       }
-      bool resumed = false;
       if (!registry.completeLocalMembershipCleanupMachine(
               cluster.clusterUUID, pending.desiredSpecSHA256, index,
               pending, resumed, &failure)) return false;
@@ -12123,6 +12178,23 @@ private:
     }
     return registry.clearCompletedLocalMembershipCleanup(
         cluster.clusterUUID, pending.desiredSpecSHA256, &failure);
+  }
+
+  // A member can have moved or joined since this record was stored, and then
+  // another machine can hold the address on record for it. So the cluster is
+  // asked for its members before any of them is wiped. If no Brain answers,
+  // the record has to do.
+  void readMemberAddressesBeforeRemoval(MothershipProdigyCluster& cluster)
+  {
+    if (cluster.removalCommitted || cluster.deploymentMode == MothershipClusterDeploymentMode::test) return;
+    ClusterTopology live = {};
+    String unanswered = {};
+    if (readLiveClusterTopology(cluster, live, unanswered) == false || mothershipTakeMembersBeforeRemoval(cluster, live) == false) return;
+    // removeCluster holds the cluster's mutation lock, so the whole record is
+    // stored. It can list members now that nothing declared.
+    auto registry = openClusterRegistry();
+    if (registry.persistClusterMutation(cluster, nullptr, &unanswered) == false)
+      basics_log("removeCluster warning: the current members could not be stored: %s\n", unanswered.c_str());
   }
 
   // The machines a cluster still lists that the operator confirmed gone after
@@ -12138,39 +12210,35 @@ private:
       failure = pendingFailure;
       return false;
     }
-    const auto confirmedGone = [&](const auto& machine) {
-      return std::any_of(pending.machines.begin(), pending.machines.end(), [&](const auto& entry) {
-        return entry.cleaned && (machine.uuid != 0 ? machine.uuid == entry.machine.uuid
-                                                   : machine.ssh.address.equals(entry.machine.ssh.address) && machine.ssh.port == entry.machine.ssh.port);
-      });
-    };
-    std::erase_if(cluster.machines, confirmedGone);
-    // Removal of a remote cluster also wipes what its last topology names.
-    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote) std::erase_if(cluster.topology.machines, confirmedGone);
+    Vector<MothershipProdigyClusterMachine> gone = {};
+    for (const MothershipLocalMembershipCleanupMachine& entry : pending.machines)
+      if (entry.cleaned) gone.push_back(entry.machine);
+    mothershipDropSeedsWithoutUUID(cluster);
+    mothershipDropGoneMachines(cluster.machines, gone, cluster.topology.machines);
+    // Removal also wipes what the last topology names.
+    std::erase_if(cluster.topology.machines, [&](const ClusterMachine& member) {
+      return std::any_of(gone.begin(), gone.end(), [&](const auto& machine) { return machine.uuid == member.uuid; });
+    });
     return true;
   }
 
   // unwiped holds the declared machines that the removal just failed to wipe.
   // They join the cleanup record, where confirmMachineGone can settle them.
+  // localMember is this machine, if the removal just wiped it.
   bool finishLocalMembershipCleanupAfterClusterRemoval(
-      const MothershipProdigyCluster& cluster, String& failure, Vector<MothershipUnwipedMachine> unwiped = {})
+      const MothershipProdigyCluster& cluster, const Vector<MothershipProdigyClusterMachine>& wiped, String& failure, Vector<MothershipUnwipedMachine> unwiped = {}, uint128_t localMember = 0)
   {
     MothershipLocalMembershipCleanupRecord pending = {};
     String pendingFailure = {}, digest = {};
     Vector<MothershipProdigyClusterMachine> recordable = {};
     auto registry = openClusterRegistry();
-    for (MothershipUnwipedMachine& entry : unwiped)
-    {
-      if (entry.machine.ssh.user.empty()) entry.machine.ssh.user = cluster.bootstrapSshUser;
-      if (entry.machine.uuid == 0)
-      {
-        ClusterMachine declared = {};
-        mothershipFillAdoptedClusterMachine(entry.machine, declared);
-        for (const ClusterMachine& member : cluster.topology.machines)
-          if (member.sameIdentityAs(declared)) entry.machine.uuid = member.uuid;
-      }
+    Vector<MothershipProdigyClusterMachine> tried = {};
+    for (const MothershipUnwipedMachine& entry : unwiped) tried.push_back(entry.machine);
+    Vector<uint128_t> wipedMembers = mothershipMembersOf(wiped, cluster.topology.machines, tried);
+    if (localMember != 0) wipedMembers.push_back(localMember);
+    mothershipIdentifyUnwipedMachines(cluster, wiped, unwiped);
+    for (const MothershipUnwipedMachine& entry : unwiped)
       if (entry.machine.uuid != 0) recordable.push_back(entry.machine);
-    }
     if (recordable.empty() && !registry.loadLocalMembershipCleanup(cluster.clusterUUID, pending, &pendingFailure))
     {
       if (!pendingFailure.equal("record not found"_ctv)) { failure = pendingFailure; return false; }
@@ -12182,7 +12250,7 @@ private:
     // whose request never committed is due as well.
     if (!mothershipLocalMembershipDesiredSpecDigest(cluster, digest, failure) ||
         !registry.recordUnwipedLocalClusterMachines(cluster.clusterUUID, digest, recordable, pending, &failure)) return false;
-    return drainCommittedLocalMembershipCleanup(registry, cluster, pending, failure, std::move(unwiped));
+    return drainCommittedLocalMembershipCleanup(registry, cluster, cluster.topology, pending, failure, std::move(unwiped), wipedMembers);
   }
 
   bool reconcileClusterToDesiredSpec(
@@ -12215,6 +12283,7 @@ private:
       failure.assign("cluster did not return topology"_ctv);
       return false;
     }
+    followMovedDeclaredMachines(desiredCluster.machines, currentState.topology, controlCluster);
 
     // A membership removal crosses the Brain and remote-host boundaries.  Its
     // exact adopted-machine inventory is admitted before the Brain mutation,
@@ -12236,7 +12305,7 @@ private:
               controlCluster.clusterUUID, currentState.topology,
               pendingLocalCleanup, open, &failure)) return false;
       if (open && !drainCommittedLocalMembershipCleanup(
-              registry, controlCluster, pendingLocalCleanup, failure)) return false;
+              registry, controlCluster, currentState.topology, pendingLocalCleanup, failure)) return false;
     }
 
     if (desiredCluster.deploymentMode == MothershipClusterDeploymentMode::test)
@@ -12291,12 +12360,23 @@ private:
       localMachineIsThis = localMachineKnown;
       MothershipProdigyCluster recorded = controlCluster;
       recorded.topology = currentState.topology;
+      (void)mothershipFollowMovedAdoptedMachines(recorded.machines, recorded.topology, &controlCluster);
+      mothershipAddRedeclaredMachines(recorded.machines, desiredCluster.machines);
       if (localMachineKnown && !thisMachineIsLocalMember(recorded, localMachineIsThis, failure)) return false;
       if (!localMachineIsThis) localMachineKnown = mothershipFindIncludedLocalMember(recorded, localMachine);
     }
 
     const bool listsMachines = mothershipClusterListsItsMachines(desiredCluster);
+    // A member can get another address while this command waits for others.
+    ClusterTopology lastTopology = currentState.topology;
+    auto followMembers = [&](const ClusterTopology& topology) {
+      MothershipProdigyCluster before = desiredCluster;
+      before.topology = lastTopology;
+      followMovedDeclaredMachines(desiredCluster.machines, topology, before);
+      lastTopology = topology;
+    };
     auto buildRequest = [&](const ClusterTopology& topology, AddMachines& built, bool& needed, String& buildFailure) -> bool {
+      followMembers(topology);
       return mothershipBuildDesiredClusterReconcileRequest(
           controlCluster, desiredCluster, topology, built, needed, &buildFailure,
           (desiredCluster.includeLocalMachine || mothershipClusterIncludesLocalMachine(controlCluster)) ? &localMachine : nullptr,
@@ -12324,7 +12404,7 @@ private:
             (!localMachineIsThis || !removed.sameIdentityAs(localMachine)))
         {
           MothershipLocalMembershipCleanupMachine entry = {};
-          populateCleanupMachine(controlCluster, removed, entry.machine);
+          mothershipPopulateCleanupMachine(controlCluster, removed, entry.machine);
           admitted.machines.push_back(std::move(entry));
         }
       if (!admitted.machines.empty())
@@ -12386,6 +12466,7 @@ private:
               pendingLocalCleanup, resumed, &failure)) return false;
     }
 
+    followMembers(finalState.topology);
     desiredCluster.topology = finalState.topology;
     return true;
   }
@@ -15878,7 +15959,7 @@ private:
       if (clusterRegistry.loadLocalMembershipCleanup(controlCluster.clusterUUID, pending, &pendingFailure))
       {
         if (!drainCommittedLocalMembershipCleanup(
-                clusterRegistry, normalizedDesiredCluster, pending, failure)) return false;
+                clusterRegistry, normalizedDesiredCluster, normalizedDesiredCluster.topology, pending, failure)) return false;
       }
       else if (!pendingFailure.equal("record not found"_ctv))
       { failure = pendingFailure; return false; }
@@ -16045,10 +16126,26 @@ private:
       exit(EXIT_FAILURE);
     }
 
-    if (desiredCluster.includeLocalMachine && controlCluster.includeLocalMachine == false)
+    bool admitted = desiredCluster.includeLocalMachine == false || controlCluster.includeLocalMachine;
+    if (admitted == false)
       failure.assign("includeLocalMachine cannot add a machine to a cluster: the machine that runs Mothership is never part of one. List other machines in machines"_ctv);
-    if ((desiredCluster.includeLocalMachine && controlCluster.includeLocalMachine == false) ||
-        mothershipRefuseOwnMachine(desiredCluster.machines, controlCluster.machines, &failure) == false)
+    // The stored record can be older than a machine's move. Its address would
+    // then name the wrong machine, so the cluster's own record is read first.
+    ClusterTopology live = {};
+    if (admitted && (admitted = readLiveClusterTopology(controlCluster, live, failure)) == false)
+    {
+      persistClusterRefreshFailure(controlCluster, failure);
+    }
+    if (admitted)
+    {
+      const MothershipProdigyCluster record = controlCluster;
+      admitted = mothershipRefuseAddressOfTwoMembers(desiredCluster.machines, live, record.topology, &failure);
+      controlCluster.topology = live;
+      desiredCluster.topology = live;
+      (void)mothershipFollowMovedAdoptedMachines(controlCluster.machines, live, &record);
+      followMovedDeclaredMachines(desiredCluster.machines, live, record);
+    }
+    if (admitted == false || mothershipRefuseOwnMachine(desiredCluster.machines, controlCluster.machines, &failure) == false)
     {
       basics_log("%s success=0 name=%s failure=%s\n", operation, controlCluster.name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -18519,7 +18616,7 @@ REMOTE_RUNTIME
     }
     if (argc != 7)
     {
-      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs] | faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
+      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|renumber|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs] | faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
       exit(EXIT_FAILURE);
     }
 
@@ -18542,7 +18639,7 @@ REMOTE_RUNTIME
     uint64_t downMs = 0;
     uint64_t upMs = 0;
     bool validMode = mode.equals("link"_ctv) || mode.equals("crash"_ctv) || mode.equals("flap"_ctv) ||
-        mode.equals("digest"_ctv);
+        mode.equals("digest"_ctv) || mode.equals("renumber"_ctv);
     if (validMode == false || mothershipTestMachineIndicesValid(machineIndices, mothershipVirtualDatacenterMachineSlots(cluster)) == false ||
         mothershipParseUnsignedArgument(argv[3], 3'600'000, durationMs) == false ||
         mothershipParseUnsignedArgument(argv[4], 1'000, cycles) == false ||
@@ -18550,6 +18647,7 @@ REMOTE_RUNTIME
         mothershipParseUnsignedArgument(argv[6], 3'600'000, upMs) == false ||
         (mode.equals("flap"_ctv) && (cycles == 0 || downMs == 0 || upMs == 0)) ||
         (mode.equals("flap"_ctv) == false && cycles != 0) ||
+        (mode.equals("renumber"_ctv) && (durationMs != 0 || downMs != 0 || upMs != 0)) ||
         (mode.equals("digest"_ctv) && (durationMs == 0 || downMs != 0 || upMs != 0)))
     {
       basics_log("faultTestCluster success=0 identity=%s failure=invalid fault specification\n", identity.c_str());
@@ -18599,9 +18697,10 @@ REMOTE_RUNTIME
                                                    uint32_t(downMs), uint32_t(upMs), &failure);
     // Record even a failed fault: the outage window is excused only for the
     // machines named here and only while the provider owned the fault. A link or
-    // a machine taken down without a duration stays down.
+    // a machine taken down without a duration stays down. New addresses are
+    // there at once, and the cluster has to follow them.
     String journalFailure = {};
-    const bool ended = faulted && (durationMs != 0 || mode.equals("flap"_ctv));
+    const bool ended = faulted && (durationMs != 0 || mode.equals("flap"_ctv) || mode.equals("renumber"_ctv));
     const bool recorded = finishUpgradeQualificationFault(cluster, faultID, mode, machineIndices, faultStartedMs, ended,
                                                           faulted, journalFailure);
     if (faulted && !recorded) failure = journalFailure;
@@ -23431,7 +23530,7 @@ LOCAL_RUNTIME
       if (isMember) { failure.assign("that is this machine; removeCluster wipes it"_ctv); return false; }
       Vector<MothershipProdigyClusterMachine> gone = {};
       MothershipProdigyClusterMachine& machine = gone.emplace_back();
-      populateCleanupMachine(cluster, member, machine);
+      mothershipPopulateCleanupMachine(cluster, member, machine);
       String digest = {};
       return mothershipLocalMembershipDesiredSpecDigest(cluster, digest, failure) &&
           registry.recordUnwipedLocalClusterMachines(cluster.clusterUUID, digest, gone, pending, &failure, true);
@@ -32588,7 +32687,7 @@ LOCAL_RUNTIME
         basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 dnsTeardownCompleted=%u wipedAdoptedMachines=%u failure=%s\n", name.c_str(), unsigned(summary.dnsTeardownCompleted), unsigned(summary.wipedAdoptedMachines), failure.c_str());
         exit(EXIT_FAILURE);
       }
-      if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, failure))
+      if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure))
       {
         basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 failure=%s\n",
                    name.c_str(), failure.c_str());
@@ -32619,7 +32718,9 @@ LOCAL_RUNTIME
       }
     }
 
-    if ((cluster.deploymentMode == MothershipClusterDeploymentMode::local && !settleAbsentLocalMember(cluster, failure)) ||
+    uint128_t localMember = 0;
+    readMemberAddressesBeforeRemoval(cluster);
+    if ((cluster.deploymentMode == MothershipClusterDeploymentMode::local && !settleAbsentLocalMember(cluster, localMember, failure)) ||
         (mothershipClusterListsItsMachines(cluster) && !dropConfirmedGoneMachines(cluster, failure)))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
@@ -32628,7 +32729,8 @@ LOCAL_RUNTIME
 
     MothershipClusterRemoveSummary summary = {};
     RemoveClusterHooks hooks(this);
-    const bool removed = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr, brainsUnreachable);
+    const bool removed = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr, brainsUnreachable, localMember);
+    if (summary.stoppedLocalMachine == false) localMember = 0;
     String clusterTag = {};
     clusterTag.assignItoh(cluster.clusterUUID);
     if (summary.removedWithoutBrains)
@@ -32663,7 +32765,7 @@ LOCAL_RUNTIME
     }
     if (summary.unwipedAdoptedMachines.empty() == false)
     {
-      (void)finishLocalMembershipCleanupAfterClusterRemoval(cluster, failure, summary.unwipedAdoptedMachines);
+      (void)finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure, summary.unwipedAdoptedMachines, localMember);
       if (cluster.dnsProvider != MothershipClusterProvider::unknown)
         failure.append("; its DNS records are removed already, so repeat it with the cluster UUID and --resume-after-dns-teardown"_ctv);
     }
@@ -32683,7 +32785,7 @@ LOCAL_RUNTIME
       basics_log("removeCluster liveTopologyRead=0 identity=%s failure=%s\n", name.c_str(), summary.liveTopologyFailure.c_str());
     }
 
-    if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, failure))
+    if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure, {}, localMember))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n",
                  name.c_str(), failure.c_str());
@@ -36071,7 +36173,7 @@ int main(int argc, char *argv[])
     message.append("\trecovers the admitted runtime cohort on unchanged machines; a separately approved controller may resume the immutable target after a controller fix\n");
     message.append("withdrawRemoteRuntimeRecovery [cluster] [original approved target bundle] [operationUUID] [--check]\n");
     message.append("\tretires an untouched recovery admission only while every original source process and unfenced machine identity still match\n");
-    message.append("faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
+    message.append("faultTestCluster [name|clusterUUID] [link|crash|flap|renumber] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
     message.append("faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
     message.append("faultTestCluster [name|clusterUUID] management-endpoint [durationMs: 1..60000]\n");
     message.append("\trequests a bounded virtual-datacenter machine fault through the Mothership-owned test provider\n");

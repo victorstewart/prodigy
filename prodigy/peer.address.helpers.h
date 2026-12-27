@@ -107,6 +107,53 @@ static inline uint8_t prodigyPrefixLengthFromSockaddrNetmask(const struct sockad
   return 0;
 }
 
+// A configured interface address, with the prefix that it reaches directly.
+class ProdigyInterfaceAddress {
+public:
+  String interface;
+  uint32_t index = 0;
+  bool loopback = false;
+  IPAddress address = {};
+  uint8_t prefix = 0;
+};
+
+static inline bool prodigyAddressIsLinkLocal6(const IPAddress& address)
+{
+  return address.is6 && address.v6[0] == 0xfe && (address.v6[1] & 0xc0) == 0x80;
+}
+
+// False when the interfaces cannot be read.
+static inline bool prodigyCollectInterfaceAddresses(Vector<ProdigyInterfaceAddress>& addresses)
+{
+  addresses.clear();
+  struct ifaddrs *interfaces = nullptr;
+  if (getifaddrs(&interfaces) != 0) return false;
+  for (const struct ifaddrs *entry = interfaces; entry != nullptr; entry = entry->ifa_next)
+  {
+    if (entry->ifa_addr == nullptr || entry->ifa_name == nullptr ||
+        (entry->ifa_addr->sa_family != AF_INET && entry->ifa_addr->sa_family != AF_INET6)) continue;
+    ProdigyInterfaceAddress held = {};
+    held.interface.assign(entry->ifa_name);
+    held.index = if_nametoindex(entry->ifa_name);
+    held.loopback = (entry->ifa_flags & IFF_LOOPBACK) != 0;
+    held.prefix = prodigyPrefixLengthFromSockaddrNetmask(entry->ifa_netmask);
+    if (entry->ifa_addr->sa_family == AF_INET)
+    {
+      held.address.v4 = reinterpret_cast<const struct sockaddr_in *>(entry->ifa_addr)->sin_addr.s_addr;
+    }
+    else
+    {
+      held.address.is6 = true;
+      std::memcpy(held.address.v6, &reinterpret_cast<const struct sockaddr_in6 *>(entry->ifa_addr)->sin6_addr, 16);
+      // BSD kernels keep the interface index inside a link-local address.
+      if (prodigyAddressIsLinkLocal6(held.address)) held.address.v6[2] = held.address.v6[3] = 0;
+    }
+    addresses.push_back(std::move(held));
+  }
+  freeifaddrs(interfaces);
+  return true;
+}
+
 static inline void prodigyCollectLocalPeerAddressCandidates(const String& preferredInterface, const IPAddress& fallbackPrivate4, Vector<ClusterMachinePeerAddress>& candidates)
 {
   candidates.clear();
@@ -306,4 +353,41 @@ static inline bool prodigyResolveConnectionSourceAddress(
   }
   return sourceAddress.is6 || prodigyClusterMachinePeerAddressIsPrivate(remoteCandidate) == false ||
          prodigyClusterMachinePeerAddressIsPrivate(ClusterMachinePeerAddress {sourceText, 0});
+}
+
+// Whether `source` is a neighbour: a private, unique local or link-local
+// address inside a prefix of the uplink, or of another interface that holds
+// one of this machine's recorded addresses. Interfaces that face containers
+// hold neither. A link-local source must name the interface that it is on.
+static inline bool prodigySourceIsOnLink(const Vector<ProdigyInterfaceAddress>& held, const String& uplink,
+                                         const Vector<ClusterMachinePeerAddress>& recorded, const IPAddress& source, uint32_t scope)
+{
+  const bool linkLocal = prodigyAddressIsLinkLocal6(source);
+  if (linkLocal == false)
+  {
+    ClusterMachinePeerAddress candidate = {};
+    if (ClusterMachine::renderIPAddressLiteral(source, candidate.address) == false ||
+        prodigyClusterMachinePeerAddressIsPrivate(candidate) == false) return false;
+  }
+  const auto carriesClusterTraffic = [&](const ProdigyInterfaceAddress& entry) {
+    if (uplink.size() > 0 && entry.interface.equals(uplink)) return true;
+    for (const ProdigyInterfaceAddress& sibling : held)
+    {
+      if (sibling.index != entry.index) continue;
+      for (const ClusterMachinePeerAddress& own : recorded)
+      {
+        IPAddress address = {};
+        if (ClusterMachine::parseIPAddressLiteral(own.address, address) && address.equals(sibling.address)) return true;
+      }
+    }
+    return false;
+  };
+  for (const ProdigyInterfaceAddress& entry : held)
+  {
+    if (entry.loopback || entry.prefix == 0 || entry.address.is6 != source.is6 || entry.address.equals(source) ||
+        prodigyCommonAddressPrefixLength(entry.address, source) < entry.prefix) continue;
+    if (linkLocal && entry.index != scope) continue;
+    if (carriesClusterTraffic(entry)) return true;
+  }
+  return false;
 }

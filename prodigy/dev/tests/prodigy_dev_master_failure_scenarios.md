@@ -61,9 +61,10 @@ none: no judged connection may break, and each request has 1 second.
 - `public_traffic_master_crash`: the master's machine, which hosts no instance,
   is lost for good. Everything is judged from the crash until 35 seconds after
   the new master leads all the other machines.
-- `public_traffic_worker_link`: a worker's link is down for 40 seconds. Its
+- `public_traffic_worker_link`: a worker's link is down for 36 seconds. Its
   Neuron ends the silent control stream after 30 seconds; a shorter fault
-  reconnects nothing. While the link is down, only connections to a container
+  reconnects nothing. After 40 seconds the master may take the machine for lost
+  and move its container. While the link is down, only connections to a container
   elsewhere are judged. New connections are judged from 5 seconds after it is
   up, and connections to the worker's own container from its new stream on.
 - `public_traffic_drain_router_restart`: a canary becomes the new version while
@@ -77,6 +78,23 @@ none: no judged connection may break, and each request has 1 second.
 
 A cluster whose placement or timing does not reach the situation is no verdict:
 the case starts another, at most six.
+
+## A machine that goes silent
+
+`prodigy_dev_deployments_matrix.sh --only-case=worker_goes_silent` cuts the
+link of a machine without a Brain for good. Unlike a crashed process, the
+machine closes no connection. Within 100 seconds the master must stop calling it
+healthy, and then its container must run on another machine while clients keep
+using the application.
+
+`--only-case=lone_brain_loses_a_worker` expects the same of a cluster with one
+Brain, which still hears the other machines.
+
+`--only-case=lone_brain_loses_its_network` cuts the link of the only Brain for
+160 seconds, which is longer than it takes to give up a silent machine and to
+retire it. Nobody can take over, so the Brain must take itself for the one that
+is cut off. Afterwards every machine is still a member and runs the containers
+that it ran before.
 
 ## Data that lost members leave
 

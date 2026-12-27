@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.store.root.h>
+#include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/persistent.state.h>
 
@@ -28,6 +29,43 @@ static inline void mothershipDescribeUnwipedMachines(const Vector<MothershipUnwi
   failure.snprintf_add<" repeat the command once they answer. For a machine that will never return, run confirmMachineGone {} [machineUUID] first"_ctv>(clusterName);
 }
 
+// A declared machine that never became a member has no UUID. This one names it
+// to the operator, the same each time.
+static inline uint128_t mothershipUnadoptedMachineUUID(uint128_t clusterUUID, const MothershipProdigyClusterMachine& machine)
+{
+  String text = {}, digest = {};
+  text.assignItoh(clusterUUID);
+  text.snprintf_add<" {} {itoa} "_ctv>(machine.ssh.address, uint64_t(machine.ssh.port));
+  text.append(String(mothershipSSHHostKeyIdentity(machine.ssh.hostPublicKeyOpenSSH).c_str()));
+  if (prodigyComputeSHA256Hex(text, digest) == false) return 0;
+  return String::numberFromHexString<uint128_t>(digest.substr(0, 32, Copy::yes));
+}
+
+// Which member each of these machines is that a removal just could not wipe.
+// One that is no member gets a UUID of its own, unless it can be an older
+// address of one that is named too.
+static inline void mothershipIdentifyUnwipedMachines(const MothershipProdigyCluster& cluster, const Vector<MothershipProdigyClusterMachine>& wiped, Vector<MothershipUnwipedMachine>& unwiped)
+{
+  Vector<MothershipProdigyClusterMachine> tried = {};
+  for (const MothershipUnwipedMachine& entry : unwiped) tried.push_back(entry.machine);
+  tried.insert(tried.end(), wiped.begin(), wiped.end());
+  const Vector<const ClusterMachine *> found = mothershipMatchDeclaredMachines(tried, cluster.topology.machines);
+  for (uint32_t index = 0; index < unwiped.size(); ++index)
+  {
+    MothershipProdigyClusterMachine& machine = unwiped[index].machine;
+    if (machine.ssh.user.empty()) machine.ssh.user = cluster.bootstrapSshUser;
+    if (machine.uuid == 0 && found[index] != nullptr) machine.uuid = found[index]->uuid;
+  }
+  const Vector<MothershipUnwipedMachine> known = unwiped;
+  for (MothershipUnwipedMachine& entry : unwiped)
+  {
+    const std::string key = mothershipSSHHostKeyIdentity(entry.machine.ssh.hostPublicKeyOpenSSH);
+    if (entry.machine.uuid == 0 && std::none_of(known.begin(), known.end(), [&](const MothershipUnwipedMachine& other) {
+          return other.machine.uuid != 0 && key.empty() == false && mothershipSSHHostKeyIdentity(other.machine.ssh.hostPublicKeyOpenSSH) == key;
+        })) entry.machine.uuid = mothershipUnadoptedMachineUUID(cluster.clusterUUID, entry.machine);
+  }
+}
+
 class MothershipClusterRemoveSummary {
 public:
 
@@ -35,6 +73,7 @@ public:
   bool stoppedLocalMachine = false;
   uint32_t removedDNSRecords = 0;
   uint32_t wipedAdoptedMachines = 0;
+  Vector<MothershipProdigyClusterMachine> wipedMachines = {}; // those, at the addresses where they were wiped
   // Adopted machines of a local cluster that could not be wiped.
   Vector<MothershipUnwipedMachine> unwipedAdoptedMachines = {};
   uint32_t clearedAdoptedProviderTags = 0;
@@ -995,7 +1034,7 @@ static inline void mothershipRenderClusterRemoveMachineKey(const MothershipProdi
   key.snprintf_add<":{itoa}:{itoa}"_ctv>(uint64_t(machine.source), uint64_t(machine.isBrain));
 }
 
-static inline bool mothershipAppendUniqueClusterRemoveMachine(Vector<MothershipProdigyClusterMachine>& machines, const MothershipProdigyClusterMachine& candidate)
+static inline bool mothershipAppendUniqueClusterRemoveMachine(Vector<MothershipProdigyClusterMachine>& machines, const MothershipProdigyClusterMachine& candidate, bool sameHostKey = false)
 {
   String candidateKey = {};
   mothershipRenderClusterRemoveMachineKey(candidate, candidateKey);
@@ -1004,7 +1043,8 @@ static inline bool mothershipAppendUniqueClusterRemoveMachine(Vector<MothershipP
   {
     String existingKey = {};
     mothershipRenderClusterRemoveMachineKey(existing, existingKey);
-    if (existingKey.equals(candidateKey))
+    if (existingKey.equals(candidateKey) &&
+        (sameHostKey == false || mothershipSSHHostKeyIdentity(existing.ssh.hostPublicKeyOpenSSH) == mothershipSSHHostKeyIdentity(candidate.ssh.hostPublicKeyOpenSSH)))
     {
       return false;
     }
@@ -1032,18 +1072,32 @@ static inline void mothershipPopulateRemoveMachineFromTopology(const ClusterMach
   target.uuid = source.uuid;
 }
 
+// The same for a member that is wiped over SSH.
+static inline void mothershipPopulateCleanupMachine(const MothershipProdigyCluster& cluster, const ClusterMachine& member, MothershipProdigyClusterMachine& machine)
+{
+  mothershipPopulateRemoveMachineFromTopology(member, machine);
+  machine.rackUUID = member.rackUUID;
+  IPAddress resolved = {};
+  if (machine.ssh.address.empty()) (void)member.resolvePeerAddress(resolved, &machine.ssh.address);
+  if (machine.ssh.user.empty()) machine.ssh.user = cluster.bootstrapSshUser;
+  if (machine.ssh.user.empty()) machine.ssh.user.assign("root"_ctv);
+}
+
 static inline void mothershipCollectAdoptedClusterRemoveMachines(const MothershipProdigyCluster& cluster, Vector<MothershipProdigyClusterMachine>& machines)
 {
   machines.clear();
+  Vector<MothershipProdigyClusterMachine> declared = cluster.machines;
+  (void)mothershipFollowMovedAdoptedMachines(declared, cluster.topology);
 
-  for (const MothershipProdigyClusterMachine& machine : cluster.machines)
+  for (const MothershipProdigyClusterMachine& machine : declared)
   {
     if (machine.source != MothershipClusterMachineSource::adopted)
     {
       continue;
     }
 
-    (void)mothershipAppendUniqueClusterRemoveMachine(machines, machine);
+    // One can have moved to the address that is on record for another one.
+    (void)mothershipAppendUniqueClusterRemoveMachine(machines, machine, true);
   }
 
   if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
@@ -1188,6 +1242,7 @@ static inline bool mothershipRunOfflineDNSRecovery(const MothershipProdigyCluste
   for (const MothershipProdigyClusterMachine& machine : machines)
   {
     if (hooks.wipe(machine, failure) == false) return false;
+    summary.wipedMachines.push_back(machine);
     summary.wipedAdoptedMachines += 1;
   }
   return true;
@@ -1241,6 +1296,38 @@ static inline void mothershipMergeLiveClusterRemoveTopology(ClusterTopology& sto
     }
     if (known == false) stored.machines.push_back(machine);
   }
+}
+
+// A creation that failed early recorded its seed before it had a UUID. That
+// entry is no member: the seed is declared, and a Brain names it by its UUID.
+static inline void mothershipDropSeedsWithoutUUID(MothershipProdigyCluster& cluster)
+{
+  std::erase_if(cluster.topology.machines, [](const ClusterMachine& member) { return member.uuid == 0 && member.source == ClusterMachineSource::adopted; });
+}
+
+// Brings the record up to date with the members that the cluster has now. An
+// earlier command can have added some without storing them. Answers whether
+// anything changed.
+static inline bool mothershipTakeMembersBeforeRemoval(MothershipProdigyCluster& cluster, const ClusterTopology& live)
+{
+  if (live.version < cluster.topology.version) return false;
+  const ClusterTopology record = cluster.topology;
+  const size_t declared = cluster.machines.size();
+  // The removal of the other clusters asks for the live members itself.
+  if (mothershipClusterListsItsMachines(cluster))
+  {
+    mothershipDropSeedsWithoutUUID(cluster);
+    const size_t known = cluster.topology.machines.size();
+    mothershipMergeLiveClusterRemoveTopology(cluster.topology, live);
+    const Vector<const ClusterMachine *> found = mothershipMatchDeclaredMachines(cluster.machines, cluster.topology.machines);
+    for (size_t index = known; index < cluster.topology.machines.size(); ++index)
+    {
+      const ClusterMachine& member = cluster.topology.machines[index];
+      if (member.source != ClusterMachineSource::adopted || member.ssh.hostPublicKeyOpenSSH.empty() || std::find(found.begin(), found.end(), &member) != found.end()) continue;
+      mothershipPopulateCleanupMachine(cluster, member, cluster.machines.emplace_back());
+    }
+  }
+  return mothershipTakeMemberAddresses(cluster, live) || !(cluster.topology == record) || cluster.machines.size() != declared;
 }
 
 // The wait between removal's tag sweeps.  Brains are stopped before the
@@ -1323,7 +1410,7 @@ static inline bool mothershipFrozenRemovalIDs(const FreezeProvisioning& report,
 // Brains cannot answer. Without it a refused or unanswered freeze, or an
 // unread live topology, fails removal, except when resuming after a completed
 // DNS teardown: that removal may already have wiped every Brain.
-static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr, bool brainsUnreachable = false)
+static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr, bool brainsUnreachable = false, uint128_t localMember = 0)
 {
   summary = {};
   if (failure)
@@ -1623,7 +1710,65 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
       summary.clearedAdoptedProviderTags += 1;
     }
 
+    summary.wipedMachines.push_back(machine);
     summary.wipedAdoptedMachines += 1;
+  }
+
+  // A member that is none of these machines for certain still has the cluster's
+  // keys and state. So has one of two that have one address and one host key.
+  if (mothershipClusterListsItsMachines(cluster))
+  {
+    Vector<MothershipProdigyClusterMachine> unreached = {}, tried = summary.wipedMachines;
+    for (const MothershipUnwipedMachine& entry : summary.unwipedAdoptedMachines) unreached.push_back(entry.machine);
+    tried.insert(tried.end(), unreached.begin(), unreached.end());
+    const Vector<const ClusterMachine *> found = mothershipMatchDeclaredMachines(tried, cluster.topology.machines);
+    Vector<const ClusterMachine *> missed = {};
+    const Vector<ClusterMachine> everyKey = mothershipMembersUnderEveryKey(cluster.machines, cluster.topology.machines);
+    // The entry of this member that has a twin at its address, or nullptr.
+    const auto withTwinAtItsAddress = [&](const ClusterMachine& member) -> const ClusterMachine * {
+      for (const ClusterMachine& entry : everyKey)
+        if (entry.uuid == member.uuid && std::any_of(everyKey.begin(), everyKey.end(), [&](const ClusterMachine& other) {
+              return other.uuid != member.uuid && mothershipIsSameSSHEndpoint(other.ssh, entry.ssh);
+            })) return &entry;
+      return nullptr;
+    };
+    for (const ClusterMachine& member : cluster.topology.machines)
+      if (member.source == ClusterMachineSource::adopted && (std::find(found.begin(), found.end(), &member) == found.end() || withTwinAtItsAddress(member) != nullptr)) missed.push_back(&member);
+    // Nothing declares the local machine, which was wiped first.
+    if (summary.stoppedLocalMachine && localMember != 0)
+      std::erase_if(missed, [&](const ClusterMachine *member) { return member->uuid == localMember; });
+    const Vector<uint128_t> wiped = mothershipMembersOf(summary.wipedMachines, cluster.topology.machines, unreached);
+    for (const ClusterMachine *member : missed)
+    {
+      MothershipProdigyClusterMachine machine = {};
+      const ClusterMachine *shared = withTwinAtItsAddress(*member);
+      mothershipPopulateCleanupMachine(cluster, shared != nullptr ? *shared : *member, machine);
+      String wipeFailure = {};
+      const ClusterMachine *twin = mothershipMemberWithHostKeyOf(machine, everyKey, wiped);
+      if (twin != nullptr)
+        wipeFailure.snprintf<"the member at {} has the same SSH host key, so Mothership cannot tell which of the two it wiped; make sure that this one is wiped or gone, then run confirmMachineGone"_ctv>(twin->ssh.address);
+      else if (hooks.stopAndWipeAdoptedMachine(cluster, machine, &wipeFailure))
+      {
+        summary.wipedMachines.push_back(machine);
+        summary.wipedAdoptedMachines += 1;
+        continue;
+      }
+      MothershipUnwipedMachine& unwiped = summary.unwipedAdoptedMachines.emplace_back();
+      unwiped.machine = machine;
+      unwiped.failure = wipeFailure;
+    }
+    // Once every member with its host key is wiped, a declared machine that
+    // answered nowhere was only an older address of one of them.
+    const auto keyOf = [](const auto& machine) { return mothershipSSHHostKeyIdentity(machine.ssh.hostPublicKeyOpenSSH); };
+    const Vector<uint128_t> done = mothershipMembersOf(summary.wipedMachines, cluster.topology.machines);
+    std::erase_if(summary.unwipedAdoptedMachines, [&](const MothershipUnwipedMachine& entry) {
+      const std::string key = keyOf(entry.machine);
+      const auto hasKey = [&](const auto& machine) { return keyOf(machine) == key; };
+      const auto& members = cluster.topology.machines;
+      return entry.machine.uuid == 0 && key.empty() == false && std::any_of(members.begin(), members.end(), hasKey) &&
+             std::count_if(cluster.machines.begin(), cluster.machines.end(), hasKey) <= std::count_if(members.begin(), members.end(), hasKey) &&
+             std::all_of(members.begin(), members.end(), [&](const ClusterMachine& member) { return hasKey(member) == false || std::find(done.begin(), done.end(), member.uuid) != done.end(); });
+    });
   }
 
   if (!summary.unwipedAdoptedMachines.empty() || cluster.deploymentMode != MothershipClusterDeploymentMode::remote)

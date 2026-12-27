@@ -117,6 +117,15 @@ public:
   uint64_t pendingControlID = 0;
   std::shared_ptr<uint8_t> connectionLifetime = std::make_shared<uint8_t>(0);
 
+  // The Neuron remembers by address and generation what it told a connection,
+  // and what that one asked for. The next connection often gets the freed
+  // address, so each object starts with a generation that no other one had.
+  NeuronBrainControlStream()
+  {
+    static uint64_t opened = 0;
+    ioGeneration = (++opened << 8) | 1;
+  }
+
   void reset(void) override
   {
     ProdigyArtifactStream::reset();
@@ -1072,6 +1081,7 @@ protected:
       if (asked == false)
       {
         owner->refreshPrivate4();
+        owner->refreshInventoryAddresses();
         if (owner->private4.v4 == 0 || owner->gateway4.v4 == 0)
         {
           arm(retryMs);
@@ -1084,7 +1094,11 @@ protected:
       asked = false;
       uint8_t mac[ETH_ALEN] = {};
       const bool answered = query.answered(owner->gateway4.v4, owner->eth.gateway_mac, mac);
-      if (answered) owner->adoptGatewayMAC(mac);
+      if (answered)
+      {
+        owner->gatewayAnsweredMs = Time::msSinceBoot();
+        owner->adoptGatewayMAC(mac);
+      }
       arm(answered ? intervalMs : retryMs);
     }
   };
@@ -1147,12 +1161,19 @@ protected:
   String serializedIncompleteHardwareProfile;
   MachineHardwareProfile incompleteHardwareProfile;
 
+  enum class DeferredInventoryPart : uint8_t { whole, gpus, ipv6Routes };
+
   struct DeferredHardwareInventoryResult {
 
     MachineHardwareProfile hardware;
     String serializedHardwareProfile;
-    bool gpusOnly = false;
+    DeferredInventoryPart part = DeferredInventoryPart::whole;
   };
+
+  // New addresses wait here for the IPv6 routes that came with them. Until
+  // then every reader of the profile gets the earlier ones.
+  bool inventoryRoutesPending = false;
+  Vector<ProdigyInterfaceAddress> addressesAwaitingRoutes = {};
 
   std::mutex deferredHardwareInventoryMutex;
   std::optional<DeferredHardwareInventoryResult> deferredHardwareInventoryReady;
@@ -3130,6 +3151,11 @@ protected:
     }
   }
 
+  bool collectInterfaceAddresses(Vector<ProdigyInterfaceAddress>& addresses) override
+  {
+    return prodigyCollectInterfaceAddresses(addresses);
+  }
+
   // Whether any interface holds private4, and the private IPv4 addresses that
   // this one holds, in its order. False when they cannot be read.
   virtual bool readInterfacePrivate4(bool& present, Vector<uint32_t>& held)
@@ -3155,7 +3181,7 @@ protected:
   // A DHCP lease can end, or first arrive, while this Neuron runs. The machine
   // binds this address when it dials and asks for this gateway's MAC, so
   // follow the interface. Without a successor, the last known values stay.
-  void refreshPrivate4(void)
+  void refreshPrivate4(void) override
   {
     bool present = false;
     Vector<uint32_t> held;
@@ -3174,6 +3200,39 @@ protected:
     gateway4.is6 = false;
     gateway4.v4 = gateway;
     if (thisBrain != nullptr) thisBrain->noteLocalGatewayChange(previous, gateway);
+  }
+
+  // The master finds this machine, and every other one wraps packets to it, by
+  // the addresses in its inventory. A new inventory would run every probe.
+  void refreshInventoryAddresses(void)
+  {
+    Vector<ProdigyInterfaceAddress> held = {};
+    bool newPrefix6 = false;
+    if (inventoryRoutesPending || hardwareProfile.inventoryComplete == false || collectInterfaceAddresses(held) == false) return;
+    MachineHardwareProfile refreshed = hardwareProfile;
+    if (prodigyRefreshInventoryAddresses(refreshed, held, &newPrefix6) == false) return;
+    basics_log("neuron interface addresses changed ifidx=%d\n", eth.ifidx);
+    // The Brain decides by the captured routes whether peers in a new IPv6
+    // prefix are on this link. The addresses go out together with those.
+    if (newPrefix6 && beginDeferredHardwareInventoryCollection(DeferredInventoryPart::ipv6Routes))
+    {
+      inventoryRoutesPending = true;
+      addressesAwaitingRoutes = std::move(held);
+      return;
+    }
+    hardwareProfile = std::move(refreshed);
+    if (newPrefix6) replaceCapturedIPv6Routes({});
+    republishMachineHardwareProfile("interface-addresses");
+  }
+
+  // Without a capture the Brain goes by the gateway that it has on record.
+  void replaceCapturedIPv6Routes(const Vector<MachineToolCapture>& captures)
+  {
+    Vector<MachineToolCapture>& stored = hardwareProfile.network.captures;
+    stored.erase(std::remove_if(stored.begin(), stored.end(), [](const MachineToolCapture& capture) {
+                   return capture.tool.equal("ip"_ctv) && capture.phase.equal("route-show-ipv6"_ctv);
+                 }), stored.end());
+    for (const MachineToolCapture& capture : captures) if (capture.succeeded) stored.push_back(capture);
   }
 
   // Writes every copy even when the MAC is unchanged: a container whose
@@ -3272,7 +3331,16 @@ protected:
     ProdigyMachineHardwareCollectorOptions options = {};
     options.gpuProbeTimeoutSeconds = 30;
     prodigyCollectGpuInventory(result.hardware.gpus, options);
-    result.gpusOnly = true;
+    result.part = DeferredInventoryPart::gpus;
+    return result;
+  }
+
+  static DeferredHardwareInventoryResult collectDeferredIPv6RoutesResult(void)
+  {
+    DeferredHardwareInventoryResult result = {};
+    result.part = DeferredInventoryPart::ipv6Routes;
+    String output = {};
+    (void)prodigyCaptureRouteTables(true, result.hardware.network.captures, output);
     return result;
   }
 
@@ -3818,13 +3886,14 @@ protected:
     }
   }
 
-  void beginDeferredHardwareInventoryCollection(bool gpusOnly = false)
+  // False if another collection still runs.
+  bool beginDeferredHardwareInventoryCollection(DeferredInventoryPart part = DeferredInventoryPart::whole)
   {
     {
       std::lock_guard<std::mutex> lock(deferredHardwareInventoryMutex);
       if (deferredHardwareInventoryInFlight)
       {
-        return;
+        return false;
       }
 
       deferredHardwareInventoryInFlight = true;
@@ -3835,11 +3904,14 @@ protected:
 
     const bool ownsKernel = ownsMachineKernel();
     const bool acceptUnanswered = deferredHardwareInventoryAcceptsUnansweredProbes(deferredHardwareInventoryRetryAttempts);
-    std::thread([this, ownsKernel, acceptUnanswered, gpusOnly]() mutable {
+    std::thread([this, ownsKernel, acceptUnanswered, part]() mutable {
       DeferredHardwareInventoryResult result = {};
+      result.part = part;
       try
       {
-        result = gpusOnly ? collectDeferredGpuInventoryResult() : collectDeferredHardwareInventoryResult(ownsKernel, acceptUnanswered);
+        result = part == DeferredInventoryPart::gpus         ? collectDeferredGpuInventoryResult()
+                 : part == DeferredInventoryPart::ipv6Routes ? collectDeferredIPv6RoutesResult()
+                                                             : collectDeferredHardwareInventoryResult(ownsKernel, acceptUnanswered);
       } catch (const std::exception& ex)
       {
         basics_log("Neuron deferred hardware inventory threw exception=%s\n", ex.what());
@@ -3880,6 +3952,7 @@ protected:
         PRODIGY_DEBUG_FLUSH();
       }
     }).detach();
+    return true;
   }
 
   // Keep the failed collection with its reason, tell the local Brain, and
@@ -4251,7 +4324,7 @@ protected:
       noteInternetBenchmarkJoined();
       if (prodigyUnansweredToolRun(hardwareProfile.captures, "nvidia-smi"_ctv) != nullptr)
       {
-        beginDeferredHardwareInventoryCollection(true);
+        beginDeferredHardwareInventoryCollection(DeferredInventoryPart::gpus);
       }
       driveDiskWear();
     }
@@ -4340,7 +4413,15 @@ protected:
     }
 
     DeferredHardwareInventoryResult result = std::move(*ready);
-    if (result.gpusOnly)
+    if (result.part == DeferredInventoryPart::ipv6Routes)
+    {
+      inventoryRoutesPending = false;
+      (void)prodigyRefreshInventoryAddresses(hardwareProfile, addressesAwaitingRoutes);
+      replaceCapturedIPv6Routes(result.hardware.network.captures);
+      republishMachineHardwareProfile("interface-addresses");
+      return true;
+    }
+    if (result.part == DeferredInventoryPart::gpus)
     {
       basics_log("neuron late gpu inventory gpus=%llu\n", (unsigned long long)result.hardware.gpus.size());
       if (result.hardware.gpus.empty() == false)

@@ -1642,6 +1642,14 @@ static void testServingRecordFollowsTheSingleHolder(TestSuite& suite, StreamingT
   silent.neuron.connected = true;
   brain.reconcileAllSingleHolderServices();
 
+  // A lone Brain that hears nobody may be the one that is cut off.
+  const auto heard = std::exchange(brain.loneBrainHearsMachinesSinceMs, 0);
+  lose(silent, grace + 1);
+  settle();
+  suite.expect(named() == oldUUID && holder() == oldUUID && client.only(old) && record().revision == revision,
+               "lone_brain_in_doubt_keeps_the_client_role");
+  brain.loneBrainHearsMachinesSinceMs = 1; // its own network is fine
+
   // It returns after it has lost the role and before the record moved.
   lose(silent, grace + 1);
   suite.expect(client.ports.empty() && holder() == 0, "long_stream_loss_ends_the_clients_first");
@@ -1758,6 +1766,7 @@ static void testServingRecordFollowsTheSingleHolder(TestSuite& suite, StreamingT
                "member_that_recovers_does_not_take_the_role_back");
   suite.expect(client.mostAtOnce == 1, "client_never_has_two_members");
   brain.mesh->stopSubscription(service, &client, SubscriptionNature::all, false);
+  brain.loneBrainHearsMachinesSinceMs = heard;
 }
 
 // A member's store is stale. Its group has a settled record, which has no room

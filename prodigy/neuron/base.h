@@ -5,6 +5,7 @@
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/machine.hardware.types.h>
 #include <prodigy/runtime.environment.h>
+#include <prodigy/peer.address.helpers.h>
 #ifdef __linux__
 #include <ebpf/program.h>
 #include <prodigy/neuron/fleet.routing.h>
@@ -234,6 +235,7 @@ public:
   String metro;
   IPAddress private4;
   IPAddress gateway4;
+  int64_t gatewayAnsweredMs = 0; // since boot
   String kernel;
   String osID;
   String osVersionID;
@@ -407,6 +409,9 @@ public:
     (void)service;
     (void)advertisement;
   }
+
+  // Looks again which address this machine has.
+  virtual void refreshPrivate4(void) {}
 
   virtual void ensureMetricsTickQueued(void)
   {
@@ -616,6 +621,8 @@ public:
   virtual bool hasPendingStartupPairings(uint128_t) const { return false; }
 
 
+  // The addresses that this machine's interfaces hold now. False when unknown.
+  virtual bool collectInterfaceAddresses(Vector<ProdigyInterfaceAddress>&) { return false; }
   virtual uint32_t readyPrivateOverlayInterfaceIndex() const { return 0; }
   virtual uint32_t readyPrivateOverlayMTU() const { return 0; }
 

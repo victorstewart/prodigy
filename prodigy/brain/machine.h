@@ -82,6 +82,11 @@ public:
   Machine *machine = nullptr;
   bool connected = false;
   bool hadSuccessfulConnection = false;
+  // Dials since this Neuron last registered.
+  uint32_t dialsUnanswered = 0;
+  // When this machine last answered, in milliseconds since boot. It outlasts
+  // the connection.
+  int64_t heardMs = 0;
   // Why this transport generation is being reset (the first cause recorded
   // wins) and the code path that reset it; logged with the reset and cleared
   // for the next generation.

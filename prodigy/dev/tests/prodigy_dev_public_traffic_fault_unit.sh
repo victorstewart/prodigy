@@ -115,7 +115,7 @@ on_worker = target == 0xc5 and up is not None
 def answer(client, at, connection_age):
     """pong, unexpected (another container), or how the request failed."""
     if not lasting:
-        if scenario == 'fresh-fails' and client == 2 and 0 <= at - fault - (65000 if up else 6000) < 400: return 'connect'
+        if scenario == 'fresh-fails' and client == 2 and 0 <= at - (up + 25000 if up else fault + 6000) < 400: return 'connect'
         if up and events['down'] <= at < up + 4000 and client == 0: return 'timeout'
         return 'unexpected'
     if scenario == 'never-pinned' and client == 3: return 'unexpected'
@@ -283,7 +283,7 @@ expect_pass worker-link good
 expect_line '^PUBLIC_TRAFFIC name=elsewhere kind=lasting clients=4 .* failed=0 '
 expect_line '^PUBLIC_TRAFFIC name=worker kind=lasting clients=4 .* failed=0 '
 expect_line '^PUBLIC_TRAFFIC_ASSERT success fault=worker-link machine=5 streamRenewedAfterMs=[1-9][0-9]*$'
-grep -Fxq "faultTestCluster link 5 40000 0 0 0" "${unit_state}/commands"
+grep -Fxq "faultTestCluster link 5 36000 0 0 0" "${unit_state}/commands"
 expect_fail worker-link bad-placement "${not_reached} no worker but the ingress machine"
 expect_fail worker-link stream-lives "${not_reached} the worker's control stream outlived the link fault"
 expect_fail worker-link lasting-breaks "the elsewhere clients: an established connection broke"

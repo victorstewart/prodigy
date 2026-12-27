@@ -1591,6 +1591,29 @@ int main(void)
         "blocking_ssh_socket_rejects_hostname");
     suite.expect(fd == -1, "blocking_ssh_socket_rejects_hostname_without_fd");
     suite.expect(errno == EINVAL, "blocking_ssh_socket_rejects_hostname_reason");
+    suite.expect(prodigyOpenNumericConnectedSocket("fe80::1%nosuchif0"_ctv, 22, fd) == false && fd == -1, "blocking_ssh_socket_rejects_an_unknown_interface");
+
+    // This machine answers at a link-local address of its own, if it has one.
+    Vector<ProdigyInterfaceAddress> held = {};
+    (void)prodigyCollectInterfaceAddresses(held);
+    const auto own = std::find_if(held.begin(), held.end(), [](const auto& entry) { return prodigyAddressIsLinkLocal6(entry.address); });
+    if (own != held.end())
+    {
+      const int listener = ::socket(AF_INET6, SOCK_STREAM, 0);
+      struct sockaddr_in6 bound = {};
+      socklen_t length = sizeof(bound);
+      bound.sin6_family = AF_INET6;
+      std::memcpy(&bound.sin6_addr, own->address.v6, 16);
+      bound.sin6_scope_id = own->index;
+      const bool listening = ::bind(listener, reinterpret_cast<struct sockaddr *>(&bound), sizeof(bound)) == 0 && ::listen(listener, 1) == 0 &&
+          ::getsockname(listener, reinterpret_cast<struct sockaddr *>(&bound), &length) == 0;
+      String address = {}, scoped = {};
+      (void)ClusterMachine::renderIPAddressLiteral(own->address, address);
+      scoped.snprintf<"{}%{}"_ctv>(address, own->interface);
+      suite.expect(listening && prodigyOpenNumericConnectedSocket(scoped, ntohs(bound.sin6_port), fd), "blocking_ssh_socket_reaches_a_link_local_address");
+      if (fd >= 0) ::close(fd);
+      ::close(listener);
+    }
   }
   String failure;
 
