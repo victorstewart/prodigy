@@ -35,6 +35,8 @@ SHARED4 = '192.88.99.0/24'  # public, and nobody's: the retired 6to4 relays had 
 CLIENTS4 = '192.88.99.80', 7400
 STORE, FRONT = 'FleetProbeStore', 'FleetProbeFront'
 CORES = 4
+# What Prodigy keeps of each machine for itself (ProdigyMachineReservedResources).
+RESERVED_CORES, RESERVED_MEMORY_MB = 2, 4096
 CONNECTIONS = {'home': (60, 300), 'east': (20, 100), 'west': (80, 200)}  # round trip in ms, and who gets clients first
 TESTS = pathlib.Path(__file__).resolve().parent
 REPOSITORY = TESTS.parents[2]
@@ -68,7 +70,7 @@ class Mothership:
             log.seek(0)
             output = log.read()
         with open(self.evidence / 'commands.jsonl', 'a') as receipts:
-            print(json.dumps({'command': arguments, 'status': status, 'startedMs': int(started * 1000), 'endedMs': int(time.time() * 1000)}),
+            print(json.dumps({'command': [*map(str, arguments)], 'status': status, 'startedMs': int(started * 1000), 'endedMs': int(time.time() * 1000)}),
                   file=receipts)
         if check and status != 0:
             raise Failure(f'{arguments[0]} failed ({status}): {output[-2000:]}')
@@ -82,7 +84,7 @@ class Cluster:
             'name': name, 'deploymentMode': 'test', 'nBrains': brains,
             'machineSchemas': [{'schema': 'fleet-machine', 'kind': 'vm', 'vmImageURI': 'test://virtual-datacenter'}],
             'bgp': {'enabled': True}, 'sharedCpuOvercommit': 2,
-            'test': {'machineCount': machines, 'machineLogicalCores': CORES, 'machineMemoryMB': 4096, 'machineStorageMB': 8192,
+            'test': {'machineCount': machines, 'machineLogicalCores': CORES, 'machineMemoryMB': RESERVED_MEMORY_MB + 4096, 'machineStorageMB': 8192,
                      'storageDeviceCount': 1, 'storageDeviceMB': 2048,
                      'brainBootstrapFamily': 'private6', 'enableFakeIpv4Boundary': False}}), timeout=300)
         workspace = re.search(r'test workspaceRoot=(\S+)', output)
@@ -291,7 +293,7 @@ class Qualification:
         self.mothership('deploy', target, f'@{path}', self.image, f'--wait={timeout}', timeout=timeout + 30)
 
     def store_plan(self, grows):
-        plan = json.loads(self.shell('prodigy_dev_fleet_probe_store_plan', STORE, self.architecture, CORES))
+        plan = json.loads(self.shell('prodigy_dev_fleet_probe_store_plan', STORE, self.architecture, CORES - RESERVED_CORES))
         if not grows:
             del plan['verticalScalers']
         return plan
@@ -527,7 +529,7 @@ def main():
         for phase in PHASES[:PHASES.index(last) + 1]:
             print(f'---- {phase}: {getattr(run, phase).__doc__}', flush=True)
             getattr(run, phase)()
-        run.settled(list(run.fleet.clusters), 60, 'every copy ends up the same')
+        run.settled(['home'] if last == 'home' else list(run.fleet.clusters), 60, 'every copy ends up the same')
     except Failure as failure:
         run.expect(False, str(failure))
     finally:

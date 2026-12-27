@@ -7,9 +7,11 @@
 # cluster that can be reached has room: its CPU rule always fires, and its
 # members already count as large as the largest machine. That needs shared CPUs
 # with "sharedCpuOvercommit": 2 in the cluster request, three machines with at
-# least 4 cores, and room on each for two members and a front.
+# least 4 cores, of which Prodigy keeps 2, and room on each for two members and
+# a front.
 
 # prodigy_dev_fleet_probe_store_plan APPLICATION ARCHITECTURE MACHINE_CORES
+# MACHINE_CORES are those that a machine has for applications.
 prodigy_dev_fleet_probe_store_plan() {
   jq -n --arg name "$1" --arg architecture "$2" --argjson cores "$3" '
     {name:$name,

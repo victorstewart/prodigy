@@ -674,21 +674,23 @@ enum class NeuronTopic : uint16_t {
   // container's encapsulation table reaches it, and says nothing before that.
   // A question ends with the connection that carried it.
   pairingForwarding = 100,
+  // 101 to 103 are for changes that were numbered before these and merge after
+  // them.
   // Brain -> Neuron: one ProdigyFleetRouting{4}, whole each time; only to a
   // Neuron running the Brain's own bundle. Neuron -> Brain: generation(8) once
   // the host programs hold it, before which no pairing with another cluster is
   // announced to a container on that machine.
-  fleetRouting = 101,
+  fleetRouting = 104,
   // Brain -> Neuron: containerUUID(16) body{4}, the body of
   // ContainerTopic::fleetClusters, under the same rule.
-  fleetClusters = 102,
+  fleetClusters = 105,
   // Neuron -> Brain: containerUUID(16) body{4}, the body of
   // ContainerTopic::cousinProgress, only once this connection's Brain sent
   // fleetRouting.
-  cousinProgress = 103,
+  cousinProgress = 106,
   // Neuron -> Brain, only once this connection's Brain sent fleetRouting: the
   // prefixes this machine announces over established BGP sessions now.
-  fleetAnnouncing = 104
+  fleetAnnouncing = 107
 };
 
 enum class ContainerTopic : uint16_t {
