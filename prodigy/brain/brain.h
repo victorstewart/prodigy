@@ -36420,6 +36420,29 @@ public:
     return false;
   }
 
+  // A machine counts against the budget of its schema until the provider has
+  // deleted it. Only its cluster record names that schema, not its Machine.
+  static void noteRetiredMachineSchema(ClusterMachine& identity, const ClusterMachine& record)
+  {
+    if (!identity.cloud.schema.empty() || record.cloud.schema.empty() || record.source != ClusterMachineSource::created ||
+        identity.source != ClusterMachineSource::created || identity.cloud.cloudID.empty() ||
+        !identity.cloud.cloudID.equals(record.cloud.cloudID)) return;
+    identity.cloud.schema = record.cloud.schema;
+    identity.cloud.providerMachineType = record.cloud.providerMachineType;
+    identity.vmImageURI = record.vmImageURI;
+    identity.lifetime = record.lifetime;
+    identity.kind = record.kind;
+  }
+
+  void noteRetiredMachineSchema(ClusterMachine& identity)
+  {
+    ClusterTopology topology = {};
+    if (loadAuthoritativeClusterTopology(topology))
+      for (const ClusterMachine& record : topology.machines) noteRetiredMachineSchema(identity, record);
+    for (const auto& operation : masterAuthorityRuntimeState.pendingAddMachinesOperations)
+      for (const ClusterMachine& record : operation.plannedTopology.machines) noteRetiredMachineSchema(identity, record);
+  }
+
   static bool mergeRetiredMachineIdentity(
       RetiredMachineIdentity& retirement,
       const ClusterMachine& candidateIdentity)
@@ -36436,7 +36459,8 @@ public:
     // Created is always recorded explicitly. Provider inventory snapshots carry
     // the adopted default, so one of those cannot undo it.
     if (candidateIdentity.source == ClusterMachineSource::created) identity.source = candidateIdentity.source;
-    identity.lifetime = candidateIdentity.lifetime;
+    // What a schema bought keeps the lifetime that the schema names.
+    if (identity.cloud.schema.empty()) identity.lifetime = candidateIdentity.lifetime;
     identity.isBrain = identity.isBrain || candidateIdentity.isBrain;
     if (identity.uuid == 0)
     {
@@ -36466,6 +36490,7 @@ public:
     {
       prodigyAppendUniqueClusterMachinePeerAddress(identity.peerAddresses, address);
     }
+    noteRetiredMachineSchema(identity, candidateIdentity);
     return true;
   }
 
@@ -37216,6 +37241,7 @@ public:
     {
       retiredMachineIdentities.erase(matchedID);
     }
+    noteRetiredMachineSchema(merged.machine);
     merged.id = identityID;
     merged.evacuationComplete = matched && evacuationComplete;
     merged.destroyRequired = merged.destroyRequired ||

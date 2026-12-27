@@ -25405,6 +25405,25 @@ static void testLostManagedBrainIsReplacedOnceItsRetirementSettles(TestSuite& su
     for (int tick = 0; tick < 5; ++tick) { f.lifecycleTick(); f.brain.settleRetiredMachineIdentities(); }
     suite.expect(f.iaas.spinCalls == 1, "lost_brain_is_bought_once");
   }
+  // Its place in the budget stays taken until the provider has deleted it, also
+  // under a master that has only the journal.
+  {
+    LostManagedBrainFixture f;
+    f.brain.authoritativeTopology.machines.push_back(f.member(f.lostMachine.uuid, f.lostMachine.cloudID, "10.6.0.10"_ctv));
+    const bool lost = f.lose();
+    std::erase_if(f.brain.authoritativeTopology.machines, [&](const ClusterMachine& machine) { return machine.uuid == f.lostMachine.uuid; });
+    ProdigyMachineRetirementJournal journal = {};
+    const bool journaled = f.brain.decodeMachineRetirementJournal(f.brain.masterAuthorityRuntimeState, journal) && journal.retirements.size() == 1 &&
+        f.brain.managedMachineSchemaMatchesClusterMachine(journal.retirements.front().machine, f.brain.masterAuthorityRuntimeState.machineSchemas.front());
+    const auto used = [&] {
+      uint64_t machines = 0, brains = 0;
+      return f.brain.managedMachineSchemaUsage(f.brain.authoritativeTopology, f.brain.masterAuthorityRuntimeState.machineSchemas.front(), machines, brains)
+          ? machines : UINT64_MAX;
+    };
+    const uint64_t before = used();
+    f.brain.retiredMachineIdentities[f.retirementID].destroySucceeded = true;
+    suite.expect(lost && journaled && before == 3 && used() == 2, "retired_machine_holds_its_budget_until_it_is_deleted");
+  }
   // Whatever held the replacement when the retirement settled, the lifecycle
   // timer buys it once that has passed.
   struct Hold { const char *name; std::function<void(LostManagedBrainFixture&, bool)> apply; };
