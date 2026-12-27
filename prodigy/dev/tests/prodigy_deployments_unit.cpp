@@ -322,6 +322,12 @@ public:
   const Machine *relocationSpare = nullptr;
   const Machine *secondRelocationSpare = nullptr;
   uint32_t relocationPreparations = 0;
+  bool openMemberMove = false;
+  bool acceptMemberMove = false;
+  const ProdigyStatefulServingAuthority *memberRelocation(uint64_t) const override
+  {
+    return openMemberMove ? &servingDecision : nullptr;
+  }
   bool statefulServingResourceObservationSupported(const Machine *machine) const override
   {
     return machine && (machine == relocationSpare || machine == secondRelocationSpare);
@@ -329,7 +335,7 @@ public:
   bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&) override
   {
     ++relocationPreparations;
-    return false;
+    return acceptMemberMove;
   }
 
   StatefulServingResourceAdjustmentAdmission servingResourceAdmission = StatefulServingResourceAdjustmentAdmission::ready;
@@ -6136,6 +6142,46 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.plan.config.storageMB == prodigyContainerStorageLoopMinimumDeviceMB + 128 &&
                      f.reported("stateful.verticalCeiling") && f.brain.servingResourceCalls == 1,
                  "saturated_resource_without_a_possible_group_does_not_block_the_others");
+  }
+
+  {
+    Fixture f(suite);
+    auto& store = f.deployment;
+    store.plan.moveConstructively = true;
+    f.machines[0].state = MachineState::updatingOS;
+    f.brain.relocationSpare = &f.machines[3];
+    MachineConfig spare = {};
+    spare.slug = f.machines[3].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(spare.slug, spare);
+    auto drain = [&] {
+      store.relocateDrainedMembers({f.existing[0]});
+      return store.generateReport().rolloutHold;
+    };
+    const String refused = drain();
+    suite.expect(f.ready && stringContains(refused, "member relocation preparation refused") &&
+                     drain().equal(refused) && f.brain.relocationPreparations == 2,
+                 "drain_retries_and_reports_a_refused_member_move_once");
+    store.state = DeploymentState::deploying;
+    suite.expect(stringContains(drain(), "store is not running") && f.brain.relocationPreparations == 2,
+                 "drain_reports_a_store_that_is_not_running");
+    store.state = DeploymentState::running;
+    ApplicationDeployment waiting = {};
+    store.next = &waiting;
+    suite.expect(stringContains(drain(), "another version") && f.brain.relocationPreparations == 2,
+                 "drain_reports_a_waiting_version");
+    store.next = nullptr;
+    f.brain.openMemberMove = true;
+    suite.expect(stringContains(drain(), "member move is already open") && f.brain.relocationPreparations == 2,
+                 "drain_reports_an_open_move");
+    f.brain.openMemberMove = false;
+    f.brain.acceptMemberMove = true;
+    suite.expect(!stringContains(drain(), "drain waits") && f.brain.relocationPreparations == 3,
+                 "drain_drops_the_hold_when_the_move_starts");
+    f.brain.acceptMemberMove = false;
+    drain();
+    f.machines[0].state = MachineState::healthy;
+    suite.expect(!stringContains(store.generateReport().rolloutHold, "drain waits"),
+                 "drain_drops_the_hold_when_the_machine_returns");
   }
 
   {

@@ -8059,29 +8059,80 @@ public:
     return reason;
   }
 
+  // Keep the last refusal per store and draining machine. Concurrent drains
+  // must not clear one another's reasons or log the same wait on each poll.
+  bytell_hash_map<uint128_t, String> memberDrainHolds;
+
+  void reportMemberDrainHolds(DeploymentStatusReport& report)
+  {
+    for (auto it = memberDrainHolds.begin(); it != memberDrainHolds.end();)
+    {
+      const bool waiting = std::any_of(containers.begin(), containers.end(), [&](const ContainerView *member) {
+        const Machine *machine = member ? member->machine : nullptr;
+        return machine && machine->uuid == it->first && !member->processLost &&
+            (machine->state == MachineState::updatingOS || machine->state == MachineState::decommissioning);
+      });
+      if (!waiting)
+      {
+        it = memberDrainHolds.erase(it);
+        continue;
+      }
+      if (report.rolloutHold.size() + 2 + it->second.size() <= 4096)
+      {
+        if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+        report.rolloutHold.append(it->second);
+      }
+      ++it;
+    }
+  }
+
   // One member at a time leaves a drained machine. It serves on until its
   // replacement has taken over, and the next drain check moves the next one.
   void relocateDrainedMembers(const Vector<ContainerView *>& members)
   {
+    if (members.empty()) return;
+    const uint128_t machineUUID = members.front()->machine->uuid;
+    const std::weak_ptr<uint8_t> alive = lifetime;
+    String reason = {};
     for (ContainerView *member : members)
     {
-      if (!statefulRefusalMovesMember() || thisBrain->memberRelocation(plan.config.deploymentID()) ||
-          state != DeploymentState::running || previous || next || failedVersionsHoldMembers())
+      if (!containers.contains(member)) continue;
+      member->drainAwaitingCapacity = false;
+      if (!statefulRefusalMovesMember()) reason.assign("the plan does not allow constructive member moves"_ctv);
+      else if (thisBrain->memberRelocation(plan.config.deploymentID())) reason.assign("a member move is already open"_ctv);
+      else if (state != DeploymentState::running) reason.assign("the store is not running"_ctv);
+      else if (previous || next) reason.assign("another version is pending"_ctv);
+      else if (failedVersionsHoldMembers()) reason.assign("a failed version still holds members"_ctv);
+      else if (Machine *destination = relocationDestination(member))
       {
-        member->drainAwaitingCapacity = false;
-        continue;
+        clearMemberMoveCapacity();
+        const bool prepared = thisBrain->prepareMemberRelocations(this, member, destination, plan.config, {});
+        if (alive.expired()) return;
+        if (prepared) reason.clear();
+        else reason.assign("member relocation preparation refused"_ctv);
+        break;
       }
-      Machine *destination = relocationDestination(member);
-      member->drainAwaitingCapacity = destination == nullptr;
-      if (!destination)
+      else
       {
+        // The capacity owner reports its own detailed hold.
+        member->drainAwaitingCapacity = true;
         requestMemberMoveCapacity();
-        return;
+        if (alive.expired()) return;
+        break;
       }
-      clearMemberMoveCapacity();
-      (void)thisBrain->prepareMemberRelocations(this, member, destination, plan.config, {});
+    }
+    if (reason.empty())
+    {
+      memberDrainHolds.erase(machineUUID);
       return;
     }
+    String uuid = {}, line = {};
+    uuid.assignItoh(machineUUID);
+    line.snprintf<"machine {} drain waits: {}"_ctv>(uuid, reason);
+    String& hold = memberDrainHolds[machineUUID];
+    if (hold.equal(line)) return;
+    hold = std::move(line);
+    basics_log("deployment %llu %s\n", (unsigned long long)plan.config.deploymentID(), hold.c_str());
   }
 
   // Move one member whose in-place step was refused to a machine where the
@@ -16299,6 +16350,7 @@ public:
       }
     }
     const std::weak_ptr<uint8_t> alive = lifetime;
+    if (leaveByRelocation.empty()) memberDrainHolds.erase(machine->uuid);
     relocateDrainedMembers(leaveByRelocation);
     if (alive.expired()) co_return;
 
@@ -23898,6 +23950,7 @@ public:
     }
     reportLaunchHold(report, credentialHold, credentialHoldSinceMs);
     reportLaunchHold(report, launchRecordHold, launchRecordHoldSinceMs);
+    reportMemberDrainHolds(report);
     // Preserve every previously visible approval count when the 4096-byte
     // report cannot fit all the per-member details alongside existing holds.
     const auto holdSize = report.rolloutHold.size();
