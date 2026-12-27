@@ -64,6 +64,14 @@ public:
   // then, or once deadlineMs has passed. If the replacement is revoked first,
   // the retiring pairing is in ordinary use again.
   virtual void pairingHandover(uint128_t retiring, uint128_t replacement, uint32_t deadlineMs) {}
+  // Sent only after declareClientHandover(), once no router sends new flows to
+  // this copy and before it is stopped. Move the quiet clients to the other
+  // copies, about perSecond of them a second, and keep serving the rest. Tell
+  // Prodigy how many are left with reportClientHandover(); zero ends the
+  // handover. beginShutdown() follows then, or once remainingMs has passed.
+  // It is sent again, with the time left, when the pace changes or the Neuron
+  // connection is new. With remainingMs zero this copy stays: move no more.
+  virtual void clientHandover(uint32_t perSecond, uint32_t remainingMs) {}
 };
 
 class NeuronHubSingleHolderState {
@@ -177,9 +185,14 @@ private:
   bool neuronAcceptsPairingHandover = false;
   bool pairingHandoverDeclared = false;
   bool pairingHandoverDeclarationSent = false;
+  bool neuronAcceptsClientHandover = false;
+  bool clientHandoverDeclared = false;
+  bool clientHandoverDeclarationSent = false;
 
   void forgetNeuronCapabilities(void)
   {
+    neuronAcceptsClientHandover = false;
+    clientHandoverDeclarationSent = false;
     neuronAcceptsPairingHandover = false;
     pairingHandoverDeclarationSent = false;
     neuronAcceptsApplicationMetrics = false;
@@ -224,6 +237,14 @@ private:
     if (pairingHandoverDeclared == false || pairingHandoverDeclarationSent ||
         prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot) == false) return;
     if (neuronAcceptsPairingHandover) pairingHandoverDeclarationSent = queueEmptyFrame(ContainerTopic::pairingHandover);
+    else if (neuronCapabilitiesAsked == false) neuronCapabilitiesAsked = queueEmptyFrame(ContainerTopic::ping);
+  }
+
+  void sendClientHandoverDeclaration(void)
+  {
+    if (clientHandoverDeclared == false || clientHandoverDeclarationSent ||
+        prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot) == false) return;
+    if (neuronAcceptsClientHandover) clientHandoverDeclarationSent = queueEmptyFrame(ContainerTopic::clientHandover);
     else if (neuronCapabilitiesAsked == false) neuronCapabilitiesAsked = queueEmptyFrame(ContainerTopic::ping);
   }
 
@@ -402,6 +423,7 @@ private:
     sendCredentialFailures();
     sendApplicationMetricsOffer();
     sendPairingHandoverDeclaration();
+    sendClientHandoverDeclaration();
 
     if (prodigyNeuronHubShouldFlushBufferedNeuronFrames(
             prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot),
@@ -635,6 +657,27 @@ public:
     String payload = {};
     ProdigyWire::Writer(payload).u128(retiring);
     return queuePackedFrame(ContainerTopic::pairingHandover, payload);
+  }
+
+  // Tell Prodigy that this container can hand its clients over before it stops
+  // (NeuronHubDispatch::clientHandover). Call it once; every new Neuron
+  // connection hears it again. Without it a planned stop goes straight to
+  // beginShutdown().
+  void declareClientHandover(void)
+  {
+    clientHandoverDeclared = true;
+    sendClientHandoverDeclaration();
+  }
+
+  // How many clients of this copy are left to move. Zero lets Prodigy stop it.
+  // Report about once a second while a handover runs.
+  bool reportClientHandover(uint32_t remaining)
+  {
+    // Lost with the connection it was asked on; the next one asks again.
+    if (clientHandoverDeclarationSent == false) return true;
+    String payload = {};
+    ProdigyWire::Writer(payload).u32(remaining);
+    return queuePackedFrame(ContainerTopic::clientHandover, payload);
   }
 
   // Answers applicationMetricsRequested. Returns false if a metric is
@@ -975,6 +1018,11 @@ public:
             neuronAcceptsPairingHandover = true;
             sendPairingHandoverDeclaration();
           }
+          if ((capabilities & ProdigyNeuronCapabilityClientHandover) != 0)
+          {
+            neuronAcceptsClientHandover = true;
+            sendClientHandoverDeclaration();
+          }
           break;
         }
       case ContainerTopic::pairingHandover:
@@ -982,6 +1030,13 @@ public:
           ProdigyPairingHandover notice = {};
           if (prodigyDecodePairingHandover(args, uint64_t(terminal - args), notice))
             target->pairingHandover(notice.retiring, notice.replacement, notice.deadlineMs);
+          break;
+        }
+      case ContainerTopic::clientHandover:
+        {
+          uint32_t perSecond = 0, remainingMs = 0;
+          ProdigyWire::Reader reader(args, uint64_t(terminal - args));
+          if (reader.u32(perSecond) && reader.u32(remainingMs)) target->clientHandover(perSecond, remainingMs);
           break;
         }
       case ContainerTopic::applicationMetrics:

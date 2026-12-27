@@ -58023,7 +58023,8 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
     if (ContainerTopic(frame->topic) == ContainerTopic::pong && frame->terminal() - frame->args == 8) memcpy(&capabilities, frame->args, 8);
   });
   suite.expect(capabilities == (ProdigyNeuronCapabilityCredentialFailing | ProdigyNeuronCapabilityApplicationMetrics |
-                                ProdigyNeuronCapabilityPairingHandover), "neuron_pong_names_its_capabilities");
+                                ProdigyNeuronCapabilityPairingHandover | ProdigyNeuronCapabilityClientHandover),
+               "neuron_pong_names_its_capabilities");
 
   report("token"_ctv, 7);
   report("token"_ctv, 7);
@@ -58199,6 +58200,129 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
   confirmation.append(reinterpret_cast<const uint8_t *>(&retiring), sizeof(retiring));
   send(ContainerTopic::pairingHandover, confirmation);
   suite.expect(handoverAnswers(true) == 1, "neuron_relays_a_handover_confirmation");
+
+  // Client handover: the Neuron answers every question of the Brain, owns the
+  // clock, and speaks to the container only about a handover that runs.
+  using HandoverState = ProdigyClientHandover::State;
+  ProdigyContainerClientHandover& clients = container->clientHandover;
+  struct ClientHandoverFrames {
+    uint32_t count = 0, first = 0, second = 0;
+  };
+  auto clientHandoverAnswers = [&]() {
+    ClientHandoverFrames answers = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::clientHandover ||
+          !ProdigyIngressValidation::validateNeuronPayloadForBrain(frame->topic, frame->args, frame->terminal())) return;
+      uint8_t *args = frame->args;
+      uint128_t uuid = 0;
+      uint8_t state = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, state);
+      Message::extractArg<ArgumentNature::fixed>(args, answers.second);
+      answers.first = state;
+      answers.count += uuid == container->plan.uuid;
+    });
+    return answers;
+  };
+  auto clientHandoverRequests = [&]() {
+    ClientHandoverFrames requests = {};
+    forEachMessageInBuffer(container->wBuffer, [&](Message *frame) {
+      if (ContainerTopic(frame->topic) != ContainerTopic::clientHandover) return;
+      ProdigyWire::Reader reader(frame->args, uint64_t(frame->terminal() - frame->args));
+      requests.count += reader.u32(requests.first) && reader.u32(requests.second);
+    });
+    return requests;
+  };
+  uint32_t answered = 0, requested = 0;
+  // One more answer of this content, and as many new frames to the container.
+  auto clientHandoverAnswered = [&](HandoverState state, uint32_t remaining, uint32_t newRequests) {
+    const ClientHandoverFrames answers = clientHandoverAnswers();
+    const bool matches = answers.count == answered + 1 && answers.first == uint32_t(state) && answers.second == remaining &&
+        clientHandoverRequests().count == requested + newRequests;
+    answered = answers.count;
+    requested = clientHandoverRequests().count;
+    return matches;
+  };
+  auto askClients = [&](uint32_t perSecond, uint32_t limitMs) {
+    neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::clientHandover, container->plan.uuid, perSecond, limitMs));
+  };
+  auto reportClients = [&](uint32_t remaining) {
+    String payload = {};
+    ProdigyWire::Writer(payload).u32(remaining);
+    send(ContainerTopic::clientHandover, payload);
+  };
+  const pid_t containerProcess = std::exchange(container->pid, 4242);
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_that_hands_no_clients_over");
+  askClients(200, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0) && clients.startedAtMs == 0,
+               "neuron_begins_no_handover_that_the_container_did_not_declare");
+  send(ContainerTopic::clientHandover, String {});
+  suite.expect(clients.declared && clientHandoverAnswers().count == answered && clientHandoverRequests().count == 0,
+               "neuron_notes_that_a_container_hands_its_clients_over");
+  reportClients(7);
+  suite.expect(clientHandoverAnswers().count == answered, "neuron_drops_a_client_count_nobody_asked_for");
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::running, ProdigyClientHandover::uncounted, 0) && clients.startedAtMs == 0,
+               "neuron_begins_no_handover_for_a_question");
+  askClients(200, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::running, ProdigyClientHandover::uncounted, 1) &&
+                   clientHandoverRequests().first == 200 && clientHandoverRequests().second > 59'000 &&
+                   clientHandoverRequests().second <= 60'000,
+               "neuron_passes_the_handover_to_the_container");
+  reportClients(7);
+  suite.expect(clientHandoverAnswered(HandoverState::running, 7, 0), "neuron_relays_the_clients_that_are_left");
+  reportClients(7);
+  suite.expect(clientHandoverAnswers().count == answered, "neuron_relays_an_unchanged_client_count_once");
+  // A repeated request, also from a new master, never prolongs the handover.
+  clients.startedAtMs -= 20'000;
+  const int64_t startedAtMs = clients.startedAtMs;
+  askClients(200, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::running, 7, 0) && clients.startedAtMs == startedAtMs,
+               "neuron_keeps_the_clock_of_a_repeated_handover");
+  askClients(400, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::running, 7, 1) && clientHandoverRequests().first == 400 &&
+                   clientHandoverRequests().second <= 40'000 && clientHandoverRequests().second > 39'000,
+               "neuron_passes_a_new_pace_with_the_time_left");
+  // The container declares on every connection, and may not have read the
+  // request on the last one.
+  send(ContainerTopic::clientHandover, String {});
+  suite.expect(clientHandoverRequests().count == requested + 1 && clientHandoverRequests().first == 400 &&
+                   clientHandoverRequests().second <= 40'000 && clientHandoverAnswers().count == answered,
+               "neuron_repeats_a_running_handover_on_a_new_connection");
+  requested = clientHandoverRequests().count;
+  clients.startedAtMs -= 60'000;
+  askClients(400, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::expired, 7, 0), "neuron_says_that_the_time_has_passed");
+  send(ContainerTopic::clientHandover, String {});
+  suite.expect(clientHandoverRequests().count == requested, "neuron_does_not_repeat_an_expired_handover");
+  // The copy stays after all: it hears so once, and could be asked anew.
+  askClients(0, 0);
+  suite.expect(clientHandoverRequests().count == requested + 1 && clientHandoverRequests().first == 0 && clientHandoverRequests().second == 0 &&
+                   clientHandoverAnswers().count == answered && clients.declared && clients.startedAtMs == 0,
+               "neuron_cancels_a_handover");
+  askClients(0, 0);
+  requested += 1;
+  suite.expect(clientHandoverRequests().count == requested, "neuron_cancels_a_handover_once");
+  askClients(200, 60'000);
+  (void)clientHandoverAnswered(HandoverState::running, ProdigyClientHandover::uncounted, 1);
+  reportClients(0);
+  suite.expect(clientHandoverAnswered(HandoverState::done, 0, 0), "neuron_relays_that_no_client_is_left");
+  // One that lost its connection for good, or that is stopping, cannot hear.
+  container->controlAbsentSinceMs = clients.startedAtMs - 60'000;
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_without_a_connection");
+  container->controlAbsentSinceMs = 0;
+  container->pendingDestroy = true;
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_that_is_stopping");
+  container->pendingDestroy = false;
+  container->pid = 0;
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_between_restarts");
+  container->pid = containerProcess;
+  clients = {};
+
   container->pendingSend = false;
   container->pendingSendBytes = 0;
   container->isFixedFile = containerFixedFile;

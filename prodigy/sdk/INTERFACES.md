@@ -294,6 +294,7 @@ Topic values:
 - `43`: `applicationMetrics` (offered and answered by the C++ SDK only so far; no other SDK offers it, so its Neuron never asks)
 - `44`: `panel` (asked only of an application whose plan declares `panels`; answered by the C++ SDK only so far)
 - `45`: `pairingHandover` (sent only to a container that declared it; every SDK)
+- `46`: `clientHandover` (sent only to a container that declared it; no SDK so far)
 
 Inbound semantics for the shared frame handler:
 
@@ -306,7 +307,7 @@ Inbound semantics for the shared frame handler:
   - meaning: keepalive
   - handler behavior: return exactly one empty `ping` response frame and do not surface a callback by default
 - `pong`
-  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`, bit 1: `applicationMetrics`, bit 2: `pairingHandover`)
+  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`, bit 1: `applicationMetrics`, bit 2: `pairingHandover`, bit 3: `clientHandover`)
   - meaning: the answer to a container's `ping`
   - handler behavior: with bit 0 set, send the unsent credential failure reports; with bit 2 set, send the pairing handover declaration if the application made it and this connection has not carried it; otherwise no-op
 - `stop`

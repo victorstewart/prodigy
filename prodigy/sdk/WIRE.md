@@ -248,17 +248,19 @@ Payload: empty
 
 #### `pong`
 
-The answer to a container's `ping`. Payload: empty from an older Neuron, otherwise `capabilities: u64`. Bit 0 says the Neuron accepts `credentialFailing`, bit 1 `applicationMetrics` and bit 2 `pairingHandover`; readers ignore unknown bits.
+The answer to a container's `ping`. Payload: empty from an older Neuron, otherwise `capabilities: u64`. Bit 0 says the Neuron accepts `credentialFailing`, bit 1 `applicationMetrics`, bit 2 `pairingHandover` and bit 3 `clientHandover`; readers ignore unknown bits.
 
 #### `stop`
 
 Payload: empty
 
-`stop` is the only shutdown and drain signal; no application opts in to
-draining. For a stateless container whose TCP wormholes are being replaced by
-a successor deployment, Neuron sends `stop` only after every router has
-stopped admitting new flows to it, so the application can finish its existing
-connections and exit. A stateless container that has not exited 15 seconds
+`stop` is the only shutdown signal; no application opts in to draining. In a
+planned stop of a stateless container whose public ports other copies serve
+too, Neuron sends `stop` only after every router has stopped admitting new
+flows to it, so the application can finish its existing connections and exit.
+An application that wants more time for that takes part in
+[`clientHandover`](#clienthandover), which then comes before `stop`. A
+stateless container that has not exited 15 seconds
 after `stop` (or sooner, if its `sTilKillable` is shorter) is killed with
 every process in its cgroup. Stateful and task containers are killed when
 their own `sTilKillable` expires: Mothership accepts 1 to 120000 seconds.
@@ -533,6 +535,25 @@ The container confirms that it no longer uses the retiring pairing. Payload, exa
 
 Fixtures: `frame.pairing_handover.declare.bin`, `payload.pairing_handover.notice.bin`, `frame.pairing_handover.notice.bin`, `payload.pairing_handover.confirm.bin`, `frame.pairing_handover.confirm.bin` and `frame.pong.capabilities_handover.bin`.
 
+#### `clientHandover`
+
+Topic value: `46`. Before a planned stop, a copy moves its clients to the other copies a few at a time, instead of losing all of them at the stop. Taking part is optional; a container that does not declare it gets `stop` as described above. Only Prodigy's own C++ hub (`prodigy/neuron.hub.h`) offers it so far.
+
+The container declares that it takes part with an empty payload, once per Neuron connection, and only after a `pong` on that connection carried 8 bytes with bit 3 set. An older Neuron closes the stream on this topic.
+
+The Neuron sends the request only to a container that declared, and only once every router has stopped sending new flows to it. Payload, packed, exactly 8 bytes:
+
+1. `per_second: u32`, about how many clients to move each second, at most 2000
+2. `remaining_ms: u32`, the time that is left, at most 600000
+
+The container then closes connections that are idle, about `per_second` of them a second, so that these clients connect again and reach another copy. It serves the others as before. The request comes again, with the time that is left, when the pace changes and on every new connection after the declaration. With `remaining_ms` `0` the container stays after all: it closes no more connections and gets new ones again.
+
+The container reports how many clients are left, about once a second. Payload, exactly 4 bytes:
+
+1. `remaining: u32`
+
+`stop` follows after a report of `0`, or when the time has passed. The clients that are left then get the same bounded time as in any other stop.
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.
@@ -564,6 +585,7 @@ These checks should be enforced even in high-performance implementations.
   `1`-`3`, a non-zero `generation`, a name of 1-256 bytes and a reason of at most 128 bytes
 - `pairingHandover` notices must be exactly 36 bytes with two different non-zero secrets and a `deadline_ms`
   of `1`-`600000`; confirmations are exactly 16 bytes, and builders reject a zero secret
+- `clientHandover` requests must be exactly 8 bytes; a container sends either nothing or exactly 4 bytes
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob

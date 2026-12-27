@@ -145,9 +145,12 @@ program-writable map layouts and provider-owned objects are refused.
 
 Containers keep running while their Neuron updates itself. A Neuron passes its
 open control connections to the next image when that bundle advertises
-`containerControlHandoffVersion` 1. The connections stay open, and partly
-received or sent messages continue where they stopped. If the exec of the new
-image fails, the old one starts again and continues them the same way.
+`containerControlHandoffVersion` 2. The connections stay open, and partly
+received or sent messages continue where they stopped. A copy that is moving
+its clients to other copies keeps doing so, and its time limit does not start
+again. If the exec of the new image fails, the old one starts again and
+continues them the same way. An image also reads version 1 from an older one,
+but writes only version 2.
 
 A bundle without that version connects to every container again. Until each one
 answers, the machine does not report its containers, so a Neuron that cannot
