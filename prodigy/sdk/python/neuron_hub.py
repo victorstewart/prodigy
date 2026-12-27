@@ -474,6 +474,10 @@ class ContainerTopic(IntEnum):
    # Move from one subscription pairing to another: the container declares that
    # it handles the notice, the Neuron sends it, the container confirms.
    PAIRING_HANDOVER = 45
+   # Move the clients to other copies before the stop. This SDK does not take
+   # part yet, so the Neuron never asks; it accepts the topic and ignores the
+   # body.
+   CLIENT_HANDOVER = 46
 
 
 class CredentialKind(IntEnum):
@@ -2122,6 +2126,7 @@ class NeuronHub:
          ContainerTopic.STATEFUL_SHARD_GROUPS,
          ContainerTopic.APPLICATION_METRICS,
          ContainerTopic.PANEL,
+         ContainerTopic.CLIENT_HANDOVER,
       ):
          pass
       else:

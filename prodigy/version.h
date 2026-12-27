@@ -43,7 +43,8 @@ constexpr inline uint64_t ProdigyWormholeContainersMinimumVersion = 78;
 constexpr inline uint64_t ProdigyPairingForwardingMinimumVersion = 78;
 // An older Neuron refuses NeuronTopic::switchboardIngressWeights.
 constexpr inline uint64_t ProdigyIngressWeightsMinimumVersion = 79;
-// An older Neuron refuses NeuronTopic::clientHandover.
+// An older Neuron refuses NeuronTopic::clientHandover, and cannot open the
+// endpoints of a draining container again after its routing was reset.
 constexpr inline uint64_t ProdigyClientHandoverMinimumVersion = 79;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire

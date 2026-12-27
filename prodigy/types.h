@@ -9688,6 +9688,8 @@ struct ProdigyClientHandover {
     done = 2,
     expired = 3 // the limit passed
   };
+  // The container has not said yet how many clients are left.
+  constexpr static uint32_t uncounted = UINT32_MAX;
   // A copy must be able to empty itself: 65,536 clients at 200 a second, and
   // two minutes for those that never come back.
   constexpr static uint32_t limitMs = 10 * 60 * 1000;

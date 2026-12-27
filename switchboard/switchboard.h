@@ -3509,6 +3509,27 @@ public:
            applied->second.equals(revision);
   }
 
+  bool hasWormholes(uint32_t containerID)
+  {
+    return wormholesByContainer.find(containerID) != wormholesByContainer.end();
+  }
+
+  // A reset closes every endpoint, so on a new control stream a marker finds
+  // its source without any. Open them again for the source's established
+  // flows. A draining source is in no new-flow ring, not even in the first
+  // one. The recorded revision is the unmarked one, as if the marker had
+  // followed an ordinary open.
+  SwitchboardWormholeOperationStatus openRetiringWormholes(uint32_t containerID,
+                                                           const SwitchboardWormholeDesiredState& desired,
+                                                           const SwitchboardLocalWormholeOwner& localOwner = {})
+  {
+    if (!desired.retiring() || hasWormholes(containerID)) return SwitchboardWormholeOperationStatus::rejected;
+    SwitchboardWormholeDesiredState prior = {};
+    prior.wormholes = desired.wormholes;
+    return openWormholes(containerID, prior, localOwner, nullptr,
+                         desired.retirement == SwitchboardWormholeRetirement::drain);
+  }
+
   // Drain: remove a retiring source's TCP and UDP endpoints from new-flow
   // rings. Target and egress ownership stay for its established flows; the
   // completion is the routing publication ACK.
@@ -3522,10 +3543,13 @@ public:
     {
       if (!endpoint || (endpoint->proto != IPPROTO_TCP && endpoint->proto != IPPROTO_UDP)) continue;
       auto *portal = endpoint->portal;
-      if (!portal || std::none_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *candidate) {
+      // One that has left the rings already needs nobody to take its place:
+      // after a reset it is opened outside them, maybe before its successor.
+      if (!portal || (!endpoint->draining &&
+          std::none_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *candidate) {
           return candidate && candidate->containerID != containerID && candidate->proto == endpoint->proto &&
               wormholeAdmitsNewFlows(candidate);
-        }))
+        })))
       {
         completion(false);
         return;
@@ -4909,7 +4933,7 @@ public:
   bool openWormhole(uint32_t containerID, const Wormhole& requestedWormhole,
                     const SwitchboardLocalWormholeOwner& localOwner = {},
                     const RetainedWormholeEndpoint *retained = nullptr,
-                    uint64_t keptGeneration = 0)
+                    uint64_t keptGeneration = 0, bool draining = false)
   {
     if (switchboardPacketBudgetExternalIngressUnderlayMTUValid(eth.mtu) == false)
     {
@@ -5039,6 +5063,7 @@ public:
     wormhole->localOwner = localOwner;
     wormhole->definition = requestedWormhole;
     wormhole->portal = portal;
+    wormhole->draining = draining;
 
     if (validateWormholeTargetBinding(portal, wormhole, requestedWormhole) == false)
     {
@@ -5108,7 +5133,8 @@ public:
   SwitchboardWormholeOperationStatus openWormholes(uint32_t containerID,
                                                    const SwitchboardWormholeDesiredState& desired,
                                                    const SwitchboardLocalWormholeOwner& localOwner = {},
-                                                   const Vector<RetainedWormholeEndpoint> *retained = nullptr)
+                                                   const Vector<RetainedWormholeEndpoint> *retained = nullptr,
+                                                   bool draining = false)
   {
     appendAttachLogf("Switchboard openWormholes begin ifidx=%u containerID=%u requested=%u announcing=%u dpfx=%u",
                      eth.ifidx, containerID, unsigned(desired.wormholes.size()),
@@ -5207,7 +5233,7 @@ public:
     auto openFrom = [&](const SwitchboardWormholeDesiredState& state, const Wormhole& wormhole,
                         const SwitchboardLocalWormholeOwner& owner) -> bool {
       const auto *saved = retained && &state == &desired ? matchingRetainedEndpoint(*retained, containerID, wormhole) : nullptr;
-      return openWormhole(containerID, wormhole, owner, saved, keptGeneration(wormhole, owner));
+      return openWormhole(containerID, wormhole, owner, saved, keptGeneration(wormhole, owner), draining);
     };
 
     const SwitchboardWormholeOperationStatus status = switchboardReplaceWormholesTransaction(

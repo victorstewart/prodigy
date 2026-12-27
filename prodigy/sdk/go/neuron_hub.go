@@ -421,6 +421,11 @@ const ContainerTopicPanel ContainerTopic = 44
 // pairing); Neuron -> container it is a PairingHandover.
 const ContainerTopicPairingHandover ContainerTopic = 45
 
+// ContainerTopicClientHandover asks a container to move its clients to other
+// copies before it stops. This SDK does not take part yet, so the Neuron never
+// asks; it accepts the topic and ignores the body.
+const ContainerTopicClientHandover ContainerTopic = 46
+
 // CredentialKind says which delivered credential a failure report names. The
 // name is, in order: ApiCredential.Name, TlsIdentity.Name and
 // TlsResumptionSnapshot.WormholeName.
@@ -941,7 +946,7 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		return outbound, nil
 	case ContainerTopicStatefulStoreSeedAuthority, ContainerTopicStatefulStoreSourceCut,
 		ContainerTopicStatefulStoreProofRecovery, ContainerTopicStatefulShardGroups,
-		ContainerTopicApplicationMetrics, ContainerTopicPanel:
+		ContainerTopicApplicationMetrics, ContainerTopicPanel, ContainerTopicClientHandover:
 		return outbound, nil
 	case ContainerTopicStop:
 		hub.shutdownRequested.Store(true)

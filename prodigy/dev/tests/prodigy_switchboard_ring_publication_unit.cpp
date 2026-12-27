@@ -1082,6 +1082,15 @@ public:
     return it == board.portalRings.end() ? size_t(-1) : it->second.endpoints.size();
   }
 
+  static SwitchboardPortal *portalOf(Switchboard& board, uint32_t containerID)
+  {
+    auto it = board.wormholesByContainer.find(containerID);
+    if (it == board.wormholesByContainer.end()) return nullptr;
+    for (const auto *wormhole : it->second)
+      if (wormhole) return wormhole->portal;
+    return nullptr;
+  }
+
   static uint64_t ringGeneration(Switchboard& board, SwitchboardPortal *portal)
   {
     auto it = board.portalRings.find(portal);
@@ -3232,6 +3241,86 @@ static void runPortalSlotsStayWithTheirPortals(TestSuite& suite)
   neuron.finish(router, ingress);
 }
 
+// A new control stream begins with a reset that closes every endpoint. The
+// marker of a draining source then opens its endpoints again for its
+// established flows, outside the new-flow ring, also before its successor is
+// back. A restore marker opens them inside the ring.
+static void runDrainingSourceReopensAfterAReset(TestSuite& suite)
+{
+  TestRing ring = {};
+  fakeKernel.reset();
+  BPFProgram router = {}, ingress = {};
+  PortalReplayNeuron neuron;
+  Switchboard& board = neuron.prepare(0x2470, 3, router, ingress);
+  board.setHostEgressRouter(&ingress);
+  Vector<IPPrefix> prefixes = {};
+  prefixes.push_back(IPPrefix("2001:db8::44", true, 128));
+  board.setHostedIngressPrefixes(prefixes);
+  constexpr uint32_t source = 0x02010208u, successor = 0x02010209u;
+  Wormhole listener = {};
+  listener.externalAddress = IPAddress("2001:db8::44", true);
+  listener.externalPort = 4602;
+  listener.containerPort = 8443;
+  listener.layer4 = IPPROTO_TCP;
+  SwitchboardWormholeDesiredState desired = {}, drain = {}, restore = {};
+  desired.wormholes.push_back(listener);
+  drain = desired;
+  drain.retirement = SwitchboardWormholeRetirement::drain;
+  drain.replacementSourceUUID = 126;
+  drain.replacementSuccessorDeploymentID = 46;
+  drain.replacementWaiterDeploymentID = 47;
+  restore = drain;
+  restore.retirement = SwitchboardWormholeRetirement::restore;
+  const auto applied = SwitchboardWormholeOperationStatus::applied;
+  const auto confirmed = [&](auto&& start) {
+    bool receipt = false, result = false;
+    start([&](bool ready) { receipt = true; result = ready; });
+    return ring.runUntil([&] { return receipt; }) && result;
+  };
+  const auto settle = [&](uint32_t containerID) {
+    return confirmed([&](auto done) { board.whenRingsReady(containerID, done); });
+  };
+  const auto newFlowEndpoints = [&](uint32_t containerID) {
+    return SwitchboardRingTestAccess::ringEndpointCount(board, SwitchboardRingTestAccess::portalOf(board, containerID));
+  };
+  switchboard_wormhole_target_key target = {};
+  suite.expect(board.openWormholes(source, desired) == applied && board.openWormholes(successor, desired) == applied &&
+                   settle(successor) && settle(source) && newFlowEndpoints(source) == 2 &&
+                   SwitchboardRingTestAccess::targetKey(board, SwitchboardRingTestAccess::portalOf(board, source), source, target) &&
+                   fakeKernel.routingContains(ingressTargetMapFD, target),
+               "switchboard_draining_reset_fixture_publishes_two_targets");
+  suite.expect(board.openRetiringWormholes(source, drain) == SwitchboardWormholeOperationStatus::rejected,
+               "switchboard_marker_never_reopens_a_source_that_is_open");
+  suite.expect(confirmed([&](auto done) { board.drainRetiringWormholes(source, drain, done); }) && newFlowEndpoints(source) == 1,
+               "switchboard_draining_reset_fixture_drains");
+
+  board.resetState();
+  board.setHostedIngressPrefixes(prefixes);
+  suite.expect(!board.hasWormholes(source) && ring.runUntil([&] { return !fakeKernel.routingContains(ingressTargetMapFD, target); }),
+               "switchboard_reset_closes_a_draining_source");
+  suite.expect(board.openRetiringWormholes(source, drain) == applied &&
+                   confirmed([&](auto done) { board.drainRetiringWormholes(source, drain, done); }) &&
+                   newFlowEndpoints(source) == 0 && fakeKernel.routingContains(ingressTargetMapFD, target) &&
+                   fakeKernel.routingContains(routerTargetMapFD, target),
+               "switchboard_drain_marker_reopens_the_source_outside_the_ring");
+  suite.expect(board.openWormholes(successor, desired) == applied && settle(successor) && newFlowEndpoints(successor) == 1 &&
+                   confirmed([&](auto done) { board.drainRetiringWormholes(source, drain, done); }) &&
+                   fakeKernel.routingContains(ingressTargetMapFD, target),
+               "switchboard_reopened_draining_source_stays_outside_the_ring");
+  suite.expect(confirmed([&](auto done) { board.restoreRetiringWormholes(source, restore, done); }) && newFlowEndpoints(source) == 2,
+               "switchboard_reopened_draining_source_can_be_restored");
+
+  board.resetState();
+  board.setHostedIngressPrefixes(prefixes);
+  suite.expect(board.openRetiringWormholes(source, restore) == applied &&
+                   confirmed([&](auto done) { board.restoreRetiringWormholes(source, restore, done); }) &&
+                   newFlowEndpoints(source) == 1 && fakeKernel.routingContains(ingressTargetMapFD, target),
+               "switchboard_restore_marker_reopens_the_source_inside_the_ring");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_draining_reset_drains_before_teardown");
+  neuron.finish(router, ingress);
+}
+
 static void runRetainedEndpointIdentityMatching(TestSuite& suite)
 {
   Switchboard::RetainedWormholeEndpoint row = {};
@@ -3534,6 +3623,7 @@ int main()
   runIPv4SharedOwnerPublication(suite);
   runIPv4ExternalPortChange(suite);
   runUDPRetirementPublication(suite);
+  runDrainingSourceReopensAfterAReset(suite);
   runIPv6EgressBindingPublication(suite);
   runLocalIngressAdmissionFollowsNeuronVerdict(suite);
   runPortalIdentityIgnoresPadding(suite);

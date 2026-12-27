@@ -2124,7 +2124,8 @@ static int prodigy_valid_topic(uint16_t topic)
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_APPLICATION_METRICS ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_PANEL ||
-         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER;
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_CLIENT_HANDOVER;
 }
 
 prodigy_result prodigy_decode_single_holder_notice(
@@ -3208,6 +3209,7 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
     case PRODIGY_CONTAINER_TOPIC_STATEFUL_SHARD_GROUPS:
     case PRODIGY_CONTAINER_TOPIC_APPLICATION_METRICS:
     case PRODIGY_CONTAINER_TOPIC_PANEL:
+    case PRODIGY_CONTAINER_TOPIC_CLIENT_HANDOVER:
       {
         /* Stateful notices the SDK does not interpret yet. */
         return PRODIGY_RESULT_OK;

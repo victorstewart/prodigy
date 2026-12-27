@@ -106,7 +106,11 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_PANEL = 44,
   /* Move from one subscription pairing to another: the container declares
    * that it handles the notice, the Neuron sends it, the container confirms. */
-  PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER = 45
+  PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER = 45,
+  /* Move the clients to other copies before the stop. This SDK does not take
+   * part yet, so the Neuron never asks; it accepts the topic and ignores the
+   * body. */
+  PRODIGY_CONTAINER_TOPIC_CLIENT_HANDOVER = 46
 } prodigy_container_topic;
 
 /* Which delivered credential a failure report names. The name is, in order:

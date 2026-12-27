@@ -1753,6 +1753,25 @@ public:
       container->state = std::exchange(container->stateBeforeRetirement, ContainerState::healthy);
     ApplicationDeployment *waiter = destructionWaiter(container, nullptr);
     if (waiter != nullptr && waiter->state == DeploymentState::failed) waiter->waitingOnContainers.erase(container);
+    container->handsClientsOver = false;
+  }
+
+  // Whether a step of the scheduler waits. A copy that hands its clients over
+  // takes minutes to end. A rollout is complete only without it
+  // (awaitsRetiredCopies), but its other work goes on meanwhile.
+  bool schedulerAwaitsContainers(void) const
+  {
+    return std::any_of(waitingOnContainers.begin(), waitingOnContainers.end(), [](const auto& wait) {
+      return wait.second != ContainerState::destroyed || wait.first == nullptr || wait.first->handsClientsOver == false;
+    });
+  }
+
+  // This copy began to hand its clients over (ContainerView::handsClientsOver).
+  static void continueBesideClientHandover(const ContainerView *container)
+  {
+    ApplicationDeployment *waiter = destructionWaiter(container, nullptr);
+    if (waiter != nullptr && waiter->schedulingStack.execution != nullptr && waiter->schedulerAwaitsContainers() == false)
+      waiter->consumeSchedulingExecution();
   }
 
   // Chooses how a planned stop of container ends, logs the choice and counts
@@ -5421,6 +5440,19 @@ private:
     {
       schedule(nullptr);
     }
+    else
+    {
+      completeDeploymentAwaitingHealth();
+    }
+  }
+
+  // The last copy that a rollout retires completes it, and that deletes the
+  // retired version, which the caller can still be using.
+  void completeRolloutBehindRetiredCopy(void)
+  {
+    ApplicationDeployment *rollout = next != nullptr && next->state == DeploymentState::deploying ? next : this;
+    if (rollout->completionAwaitsHealth && rollout->schedulingStack.execution == nullptr)
+      rollout->resumeAfterCompactionsFromRing();
   }
 
   void completeCompactionTicketWork(CompactionTicket *ticket, bool resumeFromRing = false)
@@ -5578,7 +5610,7 @@ private:
   void expireRolloutRouteWait(int64_t nowMs, int64_t limitMs)
   {
     if ((state != DeploymentState::deploying && state != DeploymentState::canaries) ||
-        operatorCancellationOwnsTransition || (previous == nullptr &&
+        operatorCancellationOwnsTransition || awaitsOnlyRetiredCopies || (previous == nullptr &&
         thisBrain->deploymentMayHaveServed(plan.config.deploymentID()))) return;
     for (ContainerView *container : containers)
     {
@@ -5686,7 +5718,7 @@ private:
                   // fire
                   waitingOnContainers.erase(it);
 
-                  if (waitingOnContainers.size() == 0)
+                  if (schedulerAwaitsContainers() == false)
                   {
                     if (schedulingStack.execution)
                     {
@@ -5709,11 +5741,15 @@ private:
               // fire
               waitingOnContainers.erase(it);
 
-              if (waitingOnContainers.size() == 0)
+              if (schedulerAwaitsContainers() == false)
               {
                 if (schedulingStack.execution)
                 {
                   consumeSchedulingExecution();
+                }
+                else
+                {
+                  completeRolloutBehindRetiredCopy();
                 }
                 dispatchDeferredStatefulScaleIntent();
               }
@@ -12983,7 +13019,7 @@ public:
         // Every member this scheduler waited for can have gone under another
         // master, so no report is left to resume it. It looks again, from the
         // ring because it can delete this deployment, and so does recovery.
-        if (schedulingStack.execution != nullptr && waitingOnContainers.empty() && waitingOnCompactions == false &&
+        if (schedulingStack.execution != nullptr && schedulerAwaitsContainers() == false && waitingOnCompactions == false &&
             inPlaceRolloutHeldForNeuronVersions == false && consumingSchedulingExecution == false &&
             currentlyExecutingWork == nullptr)
         {
@@ -16638,7 +16674,7 @@ public:
       ++it;
     }
 
-    if (removed && waitingOnContainers.size() == 0)
+    if (removed && schedulerAwaitsContainers() == false)
     {
       if (schedulingStack.execution)
       {
@@ -16868,14 +16904,39 @@ public:
       placePendingReplacements();
   }
 
-  // A scheduler that finished with a counted member not yet healthy left
-  // the deployment deploying; the last such member's health completes it.
+  // The copies that this rollout retires and that still run. A new master
+  // inherits their drains, but not the scheduler that waited for them.
+  bool awaitsRetiredCopies(void)
+  {
+    if (plan.config.type != ApplicationType::stateless) return false;
+    for (const ApplicationDeployment *old = previous; old != nullptr; old = old == previous ? failedRemnant : old->failedRemnant)
+      for (ContainerView *container : old->containers)
+      {
+        if (container == nullptr || container->state != ContainerState::aboutToDestroy ||
+            (container->replacementTCPDrain == 0 && container->replacementAwaitingSuccessor == 0)) continue;
+        ApplicationDeployment *waiter = destructionWaiter(container, nullptr);
+        if ((waiter != this && waiter != previous) || waiter->waitingOnContainers.contains(container)) continue;
+        waiter->waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
+        container->handsClientsOver = true;
+      }
+    return waitingOnContainers.empty() == false ||
+           (previous != nullptr && std::any_of(previous->waitingOnContainers.begin(), previous->waitingOnContainers.end(),
+                                               [](const auto& wait) { return wait.second == ContainerState::destroyed; }));
+  }
+
+  // A scheduler that finished with a counted member not yet healthy, or with
+  // a retired copy still there, left the deployment deploying; the last such
+  // member's health or end completes it.
   bool completionAwaitsHealth = false;
+  // Every copy of this version has served with all its routes, and only
+  // retired ones are awaited, for minutes. A router that is lost meanwhile
+  // neither fails the rollout nor holds its completion, as once it runs.
+  bool awaitsOnlyRetiredCopies = false;
   void completeDeploymentAwaitingHealth(void)
   {
     if (!completionAwaitsHealth || state != DeploymentState::deploying || !waitingOnContainers.empty() ||
         !toSchedule.empty() || schedulingStack.execution != nullptr || nDeployed() < nWanted() || nHealthy() < nWanted() ||
-        nHealthyAwaitingWormholeRoutes() > 0) return;
+        (nHealthyAwaitingWormholeRoutes() > 0 && !awaitsOnlyRetiredCopies)) return;
     completionAwaitsHealth = false;
     if (replacedVersionsHoldContainers())
     {
@@ -18581,7 +18642,8 @@ public:
     // container is awaited; a compaction can resume this scheduler earlier.
     auto resumed = [&](void) -> void {
       nSuspended -= 1;
-      if (waitingOnContainers.empty()) last = LifecycleOp::none;
+      // Destroy-first, the next copy may need the room of the one before.
+      if (plan.moveConstructively ? schedulerAwaitsContainers() == false : waitingOnContainers.empty()) last = LifecycleOp::none;
     };
 
   drainSchedulingQueue:
@@ -18802,16 +18864,24 @@ public:
       initialOperationID = 0;
       if (!credentialLaunchFailed) stageInitialServingBatch();
     }
-    if (waitingOnContainers.size() > 0)
+    // One that hands over without its launches (below) is not to outlive the
+    // version it replaces while that still has copies.
+    auto handsOverWithRetiredCopies = [&](void) -> bool {
+      return heldLaunchesAbandoned && state == DeploymentState::deploying && waitingOnContainers.empty() == false;
+    };
+    if (schedulerAwaitsContainers() || handsOverWithRetiredCopies())
     {
 #if PRODIGY_DEBUG
       PRODIGY_DEBUG_LOG( "schedule waiting deploymentID=%llu waitingOnContainers=%llu\n",
                    (unsigned long long)plan.config.deploymentID(),
                    (unsigned long long)waitingOnContainers.size());
 #endif
-      nSuspended += 1;
-      co_await coro->suspend();
-      nSuspended -= 1;
+      do
+      {
+        nSuspended += 1;
+        co_await coro->suspend();
+        nSuspended -= 1;
+      } while (handsOverWithRetiredCopies());
     }
     // A recovered constructive transition may have a healthy successor but
     // no queued deletion for one or more still-owned predecessor members.
@@ -18906,11 +18976,18 @@ public:
       }
       // Healthy is not reachable: the deployment is up for external clients
       // only once every healthy member's wormhole routes are applied.
-      if (plan.config.type != ApplicationType::task && nHealthyAwaitingWormholeRoutes() > 0)
+      if (plan.config.type != ApplicationType::task && nHealthyAwaitingWormholeRoutes() > 0 && !awaitsOnlyRetiredCopies)
       {
         String message = {};
         describeHealthyAwaitingWormholeRoutes(message);
         thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        completionAwaitsHealth = true;
+        co_return;
+      }
+      awaitsOnlyRetiredCopies = awaitsRetiredCopies();
+      if (awaitsOnlyRetiredCopies)
+      {
+        thisBrain->pushSpinApplicationProgressToMothership(this, "all containers are healthy; replaced ones still hand their clients over"_ctv);
         completionAwaitsHealth = true;
         co_return;
       }
@@ -22214,7 +22291,7 @@ public:
   {
     return !currentlyExecutingWork && !schedulingStack.execution && !retiredSchedulingExecution &&
         !consumingSchedulingExecution && schedulingStack.waiters.empty() && nSuspended == 0 &&
-        waitingOnContainers.empty() && !waitingOnCompactions && !canaryStack;
+        schedulerAwaitsContainers() == false && !waitingOnCompactions && !canaryStack;
   }
 
   bool unlaunchedPlannerReservationsQuiescent(void) const

@@ -168,7 +168,7 @@ fn resizes(checks: &mut Checks)
    checks.that("undeclared ready", hub.drain_outbound_bytes().ok() == Some(vec![undeclared]));
 
    // Offered by no Rattle application, but a Neuron may still ask for a panel that the deployment plan declares.
-   let ignored = [ContainerTopic::ApplicationMetrics, ContainerTopic::Panel];
+   let ignored = [ContainerTopic::ApplicationMetrics, ContainerTopic::Panel, ContainerTopic::ClientHandover];
    checks.that("unanswered topics", ignored.iter().all(|topic| matches!(hub.handle_frame(&message(*topic, b"any".as_slice())), Ok(it) if it.is_empty())));
 
    // More pairs than one frame may carry become several frames.
