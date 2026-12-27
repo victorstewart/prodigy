@@ -190,11 +190,13 @@ public:
 
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
+  std::function<void()> onScaleRequest;
   void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
   {
     ++scaleRequests;
     minimumMachines = minimum;
     requestedScale = target;
+    if (onScaleRequest) onScaleRequest();
   }
   Vector<ProdigyManagedMachineSchema> approved;
   const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override { return &approved; }
@@ -6126,6 +6128,22 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(f.brain.relocationPreparations == 1 && f.brain.servingResourceCalls == 0 &&
                      f.deployment.plan.config.memoryMB == 512 && f.deployment.nShardGroups == 1,
                  "stateful_vertical_rule_moves_a_member_when_its_machine_is_full");
+  }
+
+  {
+    Fixture f(suite);
+    f.deployment.plan.moveConstructively = true;
+    for (Machine& machine : f.machines) machine.memoryMB_available = 0;
+    ContainerView *first = f.existing[0], *second = f.existing[1];
+    f.brain.onScaleRequest = [&] {
+      // The scheduler consumes the wait and removes the next view synchronously.
+      first->drainAwaitingCapacity = false;
+      f.deployment.containers.erase(second);
+    };
+    f.deployment.relocateDrainedMembers({{first, first->uuid}, {second, second->uuid}});
+    suite.expect(f.ready && f.brain.scaleRequests == 1 && !first->drainAwaitingCapacity,
+                 "drain_capacity_resume_does_not_rearm_wait_or_touch_removed_member");
+    f.deployment.containers.insert(second);
   }
 
   {

@@ -8079,12 +8079,17 @@ public:
 
   // One member at a time leaves a drained machine. It serves on until its
   // replacement has taken over, and the next drain check moves the next one.
-  void relocateDrainedMembers(const Vector<ContainerView *>& members)
+  using DrainMember = std::pair<ContainerView *, uint128_t>;
+  void relocateDrainedMembers(const Vector<DrainMember>& members)
   {
     if (members.empty()) return;
+    const std::weak_ptr<uint8_t> alive = lifetime;
     const auto machines = relocationCandidates();
-    for (ContainerView *member : members)
+    for (const auto& [member, uuid] : members)
     {
+      // A previous request can have resumed scheduling and retired a view.
+      if (alive.expired()) return;
+      if (!containers.contains(member) || member->uuid != uuid) continue;
       if (!statefulRefusalMovesMember() || thisBrain->memberRelocation(plan.config.deploymentID()) ||
           state != DeploymentState::running || previous || next || failedVersionsHoldMembers())
       {
@@ -8092,9 +8097,9 @@ public:
         continue;
       }
       Machine *destination = relocationDestination(member, machines);
-      if (destination == nullptr && !member->drainAwaitingCapacity)
-        thisBrain->requestStatefulScaleCapacity(this, plan.config, 1);
+      const bool request = destination == nullptr && !member->drainAwaitingCapacity;
       member->drainAwaitingCapacity = destination == nullptr;
+      if (request) thisBrain->requestStatefulScaleCapacity(this, plan.config, 1);
       if (destination != nullptr) (void)thisBrain->prepareMemberRelocations(this, member, destination, plan.config, {});
     }
   }
@@ -15825,7 +15830,7 @@ public:
   {
     Vector<ContainerView *> containersToRedeploy;
     Vector<ContainerView *> skippedScheduledContainers;
-    Vector<ContainerView *> leaveByRelocation;
+    Vector<DrainMember> leaveByRelocation;
     Vector<ContainerView *> drainedContainers;
     bytell_hash_set<ContainerView *> seenContainers;
     String unproven = {};
@@ -15984,7 +15989,7 @@ public:
             if (failed == false && plan.isStateful && container->state != ContainerState::planned && isDecommissioning() == false &&
                 thisBrain->statefulMembersLeaveByRelocation(plan))
             {
-              leaveByRelocation.push_back(container);
+              leaveByRelocation.emplace_back(container, container->uuid);
               skippedScheduledContainers.push_back(container);
               break;
             }
@@ -16256,7 +16261,13 @@ public:
         machine->upsertContainerIndexEntry(plan.config.deploymentID(), container);
       }
     }
-    relocateDrainedMembers(leaveByRelocation);
+    const std::weak_ptr<uint8_t> alive = lifetime;
+    if (!leaveByRelocation.empty())
+    {
+      relocateDrainedMembers(leaveByRelocation);
+      if (alive.expired()) return;
+      std::erase_if(containersToRedeploy, [&](auto *member) { return !containers.contains(member); });
+    }
 
     if (failed)
     {
@@ -16276,7 +16287,6 @@ public:
       for (ContainerView *container : containersToRedeploy) thisBrain->noteSingleHolderMemberChanged(container);
     }
 
-    const std::weak_ptr<uint8_t> alive = lifetime;
     if (containersToRedeploy.size() > 0)
     {
       respinContainers(std::move(containersToRedeploy), failed);
