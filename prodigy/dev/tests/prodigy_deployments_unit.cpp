@@ -6565,6 +6565,18 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    // A direct relocation refusal must not discard the demand.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = f.machines[3].memoryMB_available = 8192;
+    f.brain.refusedMoves = 100;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.refusedMoves < 100 && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1,
+                 "a_refused_direct_move_reaches_supply");
+  }
+
+  {
     // Even a useful move cannot start while another one is still open.
     Crowd f(suite, 3);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
@@ -6746,7 +6758,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     next = second.plan.config;
     next.memoryMB += 128;
     ApplicationDeployment::RoomMove move = {};
-    second.roomJudgedAtMs = f.tickMs + 60'000;
+    second.roomJudgedAtMs = f.tickMs + 90 * 60'000;
     const bool held = second.planRoom(next, move) == ApplicationDeployment::RoomVerdict::none;
     second.roomJudgedAtMs += 3'600'000;
     suite.expect(f.ready && moved && held && second.planRoom(next, move) == ApplicationDeployment::RoomVerdict::moves &&

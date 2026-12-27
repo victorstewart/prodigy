@@ -16466,6 +16466,10 @@ public:
                                 const Vector<ProdigyMemberRelocationReservation>& pending) override
   {
     const ContainerView *requiredSource = nullptr;
+    // Drains and refused resizes share the same relocation slot as scaling.
+    if (std::any_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+                    masterAuthorityRuntimeState.statefulServingAuthorities.end(),
+                    [](const auto& authority) { return prodigyMemberRelocationPhase(authority.phase); })) return false;
     if (!destination || !memberMayRelocate(deployment, source) || !relocationAuthorityReady(!pending.empty()) ||
         !storeMayRelocate(deployment, requiredSource, !pending.empty()) || (requiredSource && requiredSource != source) ||
         !(pending.empty() ? deployment->memberRelocationFits(source, destination, target)

@@ -11492,8 +11492,16 @@ private:
         {
           if (!memberMoves())
           {
-            committed = thisBrain->prepareMemberRelocations(this, source, destination, size, pending);
-            return;
+            const auto uuid = source->uuid;
+            const std::weak_ptr<uint8_t> alive = lifetime;
+            const bool accepted = thisBrain->prepareMemberRelocations(this, source, destination, size, pending);
+            if (alive.expired()) return;
+            if (accepted)
+            {
+              committed = true;
+              return;
+            }
+            roomMovesRefused.push_back({uuid, 0, nowMs, std::max(refusedMoveIntervalMs, 2 * scalerPauseMs())});
           }
           // A busy move slot can postpone the move, but the same bounded
           // wait as for other moves must still allow a capacity request.
@@ -11565,6 +11573,7 @@ public:
     uint128_t source = 0, destination = 0;
     int64_t atMs = 0;
     int64_t intervalMs = 60 * 60 * 1000;
+    uint128_t replacement = 0;
   };
   Vector<RoomAttempt> roomMovesRefused;
   RoomAttempt roomAttempt;
@@ -11594,8 +11603,11 @@ public:
       if (member && member->uuid == roomAttempt.source && member->machine && member->machine->uuid != roomAttempt.destination)
       {
         roomMovesRefused.push_back({roomAttempt.source, roomAttempt.destination, nowMs, roomAttempt.intervalMs});
-        break;
+        roomAttempt = {};
+        return;
       }
+    if (roomAttempt.replacement)
+      markMember(membersMovedForRoom, roomAttempt.replacement, nowMs, coreMoveIntervalMs);
     roomAttempt = {};
   }
 
@@ -11638,7 +11650,7 @@ public:
       }
       owner->roomAttempt = {source, to, nowMs, interval};
       if (const auto *relocation = thisBrain->memberRelocation(ownerID))
-        markMember(owner->membersMovedForRoom, relocation->replacementContainerUUID, nowMs, coreMoveIntervalMs);
+        owner->roomAttempt.replacement = relocation->replacementContainerUUID;
       break;
     }
     String name;
