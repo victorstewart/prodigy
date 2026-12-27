@@ -12,6 +12,7 @@
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/brain/growth.watch.h>
 #include <algorithm>
+#include <optional>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8843,9 +8844,11 @@ public:
         diff = step;
         return false;
       }
-      undecided |= verdict == RoomVerdict::waits || otherStoresChange();
+      // Temporary authority or inventory fences never prove saturation.
+      if (verdict == RoomVerdict::waits) return false;
+      undecided |= otherStoresChange();
     }
-    if (undecided && memberMoves()) roomWaits = {};
+    if (!undecided) roomWaits = {};
     return !undecided || roomWaits.seen(roomJudgedAtMs, scalerPauseMs()) >= roomWaitMs;
   }
 
@@ -11557,8 +11560,15 @@ public:
   // Members that a move for room placed, and when.
   Vector<std::pair<uint128_t, int64_t>> membersMovedForRoom;
   static constexpr int64_t coreMoveIntervalMs = 24 * 60 * 60 * 1000;
-  // Members whose move for room the serving authority refused, and when.
-  Vector<std::pair<uint128_t, int64_t>> roomMovesRefused;
+  // A refusal excludes a source. A failed seed excludes just that destination.
+  struct RoomAttempt {
+    uint128_t source = 0, destination = 0;
+    int64_t atMs = 0;
+    int64_t intervalMs = 60 * 60 * 1000;
+  };
+  Vector<RoomAttempt> roomMovesRefused;
+  RoomAttempt roomAttempt;
+  int64_t unsettledSinceMs = 0;
   static constexpr int64_t refusedMoveIntervalMs = 60 * 60 * 1000;
 
   static bool memberMarkedWithin(const Vector<std::pair<uint128_t, int64_t>>& marks, uint128_t member, int64_t nowMs, int64_t intervalMs)
@@ -11576,48 +11586,71 @@ public:
     marks.push_back({member, nowMs});
   }
 
-  // Start the next move that makes room for this step, or wait for the change
-  // of another store that has to end first. One move at a time in the whole
-  // cluster: every move reads a whole copy from a member that serves. False
-  // when no moves of members make the room.
+  void settleRoomAttempt(int64_t nowMs)
+  {
+    if (!roomAttempt.source || thisBrain->memberRelocation(plan.config.deploymentID())) return;
+    // On abort the source still serves at its original location.
+    for (const auto *member : containers)
+      if (member && member->uuid == roomAttempt.source && member->machine && member->machine->uuid != roomAttempt.destination)
+      {
+        roomMovesRefused.push_back({roomAttempt.source, roomAttempt.destination, nowMs, roomAttempt.intervalMs});
+        break;
+      }
+    roomAttempt = {};
+  }
+
+  // A wait or an admitted move defers supply. An open move only prevents
+  // starting a second copy. Never grant a fresh wait for each refused member.
   bool makeRoomForStep(const ApplicationConfig& next, int64_t nowMs)
   {
     roomJudgedAtMs = nowMs;
+    const std::weak_ptr<uint8_t> alive = lifetime;
+    const bool allowed = thisBrain->roomMovesAllowed();
     RoomMove move = {};
-    bool waits = memberMoves();
-    // A copy is on its way: judge again once it has arrived and settled.
-    if (waits) roomWaits = {};
-    else
+    uint128_t source = 0, from = 0, to = 0;
+    uint64_t ownerID = 0;
+    while (true)
     {
-      const RoomVerdict verdict = planRoom(next, move);
-      // A store that never settles does not stop this one: after a while its
-      // copies count as fixed, and the room is made or bought without it.
-      const bool changing = verdict == RoomVerdict::waits || otherStoresChange();
-      if (!changing) roomWaits = {};
-      waits = changing && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs;
-      if (!waits && (verdict != RoomVerdict::moves || !move.member)) return false;
+      const RoomVerdict verdict = planRoom(next, move, nullptr, 0, allowed);
+      const bool open = memberMoves();
+      const bool changing = otherStoresChange() || verdict == RoomVerdict::waits;
+      if (!changing && !open) roomWaits = {};
+      if ((changing || open) && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs)
+      {
+        source = 0;
+        break;
+      }
+      if (open || verdict != RoomVerdict::moves || !move.member || !move.destination) return false;
+      ApplicationDeployment *owner = move.owner;
+      const std::weak_ptr<uint8_t> ownerAlive = owner->lifetime;
+      ownerID = owner->plan.config.deploymentID();
+      source = move.member->uuid;
+      from = move.member->machine->uuid;
+      to = move.destination->uuid;
+      const int64_t interval = std::max(refusedMoveIntervalMs, 2 * std::max(scalerPauseMs(), owner->scalerPauseMs()));
+      const bool accepted = thisBrain->deploymentApiCredentialsAvailableForLaunch(owner->plan) &&
+          thisBrain->prepareMemberRelocations(owner, move.member, move.destination, owner->plan.config, {});
+      if (alive.expired() || ownerAlive.expired()) return true;
+      if (!accepted)
+      {
+        owner->roomMovesRefused.push_back({source, 0, nowMs, interval});
+        continue;
+      }
+      owner->roomAttempt = {source, to, nowMs, interval};
+      if (const auto *relocation = thisBrain->memberRelocation(ownerID))
+        markMember(owner->membersMovedForRoom, relocation->replacementContainerUUID, nowMs, coreMoveIntervalMs);
+      break;
     }
     String name;
     name.assign("stateful.makingRoom"_ctv);
     lastScalerStates.emplace_back(name, 1.0, nowMs);
-    if (waits) return true;
-    ApplicationDeployment *owner = move.owner;
-    const uint128_t source = move.member->uuid, from = move.member->machine->uuid, to = move.destination->uuid;
-    if (!thisBrain->prepareMemberRelocations(owner, move.member, move.destination, owner->plan.config, {}))
-    {
-      // The next evaluation plans without this member.
-      markMember(owner->roomMovesRefused, source, nowMs, refusedMoveIntervalMs);
-      return true;
-    }
-    if (next.nLogicalCores > plan.config.nLogicalCores) coresWithoutRoom = {};
-    if (const auto *relocation = thisBrain->memberRelocation(owner->plan.config.deploymentID()))
-      markMember(owner->membersMovedForRoom, relocation->replacementContainerUUID, nowMs, coreMoveIntervalMs);
+    if (!source) return true;
     String memberText = {}, fromText = {}, toText = {}, message = {};
     memberText.assignItoh(source);
     fromText.assignItoh(from);
     toText.assignItoh(to);
     message.snprintf<"member {} of deployment {itoa} moves from machine {} to {}, so that this store can grow"_ctv>(
-        memberText, owner->plan.config.deploymentID(), fromText, toText);
+        memberText, ownerID, fromText, toText);
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
     return true;
   }
@@ -22887,7 +22920,8 @@ public:
     if (!host.members) return true;
     const int64_t count = host.members;
     const RoomLeft left = roomLeft(host);
-    auto fits = [&](int64_t growth, int64_t free) { return growth <= 0 || growth * count <= free; };
+    if (left.cores < 0 || left.sharedCPUMillis < 0 || left.memoryMB < 0 || left.storageMB < 0) return false;
+    auto fits = [&](int64_t growth, int64_t free) { return std::max<int64_t>(0, growth) * count <= free; };
     const bool shared = applicationUsesSharedCPUs(live);
     const int64_t dataGrowth = int64_t(prodigyContainerStorageBackingMB(next.storageMB)) - prodigyContainerStorageBackingMB(live.storageMB);
     return (shared ? fits(int64_t(applicationRequestedCPUMillis(next)) - applicationRequestedCPUMillis(live), left.sharedCPUMillis)
@@ -22909,7 +22943,8 @@ public:
     if (state != DeploymentState::running || previous || next || failedVersionsHoldMembers() || deployingNewShardGroup ||
         statefulWorkerTopologyUpgradePending || statefulDeferredScaleIntentPending() || !verticalResizeUnobservedMembers.empty() ||
         !unlaunchedPlannerReservationsQuiescent() || thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
-        thisBrain->memberRelocation(plan.config.deploymentID()) || !thisBrain->statefulScaleTargetSettled(plan.config)) return false;
+        thisBrain->memberRelocation(plan.config.deploymentID()) || !thisBrain->statefulScaleTargetSettled(plan.config) ||
+        !thisBrain->deploymentApiCredentialsAvailableForLaunch(plan)) return false;
     return std::all_of(containers.begin(), containers.end(), [](const ContainerView *member) {
       return member && member->machine && member->state == ContainerState::healthy && member->runtimeReady && !member->plannedWork;
     });
@@ -22919,11 +22954,22 @@ public:
   // it has settled, and it can still take or leave room.
   bool otherStoresChange(void) const
   {
-    return std::any_of(thisBrain->deployments.begin(), thisBrain->deployments.end(), [&](const auto& entry) {
-      const ApplicationDeployment *owner = entry.second;
-      return owner && owner != this && owner->plan.isStateful && owner->state != DeploymentState::failed &&
-          owner->state != DeploymentState::decommissioning && !owner->movesSettled();
-    });
+    bool changing = false;
+    // Observe every store so simultaneous waits overlap.
+    for (const auto& [id, owner] : thisBrain->deployments)
+    {
+      (void)id;
+      if (!owner || owner == this || !owner->plan.isStateful) continue;
+      if (owner->state == DeploymentState::failed || owner->state == DeploymentState::decommissioning || owner->movesSettled())
+      {
+        owner->unsettledSinceMs = 0;
+        continue;
+      }
+      if (!owner->unsettledSinceMs || roomJudgedAtMs < owner->unsettledSinceMs)
+        owner->unsettledSinceMs = roomJudgedAtMs;
+      changing |= roomJudgedAtMs - owner->unsettledSinceMs < roomWaitMs;
+    }
+    return changing;
   }
 
   // Whether a member of any store is being replaced on another machine.
@@ -22949,17 +22995,30 @@ public:
   // this store has to settle first. `rented` machines of `shape` count as
   // empty ones, to price a request.
   RoomVerdict planRoom(const ApplicationConfig& next, RoomMove& first, const ProdigyMachineDeployableCapacity *shape = nullptr,
-                       uint32_t rented = 0)
+                       uint32_t rented = 0, std::optional<bool> allowed = {})
   {
     first = {};
     if (!thisBrain || !plan.isStateful) return RoomVerdict::none;
+    if (!(allowed ? *allowed : thisBrain->roomMovesAllowed())) return RoomVerdict::waits;
     if (!unlaunchedPlannerReservationsQuiescent() || thisBrain->memberRelocation(plan.config.deploymentID()) ||
         deployingNewShardGroup) return RoomVerdict::waits;
     const int64_t nowMs = roomJudgedAtMs;
-    bytell_hash_map<const ApplicationDeployment *, bool> settled;
+    struct Eligibility {
+      bool ready = false;
+      const ContainerView *requiredSource = nullptr;
+    };
+    bytell_hash_map<const ApplicationDeployment *, Eligibility> settled;
     auto movesNow = [&](ApplicationDeployment *owner) {
-      auto [it, inserted] = settled.emplace(owner, false);
-      if (inserted) it->second = owner->membersMoveForRoom() && owner->movesSettled();
+      auto [it, inserted] = settled.emplace(owner, Eligibility{});
+      if (inserted)
+      {
+        owner->settleRoomAttempt(nowMs);
+        std::erase_if(owner->roomMovesRefused, [&](const auto& mark) {
+          return nowMs >= mark.atMs && nowMs - mark.atMs >= mark.intervalMs;
+        });
+        it->second.ready = owner->membersMoveForRoom() && owner->movesSettled() &&
+            thisBrain->storeMayRelocate(owner, it->second.requiredSource);
+      }
       return it->second;
     };
 
@@ -23005,7 +23064,10 @@ public:
       if (!host.machine)
       {
         const RoomLeft left = roomLeft(host);
-        return (owner == this || config.requiredIsaFeatures.empty()) && config.architecture == plan.config.architecture &&
+        if (owner != this && (!config.requiredIsaFeatures.empty() || owner->hasCommittedPlacementPolicy() ||
+            !owner->plan.whiteholes.empty() || !owner->plan.wormholes.empty() || config.nicSpeedGbps ||
+            applicationRequiredWholeGPUs(config) || prodigyApplicationRequiresInternetBenchmark(config))) return false;
+        return config.architecture == plan.config.architecture &&
             left.artifactMB >= int64_t(config.filesystemMB) && left.dataMB >= prodigyContainerStorageBackingMB(config.storageMB) &&
             nFitOntoResources(nullptr, std::max<int64_t>(0, left.cores), std::max<int64_t>(0, left.sharedCPUMillis),
                               std::max<int64_t>(0, left.memoryMB), std::max<int64_t>(0, left.storageMB), {}, 1, &config) == 1;
@@ -23041,20 +23103,24 @@ public:
       for (const auto& [id, indexed] : blocked->machine->containersByDeploymentID)
       {
         const auto found = thisBrain->deployments.find(id);
-        if (found == thisBrain->deployments.end() || !found->second || !movesNow(found->second)) continue;
+        if (found == thisBrain->deployments.end() || !found->second) continue;
         ApplicationDeployment *owner = found->second;
+        const auto eligibility = movesNow(owner);
+        if (!eligibility.ready) continue;
         for (ContainerView *member : indexed)
         {
           if (!member || member->machine != blocked->machine || !owner->containers.contains(member) || moved.contains(member)) continue;
-          // Load swings between stores. A step in cores alone does not send
-          // the same copy to and fro after it.
-          if ((!lasts && memberMarkedWithin(owner->membersMovedForRoom, member->uuid, nowMs, coreMoveIntervalMs)) ||
-              memberMarkedWithin(owner->roomMovesRefused, member->uuid, nowMs, refusedMoveIntervalMs) ||
-              !thisBrain->memberMayRelocate(owner, member)) continue;
+          if (eligibility.requiredSource && eligibility.requiredSource != member) continue;
+          // A memory or storage step may move its own copy sooner.
+          if (((!lasts || owner != this) && memberMarkedWithin(owner->membersMovedForRoom, member->uuid, nowMs,
+                  lasts ? refusedMoveIntervalMs : coreMoveIntervalMs)) || !thisBrain->memberMayRelocate(owner, member)) continue;
           size_t tried = 0;
           for (RoomHost *host : destinations)
           {
             if (tried == widest) break;
+            if (std::any_of(owner->roomMovesRefused.begin(), owner->roomMovesRefused.end(), [&](const RoomAttempt& mark) {
+                  return mark.source == member->uuid && (!mark.destination || (host->machine && mark.destination == host->machine->uuid));
+                })) continue;
             if (!takes(*host, owner, member)) continue;
             ++tried;
             RoomHost from = *blocked, to = *host;
@@ -23125,11 +23191,12 @@ public:
 
   // Whether the step fits after moves of single members once this many
   // machines of the shape are rented. Usually one is enough.
-  bool rentedMachinesMakeRoom(const ApplicationConfig& target, const ProdigyMachineDeployableCapacity& shape, uint32_t machineCount)
+  bool rentedMachinesMakeRoom(const ApplicationConfig& target, const ProdigyMachineDeployableCapacity& shape, uint32_t machineCount,
+                              std::optional<bool> allowed = {})
   {
     RoomMove first = {};
     return machineCount && statefulStepGrows(target) && statefulRefusalMovesMember() && statefulScaleAdmissible(target) &&
-        planRoom(target, first, &shape, machineCount) == RoomVerdict::moves;
+        planRoom(target, first, &shape, machineCount, allowed) == RoomVerdict::moves && first.member;
   }
 
   bool statefulStepGrows(const ApplicationConfig& target) const

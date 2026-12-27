@@ -319,6 +319,15 @@ public:
   }
   // Moves of single members that a store asked for, when this Brain accepts them.
   bool everyMachineTakesMembers = false, acceptsRelocations = false, membersMayRelocate = true;
+  bool allowRoomMoves = true, failSeeds = false;
+  mutable uint32_t roomChecks = 0, storeChecks = 0;
+  bool roomMovesAllowed() const override { ++roomChecks; return allowRoomMoves; }
+  bool storeMayRelocate(ApplicationDeployment *, const ContainerView *&requiredSource) const override
+  {
+    ++storeChecks;
+    requiredSource = nullptr;
+    return true;
+  }
   uint32_t refusedMoves = 0;
   bool memberMayRelocate(ApplicationDeployment *, const ContainerView *) const override { return membersMayRelocate; }
   struct RequestedMove { ApplicationDeployment *owner; ContainerView *member; Machine *destination; ApplicationConfig target; };
@@ -337,7 +346,7 @@ public:
     if (refusedMoves) return --refusedMoves, false;
     requestedMoves.push_back({deployment, source, destination, target});
     openMove.deploymentID = deployment->plan.config.deploymentID();
-    openMove.replacementContainerUUID = source->uuid;
+    openMove.replacementContainerUUID = failSeeds ? source->uuid + 100 + requestedMoves.size() : source->uuid;
     return true;
   }
   bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&) override
@@ -6397,7 +6406,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   // Stores share machines, so one full machine stops a step that has room
   // everywhere else. Single copies then move, one at a time.
   struct Crowd : Fixture {
-    ApplicationDeployment others[2];
+    ApplicationDeployment others[3];
     const uint32_t overhead;
 
     explicit Crowd(TestSuite& suite, uint32_t neighbours = 2)
@@ -6498,6 +6507,252 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
       }
     }
   };
+
+  {
+    Crowd f(suite);
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    const ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+    auto fits = [&] { return f.deployment.rentedMachinesMakeRoom(next, shape, 1); };
+    suite.expect(f.ready && fits() && f.brain.roomChecks == 1 && f.brain.storeChecks == 3,
+                 "pricing_checks_the_brain_once_and_each_store_once_across_three_moves");
+    auto& other = f.others[0];
+    other.plan.config.nicSpeedGbps = 10;
+    const bool nic = fits();
+    other.plan.config.nicSpeedGbps = 0;
+    other.plan.config.minInternetDownloadMbps = 500;
+    const bool internet = fits();
+    other.plan.config.minInternetDownloadMbps = 0;
+    other.plan.whiteholes.resize(1);
+    const bool whitehole = fits();
+    other.plan.whiteholes.clear();
+    other.plan.wormholes.resize(1);
+    const bool wormhole = fits();
+    other.plan.wormholes.clear();
+    ProdigyDeploymentPlacementPolicy pinned;
+    pinned.eligibleMachineUUIDs.push_back(f.machines[0].uuid);
+    other.applyCommittedPlacementPolicy(pinned);
+    suite.expect(!nic && !internet && !whitehole && !wormhole && !fits(),
+                 "pricing_respects_the_placement_requirements_of_other_stores");
+  }
+
+  {
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.credentialsMissingFor = f.others[0].plan.config.deploymentID();
+    f.stayHigh({memory}, 34);
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests > 0,
+                 "a_copy_without_launch_credentials_cannot_make_room");
+  }
+
+  {
+    Crowd f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    for (uint32_t index = 3; index < 6; ++index) f.machines[index].memoryMB_available = 512 + f.overhead;
+    f.brain.allowRoomMoves = false;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    ApplicationDeployment::RoomMove move = {};
+    const auto verdict = f.deployment.planRoom(next, move);
+    f.stayHigh({memory}, 36);
+    suite.expect(f.ready && verdict == ApplicationDeployment::RoomVerdict::waits &&
+                     f.deployment.nShardGroups == 1 && f.brain.requestedMoves.empty(),
+                 "brain_wide_refusal_is_never_proof_of_saturation");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // Even a useful move cannot start while another one is still open.
+    Crowd f(suite, 3);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.openMove.deploymentID = f.others[2].plan.config.deploymentID();
+    f.stayHigh({memory}, 34);
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests > 0,
+                 "an_open_move_blocks_new_moves_but_cannot_block_a_purchase_forever");
+  }
+
+  {
+    Crowd f(suite, 3);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    (*f.others[2].containers.begin())->state = ContainerState::crashedRestarting;
+    f.stayHigh({memory}, 30);
+    const bool waited = f.brain.requestedMoves.empty();
+    for (size_t round = 1; round <= 3; ++round)
+    {
+      f.stayHigh({memory}, 4);
+      if (f.brain.requestedMoves.size() != round) break;
+      f.finishMove();
+    }
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 3 && f.brain.scaleRequests == 0 &&
+                     f.deployment.plan.config.memoryMB == 640,
+                 "three_moves_wait_only_once_for_a_store_that_never_settles");
+  }
+
+  {
+    // Aborting a seed leaves the same healthy source in its original place.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory, 3600));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    f.deployment.plan.moveConstructively = false;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.brain.failSeeds = true;
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+      f.deployment.makeRoomForStep(next, f.tickMs);
+      f.brain.openMove = {};
+      f.tickMs += 3'600'000;
+    }
+    const bool exhausted = !f.deployment.makeRoomForStep(next, f.tickMs);
+    const auto& moves = f.brain.requestedMoves;
+    suite.expect(f.ready && exhausted && moves.size() == 2 && moves[0].destination != moves[1].destination &&
+                     moves[0].member == moves[1].member && moves[0].member->machine == &f.machines[0] &&
+                     moves[0].member->state == ContainerState::healthy,
+                 "two_failed_seeds_exclude_both_destinations_even_at_hourly_evaluations");
+  }
+
+  {
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory, 3600));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.refusedMoves = 100;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.refusedMoves < 100 && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1,
+                 "refusing_every_candidate_reaches_a_purchase_in_the_same_evaluation");
+  }
+
+  {
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.deployment.plan.verticalScalers.push_back(f.rule(storage, D::storage));
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      f.machines[index].memoryMB_available = 4096;
+      f.machines[index].storageMB_available = 0;
+    }
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    const auto before = f.deployment.plan.config;
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 2, before.totalMemoryMB(), before.totalStorageMB(), f.tickMs);
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    suite.expect(f.ready && before.memoryMB == 640 && f.brain.scaleRequests == 1 &&
+                     f.brain.requestedScale.storageMB > before.storageMB,
+                 "repeated_memory_grants_do_not_starve_a_storage_request");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto next = f.deployment.plan.config;
+    ++next.nLogicalCores;
+    const ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+    const bool unnecessary = f.deployment.rentedMachinesMakeRoom(next, shape, 1);
+    f.machines[0].memoryMB_available = -4096;
+    ApplicationDeployment::RoomMove move = {};
+    const auto verdict = f.deployment.planRoom(next, move, &shape, 1);
+    suite.expect(f.ready && !unnecessary && verdict == ApplicationDeployment::RoomVerdict::moves &&
+                     move.member && move.member->machine == &f.machines[0],
+                 "a_core_step_on_an_overcommitted_machine_requires_a_real_move");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto shortRule = f.rule(memory, D::cpu, 120);
+    auto longRule = f.rule(cpu, D::cpu, 600);
+    shortRule.increment = longRule.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(shortRule);
+    f.deployment.plan.verticalScalers.push_back(longRule);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    for (uint32_t reading = 0; reading < 22; ++reading)
+    {
+      f.low(memory);
+      f.high(cpu);
+      f.tick();
+    }
+    suite.expect(f.ready && f.brain.scaleRequests == 1, "a_low_cpu_rule_does_not_cancel_a_cooling_high_rule");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto cores = f.rule(cpu, D::cpu);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    f.stayHigh({cpu}, 30);
+    for (uint32_t index = 0; index < 3; ++index) f.busyCores(index, 7);
+    f.high(cpu);
+    f.tick();
+    const auto grant = f.deployment.plan.config;
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 3, grant.totalMemoryMB(), grant.totalStorageMB(), f.tickMs);
+    for (uint32_t index = 0; index < 3; ++index) f.busyCores(index, 8);
+    f.stayHigh({cpu}, 6);
+    suite.expect(f.ready && grant.nLogicalCores == 3 && !f.brain.scaleRequests && f.reported("stateful.stepWithoutRoom"),
+                 "an_in_place_core_grant_ends_the_previous_shortage");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto cores = f.rule(cpu, D::cpu);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    auto *member = *f.others[0].containers.begin();
+    for (uint32_t cycle = 0; cycle < 2; ++cycle)
+    {
+      f.stayHigh({cpu}, 4);
+      member->state = ContainerState::crashedRestarting;
+      f.stayHigh({cpu}, 12);
+      member->state = ContainerState::healthy;
+    }
+    f.stayHigh({cpu}, 4);
+    suite.expect(f.ready && f.brain.scaleRequests == 1, "cores_stay_short_through_repeated_waits_for_a_neighbour");
+  }
+
+  {
+    // Put the second requester on the destination, with the third store's
+    // copy on the source. Only that copy can free either machine.
+    Crowd f(suite);
+    auto& second = f.others[0];
+    auto& donor = f.others[1];
+    f.deployment.plan.moveConstructively = second.plan.moveConstructively = false;
+    for (auto *member : second.containers)
+      if (member->machine == &f.machines[0])
+        f.brain.requestedMoves.push_back({&second, member, &f.machines[3], second.plan.config});
+    suite.expect(f.brain.requestedMoves.size() == 1, "second_requester_has_a_copy_to_place_on_the_destination");
+    if (!f.brain.requestedMoves.empty()) f.finishMove();
+    f.brain.requestedMoves.clear();
+    f.machines[0].memoryMB_available = 0;
+    for (uint32_t index = 1; index <= 3; ++index) f.machines[index].memoryMB_available = 4096;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.deployment.makeRoomForStep(next, f.tickMs);
+    const bool moved = f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].owner == &donor;
+    if (moved) f.finishMove();
+    f.machines[3].memoryMB_available = 0;
+    f.machines[0].memoryMB_available = 4096;
+    next = second.plan.config;
+    next.memoryMB += 128;
+    ApplicationDeployment::RoomMove move = {};
+    second.roomJudgedAtMs = f.tickMs + 60'000;
+    const bool held = second.planRoom(next, move) == ApplicationDeployment::RoomVerdict::none;
+    second.roomJudgedAtMs += 3'600'000;
+    suite.expect(f.ready && moved && held && second.planRoom(next, move) == ApplicationDeployment::RoomVerdict::moves &&
+                     move.member == f.brain.requestedMoves[0].member && move.destination == &f.machines[0],
+                 "a_second_memory_step_cannot_send_a_recently_placed_copy_straight_back");
+  }
 
   {
     // Three equally full machines and one empty one. Each full machine loses
@@ -6632,38 +6887,41 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(grew && f.brain.requestedMoves.size() == moves && f.brain.scaleRequests == 0, "a_later_change_gets_the_whole_wait");
   }
 
-  for (const bool roomBeyond : {false, true})
+  for (const int openAtMinute : {-1, 0, 28})
   {
     // No provider can add a machine. A store that never settles delays the
-    // shard group, which is the only growth left, but does not prevent it. A
-    // copy on its way starts the wait over.
+    // shard group, which is the only growth left. A copy on its way
+    // cannot restart the wait.
     Crowd f(suite);
     DevBrainIaaS fixedFleet;
     f.brain.iaas = &fixedFleet;
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
     for (uint32_t index = 3; index < 6; ++index) f.machines[index].memoryMB_available = 512 + f.overhead;
     (*f.others[0].containers.begin())->state = ContainerState::crashedRestarting;
+    if (openAtMinute == 0) f.brain.openMove.deploymentID = f.others[1].plan.config.deploymentID();
     f.stayHigh({memory}, 28);
     const bool waits = f.deployment.nShardGroups == 1;
-    if (roomBeyond) f.brain.openMove.deploymentID = f.others[1].plan.config.deploymentID();
+    if (openAtMinute == 28) f.brain.openMove.deploymentID = f.others[1].plan.config.deploymentID();
     f.stayHigh({memory}, 6);
     f.brain.openMove = {};
     const bool grew = f.deployment.nShardGroups == 2;
-    suite.expect(f.ready && waits && grew == !roomBeyond && f.brain.requestedMoves.empty(),
-                 roomBeyond ? "no_group_is_added_while_a_copy_moves" : "a_store_that_never_settles_does_not_stop_a_new_group");
+    suite.expect(f.ready && waits && grew && f.brain.requestedMoves.empty(),
+                 openAtMinute == 0 ? "an_open_move_cannot_stop_a_new_group_forever" :
+                 openAtMinute == 28 ? "an_open_move_does_not_restart_the_wait_for_a_group" :
+                                      "a_store_that_never_settles_does_not_stop_a_new_group");
     f.brain.iaas = nullptr;
   }
 
   {
-    // The serving authority refuses the first choice. The next evaluation
-    // plans without that copy instead of asking for it forever.
+    // The serving authority refuses the first choice. The same evaluation
+    // plans without that copy.
     Crowd f(suite);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
     f.machines[3].memoryMB_available = 8192;
     f.brain.refusedMoves = 1;
     f.high(memory);
     f.tick();
-    const bool refused = f.brain.requestedMoves.empty() && f.brain.refusedMoves == 0 && f.reported("stateful.makingRoom");
+    const bool refused = f.brain.requestedMoves.size() == 1 && f.brain.refusedMoves == 0 && f.reported("stateful.makingRoom");
     f.high(memory);
     f.tick();
     suite.expect(f.ready && refused && f.brain.requestedMoves.size() == 1 && f.brain.scaleRequests == 0, "another_copy_moves_when_one_is_refused");
@@ -6689,7 +6947,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     Rack *own = f.machines[4].rack;
     // The store's own copies cannot leave, so that only the other store's can.
     for (ContainerView *member : f.existing)
-      ApplicationDeployment::markMember(f.deployment.roomMovesRefused, member->uuid, f.tickMs, ApplicationDeployment::refusedMoveIntervalMs);
+      f.deployment.roomMovesRefused.push_back({member->uuid, 0, f.tickMs});
     f.machines[4].rack = f.machines[3].rack;
     f.high(memory);
     f.tick();

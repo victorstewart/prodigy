@@ -16409,46 +16409,54 @@ public:
     return prepareMemberRelocations(deployment, source, destination, target, {});
   }
 
-  // What every move of this member needs, wherever it goes: this Brain and
-  // the store have settled, and all members serve at the plan's grant.
-  bool memberMayRelocate(ApplicationDeployment *deployment, const ContainerView *source) const override
+  bool roomMovesAllowed() const override { return relocationAuthorityReady(false); }
+
+  bool relocationAuthorityReady(bool severalMoves) const
   {
-    return memberMayRelocate(deployment, source, false);
+    return weAreMaster && statefulServingRecoveryReady() && statefulTopologyRetirementActivationEnabled() &&
+        statefulServingPeersCapable(false, true, severalMoves) && containerRetirementAuthorityAcknowledged() &&
+        masterAuthorityRuntimeState.generation < UINT64_MAX - 1;
   }
 
-  bool memberMayRelocate(ApplicationDeployment *deployment, const ContainerView *source, bool severalMoves) const
+  bool memberMayRelocate(ApplicationDeployment *deployment, const ContainerView *source) const override
   {
-    if (!weAreMaster || !deployment || !source || !source->machine ||
-        !deployment->plan.isStateful || deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+    return deployment && source && source->machine && deployment->containers.contains(const_cast<ContainerView *>(source));
+  }
+
+  bool storeMayRelocate(ApplicationDeployment *deployment, const ContainerView *&requiredSource) const override
+  {
+    return storeMayRelocate(deployment, requiredSource, false);
+  }
+
+  bool storeMayRelocate(ApplicationDeployment *deployment, const ContainerView *&requiredSource, bool severalMoves) const
+  {
+    requiredSource = nullptr;
+    if (!deployment || !deployment->plan.isStateful || deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
         deployment->state != DeploymentState::running || deployment->previous || deployment->next ||
         deployment->statefulWorkerTopologyUpgradePending || deployment->deployingNewShardGroup ||
-        !deployment->unlaunchedPlannerReservationsQuiescent() || !deployment->containers.contains(const_cast<ContainerView *>(source)) ||
-        !statefulServingRecoveryReady() ||
-        !statefulTopologyRetirementActivationEnabled() || !statefulServingPeersCapable(false, true, severalMoves) ||
-        !containerRetirementAuthorityAcknowledged() || masterAuthorityRuntimeState.generation >= UINT64_MAX - 1)
+        !deployment->unlaunchedPlannerReservationsQuiescent())
       return false;
     const auto& config = deployment->plan.config;
     auto owner = deployments.find(config.deploymentID());
     if (owner == deployments.end() || owner->second != deployment ||
-        deployment->containers.size() != 3u * deployment->nShardGroups) return false;
-    for (const auto& previous : masterAuthorityRuntimeState.statefulServingAuthorities)
-      if (previous.deploymentID == config.deploymentID() &&
-          (previous.initialCohortV1 || previous.phase != StatefulWorkerTopologyUpgradePhase::none ||
-           !prodigyStatefulServingApplicationConfigEqual(previous.targetConfig, config))) return false;
+        deployment->containers.size() != 3u * deployment->nShardGroups || !statefulScaleTargetSettled(config)) return false;
     for (const ContainerView *container : deployment->containers)
     {
       if (!container || !container->machine || !machines.contains(container->machine) ||
           !brainConfig.configBySlug.contains(container->machine->slug) || container->plannedWork ||
           container->lifetime != ApplicationLifetime::base || container->state != ContainerState::healthy ||
-          !container->runtimeReady || !relocationMachineServes(container->machine, container == source) ||
-          !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container))
-        return false;
-      // Every member serves at the plan's grant, except a source whose
-      // in-place step its Neuron refused: the move gives it that grant.
-      if ((container->runtime_nLogicalCores != applicationSharedCPUCoreHint(config) ||
-           container->runtime_memoryMB != config.totalMemoryMB() || container->runtime_storageMB != config.totalStorageMB()) &&
-          !(container == source && !severalMoves && deployment->currentStatefulResizeRefusal(source->uuid) != nullptr))
-        return false;
+          !container->runtimeReady || !statefulServingResourceObservationSupported(container->machine) ||
+          statefulReseedRequired(container)) return false;
+
+      // Only the source may be draining or below its grant after a refused
+      // resize. Two distinct members needing an exception rule out any move.
+      const bool draining = !relocationMachineServes(container->machine, false);
+      const bool mismatched = container->runtime_nLogicalCores != applicationSharedCPUCoreHint(config) ||
+          container->runtime_memoryMB != config.totalMemoryMB() || container->runtime_storageMB != config.totalStorageMB();
+      if (!draining && !mismatched) continue;
+      if (requiredSource || (draining && !relocationMachineServes(container->machine, true)) ||
+          (mismatched && (severalMoves || !deployment->currentStatefulResizeRefusal(container->uuid)))) return false;
+      requiredSource = container;
     }
     return true;
   }
@@ -16457,7 +16465,9 @@ public:
                                 const ApplicationConfig& target,
                                 const Vector<ProdigyMemberRelocationReservation>& pending) override
   {
-    if (!destination || !memberMayRelocate(deployment, source, !pending.empty()) ||
+    const ContainerView *requiredSource = nullptr;
+    if (!destination || !memberMayRelocate(deployment, source) || !relocationAuthorityReady(!pending.empty()) ||
+        !storeMayRelocate(deployment, requiredSource, !pending.empty()) || (requiredSource && requiredSource != source) ||
         !(pending.empty() ? deployment->memberRelocationFits(source, destination, target)
                           : deployment->memberRelocationsFit(source, destination, target, pending)))
       return false;
@@ -16525,9 +16535,10 @@ public:
     }
     move.replacementContainerUUID = allocateContainerUUID(0);
     sortServingMembers(move);
+    const uint64_t deploymentID = config.deploymentID();
     (void)commitStatefulServingDecision(std::move(move), std::move(states));
     (void)refreshStatefulServingMachineCapacity(affected);
-    return memberRelocation(config.deploymentID()) != nullptr;
+    return memberRelocation(deploymentID) != nullptr;
   }
 
   bool servingResourceTargetsSealed(const ProdigyStatefulServingAuthority& authority) const
@@ -42333,6 +42344,7 @@ public:
     bytell_hash_map<String, MachineConfig> funded, exhausted;
     bytell_hash_map<String, uint32_t> counts, available;
     bool pending = false, conflict = false;
+    const bool mayMove = scaling && roomMovesAllowed();
     const bool known = deployment.visitApprovedMachineShapes(target, lifetime == ApplicationLifetime::surge,
         [&](const ProdigyManagedMachineSchema& schema) {
       if (!iaas->supports(schema.kind)) return;
@@ -42352,7 +42364,7 @@ public:
       {
         uint32_t high = members;
         auto enough = [&](uint32_t machineCount) {
-          return deployment.rentedMachinesMakeRoom(target, shape, machineCount) ||
+          return deployment.rentedMachinesMakeRoom(target, shape, machineCount, mayMove) ||
               deployment.statefulScaleCapacityFits(target, machineCount, fit);
         };
         if (!enough(high)) return;
