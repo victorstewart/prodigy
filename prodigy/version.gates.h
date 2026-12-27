@@ -29,5 +29,6 @@ PRODIGY_VERSION_GATE_REACHABLE(ProdigyNestedNamespacesMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigyServingRecordEndMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigyWormholeContainersMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigyPairingForwardingMinimumVersion);
+PRODIGY_VERSION_GATE_REACHABLE(ProdigyMachineTypesMinimumVersion);
 
 #undef PRODIGY_VERSION_GATE_REACHABLE

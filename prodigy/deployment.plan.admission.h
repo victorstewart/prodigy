@@ -201,6 +201,11 @@ static inline bool prodigyValidateDeploymentPlanMaximums(const DeploymentPlan& p
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();
+  if (!plan.machineTypes.valid())
+  {
+    failure.assign("invalid plan: machineTypes requires up to 16 distinct nonempty names per list and preferences within any restricted set"_ctv);
+    return false;
+  }
   // Role prefixes are never authored: only the canonical derivation from the
   // application ID is admitted, and a stateless plan carries none.
   if (plan.isStateful ? !prodigyStatefulServicePrefixesDerived(plan.stateful, plan.config.applicationID)

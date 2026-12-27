@@ -15484,6 +15484,59 @@ static void serialize(S&& serializer, DeploymentPanel& panel)
   serializer.text1b(panel.path, DeploymentPanel::pathLimit);
 }
 
+struct MachineTypePolicy {
+  static constexpr uint32_t maximumNames = 16;
+
+  Vector<String> allowed;
+  Vector<String> preferred;
+
+  bool empty() const { return allowed.empty() && preferred.empty(); }
+
+  bool allows(const String& slug) const
+  {
+    if (allowed.empty()) return true;
+    for (const String& name : allowed)
+      if (name.equals(slug)) return true;
+    return false;
+  }
+
+  size_t preference(const String& slug) const
+  {
+    for (size_t index = 0; index < preferred.size(); ++index)
+      if (preferred[index].equals(slug)) return index;
+    return SIZE_MAX;
+  }
+
+  bool valid() const
+  {
+    for (const auto *list : {&allowed, &preferred})
+    {
+      if (list->size() > maximumNames) return false;
+      for (size_t index = 0; index < list->size(); ++index)
+      {
+        const String& name = (*list)[index];
+        if (name.empty() || name.size() > prodigyMachineBudgetSchemaMaximumBytes) return false;
+        for (size_t earlier = 0; earlier < index; ++earlier)
+          if ((*list)[earlier].equals(name)) return false;
+      }
+    }
+    for (const String& name : preferred)
+      if (!allows(name)) return false;
+    return true;
+  }
+
+  bool operator==(const MachineTypePolicy& other) const
+  {
+    const auto same = [](const Vector<String>& a, const Vector<String>& b) {
+      if (a.size() != b.size()) return false;
+      for (size_t index = 0; index < a.size(); ++index)
+        if (!a[index].equals(b[index])) return false;
+      return true;
+    };
+    return same(allowed, other.allowed) && same(preferred, other.preferred);
+  }
+};
+
 class DeploymentPlan {
 public:
 
@@ -15553,6 +15606,7 @@ public:
   VerticalScalingFloor verticalFloor;
 
   Vector<DeploymentPanel> panels;
+  MachineTypePolicy machineTypes;
 
   // The most total copies (base plus surge) a stateless plan may scale to,
   // or zero for no maximum.
@@ -15659,12 +15713,17 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   // The top bit says that panels follow the plan: one without them keeps its
   // established bytes, and a reader that does not know them refuses the rest.
   constexpr uint8_t hasPanels = 0x80;
+  // 0x40 belongs to the fleet extension.
+  constexpr uint8_t hasMachineTypes = 0x20;
   uint8_t networkAccess = uint8_t(plan.networkAccess);
   if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
     if (!plan.panels.empty()) networkAccess |= hasPanels;
+    if (!plan.machineTypes.empty()) networkAccess |= hasMachineTypes;
+  }
   serializer.value1b(networkAccess);
   if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~hasPanels));
+    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~(hasPanels | hasMachineTypes)));
 
   serializer.value1b(plan.useHostNetworkNamespace);
 
@@ -15686,6 +15745,15 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
       if (plan.panels.empty()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.panels.clear();
+  if ((networkAccess & hasMachineTypes) != 0)
+  {
+    auto name = [](auto& nested, String& slug) { nested.text1b(slug, prodigyMachineBudgetSchemaMaximumBytes); };
+    serializer.container(plan.machineTypes.allowed, MachineTypePolicy::maximumNames, name);
+    serializer.container(plan.machineTypes.preferred, MachineTypePolicy::maximumNames, name);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+      if (plan.machineTypes.empty() || !plan.machineTypes.valid()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.machineTypes = {};
 }
 
 // A plan never carries config.versionID. The master Brain assigns it per

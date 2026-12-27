@@ -19,7 +19,9 @@
 // member repair, or a removed version.
 // Version 78 lets a Neuron accept the list of the containers whose wormholes
 // the master still knows, and confirm that a container can send to a peer.
-constexpr inline uint64_t ProdigyBinaryVersion = 78;
+// Version 82 understands the optional machine type lists in deployment plans.
+constexpr inline uint64_t ProdigyBinaryVersion = 82;
+constexpr inline uint64_t ProdigyMachineTypesMinimumVersion = 82;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
