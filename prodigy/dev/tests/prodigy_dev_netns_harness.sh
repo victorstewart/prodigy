@@ -591,7 +591,7 @@ then
          [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
          fleet_args=("${prodigy_bin}" "${mothership_bin}")
          [[ -z "${PRODIGY_DEV_FLEET_LAST_PHASE:-}" ]] || fleet_args+=("${PRODIGY_DEV_FLEET_LAST_PHASE}")
-         exec unshare --mount python3 "${script_dir}/prodigy_dev_fleet_qualification.py" "${fleet_args[@]}"
+         exec python3 "${script_dir}/prodigy_dev_fleet_qualification.py" "${fleet_args[@]}"
          ;;
       os-update)
          exec bash "${script_dir}/prodigy_dev_os_update_reimage_matrix.sh" "${prodigy_bin}" "${mothership_bin}"

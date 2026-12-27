@@ -512,6 +512,10 @@ def main():
     last = sys.argv[3] if len(sys.argv) == 4 else PHASES[-1]
     if last not in PHASES:
         raise SystemExit(f'phases: {" ".join(PHASES)}')
+    # Building the probe's images mounts things. A mount namespace of its own keeps those out of everybody else's.
+    if os.environ.get('PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS') != '1':
+        os.environ['PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS'] = '1'
+        os.execvp('unshare', ['unshare', '--mount', sys.executable, *sys.argv])
     (REPOSITORY / '.run').mkdir(exist_ok=True)
     evidence = pathlib.Path(tempfile.mkdtemp(prefix='prodigy-fleet-qualification.', dir=REPOSITORY / '.run'))
     print(f'FLEET_QUALIFICATION_EVIDENCE={evidence}', flush=True)

@@ -9,10 +9,12 @@ Mothership signs the release and hands it to the clusters that it can reach. Fro
 Add a `fleet` section to the deployment plan:
 
 ```json
-"fleet": {
-  "clusters": "every",
-  "replicate": true,
-  "historyPercent": 25
+{
+  "fleet": {
+    "clusters": "every",
+    "replicate": true,
+    "historyPercent": 25
+  }
 }
 ```
 

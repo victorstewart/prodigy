@@ -2912,108 +2912,6 @@ except BaseException as error:
 PYMEMBERSTORAGE
 }
 
-# Pure disruption: signal one container's init process inside one fake
-# machine. Mothership has already validated the request and proved that the
-# container belongs to that machine. This only reads the machine's cgroup and
-# /proc views and sends one signal through a pidfd; it writes no Prodigy-owned
-# state (no cgroup, mount, storage, link, BPF or runtime file) and repairs
-# nothing. Recovery belongs to the machine's Neuron.
-fault_kill_container()
-{
-   [[ "$#" -eq 4 && "${EUID}" -eq 0 ]] || return 2
-   local workspace="$1" index="$2" uuid="$3" signal_name="$4"
-   valid_workspace "${workspace}" || return 2
-   [[ "${index}" =~ ^[1-9][0-9]*$ && "${uuid}" =~ ^[1-9][0-9]{0,38}$ ]] || return 2
-   [[ "${signal_name}" == KILL || "${signal_name}" == TERM ]] || return 2
-
-   local pid_path="${workspace}/virtual-datacenter.pid"
-   local runtime_path="${workspace}/virtual-datacenter.runtime"
-   [[ -r "${pid_path}" && -r "${runtime_path}" ]] || return 1
-   local provider_pid="$(<"${pid_path}")"
-   provider_process "${provider_pid}" "${workspace}" || return 1
-   local runtime_identity=""
-   runtime_identity="$(runtime_identity_for_workspace "${workspace}" "${provider_pid}")" || return 1
-   local -a machine_pids=()
-   mapfile -t machine_pids < "${runtime_path}"
-   [[ "${index}" -le "${#machine_pids[@]}" ]] || return 2
-   local machine_pid="${machine_pids[$((index - 1))]}"
-   [[ "${machine_pid}" =~ ^[1-9][0-9]*$ && -r "/proc/${machine_pid}/stat" ]] || return 1
-
-   local receipt=""
-   receipt="$(python3 - "${index}" "${uuid}" "${signal_name}" "${machine_pid}" <<'PYKILLCONTAINER'
-import os
-from pathlib import Path
-import select
-import signal
-import sys
-import time
-
-def require(condition, message):
-    if not condition:
-        raise RuntimeError(message)
-
-def proc_start(pid):
-    return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19])
-
-def proc_ppid(pid):
-    return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
-
-def proc_cgroup(pid):
-    rows = (Path("/proc") / str(pid) / "cgroup").read_text().splitlines()
-    require(len(rows) == 1 and rows[0].startswith("0::"), "process cgroup is ambiguous")
-    return rows[0][3:]
-
-try:
-    index, uuid, signal_name, machine_pid_text = sys.argv[1:]
-    machine_pid = int(machine_pid_text)
-    machine_start = proc_start(machine_pid)
-    machine = Path("/proc") / str(machine_pid)
-    require(proc_cgroup(machine_pid).endswith("/machine{}/prodigy-runtime".format(index)),
-            "machine runtime cgroup changed")
-    machine_mnt_ns = os.open(machine / "ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
-    machine_cgroup_ns = os.open(machine / "ns/cgroup", os.O_RDONLY | os.O_CLOEXEC)
-    # Join only the machine's mnt and cgroup namespaces to read its container
-    # cgroup; this process never enters a container.
-    os.setns(machine_mnt_ns, os.CLONE_NEWNS)
-    os.setns(machine_cgroup_ns, os.CLONE_NEWCGROUP)
-    require(proc_start(machine_pid) == machine_start and proc_cgroup(machine_pid) == "/prodigy-runtime",
-            "machine identity changed before the container fault")
-    leaf = Path("/sys/fs/cgroup/containers.slice/{}.slice/leaf".format(uuid))
-    require(leaf.is_dir() and not leaf.is_symlink(), "container cgroup is unavailable on this machine")
-    members = [int(value) for value in (leaf / "cgroup.procs").read_text().split() if value.isdigit()]
-    require(len(members) > 0, "container has no live process")
-    member_set = set(members)
-    # The container's init is the one member whose parent lives outside the
-    # container cgroup (its parent is the Neuron's launcher).
-    roots = [pid for pid in members if proc_ppid(pid) not in member_set]
-    require(len(roots) == 1, "container init process is ambiguous")
-    target = roots[0]
-    target_start = proc_start(target)
-    require(proc_cgroup(target).endswith("/containers.slice/{}.slice/leaf".format(uuid)),
-            "container process cgroup changed")
-    pidfd = os.pidfd_open(target)
-    try:
-        require(proc_start(target) == target_start, "container PID identity changed before signal")
-        signal.pidfd_send_signal(pidfd, signal.SIGKILL if signal_name == "KILL" else signal.SIGTERM)
-        waiter = select.poll()
-        waiter.register(pidfd, select.POLLIN)
-        exited = bool(waiter.poll(10000))
-    finally:
-        os.close(pidfd)
-    require(signal_name != "KILL" or exited, "container init did not exit after SIGKILL")
-    print("faultKill success=1 machine={} uuid={} pid={} pidStart={} signal={} exited={} atMs={}".format(
-        index, uuid, target, target_start, signal_name, int(exited), int(time.time() * 1000)))
-except SystemExit:
-    raise
-except BaseException as error:
-    print("fault-kill failed: {}".format(error), file=sys.stderr)
-    raise SystemExit(1)
-PYKILLCONTAINER
-)" || return 1
-   printf '%s\n' "${receipt}"
-   printf 'fault-kill runtime=%s %s\n' "${runtime_identity}" "${receipt}" >> "${workspace}/fault-events.log"
-}
-
 # ---- the simulated internet of a fleet of test clusters ----
 #
 # Joined test clusters reach one another, and the host reaches them, only
@@ -3558,6 +3456,108 @@ test_internet_leave_locked()
    ip link del vdhinternet 2>/dev/null || true
    ip netns del "${test_internet_ns}"
    rm -f "${test_internet_aggregate}"
+}
+
+# Pure disruption: signal one container's init process inside one fake
+# machine. Mothership has already validated the request and proved that the
+# container belongs to that machine. This only reads the machine's cgroup and
+# /proc views and sends one signal through a pidfd; it writes no Prodigy-owned
+# state (no cgroup, mount, storage, link, BPF or runtime file) and repairs
+# nothing. Recovery belongs to the machine's Neuron.
+fault_kill_container()
+{
+   [[ "$#" -eq 4 && "${EUID}" -eq 0 ]] || return 2
+   local workspace="$1" index="$2" uuid="$3" signal_name="$4"
+   valid_workspace "${workspace}" || return 2
+   [[ "${index}" =~ ^[1-9][0-9]*$ && "${uuid}" =~ ^[1-9][0-9]{0,38}$ ]] || return 2
+   [[ "${signal_name}" == KILL || "${signal_name}" == TERM ]] || return 2
+
+   local pid_path="${workspace}/virtual-datacenter.pid"
+   local runtime_path="${workspace}/virtual-datacenter.runtime"
+   [[ -r "${pid_path}" && -r "${runtime_path}" ]] || return 1
+   local provider_pid="$(<"${pid_path}")"
+   provider_process "${provider_pid}" "${workspace}" || return 1
+   local runtime_identity=""
+   runtime_identity="$(runtime_identity_for_workspace "${workspace}" "${provider_pid}")" || return 1
+   local -a machine_pids=()
+   mapfile -t machine_pids < "${runtime_path}"
+   [[ "${index}" -le "${#machine_pids[@]}" ]] || return 2
+   local machine_pid="${machine_pids[$((index - 1))]}"
+   [[ "${machine_pid}" =~ ^[1-9][0-9]*$ && -r "/proc/${machine_pid}/stat" ]] || return 1
+
+   local receipt=""
+   receipt="$(python3 - "${index}" "${uuid}" "${signal_name}" "${machine_pid}" <<'PYKILLCONTAINER'
+import os
+from pathlib import Path
+import select
+import signal
+import sys
+import time
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+def proc_start(pid):
+    return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19])
+
+def proc_ppid(pid):
+    return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+
+def proc_cgroup(pid):
+    rows = (Path("/proc") / str(pid) / "cgroup").read_text().splitlines()
+    require(len(rows) == 1 and rows[0].startswith("0::"), "process cgroup is ambiguous")
+    return rows[0][3:]
+
+try:
+    index, uuid, signal_name, machine_pid_text = sys.argv[1:]
+    machine_pid = int(machine_pid_text)
+    machine_start = proc_start(machine_pid)
+    machine = Path("/proc") / str(machine_pid)
+    require(proc_cgroup(machine_pid).endswith("/machine{}/prodigy-runtime".format(index)),
+            "machine runtime cgroup changed")
+    machine_mnt_ns = os.open(machine / "ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
+    machine_cgroup_ns = os.open(machine / "ns/cgroup", os.O_RDONLY | os.O_CLOEXEC)
+    # Join only the machine's mnt and cgroup namespaces to read its container
+    # cgroup; this process never enters a container.
+    os.setns(machine_mnt_ns, os.CLONE_NEWNS)
+    os.setns(machine_cgroup_ns, os.CLONE_NEWCGROUP)
+    require(proc_start(machine_pid) == machine_start and proc_cgroup(machine_pid) == "/prodigy-runtime",
+            "machine identity changed before the container fault")
+    leaf = Path("/sys/fs/cgroup/containers.slice/{}.slice/leaf".format(uuid))
+    require(leaf.is_dir() and not leaf.is_symlink(), "container cgroup is unavailable on this machine")
+    members = [int(value) for value in (leaf / "cgroup.procs").read_text().split() if value.isdigit()]
+    require(len(members) > 0, "container has no live process")
+    member_set = set(members)
+    # The container's init is the one member whose parent lives outside the
+    # container cgroup (its parent is the Neuron's launcher).
+    roots = [pid for pid in members if proc_ppid(pid) not in member_set]
+    require(len(roots) == 1, "container init process is ambiguous")
+    target = roots[0]
+    target_start = proc_start(target)
+    require(proc_cgroup(target).endswith("/containers.slice/{}.slice/leaf".format(uuid)),
+            "container process cgroup changed")
+    pidfd = os.pidfd_open(target)
+    try:
+        require(proc_start(target) == target_start, "container PID identity changed before signal")
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL if signal_name == "KILL" else signal.SIGTERM)
+        waiter = select.poll()
+        waiter.register(pidfd, select.POLLIN)
+        exited = bool(waiter.poll(10000))
+    finally:
+        os.close(pidfd)
+    require(signal_name != "KILL" or exited, "container init did not exit after SIGKILL")
+    print("faultKill success=1 machine={} uuid={} pid={} pidStart={} signal={} exited={} atMs={}".format(
+        index, uuid, target, target_start, signal_name, int(exited), int(time.time() * 1000)))
+except SystemExit:
+    raise
+except BaseException as error:
+    print("fault-kill failed: {}".format(error), file=sys.stderr)
+    raise SystemExit(1)
+PYKILLCONTAINER
+)" || return 1
+   printf '%s\n' "${receipt}"
+   printf 'fault-kill runtime=%s %s\n' "${runtime_identity}" "${receipt}" >> "${workspace}/fault-events.log"
 }
 
 case "${1:-}" in
