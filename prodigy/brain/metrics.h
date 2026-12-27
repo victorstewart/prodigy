@@ -655,6 +655,25 @@ public:
     }
   }
 
+  // The sample measured last, but not after nowMs. The index never holds a time
+  // before the measured one, so the search from the end stops at the first
+  // index that is not above what it has: normally after one sample.
+  bool latestMeasured(int64_t nowMs, int64_t& measuredAtMs, float& value) const
+  {
+    bool found = false;
+    for (uint64_t end = tailIndex; end > headIndex && (!found || timestampAt(end - 1) > measuredAtMs); --end)
+    {
+      const Block& block = *blocks[blockSlot(end - 1)];
+      const size_t slot = (end - 1) & (samplesPerBlock - 1);
+      const int64_t ms = block.measuredAt(slot);
+      if (ms > nowMs || (found && ms <= measuredAtMs)) continue;
+      found = true;
+      measuredAtMs = ms;
+      value = block.values[slot];
+    }
+    return found;
+  }
+
   // Valid only while the ring holds a sample.
   int64_t oldestArrivalMs(void) const { return timestampAt(headIndex); }
   int64_t newestArrivalMs(void) const { return timestampAt(tailIndex - 1); }
@@ -962,6 +981,17 @@ public:
         }
       }
     }
+  }
+
+  // What one container reported last, however long ago within the retention.
+  bool latestMeasured(uint64_t dep, uint128_t uuid, uint64_t key, int64_t nowMs, int64_t& measuredAtMs, float& value) const
+  {
+    const auto deployment = series.find(dep);
+    if (deployment == series.end()) return false;
+    const auto container = deployment->second.find(uuid);
+    if (container == deployment->second.end()) return false;
+    const auto ring = container->second.find(key);
+    return ring != container->second.end() && ring->second.latestMeasured(nowMs, measuredAtMs, value);
   }
 
   uint64_t countSamplesSince(int64_t cutoffMs) const
