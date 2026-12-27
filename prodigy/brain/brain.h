@@ -12057,6 +12057,8 @@ public:
       return;
     }
 
+    // Nothing is placed on a machine that one of them removes.
+    if (recheckLeavingMachines()) armLeavingMachinesRecheck();
     Vector<uint64_t> operationIDs = {};
     operationIDs.reserve(masterAuthorityRuntimeState.pendingAddMachinesOperations.size());
     for (const ProdigyPendingAddMachinesOperation& operation : masterAuthorityRuntimeState.pendingAddMachinesOperations)
@@ -43540,6 +43542,21 @@ public:
   // prodigy/brain/machine.leave.h: machines that are about to be removed.
   void answerMachinesLeave(const ProdigyMachinesLeave& request, ProdigyMachinesLeave& reply);
   bool recheckLeavingMachines(void);
+  // One list for each addMachines request that is running.
+  std::vector<std::weak_ptr<const std::vector<uint128_t>>> machinesBeingRemoved;
+  bool machineBeingRemoved(uint128_t uuid)
+  {
+    std::erase_if(machinesBeingRemoved, [](const auto& request) { return request.expired(); });
+    if (std::any_of(machinesBeingRemoved.begin(), machinesBeingRemoved.end(), [&](const auto& request) {
+          const auto machines = request.lock();
+          return std::find(machines->begin(), machines->end(), uuid) != machines->end();
+        })) return true;
+    const auto& pending = masterAuthorityRuntimeState.pendingAddMachinesOperations;
+    return std::any_of(pending.begin(), pending.end(), [&](const auto& operation) {
+      return std::any_of(operation.request.removedMachines.begin(), operation.request.removedMachines.end(),
+                         [&](const ClusterMachine& machine) { return machine.uuid == uuid; });
+    });
+  }
   String machineRemovalRefusal(const Vector<Machine *>& leaving);
 
   void armLeavingMachinesRecheck(void)
@@ -61695,6 +61712,13 @@ public:
           if (!operationLifetime.expired()) activeAddMachinesOperations.erase(*id);
           delete id;
         });
+    const auto beingRemoved = std::make_shared<std::vector<uint128_t>>();
+    for (const ClusterMachine& machine : request.removedMachines) beingRemoved->push_back(machine.uuid);
+    if (!beingRemoved->empty())
+    {
+      machinesBeingRemoved.push_back(beingRemoved);
+      if (recheckLeavingMachines()) armLeavingMachinesRecheck();
+    }
     AddMachines response = {};
     response.success = false;
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION

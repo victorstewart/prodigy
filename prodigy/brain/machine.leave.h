@@ -57,7 +57,12 @@ struct BrainMachineLeave {
     bool released = false, left = false;
     for (Machine *machine : brain.machines)
     {
-      if (machine == nullptr || machine->leavingUntilMs == 0) continue;
+      if (machine == nullptr) continue;
+      // Mothership stops asking once it has sent the removal, which can wait
+      // for the machines that join in the same request. A new master was never
+      // asked.
+      if (machine->leavingUntilMs <= nowMs && brain.machineBeingRemoved(machine->uuid)) machine->leavingUntilMs = nowMs + ProdigyMachinesLeave::leaseMs;
+      if (machine->leavingUntilMs == 0) continue;
       if (machine->leavingUntilMs > nowMs) left = true;
       else released = keep(*machine) || released;
     }

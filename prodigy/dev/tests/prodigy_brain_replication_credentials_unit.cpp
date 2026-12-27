@@ -14130,6 +14130,27 @@ static void testMachinesLeave(TestSuite& suite)
                      prodigyMachineReadyForScheduling(&fx.machines[0]), "kept_machine_returns_to_work_at_once");
   }
 
+  // Nobody asks any more once the removal was sent, however long it takes.
+  {
+    MachineLeaveFixture fx;
+    ProdigyPendingAddMachinesOperation operation = {};
+    operation.operationID = 900;
+    operation.request.removedMachines.emplace_back().uuid = fx.machines[0].uuid;
+    auto& pending = fx.brain.masterAuthorityRuntimeState.pendingAddMachinesOperations;
+    pending.push_back(operation);
+    suite.require(fx.ask({0, 1}, ProdigyMachineLeaveAction::abandon), "machines_leave_with_accepted_loss");
+    fx.machines[0].leavingUntilMs = fx.machines[1].leavingUntilMs = 1;
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(fx.machines[0].leavingUntilMs > Time::msSinceBoot() && fx.machines[0].leavesWithLoss && fx.brain.leavingMachinesRecheckArmed &&
+                     fx.machines[1].leavingUntilMs == 0 && !fx.machines[1].leavesWithLoss,
+                 "machine_that_is_being_removed_stays_free");
+    pending.clear();
+    fx.machines[0].leavingUntilMs = 1;
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(prodigyMachineReadyForScheduling(&fx.machines[0]) && !fx.machines[0].leavesWithLoss && !fx.brain.leavingMachinesRecheckArmed,
+                 "machine_whose_removal_ended_returns_to_work");
+  }
+
   // A shard group gives up one member at a time, and none while it is weak.
   {
     MachineLeaveFixture fx;
