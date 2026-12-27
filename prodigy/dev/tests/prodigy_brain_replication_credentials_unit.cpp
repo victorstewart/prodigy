@@ -70259,6 +70259,29 @@ static void testStateSyncReplaysMembersThatWaitForRetirement(TestSuite& suite)
                "state_sync_replays_nothing_for_a_member_that_never_served_or_is_stopping");
 }
 
+static void testVersion78OwnerRetiresWithANewRouter(TestSuite& suite)
+{
+  ReplacementDrainFixture f(IPPROTO_UDP);
+  f.reportVersion(ProdigyBinaryVersion);
+  f.owner.neuron.reportedBinaryVersion = 78;
+  f.drainConfirmed();
+
+  const Wormhole& port = f.source.wormholes[0];
+  std::vector<ProdigyIngressFactor> rows = {{f.source.generateContainerID(), port.containerPort, port.layer4, 0}};
+  suite.require(prodigyEncodeIngressFactors(rows, f.brain.ingress.table), "mixed_cluster_encodes_drain_weights");
+  f.brain.ingress.published = true;
+  f.brain.sendIngressWeights(Time::msSinceBoot());
+  suite.expect(f.owner.neuron.wBuffer.empty() && IngressWeightsFixture::taken(f.router, rows) &&
+                   rows.size() == 1 && rows[0].factor == 0,
+               "mixed_cluster_sends_weights_only_to_the_new_router");
+
+  f.brain.driveReplacementTCPRetirement(&f.source);
+  suite.expect(f.clientHandoverRequests().count == 0 && f.queued(NeuronTopic::stopDrainedReplacement),
+               "version_78_owner_stops_without_client_handover");
+  f.deliverStopReceipt();
+  suite.expect(f.sourceDestroyed(), "version_78_owner_completes_retirement");
+}
+
 static void runNewFlowRingWithdrawalTests(TestSuite& suite)
 {
   testStateSyncReplaysMembersThatWaitForRetirement(suite);
@@ -70271,6 +70294,7 @@ static void runNewFlowRingWithdrawalTests(TestSuite& suite)
   testIngressWeightsFollowTheLoads(suite);
   testIngressWeightsReachANewStreamBeforeTheWormholes(suite);
   testIngressWeightsWaitForANewMastersReports(suite);
+  testVersion78OwnerRetiresWithANewRouter(suite);
   testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
 }
 
