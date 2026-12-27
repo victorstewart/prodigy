@@ -38,6 +38,18 @@ On another Mac, run `configureSecretStore` with the same vault and then `restore
 
 The copy holds the cluster record, not upgrade history or delegated IPv6 origins. Secrets are passed to `op` on standard input, never as arguments.
 
+### Rehearse the restore
+
+On the real Mothership, run `mothership fleetStatus`. Wait until every cluster's `toldGeneration` equals `rosterGeneration`. Record the fleet UUID and roster generation.
+
+**Change nothing from the rehearsal folder.** Mothership copies a change to the vault. The real Mothership's next copy would then be refused because the two differ.
+
+1. Open a separate terminal. Run `export PRODIGY_MOTHERSHIP_TIDESDB_PATH="$(mktemp -d)"` and check that it names a new empty folder that only you can read. Stop if the folder was not created.
+2. Run `mothership configureSecretStore <vault>` with the existing vault name. Expect `createdVault=0`. If it says `createdVault=1`, the name was wrong. Stop here and clean up.
+3. Run `mothership restoreSecretStore`. Expect `success=1` and an `item=fleet/…` line. Restore checks the signing key itself.
+4. Run `mothership fleetStatus`. Every cluster should have `answered=1`. Compare `fleetUUID` and `rosterGeneration` with the values from the real Mothership.
+5. In that same terminal, run `mothership stop`, delete only the rehearsal folder and close the terminal.
+
 ## Application credentials
 
 Application containers should receive only credentials explicitly delivered through the runtime protocol. The credential set should match the application service identity and should not inherit broad provider bootstrap authority by default.

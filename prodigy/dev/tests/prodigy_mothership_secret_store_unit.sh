@@ -6,7 +6,7 @@ mothership=$1
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/prodigy-secret-store.XXXXXX")
 failures=0
 at() { PRODIGY_MOTHERSHIP_TIDESDB_PATH=$scratch/$1 "$mothership" "${@:2}" 2>&1; }
-trap 'at a stop >/dev/null; at b stop >/dev/null; at c stop >/dev/null; rm -rf "$scratch"' EXIT
+trap 'at a stop >/dev/null; at b stop >/dev/null; at c stop >/dev/null; at d stop >/dev/null; rm -rf "$scratch"' EXIT
 expect() { # name, text, pattern
   if [[ $2 == *"$3"* ]]; then echo "PASS: $1"; else echo "FAIL: $1"; printf '  wanted: %s\n  got: %s\n' "$3" "$2"; failures=$((failures + 1)); fi
 }
@@ -97,6 +97,25 @@ expect "a_recreated_credential_is_stored_by_the_same_sync" "$(at a syncSecretSto
 
 # The fleet: losing the key that signs its changes would freeze it for good.
 expect "a_new_fleet_is_copied_by_its_own_command" "$(at a createFleet 2602:fac0::/40; cat "$FAKE_OP_VAULT")" "Prodigy fleet"
+warning="only this Mothership has the key that signs the fleet's changes"
+mkdir -m 700 "$scratch/d"
+expect "a_fleet_without_a_vault_still_works" "$(at d createFleet 3fff::/40)" "createFleet success=1"
+expect "status_repeats_the_warning_without_a_vault" "$(at d fleetStatus)" "$warning"
+status=$(at a fleetStatus)
+expect "status_with_a_vault_works" "$status" "fleetStatus success=1"
+if [[ $status == *"$warning"* ]]; then echo "FAIL: status_warned_with_a_vault"; failures=$((failures + 1)); fi
+
+# Rehearse with an empty roster. Only read from the restored copy.
+mkdir -m 700 "$scratch/c"
+expect "rehearsal_uses_the_existing_vault" "$(at c configureSecretStore Prodigy)" "createdVault=0"
+restored=$(at c restoreSecretStore)
+expect "rehearsal_succeeds" "$restored" "restoreSecretStore success=1"
+expect "rehearsal_restores_the_signing_key" "$restored" "item=fleet/"
+expect "rehearsal_keeps_identity_and_generation" "$(at c fleetStatus)" "$status"
+at c stop >/dev/null
+rm -rf "$scratch/c"
+
+# Now simulate a handover to a new Mothership that can make changes.
 mkdir -p "$scratch/c"
 at c configureSecretStore Prodigy >/dev/null
 expect "another_mothership_restores_the_fleet" "$(at c restoreSecretStore)" "item=fleet/"

@@ -169,6 +169,12 @@
     return false;
   }
 
+  static void warnFleetKeyNotCopied()
+  {
+    if (MothershipSecretStore().configured() == false)
+      std::fprintf(stderr, "warning: only this Mothership has the key that signs the fleet's changes; run configureSecretStore to keep a copy\n");
+  }
+
   void printFleetChange(const char *operation, const ProdigyFleetCluster& cluster)
   {
     MothershipFleetRecord record = {};
@@ -181,6 +187,7 @@
     const ProdigyFleetCluster *current = record.roster.findUUID(cluster.clusterUUID);
     basics_log("%s success=1 cluster=%s tag=%u state=%s rosterGeneration=%llu clustersNotTold=%u\n", operation, name.c_str(), unsigned(cluster.tag),
                current ? prodigyFleetClusterStateName(current->state) : "removed", (unsigned long long)record.roster.generation, waiting);
+    warnFleetKeyNotCopied();
   }
 
   void runCreateFleet(int argc, char *argv[])
@@ -203,8 +210,7 @@
     String fleetUUID = {};
     fleetUUID.assignItoh(record.roster.fleetUUID);
     basics_log("createFleet success=1 created=%u fleetUUID=%s aggregate=%s\n", unsigned(created), fleetUUID.c_str(), argv[0]);
-    if (created && MothershipSecretStore().configured() == false)
-      std::fprintf(stderr, "warning: only this Mothership has the key that signs the fleet's changes; run configureSecretStore to keep a copy\n");
+    if (created) warnFleetKeyNotCopied();
   }
 
   // Nothing of the cluster may already use the addresses that its gateway and
@@ -440,6 +446,7 @@
     Vector<MothershipFleetClusterView> views;
     FleetHooks hooks(this);
     if (!MothershipFleet(hooks).status(record, views, failure)) failFleet(operation, failure);
+    warnFleetKeyNotCopied();
     char aggregate[INET6_ADDRSTRLEN + 8] = {}, sharedIPv4[INET6_ADDRSTRLEN + 8] = "none";
     String fleetUUID = {};
     std::string retired;
