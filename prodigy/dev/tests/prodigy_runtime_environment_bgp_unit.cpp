@@ -663,8 +663,8 @@ int main(void)
   NeuronBGPConfig vultrCloud = {};
   IPAddress vultrPublic4("149.28.50.10", false);
   IPAddress vultrPublic6("2001:19f0:5c00:456a:5400:6ff:fedd:d6c9", true);
-  suite.expect(vultrBuildCloudComputeBGPConfig(
-                   35'870, "test-md5"_ctv, vultrPublic4.v4, vultrPublic6, vultrCloud) ==
+  suite.expect(vultrBuildBGPConfig(
+                   false, 35'870, "test-md5"_ctv, vultrPublic4.v4, vultrPublic6, vultrCloud) ==
                    NeuronBGPConfigurationRetry::none &&
                    vultrCloud.enabled,
                "vultr_cloud_bgp_config_accepts_customer_asn_and_global_ipv6");
@@ -689,35 +689,76 @@ int main(void)
                    vultrCloud.peers[1].md5Password == "test-md5"_ctv,
                "vultr_cloud_bgp_config_retains_documented_ipv6_peer");
 
+  NeuronBGPConfig vultrMetal = {};
+  suite.expect(vultrBuildBGPConfig(
+                   true, 35'870, "test-md5"_ctv, vultrPublic4.v4, vultrPublic6, vultrMetal) ==
+                       NeuronBGPConfigurationRetry::none &&
+                   vultrMetal.enabled && vultrMetal.peers.size() == 2 &&
+                   vultrMetal.nextHop4.equals(vultrPublic4) && vultrMetal.nextHop6.equals(vultrPublic6),
+               "vultr_bare_metal_bgp_config_has_one_peer_per_address_family");
+  suite.expect(vultrMetal.peers.size() == 2 && vultrMetal.peers[0].peerASN == 20'473 &&
+                   vultrMetal.peers[0].peerAddress.equals(IPAddress("169.254.1.1", false)) &&
+                   vultrMetal.peers[0].sourceAddress.equals(vultrPublic4) &&
+                   vultrMetal.peers[0].hopLimit == 2 &&
+                   vultrMetal.peers[0].md5Password == "test-md5"_ctv,
+               "vultr_bare_metal_bgp_config_uses_documented_ipv4_peer");
+  suite.expect(vultrMetal.peers.size() == 2 && vultrMetal.peers[1].peerASN == 20'473 &&
+                   vultrMetal.peers[1].peerAddress.equals(IPAddress("2001:19f0:ffff::1", true)) &&
+                   vultrMetal.peers[1].sourceAddress.equals(vultrPublic6) &&
+                   vultrMetal.peers[1].hopLimit == 2 &&
+                   vultrMetal.peers[1].md5Password == "test-md5"_ctv,
+               "vultr_bare_metal_bgp_config_uses_documented_ipv6_peer");
+  {
+    char vendorPath[] = "/tmp/prodigy-vultr-vendor-XXXXXX";
+    const int vendorFD = ::mkstemp(vendorPath);
+    auto isBareMetal = [&](const char *vendor) -> bool {
+      std::ofstream(vendorPath, std::ios::trunc) << vendor;
+      return vultrHostIsBareMetal(vendorPath);
+    };
+    suite.expect(vendorFD >= 0 && isBareMetal("Vultr\n") == false,
+                 "vultr_cloud_server_is_recognized_by_its_manufacturer");
+    suite.expect(vendorFD >= 0 && isBareMetal("Supermicro\n") && isBareMetal("Dell Inc.\n"),
+                 "vultr_bare_metal_is_recognized_by_another_manufacturer");
+    suite.expect(vendorFD >= 0 && isBareMetal("\n") == false,
+                 "vultr_unnamed_manufacturer_keeps_cloud_server_peers");
+    if (vendorFD >= 0)
+    {
+      ::close(vendorFD);
+      ::unlink(vendorPath);
+    }
+    suite.expect(vultrHostIsBareMetal(vendorPath) == false,
+                 "vultr_unreadable_manufacturer_keeps_cloud_server_peers");
+  }
+
   NeuronBGPConfig rejectedVultr = {};
-  suite.expect(vultrBuildCloudComputeBGPConfig(
-                   64'512, "test-md5"_ctv, private4.v4, vultrPublic6, rejectedVultr) ==
+  suite.expect(vultrBuildBGPConfig(
+                   false, 64'512, "test-md5"_ctv, private4.v4, vultrPublic6, rejectedVultr) ==
                    NeuronBGPConfigurationRetry::none &&
                    rejectedVultr.configured() == false,
                "vultr_cloud_bgp_config_rejects_unsupported_customer_asn");
-  suite.expect(vultrBuildCloudComputeBGPConfig(
-                   35'870, String {}, private4.v4, IPAddress {}, rejectedVultr) ==
+  suite.expect(vultrBuildBGPConfig(
+                   false, 35'870, String {}, private4.v4, IPAddress {}, rejectedVultr) ==
                    NeuronBGPConfigurationRetry::none &&
                    rejectedVultr.configured() == false,
                "vultr_cloud_bgp_config_does_not_retry_permanent_account_input_failure");
-  suite.expect(vultrBuildCloudComputeBGPConfig(
-                   35'870, "test-md5"_ctv, 0, vultrPublic6, rejectedVultr) ==
+  suite.expect(vultrBuildBGPConfig(
+                   false, 35'870, "test-md5"_ctv, 0, vultrPublic6, rejectedVultr) ==
                    NeuronBGPConfigurationRetry::none &&
                    rejectedVultr.configured() == false,
                "vultr_cloud_bgp_config_rejects_missing_public_ipv4_source");
-  suite.expect(vultrBuildCloudComputeBGPConfig(
-                   35'870, "test-md5"_ctv, private4.v4, vultrPublic6, rejectedVultr) ==
+  suite.expect(vultrBuildBGPConfig(
+                   false, 35'870, "test-md5"_ctv, private4.v4, vultrPublic6, rejectedVultr) ==
                    NeuronBGPConfigurationRetry::none &&
                    rejectedVultr.configured() == false,
                "vultr_cloud_bgp_config_rejects_private_ipv4_source");
-  suite.expect(vultrBuildCloudComputeBGPConfig(
-                   35'870, "test-md5"_ctv, vultrPublic4.v4, IPAddress {}, rejectedVultr) ==
+  suite.expect(vultrBuildBGPConfig(
+                   false, 35'870, "test-md5"_ctv, vultrPublic4.v4, IPAddress {}, rejectedVultr) ==
                    NeuronBGPConfigurationRetry::waitForPublicIPv6 &&
                    rejectedVultr.configured() == false,
                "vultr_cloud_bgp_config_reports_public_ipv6_pending");
   IPAddress vultrULA("fdf8:d94c:1::1", true);
-  suite.expect(vultrBuildCloudComputeBGPConfig(
-                   35'870, "test-md5"_ctv, vultrPublic4.v4, vultrULA, rejectedVultr) ==
+  suite.expect(vultrBuildBGPConfig(
+                   false, 35'870, "test-md5"_ctv, vultrPublic4.v4, vultrULA, rejectedVultr) ==
                    NeuronBGPConfigurationRetry::waitForPublicIPv6 &&
                    rejectedVultr.configured() == false,
                "vultr_cloud_bgp_config_rejects_ula_and_preserves_public_ipv6_retry");

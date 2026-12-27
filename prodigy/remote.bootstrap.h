@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <memory>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <openssl/rand.h>
 #include <string>
@@ -214,6 +215,13 @@ static inline bool prodigyConnectBlockingSSHSession(
     }
     return false;
   }
+
+  // A request can stay silent for as long as a provider installs a bare metal
+  // server. Keep the connection known to the firewalls and NATs in between.
+  int keepAlive = 1, keepAliveSeconds = 60;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, sizeof(keepAlive));
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keepAliveSeconds, sizeof(keepAliveSeconds));
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepAliveSeconds, sizeof(keepAliveSeconds));
 
   session = libssh2_session_init();
   if (session == nullptr)
@@ -2044,6 +2052,117 @@ static inline void prodigyAppendRemoteContainerMountCommand(String& command, boo
   command.append(" /containers 2>/dev/null || true); if [ \"$fs\" != btrfs ]; then img=/var/lib/prodigy/containers.btrfs.loop; if mountpoint -q /containers || [ ! -f \"$img\" ]; then echo '/containers must be on Btrfs' >&2; exit 1; fi; mount -o loop,nosuid,nodev \"$img\" /containers; fi"_ctv);
 }
 
+// Prepares the storage of a bare metal server that Prodigy itself bought. Its
+// stock image fills one disk and leaves the other empty, so there is neither a
+// Btrfs /containers nor a data mount for databases. The empty disk becomes
+// both. Data is its first partition, because a Neuron counts one mount a disk,
+// the first.
+//
+// It formats nothing that carries any content: only a whole disk without
+// partitions, holders, mounts or signatures (an empty partition table aside)
+// is partitioned, and only its own named partitions are formatted, while they
+// are still blank. An interrupted run therefore continues where it stopped,
+// and a server whose /containers is on Btrfs already is left as it is.
+//
+// systemd mounts both for prodigy.service alone: a failed disk keeps Prodigy
+// down, which replaces the server, while the server itself still boots.
+static inline void prodigyAppendBareMetalStorageCommand(String& command)
+{
+  command.append(R"SH(
+if [ "$(stat -f -c %T /containers)" != btrfs ]; then
+  prodigy_disk_failure() {
+    echo "cannot prepare this server's second disk: $1" >&2
+    lsblk -o NAME,SIZE,TYPE,RO,FSTYPE,PARTLABEL,MOUNTPOINTS >&2 || true
+    exit 1
+  }
+  if ! command -v mkfs.xfs >/dev/null 2>&1 || ! command -v sfdisk >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update && apt-get install -y --no-install-recommends xfsprogs fdisk
+    elif command -v pacman >/dev/null 2>&1; then
+      pacman -S --noconfirm --needed xfsprogs util-linux
+    fi
+    command -v mkfs.xfs >/dev/null 2>&1 && command -v sfdisk >/dev/null 2>&1 || prodigy_disk_failure 'xfsprogs or sfdisk is missing'
+  fi
+  prodigy_find_partitions() {
+    prodigy_data=; prodigy_root=
+    for prodigy_path in $(lsblk -nrpo PATH,TYPE | sed -n 's/ part$//p'); do
+      case "$(blkid -p -s PART_ENTRY_NAME -o value "$prodigy_path" || true)" in
+        prodigy-data) prodigy_data="$prodigy_data$prodigy_path" ;;
+        prodigy-containers) prodigy_root="$prodigy_root$prodigy_path" ;;
+      esac
+    done
+  }
+  prodigy_find_partitions
+  if [ -z "$prodigy_data$prodigy_root" ]; then
+    prodigy_disk=; prodigy_disk_mib=65535
+    for prodigy_path in $(lsblk -dnrpo PATH,TYPE,RO,RM | sed -n 's/ disk 0 0$//p'); do
+      [ "$(lsblk -nro NAME "$prodigy_path" | wc -l)" = 1 ] || continue
+      [ -z "$(partx --show --noheadings "$prodigy_path" 2>/dev/null)" ] || continue
+      [ -z "$(lsblk -dnro MOUNTPOINTS "$prodigy_path")" ] || continue
+      prodigy_content=$(wipefs --no-act --noheadings --output TYPE "$prodigy_path") || continue
+      prodigy_content=$(printf '%s\n' "$prodigy_content" | tr -d ' ' | grep -vxE 'gpt|PMBR|dos|' || true)
+      [ -z "$prodigy_content" ] || continue
+      prodigy_mib=$(($(blockdev --getsize64 "$prodigy_path") / 1048576))
+      [ "$prodigy_mib" -gt "$prodigy_disk_mib" ] || continue
+      prodigy_disk=$prodigy_path; prodigy_disk_mib=$prodigy_mib
+    done
+    [ -n "$prodigy_disk" ] || prodigy_disk_failure 'found no empty disk of at least 64 GiB'
+    prodigy_mib=$((prodigy_disk_mib / 10))
+    [ "$prodigy_mib" -ge 32768 ] || prodigy_mib=32768
+    [ "$prodigy_mib" -le 131072 ] || prodigy_mib=131072
+    printf 'label: gpt\nsize=%sMiB, name="prodigy-data"\nname="prodigy-containers"\n' "$((prodigy_disk_mib - prodigy_mib - 2))" |
+      sfdisk --quiet --wipe always --wipe-partitions always "$prodigy_disk" >&2 || prodigy_disk_failure "cannot partition $prodigy_disk"
+    for prodigy_try in 1 2 3 4 5 6 7 8 9 10; do
+      udevadm settle --timeout=10 2>/dev/null || true
+      prodigy_find_partitions
+      [ -z "$prodigy_data" ] || [ -z "$prodigy_root" ] || break
+      sleep 1
+    done
+  fi
+  [ -b "$prodigy_data" ] && [ -b "$prodigy_root" ] || prodigy_disk_failure 'its prodigy-data and prodigy-containers partitions are missing or not unique'
+  prodigy_format() {
+    prodigy_content=$(wipefs --no-act "$1") || prodigy_disk_failure "cannot read $1"
+    [ -n "$prodigy_content" ] || "mkfs.$2" -q -L "$3" "$1" >&2 || prodigy_disk_failure "cannot format $1"
+  }
+  prodigy_format "$prodigy_data" xfs prodigy-data
+  prodigy_format "$prodigy_root" btrfs prodigy-containers
+  prodigy_mount() {
+    prodigy_uuid=$(blkid -p -s UUID -o value "$1") && [ -n "$prodigy_uuid" ] || prodigy_disk_failure "cannot identify $1"
+    if ! grep -q "^UUID=$prodigy_uuid " /etc/fstab; then
+      [ -z "$(tail -c 1 /etc/fstab)" ] || echo >>/etc/fstab
+      echo "UUID=$prodigy_uuid $2 $3 nosuid,nodev,noatime,nofail,x-systemd.before=prodigy.service,x-systemd.required-by=prodigy.service 0 0" >>/etc/fstab
+    fi
+    mkdir -p "$2"
+    systemctl daemon-reload
+    mountpoint -q "$2" || mount "$2" >&2 || prodigy_disk_failure "cannot mount $1 on $2"
+  }
+  prodigy_mount "$prodigy_data" /mnt/prodigy-data xfs
+  chmod 0700 /mnt/prodigy-data
+  prodigy_mount "$prodigy_root" /containers btrfs
+  [ "$(stat -f -c %T /containers)" = btrfs ] || prodigy_disk_failure 'something else is mounted on /containers'
+  sync
+fi
+)SH"_ctv);
+}
+
+// The Brains and Neurons of a cluster talk over its private network. A bare
+// metal server gets the address from the provider, and its own system has to
+// configure it, so say so here when it did not: later it only looks lost.
+static inline void prodigyAppendPrivateAddressCheckCommand(String& command, const ClusterMachine& clusterMachine)
+{
+  for (const ClusterMachineAddress& candidate : clusterMachine.addresses.privateAddresses)
+  {
+    IPAddress address = {};
+    if (ClusterMachine::parseIPAddressLiteral(candidate.address, address) == false || address.is6) continue;
+    command.append("prodigy_try=0; until ip -4 -o addr show | grep -qF ' "_ctv);
+    command.append(candidate.address);
+    command.append("/'; do prodigy_try=$((prodigy_try + 1)); [ \"$prodigy_try\" -lt 30 ] || { echo 'the private network address "_ctv);
+    command.append(candidate.address);
+    command.append(" is not configured on this server; restart it once and install again' >&2; exit 1; }; sleep 1; done; "_ctv);
+  }
+}
+
 // Pin the selected executable across the protocol check and exec. Unknown
 // older binaries must not receive a flag they might ignore and start serving.
 static inline void prodigyAppendRemoteContainerRootCommand(String& command, const String& binary, const String& libraries)
@@ -2797,6 +2916,11 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     // The control socket wait below runs python3.
     plan.installCommand.append("command -v python3 >/dev/null 2>&1 || { echo 'missing python3 on remote host' >&2; exit 1; }; "_ctv);
   }
+  const bool boughtBareMetal = runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr &&
+      clusterMachine.source == ClusterMachineSource::created && clusterMachine.kind == MachineConfig::MachineKind::bareMetal;
+  // Before anything on the server changes, so that it still counts as fresh
+  // once it has been restarted.
+  if (boughtBareMetal) prodigyAppendPrivateAddressCheckCommand(plan.installCommand, clusterMachine);
   plan.installCommand.append(plan.mkdirCommand);
   // Staged parents such as /root, /var, and /var/lib already exist remotely;
   // their archived modes must never rewrite the host's directory modes.
@@ -2831,6 +2955,12 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     plan.installCommand.append("; trap "_ctv);
     prodigyAppendShellSingleQuoted(plan.installCommand, remove);
     plan.installCommand.append(" EXIT"_ctv);
+  }
+  if (boughtBareMetal)
+  {
+    plan.installCommand.append("; "_ctv);
+    prodigyAppendBareMetalStorageCommand(plan.installCommand);
+    plan.installCommand.append("true"_ctv);
   }
   plan.installCommand.append("; tar --no-same-owner --same-permissions --no-overwrite-dir -xf "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteStagePayloadPath);
@@ -4495,9 +4625,9 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
 // Recovery is permitted only before any Prodigy installation or persistent
 // state exists. An earlier bootstrap that stopped before its install changed
 // the server may have left the staging directory, with its install lock and
-// undelivered payloads: that alone is not Prodigy state. The check changes
-// nothing; it names what it found, or prints its last line when it found
-// nothing.
+// undelivered payloads, and an empty /containers, on the disk prepared for it
+// or not: those alone are not Prodigy state. The check changes nothing; it
+// names what it found, or prints its last line when it found nothing.
 static inline void prodigyRequireFreshRemoteBootstrapGuest(ProdigyRemoteBootstrapPlan& plan)
 {
   String& command = plan.recoveryFreshGuestCommand;
@@ -4516,7 +4646,10 @@ static inline void prodigyRequireFreshRemoteBootstrapGuest(ProdigyRemoteBootstra
     prodigyAppendShellSingleQuoted(command, *path);
     command.append("; "_ctv);
   }
-  command.append("prodigy_absent '/containers'; prodigy_absent '/etc/systemd/system/prodigy.service.d'; "_ctv);
+  command.append("prodigy_absent '/etc/systemd/system/prodigy.service.d'; "_ctv);
+  command.append("prodigy_root='/containers'; if [ -d \"$prodigy_root\" ] && [ ! -L \"$prodigy_root\" ]; then "_ctv);
+  command.append("prodigy_entry=$(ls -A \"$prodigy_root/\" 2>/dev/null) || prodigy_unknown \"$prodigy_root\"; "_ctv);
+  command.append("[ -z \"$prodigy_entry\" ] || prodigy_report \"$prodigy_root\"; else prodigy_absent \"$prodigy_root\"; fi; "_ctv);
   // The second directory is prodigyRemoteBootstrapStageDirectory.
   command.append("prodigy_state='/var/lib/prodigy'; prodigy_stage=\"$prodigy_state/remote-bootstrap\"; "_ctv);
   command.append("for prodigy_directory in \"$prodigy_state\" \"$prodigy_stage\"; do "_ctv);

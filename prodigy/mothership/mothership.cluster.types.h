@@ -690,6 +690,26 @@ static inline bool mothershipUpsertClusterMachineSchema(
   return prodigyUpsertManagedMachineSchema(machineSchemas, patch, created, failure);
 }
 
+// A Vultr cluster buys only in its scope, which is a region. The cluster
+// refuses a purchase whose schema names no region or another one, but the seed
+// is bought before that check, so this settles it first.
+static inline bool mothershipResolveVultrSchemaRegions(MothershipProdigyCluster& cluster, String *failure)
+{
+  String region = {};
+  if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
+      cluster.provider != MothershipClusterProvider::vultr ||
+      prodigyResolveProviderScopeRegion(cluster.providerScope, region) == false) return true;
+  for (MothershipProdigyClusterMachineSchema& schema : cluster.machineSchemas)
+  {
+    if (schema.region.empty()) schema.region = region;
+    if (schema.region.equals(region)) continue;
+    if (failure)
+      failure->snprintf<"cluster machineSchema '{}' region '{}' is not the cluster's region '{}'"_ctv>(schema.schema, schema.region, region);
+    return false;
+  }
+  return true;
+}
+
 static inline void mothershipBuildMachineConfigFromSchema(const MothershipProdigyClusterMachineSchema& schema, MachineConfig& config)
 {
   config = {};

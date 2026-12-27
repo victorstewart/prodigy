@@ -1923,8 +1923,13 @@ int main(void)
         ::unlink(install.c_str());
         std::string containers = base + "/containers";
         suite.expect(::mkdir(containers.c_str(), 0700) == 0, "recovery_guard_make_containers_root");
-        suite.expect(!runGuard("not-found", "1"), "recovery_guard_rejects_containers_root");
+        suite.expect(!runGuard("not-found", "1"), "recovery_guard_rejects_an_unreadable_containers_root");
+        suite.expect(stub("ls", "#!/bin/sh\nexec /bin/ls \"$@\"\n") && runGuard("not-found", "1"), "recovery_guard_accepts_an_empty_containers_root");
+        suite.expect(::mkdir((containers + "/store").c_str(), 0700) == 0 && !runGuard("not-found", "1"), "recovery_guard_rejects_a_used_containers_root");
+        ::rmdir((containers + "/store").c_str());
         ::rmdir(containers.c_str());
+        suite.expect(::symlink("/", containers.c_str()) == 0 && !runGuard("not-found", "1"), "recovery_guard_rejects_a_linked_containers_root");
+        ::unlink(containers.c_str());
         suite.expect(!runGuard("loaded", "1"), "recovery_guard_rejects_service");
         suite.expect(!runGuard("not-found", "0"), "recovery_guard_rejects_process");
         suite.expect(!runGuard("not-found", "2"), "recovery_guard_rejects_ambiguous_process_check");
@@ -2359,6 +2364,35 @@ int main(void)
       prodigyBuildRemoteBootstrapPlan(singleSeed, acmeRequest, singleSeedTopology, runtimeEnvironment, acmePlan, &failure),
       "build_remote_bootstrap_plan_acme");
   suite.expect(failure.size() == 0, "build_remote_bootstrap_plan_acme_clears_failure");
+
+  // Only a bare metal server that Prodigy itself bought from Vultr gets its
+  // second disk formatted, before anything uses /containers.
+  for (const bool vultr : {true, false})
+    for (const bool created : {true, false})
+      for (const bool bareMetal : {true, false})
+      {
+        ClusterMachine server = singleSeed;
+        server.source = created ? ClusterMachineSource::created : ClusterMachineSource::adopted;
+        server.backing = ClusterMachineBacking::cloud;
+        server.kind = bareMetal ? MachineConfig::MachineKind::bareMetal : MachineConfig::MachineKind::vm;
+        server.cloud.schema.assign("vbm-6c-32gb"_ctv);
+        server.cloud.cloudID.assign("bare-metal-1"_ctv);
+        ClusterTopology serverTopology = singleSeedTopology;
+        serverTopology.machines = {server};
+        ProdigyRuntimeEnvironmentConfig serverEnvironment = runtimeEnvironment;
+        serverEnvironment.kind = vultr ? ProdigyEnvironmentKind::vultr : ProdigyEnvironmentKind::aws;
+        ProdigyRemoteBootstrapPlan serverPlan = {};
+        const bool built = prodigyBuildRemoteBootstrapPlan(server, request, serverTopology, serverEnvironment, serverPlan, &failure);
+        std::string install(reinterpret_cast<const char *>(serverPlan.installCommand.data()), serverPlan.installCommand.size());
+        const size_t address = install.find("is not configured on this server"), disk = install.find("sfdisk --quiet"),
+                     root = install.find("mkdir -p"), payload = install.find("tar --no-same-owner --same-permissions"), containers = install.find("--container-storage prepare");
+        suite.expect(built && containers != std::string::npos && shellSyntaxValid(serverPlan.installCommand) &&
+                         (vultr && created && bareMetal
+                              ? disk != std::string::npos && address < root && root < disk && disk < payload && payload < containers
+                              : disk == std::string::npos && address == std::string::npos),
+                     vultr && created && bareMetal ? "plan_prepares_the_second_disk_of_a_bought_vultr_bare_metal_server_first"
+                                                   : "plan_never_formats_a_disk_of_any_other_server");
+      }
 
   ProdigyPersistentBootState singleSeedBootState = {};
   suite.expect(parseProdigyPersistentBootStateJSON(plan.bootJSON, singleSeedBootState, &failure), "plan_boot_json_single_seed_parses");

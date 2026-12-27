@@ -210,6 +210,14 @@ static inline bool mothershipResolveVerifiedCreatedCloudMachineID(
   return true;
 }
 
+// The longest that destroying machines may take. A Vultr bare metal server can
+// need minutes to disappear, and Vultr can refuse to delete one that it is
+// still installing. Cloud servers end within the provider's own shorter waits.
+constexpr static inline std::chrono::minutes mothershipMachineDestroyTimeout(ProdigyEnvironmentKind provider)
+{
+  return std::chrono::minutes(provider == ProdigyEnvironmentKind::vultr ? 35 : 10);
+}
+
 static inline void mothershipDestroyProviderMachines(CoroutineStack *coro,
                                                      BrainIaaS& iaas,
                                                      const Vector<String>& cloudIDs,
