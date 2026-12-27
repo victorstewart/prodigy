@@ -34,14 +34,16 @@ static constexpr const char *switchboardHostAffinityMapName = "host_affinity";
 // programs share.
 static constexpr const char *switchboardQuicFlowMapName = "wh_quic";
 
-// A connected phone costs its app server about 16 KiB, so this many rows are
-// enough for every phone the machine can hold. The kernel sets aside 16 bytes
-// for each possible row, 0.1 to 0.2% of the machine's memory, and 128 bytes for
-// each row in use: 4,194,304 rows on a 64 GiB machine, 64 MiB when empty and
-// 235 MiB with 1.4 million phones.
+// A connected phone costs its app server about 16 KiB, and the row of a phone
+// that left stays for WORMHOLE_FLOW_UDP_IDLE_NS and up to two collector passes.
+// There is room for both: every phone the machine can hold may return at once
+// from a new address. The kernel sets aside 16 bytes for each possible row, 0.2
+// to 0.4% of the machine's memory, and 128 bytes for each row in use: 8,388,608
+// rows on a 64 GiB machine, 128 MiB when empty, 299 MiB with 1.4 million phones
+// and 494 MiB with 3 million.
 static constexpr uint32_t switchboardQuicFlowEntriesFor(uint64_t memoryBytes)
 {
-  return uint32_t(std::bit_ceil(std::clamp<uint64_t>(memoryBytes / 16'384, 1u << 16, 1u << 24)));
+  return uint32_t(std::bit_ceil(std::clamp<uint64_t>(memoryBytes / 8'192, 1u << 16, 1u << 24)));
 }
 
 static inline void switchboardConfigureDevelopmentWhiteholeMapAllocation(struct bpf_object *object)

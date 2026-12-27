@@ -31,9 +31,9 @@ struct {
 //
 // The three programs on a phone's path need not share one instance while a
 // machine changes release, and then every one of them must still work. Each
-// treats a missing row as "ask wh_pending", and host ingress stops keeping
-// the pending row only once both of the container's programs have marked the
-// row in the instance host ingress itself reads.
+// treats a missing row as "ask wh_pending", and host ingress leaves out the
+// pending row only while both of the container's programs keep marking the row
+// in the instance host ingress itself reads.
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __type(key, struct switchboard_wormhole_flow_key);

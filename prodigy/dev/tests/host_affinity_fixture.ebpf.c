@@ -6,9 +6,9 @@
 #include <switchboard/common/structs.h>
 #include <switchboard/kernel/structs.h>
 
-// The three host hooks of two releases: before the shared affinity table each
-// object held a private cache, after it they name one machine-wide table. The
-// later release's TCX programs also share the table of connected QUIC phones.
+// The three host hooks of three releases: before the shared affinity table each
+// object held a private cache, then they name one machine-wide table, and the
+// last release's TCX programs also share the table of connected QUIC phones.
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __type(key, struct flow_key);
@@ -17,6 +17,13 @@ struct {
   __uint(max_entries, 8192);
 } host_affinity SEC(".maps");
 #define AFFINITY host_affinity
+#else
+  __uint(max_entries, SWITCHBOARD_CONTAINER_TCP_AFFINITY);
+} lru_mapping SEC(".maps");
+#define AFFINITY lru_mapping
+#endif
+
+#ifdef SHARED_PHONES
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __type(key, struct switchboard_wormhole_flow_key);
@@ -30,9 +37,6 @@ static __always_inline void touchPhones(void)
   (void)bpf_map_lookup_elem(&wh_quic, &key);
 }
 #else
-  __uint(max_entries, SWITCHBOARD_CONTAINER_TCP_AFFINITY);
-} lru_mapping SEC(".maps");
-#define AFFINITY lru_mapping
 static __always_inline void touchPhones(void) {}
 #endif
 

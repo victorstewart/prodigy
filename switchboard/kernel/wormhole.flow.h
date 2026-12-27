@@ -256,18 +256,43 @@ __attribute__((__always_inline__)) static inline bool switchboardQuicFlowMatches
          bpf_memcmp(row->container, container, sizeof(row->container)) == 0;
 }
 
-__attribute__((__always_inline__)) static inline void switchboardExtendQuicFlow(struct switchboard_quic_flow *row, __u64 now)
+__attribute__((__always_inline__)) static inline bool switchboardExtendQuicFlow(struct switchboard_quic_flow *row, __u64 now)
 {
   const __u64 expiresAtNs = now + WORMHOLE_FLOW_UDP_IDLE_NS;
-  if (*(volatile __u64 *)&row->expiresAtNs < expiresAtNs - WORMHOLE_QUIC_FLOW_REFRESH_NS)
+  if (*(volatile __u64 *)&row->expiresAtNs >= expiresAtNs - WORMHOLE_QUIC_FLOW_REFRESH_NS)
   {
-    *(volatile __u64 *)&row->expiresAtNs = expiresAtNs;
+    return false;
+  }
+  *(volatile __u64 *)&row->expiresAtNs = expiresAtNs;
+  return true;
+}
+
+// A program of the phone's container used the row. Marks are plain writes: one
+// lost to a race is written again by the next packet, and until then host
+// ingress keeps the pending row as well.
+__attribute__((__always_inline__)) static inline void switchboardMarkQuicFlow(struct switchboard_quic_flow *row, __u8 program)
+{
+  if ((row->programs & program) == 0)
+  {
+    row->programs |= program;
   }
 }
 
+// The owner's datagram toward its connected phone. Until the phone writes
+// again, a new row keeps its short first life.
+__attribute__((__always_inline__)) static inline void switchboardAnswerQuicPhone(struct switchboard_quic_flow *row, __u64 now)
+{
+  if (row->programs & SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS)
+  {
+    (void)switchboardExtendQuicFlow(row, now);
+  }
+  switchboardMarkQuicFlow(row, SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS);
+}
+
 // A datagram toward a connected phone's owner. MATCH: nothing else needs to
-// know this flow. ABSENT: the pending table decides, either because the phone
-// has no row or because a program of its container has not marked the row yet.
+// know this flow. ABSENT: the pending table decides, because the phone has no
+// row, because a program of its container has not marked the row, or because
+// the client uses a connection ID of another container than the row's owner.
 __attribute__((__always_inline__)) static inline int switchboardRefreshQuicFlow(const struct switchboard_wormhole_flow_key *ownerKey,
                                                                                 const struct switchboard_wormhole_egress_binding *binding,
                                                                                 const __u8 container[5],
@@ -282,24 +307,40 @@ __attribute__((__always_inline__)) static inline int switchboardRefreshQuicFlow(
   }
   if (switchboardQuicFlowMatches(row, binding, container))
   {
-    switchboardExtendQuicFlow(row, now);
-    return row->programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS ? SWITCHBOARD_WORMHOLE_OWNER_MATCH
-                                                                    : SWITCHBOARD_WORMHOLE_OWNER_ABSENT;
+    // The marks must be earned again after each extension. A change of release
+    // that is taken back can leave the container with programs that hold other
+    // instances of this table: they never mark this one, so from the next
+    // packet on the pending row is kept for them.
+    const __u8 programs = row->programs;
+    if (switchboardExtendQuicFlow(row, now))
+    {
+      row->programs = 0;
+    }
+    return programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS ? SWITCHBOARD_WORMHOLE_OWNER_MATCH
+                                                               : SWITCHBOARD_WORMHOLE_OWNER_ABSENT;
   }
-  // The same rules as for a pending row pass the address on to a new owner.
-  if (serverChoseContainer == false && bpf_memcmp(row->container, container, sizeof(row->container)) != 0 &&
+  // As with a pending row, a live owner keeps the address from a client that
+  // selection sends elsewhere. A connection ID proves which container a packet
+  // is for but not who sent it, so the row passes to that container only when
+  // it answers (switchboardRememberQuicPhone).
+  if (bpf_memcmp(row->container, container, sizeof(row->container)) != 0 &&
       switchboardWormholeFlowOwnerRetired(ownerSlot, row->container) == false)
   {
-    return SWITCHBOARD_WORMHOLE_OWNER_CONFLICT;
+    return serverChoseContainer ? SWITCHBOARD_WORMHOLE_OWNER_ABSENT : SWITCHBOARD_WORMHOLE_OWNER_CONFLICT;
   }
   return bpf_map_delete_elem(&wh_quic, ownerKey) == 0 || bpf_map_lookup_elem(&wh_quic, ownerKey) == NULL
              ? SWITCHBOARD_WORMHOLE_OWNER_ABSENT
              : SWITCHBOARD_WORMHOLE_OWNER_CONFLICT;
 }
 
-// The container's owner of a pending row has answered a client that uses its
-// connection ID: remember that client in the table that never evicts.
-__attribute__((__always_inline__)) static inline void switchboardRememberQuicPhone(const struct switchboard_wormhole_flow_key *ownerKey,
+// The owner of a pending row has answered a client that uses its connection
+// ID: remember that client in the table that never evicts. The row of another
+// container that held the address passes to this one.
+//
+// One ID can name any number of client addresses, so the row lasts for only
+// WORMHOLE_FLOW_EMBRYONIC_NS until a packet from this one follows.
+__attribute__((__always_inline__)) static inline void switchboardRememberQuicPhone(struct switchboard_wormhole_flow *pending,
+                                                                                   const struct switchboard_wormhole_flow_key *ownerKey,
                                                                                    const struct switchboard_wormhole_egress_binding *binding,
                                                                                    const __u8 container[5])
 {
@@ -308,12 +349,20 @@ __attribute__((__always_inline__)) static inline void switchboardRememberQuicPho
   struct switchboard_quic_flow *row = bpf_map_lookup_elem(&wh_flow_scratch, &scratchKey);
   if (row != NULL)
   {
-    row->expiresAtNs = bpf_ktime_get_ns() + WORMHOLE_FLOW_UDP_IDLE_NS;
+    row->expiresAtNs = bpf_ktime_get_ns() + WORMHOLE_FLOW_EMBRYONIC_NS;
     row->endpoint_generation = switchboardQuicFlowEndpoint(binding);
     bpf_memcpy(row->container, container, sizeof(row->container));
     row->programs = SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS;
     row->reserved = 0;
-    (void)bpf_map_update_elem(&wh_quic, ownerKey, row, BPF_NOEXIST);
+    if (bpf_map_update_elem(&wh_quic, ownerKey, row, BPF_NOEXIST) != 0 &&
+        (switchboardLiveQuicFlow(ownerKey, bpf_ktime_get_ns()) == NULL ||
+         bpf_map_update_elem(&wh_quic, ownerKey, row, BPF_EXIST) != 0))
+    {
+      // The table is full, or the collector still has to take an expired row.
+      // Try again after the client's next packet, not for every reply: the
+      // kernel counts a full table's rows under one lock.
+      pending->reserved = 0;
+    }
   }
 }
 
@@ -631,11 +680,7 @@ __attribute__((__always_inline__)) static inline bool switchboardAuthorizeWormho
       struct switchboard_quic_flow *row = switchboardLiveQuicFlow(&ownerKey, bpf_ktime_get_ns());
       if (row != NULL && switchboardQuicFlowMatches(row, binding, container))
       {
-        // Container egress added the row to the table this program reads too.
-        if (row->programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS)
-        {
-          row->programs = SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS;
-        }
+        switchboardMarkQuicFlow(row, SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS);
         return true;
       }
     }
@@ -1243,7 +1288,7 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
     if (valid && proto == IPPROTO_UDP && disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC &&
         pending->reserved == SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED)
     {
-      switchboardRememberQuicPhone(ownerKey, configured, container);
+      switchboardRememberQuicPhone(pending, ownerKey, configured, container);
     }
     if (valid && disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC)
     {
@@ -1386,7 +1431,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
     if (phone != NULL && configured->is_ipv6 && configured->reserved_admission_profile == 0 &&
         switchboardQuicFlowMatches(phone, configured, exposed.container))
     {
-      switchboardExtendQuicFlow(phone, bpf_ktime_get_ns());
+      switchboardAnswerQuicPhone(phone, bpf_ktime_get_ns());
       *binding = *configured;
       return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
     }
@@ -1500,6 +1545,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   configured = binding;
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(&reply, configured->owner_generation);
   struct switchboard_wormhole_flow *established = NULL;
+  bool anothersPhone = false;
   if (iph->protocol == IPPROTO_UDP)
   {
     const __u64 now = bpf_ktime_get_ns();
@@ -1508,13 +1554,10 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
     {
       if (switchboardQuicFlowMatches(phone, configured, container))
       {
-        switchboardExtendQuicFlow(phone, now);
+        switchboardAnswerQuicPhone(phone, now);
         return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
       }
-      if (bpf_memcmp(phone->container, container, sizeof(phone->container)) != 0)
-      {
-        return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC; // rule (iv) below
-      }
+      anothersPhone = bpf_memcmp(phone->container, container, sizeof(phone->container)) != 0;
     }
   }
   else
@@ -1530,7 +1573,18 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
   // container's own binding: the portal's own external address and port,
   // never anything else. It neither claims, refreshes nor extends the row.
   // TCP stays strict.
+  //
+  // A connected phone's row names one container while the pending row can name
+  // another, whose connection ID the client used last. That one takes the row
+  // over with its answer; any other container's reply only passes.
   struct switchboard_wormhole_flow *owner = established != NULL ? established : pending;
+  if (anothersPhone &&
+      (pending == NULL || pending->reserved != SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED ||
+       switchboardWormholeFlowAtomicExpiry(pending) <= bpf_ktime_get_ns() ||
+       switchboardWormholeFlowMatches(pending, configured, container, SWITCHBOARD_WORMHOLE_FLOW_PUBLIC) == false))
+  {
+    return SWITCHBOARD_WORMHOLE_REPLY_PUBLIC;
+  }
   if (iph->protocol == IPPROTO_UDP && owner != NULL &&
       owner->disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC &&
       bpf_memcmp(owner->container, container, sizeof(owner->container)) != 0 &&

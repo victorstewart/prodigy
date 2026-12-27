@@ -29,6 +29,7 @@
 #include <set>
 #include <vector>
 #include <arpa/inet.h>
+#include <sys/sysinfo.h>
 #include <linux/bpf.h>
 #include <linux/if_link.h>
 #include <netinet/ip_icmp.h>
@@ -5160,6 +5161,101 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
                   updateProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Selected, tcpBinding4),
               "installs_ipv4_tcp_container_authenticated_shared_owner_binding");
 
+  // Established TCP connections keep their owners in wh_flows. An owner that
+  // left the targets or restarted gives the tuple up to the client's next
+  // connection, and a live one keeps it whatever the ring selects.
+  {
+    portal_definition tcpPortal4 = portal4;
+    tcpPortal4.port = tcpBinding4.port;
+    tcpPortal4.proto = IPPROTO_TCP;
+    portal_meta tcpMeta4 = {};
+    tcpMeta4.slot = 44;
+    switchboard_wormhole_target_key tcpTarget4 = target4, tcpTarget4Replica2 = target4Replica2;
+    tcpTarget4.slot = tcpTarget4Replica2.slot = tcpMeta4.slot;
+    switchboard_wormhole_egress_key tcpExposure4Replica2 = tcpExposure4Selected;
+    std::memcpy(tcpExposure4Replica2.container, replica2, sizeof(tcpExposure4Replica2.container));
+    expectNamed(updateProgramMapElement(host, "ext_portals"_ctv, tcpPortal4, tcpMeta4) &&
+                    updateProgramMapElement(host, "wh_targets"_ctv, tcpTarget4, htons(8444)) &&
+                    updateProgramMapElement(host, "wh_targets"_ctv, tcpTarget4Replica2, htons(8444)) &&
+                    updateProgramMapElement(host, "wh_egress"_ctv, tcpExposure4Replica2, tcpBinding4) &&
+                    updateProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Replica2, tcpBinding4),
+                "installs_ipv4_tcp_portal");
+    const std::vector<uint8_t> dial = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'158, 444);
+    std::vector<uint8_t> data = dial;
+    tcphdr *dataTCP = reinterpret_cast<tcphdr *>(data.data() + sizeof(ethhdr) + sizeof(iphdr));
+    dataTCP->syn = 0;
+    dataTCP->ack = 1;
+    dataTCP->ack_seq = htonl(1);
+    flow_key tcpReplyKey4 = {};
+    tcpReplyKey4.src = external4.s_addr;
+    tcpReplyKey4.dst = client4.s_addr;
+    tcpReplyKey4.port16[0] = htons(8444);
+    tcpReplyKey4.port16[1] = htons(49'158);
+    tcpReplyKey4.proto = IPPROTO_TCP;
+    const switchboard_wormhole_flow_key tcpOwnerKey4 = switchboardWormholeFlowMapKey(&tcpReplyKey4, tcpBinding4.owner_generation);
+
+    clearWormholeFlows();
+    switchboard_wormhole_flow established = {}, observed = {};
+    expectNamed(runHost(makeWormholeIPv6OverlayFrame(dial, selected), hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, tcpOwnerKey4, established) &&
+                    std::memcmp(established.container, selected, sizeof(selected)) == 0,
+                "ipv4_tcp_dial_claims_its_owner");
+    established.phase = SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
+    established.expectedAck = 0;
+    established.expiresAtNs = UINT64_MAX;
+    auto seed = [&](const switchboard_wormhole_flow& owner) {
+      clearWormholeFlows();
+      return updateProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey4, owner);
+    };
+    // The dial took the tuple over for this container's live incarnation.
+    auto passedTo = [&](const uint8_t owner[5]) {
+      return lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey4, observed) == false &&
+             lookupProgramMapElement(host, "wh_pending"_ctv, tcpOwnerKey4, observed) &&
+             std::memcmp(observed.container, owner, sizeof(observed.container)) == 0 &&
+             std::memcmp(&observed.binding, &established.binding, sizeof(observed.binding)) == 0;
+    };
+    const auto dialReplica2 = makeWormholeIPv6OverlayFrame(dial, replica2);
+    expectNamed(seed(established) && runHost(makeWormholeIPv6OverlayFrame(data, replica2), hostOutput) == TC_ACT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey4, observed) &&
+                    std::memcmp(observed.container, selected, sizeof(selected)) == 0 &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, tcpOwnerKey4, observed) == false,
+                "ipv4_live_owner_keeps_an_established_connection_against_another_target");
+    switchboard_wormhole_flow incarnationA = established;
+    incarnationA.binding.flow4.endpoint_generation ^= 0x5a5a5a5aULL;
+    expectNamed(seed(incarnationA) && runHost(makeWormholeIPv6OverlayFrame(dial, selected), hostOutput) == TC_ACT_REDIRECT && passedTo(selected),
+                "ipv4_restarted_incarnation_takes_established_flow_of_its_earlier_incarnation");
+    expectNamed(seed(incarnationA) && runHost(dialReplica2, hostOutput) == TC_ACT_REDIRECT && passedTo(selected),
+                "ipv4_live_target_established_row_of_another_incarnation_passes_to_that_targets_live_incarnation");
+    expectNamed(deleteProgramMapElement(host, "wh_targets"_ctv, tcpTarget4) && seed(established) &&
+                    runHost(dialReplica2, hostOutput) == TC_ACT_REDIRECT && passedTo(replica2),
+                "ipv4_retired_established_owner_passes_flow_to_live_target");
+    switchboard_wormhole_flow expiredEstablished = established;
+    expiredEstablished.expiresAtNs = 1;
+    expectNamed(seed(expiredEstablished) && runHost(dialReplica2, hostOutput) == TC_ACT_SHOT &&
+                    lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey4, observed) && observed.expiresAtNs == 1,
+                "ipv4_expired_established_row_of_retired_owner_is_left_to_the_collector");
+
+    // The client may be a container of this machine.
+    portal_definition clientTCP4 = {};
+    clientTCP4.addr4 = client4.s_addr;
+    clientTCP4.port = htons(49'158);
+    clientTCP4.proto = IPPROTO_TCP;
+    egress.setArrayElement("ct_net_policy"_ctv, 0, localClientPolicy);
+    expectNamed(updateProgramMapElement(egress, "ext_portals"_ctv, tcpPortal4, tcpMeta4) &&
+                    installSingleContainerPortalRing(egress, tcpMeta4.slot, replica2) &&
+                    updateProgramMapElement(egress, "whiteholes"_ctv, clientTCP4, clientWhiteholeBinding) && seed(established) &&
+                    runNetkit(egress, dial, 0, packetOutput) == NETKIT_REDIRECT && passedTo(replica2),
+                "hairpin_host_retirement_moves_established_flow");
+    egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+    clearWormholeFlows();
+    clearProgramMap<flow_key>(egress, "white_replies"_ctv);
+    expectNamed(deleteProgramMapElement(egress, "whiteholes"_ctv, clientTCP4) && deleteProgramMapElement(egress, "ext_portals"_ctv, tcpPortal4) &&
+                    deleteProgramMapElement(egress, "wh_egress"_ctv, tcpExposure4Replica2) &&
+                    deleteProgramMapElement(host, "wh_egress"_ctv, tcpExposure4Replica2) &&
+                    deleteProgramMapElement(host, "wh_targets"_ctv, tcpTarget4Replica2) && deleteProgramMapElement(host, "ext_portals"_ctv, tcpPortal4),
+                "removes_ipv4_tcp_portal");
+  }
+
   std::vector<uint8_t> privateTCP4 = makeIPv4L4EthernetFrame(client4, external4, IPPROTO_TCP, 49'157, 8444);
   std::vector<uint8_t> privateTCPReply4 = makeIPv4L4EthernetFrame(external4, client4, IPPROTO_TCP, 8444, 49'157);
   struct tcphdr *privateTCPReplyHeader4 = reinterpret_cast<struct tcphdr *>(privateTCPReply4.data() + sizeof(struct ethhdr) + sizeof(struct iphdr));
@@ -8071,19 +8167,29 @@ static std::vector<uint8_t> makeQuicPhoneFrame(bool ipv6, const uint8_t client[1
   return frame;
 }
 
+// 3 million phones on a machine of 64 GB can all return at once from other
+// addresses, while their earlier rows still wait to expire.
+static_assert(switchboardQuicFlowEntriesFor(64ull << 30) == 1u << 23 && switchboardQuicFlowEntriesFor((32ull << 30) + 8'192) == 1u << 23 &&
+              switchboardQuicFlowEntriesFor(256ull << 20) == 1u << 16 && switchboardQuicFlowEntriesFor(4ull << 30) == 1u << 19 &&
+              switchboardQuicFlowEntriesFor(1ull << 40) == 1u << 24 && (1u << 23) > 2u * 3'000'000u);
+
 // Phones that went quiet must stay reachable however many others the machine
 // serves: the server has to be able to reach a phone that only listens.
 //
 // A release that does not know the table of connected phones prepares this
-// release's programs with a small table each (separateTables). The machine
-// then works as that release did, until its next update shares one table.
-static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTables)
+// release's programs with a small table each (separate). The machine then works
+// as that release did, until its next update shares one table. An update that
+// replaces only some programs leaves container ingress on its small table while
+// the others share the machine's (mixed).
+enum class PhoneTables { machine, separate, mixed };
+
+static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, PhoneTables tables)
 {
-  const char *label = separateTables ? (ipv6 ? "switchboard_quiet_quic_phone_separate_tables_ipv6" : "switchboard_quiet_quic_phone_separate_tables_ipv4")
-                                     : (ipv6 ? "switchboard_quiet_quic_phone_ipv6" : "switchboard_quiet_quic_phone_ipv4");
+  const bool separateTables = tables == PhoneTables::separate, oneTable = tables == PhoneTables::machine;
+  const char *label = oneTable ? "" : separateTables ? "_separate_tables" : "_mixed_tables";
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
-    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    std::snprintf(name, sizeof(name), "switchboard_quiet_quic_phone%s_%s_%s", label, ipv6 ? "ipv6" : "ipv4", suffix);
     suite.expect(condition, name);
   };
   auto objectPath = [](const char *name) {
@@ -8102,21 +8208,46 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
     return info.max_entries;
   };
 
-  const uint32_t testIfindex = uint32_t(::getpid()) ^ (ipv6 ? 0x51554943u : 0x51554934u) ^ (separateTables ? 0x100u : 0u);
+  const uint32_t testIfindex = uint32_t(::getpid()) ^ (ipv6 ? 0x51554943u : 0x51554934u) ^ (uint32_t(tables) << 8);
   BPFProgram host = {}, ingress = {}, egress = {};
   bool hostLoaded = loadHostIngress(host, hostPath, testIfindex);
   expectNamed(hostLoaded, "loads_host_ingress");
   if (!hostLoaded) return;
   FixtureTargetPin targetPin(host, testIfindex);
   bool shared = switchboardPinWormholeFlowMaps(&host, testIfindex);
-  expectNamed(quicEntries(host) == switchboardQuicFlowEntries() && switchboardQuicFlowEntries() >= 1u << 16 &&
+  struct sysinfo machine = {};
+  const uint64_t memoryBytes = ::sysinfo(&machine) == 0 ? uint64_t(machine.totalram) * machine.mem_unit : 0;
+  expectNamed(memoryBytes != 0 && quicEntries(host) == switchboardQuicFlowEntriesFor(memoryBytes) &&
                   switchboardProgramUsesPinnedMap(&host, testIfindex, switchboardQuicFlowMapName, switchboardQuicFlowPinPath),
               "the_machines_table_is_sized_and_pinned");
   if (separateTables) (void)unlink(targetPin.quicPath.c_str());
   auto reuse = [&](bpf_object *object, Vector<int>& retained) {
     shared = switchboardReusePinnedWormholeFlowMaps(object, testIfindex, retained) && shared;
   };
-  const bool containerLoaded = ingress.load(ingressPath, "ct_ingress"_ctv, reuse) && egress.load(egressPath, "ct_egress"_ctv, reuse);
+  // The container's programs before the update that made it use the machine's
+  // table. Taking that update back puts them in place again.
+  BPFProgram formerIngress = {}, formerEgress = {};
+  bool containerLoaded = true;
+  if (oneTable)
+  {
+    (void)unlink(targetPin.quicPath.c_str());
+    containerLoaded = formerIngress.load(ingressPath, "ct_ingress"_ctv, reuse) && formerEgress.load(egressPath, "ct_egress"_ctv, reuse);
+    expectNamed(containerLoaded && quicEntries(formerIngress) == WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES &&
+                    quicEntries(formerEgress) == WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES && switchboardPinQuicFlowMap(&host, testIfindex),
+                "loads_the_programs_before_the_update");
+  }
+  BPFProgram *toServer = &ingress, *fromServer = &egress;
+  Vector<BPFProgram *> ingresses = {}, egresses = {};
+  ingresses.push_back(&ingress);
+  egresses.push_back(&egress);
+  if (oneTable)
+  {
+    ingresses.push_back(&formerIngress);
+    egresses.push_back(&formerEgress);
+  }
+  containerLoaded = egress.load(egressPath, "ct_egress"_ctv, reuse) && containerLoaded;
+  if (!oneTable) (void)unlink(targetPin.quicPath.c_str());
+  containerLoaded = ingress.load(ingressPath, "ct_ingress"_ctv, reuse) && containerLoaded;
   for (auto pinPath : {switchboardWormholeFlowPinPath, switchboardWormholePendingFlowPinPath})
   {
     String path = {};
@@ -8126,8 +8257,8 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
   expectNamed(containerLoaded && shared, "loads_container_programs_with_shared_flow_maps");
   if (!containerLoaded) return;
   const uint32_t hostTable = programMapID(host, "wh_quic"_ctv);
-  expectNamed(separateTables ? quicEntries(ingress) == WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES && quicEntries(egress) == WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES
-                             : programMapID(ingress, "wh_quic"_ctv) == hostTable && programMapID(egress, "wh_quic"_ctv) == hostTable,
+  expectNamed((oneTable ? programMapID(ingress, "wh_quic"_ctv) == hostTable : quicEntries(ingress) == WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES) &&
+                  (separateTables ? quicEntries(egress) == WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES : programMapID(egress, "wh_quic"_ctv) == hostTable),
               "container_programs_hold_the_expected_table");
 
   const uint8_t container[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
@@ -8143,14 +8274,20 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
   mac sourceMAC = {{0x02, 0x42, 0xac, 0x11, 0x00, 0x0a}}, gatewayMAC = {{0x02, 0x42, 0xac, 0x11, 0x00, 0x01}};
   host.setArrayElement("lc_subnet"_ctv, 0, subnet);
   host.setArrayElement("ct_dev_map"_ctv, container[4], containerIfindex);
-  for (BPFProgram *program : {&ingress, &egress})
+  for (const auto *programs : {&ingresses, &egresses})
   {
-    program->setArrayElement("lc_subnet"_ctv, 0, subnet);
-    program->setArrayElement("ct_net_policy"_ctv, 0, policy);
+    for (BPFProgram *program : *programs)
+    {
+      program->setArrayElement("lc_subnet"_ctv, 0, subnet);
+      program->setArrayElement("ct_net_policy"_ctv, 0, policy);
+    }
   }
-  egress.setArrayElement("ct_dev_map"_ctv, 0, nicIfindex);
-  egress.setArrayElement("mac_map"_ctv, 0, sourceMAC);
-  egress.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
+  for (BPFProgram *program : egresses)
+  {
+    program->setArrayElement("ct_dev_map"_ctv, 0, nicIfindex);
+    program->setArrayElement("mac_map"_ctv, 0, sourceMAC);
+    program->setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
+  }
 
   uint8_t client[16] = {}, external[16] = {}, server[16] = {};
   if (ipv6)
@@ -8177,13 +8314,18 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
   target.slot = meta.slot;
   std::memcpy(target.container, container, sizeof(target.container));
   const __be16 targetPort = htons(8443);
-  expectNamed(updateProgramMapElement(host, "ext_portals"_ctv, portal, meta) &&
-                  installSingleContainerPortalRing(host, meta.slot, container) &&
-                  updateProgramMapElement(host, "wh_targets"_ctv, target, targetPort) &&
-                  installWormholeExposure(host, portal, ipv6, container, targetPort, meta.slot + 1u) &&
-                  installWormholeExposure(ingress, portal, ipv6, container, targetPort, meta.slot + 1u) &&
-                  installWormholeExposure(egress, portal, ipv6, container, targetPort, meta.slot + 1u),
-              "installs_portal");
+  bool installed = updateProgramMapElement(host, "ext_portals"_ctv, portal, meta) &&
+                   installSingleContainerPortalRing(host, meta.slot, container) &&
+                   updateProgramMapElement(host, "wh_targets"_ctv, target, targetPort) &&
+                   installWormholeExposure(host, portal, ipv6, container, targetPort, meta.slot + 1u);
+  for (const auto *programs : {&ingresses, &egresses})
+  {
+    for (BPFProgram *program : *programs)
+    {
+      installed = installWormholeExposure(*program, portal, ipv6, container, targetPort, meta.slot + 1u) && installed;
+    }
+  }
+  expectNamed(installed, "installs_portal");
 
   auto installKey = [&](const uint8_t key[16]) {
     struct { uint32_t rk[44]; } rounds = {};
@@ -8233,13 +8375,13 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
   // A phone's datagram on its way to the server, and the server's to a phone.
   auto phoneSends = [&](uint16_t port, bool connected) {
     return run(host, makeQuicPhoneFrame(ipv6, client, external, port, connected ? &cid : nullptr), 0, false) == TC_ACT_REDIRECT &&
-           run(ingress, std::vector<uint8_t>(output), SWITCHBOARD_WORMHOLE_SKB_MARK, true) == NETKIT_PASS;
+           run(*toServer, std::vector<uint8_t>(output), SWITCHBOARD_WORMHOLE_SKB_MARK, true) == NETKIT_PASS;
   };
   auto serverSends = [&](uint16_t port) {
     in_addr server4 = {}, client4 = {};
     std::memcpy(&server4, server, sizeof(server4));
     std::memcpy(&client4, client, sizeof(client4));
-    const uint32_t action = run(egress, ipv6 ? makeIPv6L4EthernetFrame(server, client, IPPROTO_UDP, 8443, port, 32)
+    const uint32_t action = run(*fromServer, ipv6 ? makeIPv6L4EthernetFrame(server, client, IPPROTO_UDP, 8443, port, 32)
                                              : makeIPv4L4EthernetFrame(server4, client4, IPPROTO_UDP, 8443, port, 32), 0, true);
     if ((action != NETKIT_PASS && action != NETKIT_REDIRECT) || output.size() < sizeof(ethhdr) + sizeof(ipv6hdr) + sizeof(udphdr)) return false;
     const uint8_t *l3 = output.data() + sizeof(ethhdr);
@@ -8249,7 +8391,7 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
   };
   auto connects = [&](uint16_t port) {
     return phoneSends(port, false) && serverSends(port) && phoneSends(port, true) && serverSends(port) &&
-           phoneSends(port, true) && phoneSends(port, true);
+           phoneSends(port, true) && serverSends(port) && phoneSends(port, true);
   };
 
   flow_key reply = {};
@@ -8298,9 +8440,9 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
   switchboard_wormhole_flow row = {};
   switchboard_quic_flow phone = {};
   const bool inOneTable = lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone);
-  if (separateTables)
+  if (!oneTable)
   {
-    expectNamed(!inOneTable && lookupProgramMapElement(egress, "wh_quic"_ctv, rowKey(50'000), phone) &&
+    expectNamed(inOneTable != separateTables && lookupProgramMapElement(egress, "wh_quic"_ctv, rowKey(50'000), phone) &&
                     phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS,
                 "only_container_egress_knows_the_phone");
   }
@@ -8320,7 +8462,7 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
               "many_more_phones_push_its_first_contact_row_out");
   expectNamed(serverSends(50'000), "server_still_reaches_the_quiet_phone");
   expectNamed(phoneSends(50'000, true) && serverSends(50'000), "phone_still_reaches_the_server");
-  expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000), row) == separateTables,
+  expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000), row) != oneTable,
               "phone_needs_a_first_contact_row_only_without_one_table");
 
   // A client inside the cluster dials the container's own port.
@@ -8350,25 +8492,167 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
                   lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'004), row) &&
                   std::memcmp(row.container, container, sizeof(container)) == 0,
               "a_connection_id_takes_the_address_from_a_first_contact_row");
-  if (!separateTables)
+  if (tables == PhoneTables::mixed) return;
+  if (oneTable)
   {
     std::memcpy(row.container, otherTarget.container, sizeof(row.container));
     phone = quicFlowOf(row, UINT64_MAX);
-    expectNamed(updateProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) &&
-                    phoneSends(50'004, true) && serverSends(50'004) && phoneSends(50'004, true) &&
+    // Whoever holds a connection ID can send it from any address.
+    switchboard_quic_flow kept = {};
+    expectNamed(updateProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) && phoneSends(50'004, true) &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), kept) && std::memcmp(&kept, &phone, sizeof(kept)) == 0,
+                "an_unanswered_connection_id_leaves_the_address_with_its_phone");
+    expectNamed(serverSends(50'004) && phoneSends(50'004, true) && serverSends(50'004) &&
                     lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) &&
                     std::memcmp(phone.container, container, sizeof(container)) == 0 &&
                     phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS,
                 "a_connection_id_takes_the_address_from_a_connected_phone");
+    // Its former owner still answers what it had received. On IPv6 each owner
+    // has an address of its own and so a key of its own.
+    if (!ipv6)
+    {
+      policy.containerFragment = otherTarget.container[4];
+      egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+      expectNamed(installWormholeExposure(egress, portal, ipv6, otherTarget.container, targetPort, meta.slot + 1u) && serverSends(50'004) &&
+                      lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) &&
+                      std::memcmp(phone.container, container, sizeof(container)) == 0,
+                  "a_late_answer_passes_without_taking_the_address_back");
+      policy.containerFragment = container[4];
+      egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+    }
 
-    // Rows go when their phones have been gone for a while.
-    phone.expiresAtNs = 1;
+    const auto monotonicNs = []() -> uint64_t {
+      timespec now = {};
+      ::clock_gettime(CLOCK_MONOTONIC, &now);
+      return uint64_t(now.tv_sec) * 1'000'000'000ull + uint64_t(now.tv_nsec);
+    };
+    auto portExpiresIn = [&](uint16_t port, uint64_t leftNs) {
+      if (!lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(port), phone)) return false;
+      phone.expiresAtNs = monotonicNs() + leftNs;
+      return updateProgramMapElement(host, "wh_quic"_ctv, rowKey(port), phone);
+    };
+    auto portExtendedBy = [&](uint16_t port, auto&& traffic) {
+      const uint64_t sentNs = monotonicNs();
+      return traffic() && lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(port), phone) &&
+             phone.expiresAtNs >= sentNs + WORMHOLE_FLOW_UDP_IDLE_NS && phone.expiresAtNs <= monotonicNs() + WORMHOLE_FLOW_UDP_IDLE_NS;
+    };
+
+    // One connection ID names any number of client addresses. The server's
+    // answers alone don't keep the row of an address that never wrote back.
+    expectNamed(phoneSends(50'009, false) && serverSends(50'009) && phoneSends(50'009, true) && serverSends(50'009) &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'009), phone) &&
+                    phone.expiresAtNs <= monotonicNs() + WORMHOLE_FLOW_EMBRYONIC_NS,
+                "a_new_row_starts_with_a_short_life");
+    const uint64_t firstLifeNs = phone.expiresAtNs;
+    expectNamed(serverSends(50'009) && lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'009), phone) && phone.expiresAtNs == firstLifeNs,
+                "answers_alone_do_not_extend_a_new_row");
+    expectNamed(portExtendedBy(50'009, [&] { return phoneSends(50'009, true); }) && portExpiresIn(50'009, WORMHOLE_FLOW_EMBRYONIC_NS) &&
+                    portExtendedBy(50'009, [&] { return serverSends(50'009); }),
+                "the_phones_next_packet_gives_its_row_a_full_life");
+
+    // Traffic either way keeps the row, and writes to it only now and then.
+    auto expiresIn = [&](uint64_t leftNs) { return portExpiresIn(50'000, leftNs); };
+    auto extendedBy = [&](auto&& traffic) { return portExtendedBy(50'000, traffic); };
+    constexpr uint64_t soonNs = 30'000'000'000ull;
+    expectNamed(expiresIn(soonNs) && extendedBy([&] { return serverSends(50'000); }), "a_reply_keeps_the_phones_row");
+    expectNamed(expiresIn(soonNs) && extendedBy([&] { return phoneSends(50'000, true); }), "the_phones_packet_keeps_its_row");
+    const bool fresh = expiresIn(WORMHOLE_FLOW_UDP_IDLE_NS - WORMHOLE_QUIC_FLOW_REFRESH_NS / 2);
+    const uint64_t freshNs = phone.expiresAtNs;
+    expectNamed(fresh && serverSends(50'000) && phoneSends(50'000, true) &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone) && phone.expiresAtNs == freshNs,
+                "a_row_just_extended_is_left_alone");
+
+    // Another machine of the cluster took this phone's packets in.
+    auto phoneSendsElsewhere = [&](uint16_t port, bool connected) {
+      return run(host, makeWormholeIPv6OverlayFrame(makeQuicPhoneFrame(ipv6, client, external, port, connected ? &cid : nullptr), container),
+                 0, false) == TC_ACT_REDIRECT &&
+             run(ingress, std::vector<uint8_t>(output), SWITCHBOARD_WORMHOLE_SKB_MARK, true) == NETKIT_PASS;
+    };
+    expectNamed(phoneSendsElsewhere(50'006, false) && serverSends(50'006) &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'006), phone) == false &&
+                    phoneSendsElsewhere(50'006, true) && serverSends(50'006) && phoneSendsElsewhere(50'006, true) && serverSends(50'006) &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'006), phone) &&
+                    phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS,
+                "a_phone_that_enters_on_another_machine_earns_a_lasting_row");
+
+    // So does a client that is a container of this machine.
+    uint8_t neighbor[5] = {};
+    std::memcpy(neighbor, container, sizeof(neighbor));
+    neighbor[4] ^= 0x22;
+    uint32_t neighborIfindex = containerIfindex + 2;
+    portal_definition whitehole = {};
+    std::memcpy(whitehole.addr6, client, sizeof(whitehole.addr6));
+    whitehole.port = htons(50'007);
+    whitehole.proto = IPPROTO_UDP;
+    switchboard_whitehole_binding neighborBinding = {};
+    neighborBinding.container.hasID = true;
+    std::memcpy(neighborBinding.container.value, neighbor, sizeof(neighbor));
+    neighborBinding.nonce = 1;
+    struct { uint32_t rk[44]; } rounds = {};
+    const uint32_t roundsIndex = quicCidPortalDecryptMapIndex(meta.slot, 0);
+    egress.setArrayElement("ct_dev_map"_ctv, container[4], containerIfindex);
+    egress.setArrayElement("ct_dev_map"_ctv, neighbor[4], neighborIfindex);
+    const bool hairpin = prodigyBuildQuicCidDecryptRoundKeys(key, rounds.rk) && updateProgramMapElement(egress, "quic_cid_dec"_ctv, roundsIndex, rounds) &&
+                         updateProgramMapElement(egress, "ext_portals"_ctv, portal, meta) && installSingleContainerPortalRing(egress, meta.slot, container) &&
+                         updateProgramMapElement(egress, "whiteholes"_ctv, whitehole, neighborBinding);
+    policy.containerFragment = neighbor[4];
+    egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+    row = {};
+    expectNamed(hairpin && run(egress, makeQuicPhoneFrame(ipv6, client, external, 50'007, nullptr), 0, true) == NETKIT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'007), row) && row.reserved == 0 &&
+                    run(egress, makeQuicPhoneFrame(ipv6, client, external, 50'007, &cid), 0, true) == NETKIT_REDIRECT &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'007), row) &&
+                    row.reserved == SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED,
+                "a_client_on_this_machine_counts_as_connected");
+    policy.containerFragment = container[4];
+    egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+
+    // On a portal that is not QUIC the same bytes are not a connection ID.
+    portal_meta plain = meta;
+    plain.flags = 0;
+    expectNamed(updateProgramMapElement(host, "ext_portals"_ctv, portal, plain) && phoneSends(50'008, true) && serverSends(50'008) &&
+                    phoneSends(50'008, true) && lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'008), row) && row.reserved == 0 &&
+                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'008), phone) == false,
+                "a_plain_datagram_earns_no_lasting_row");
+    if (!ipv6)
+    {
+      std::memcpy(row.container, otherTarget.container, sizeof(row.container));
+      expectNamed(updateProgramMapElement(host, "wh_pending"_ctv, rowKey(50'008), row) && phoneSends(50'008, true) == false &&
+                      lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'008), row) &&
+                      std::memcmp(row.container, otherTarget.container, sizeof(row.container)) == 0,
+                  "a_plain_datagram_leaves_the_address_with_its_owner");
+    }
+    expectNamed(updateProgramMapElement(host, "ext_portals"_ctv, portal, meta), "restores_the_quic_portal");
+
+    // Rows go when their phones have been gone for a while. Neuron collects
+    // through the pin.
+    SwitchboardWormholeFlowGCPinnedMaps pinned(testIfindex);
     SwitchboardWormholeFlowGCCursor cursor = {};
     uint32_t deleted = 0;
-    expectNamed(updateProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) &&
-                    switchboardCleanupExpiredWormholeFlows(&host, WORMHOLE_FLOW_RECLAIM_GRACE_NS + 2, cursor, &deleted) && deleted == 1 &&
-                    lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) == false && serverSends(50'000),
+    expectNamed(lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone), "finds_the_phone_that_leaves");
+    phone.expiresAtNs = 1;
+    const bool left = updateProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone);
+    (void)switchboardCleanupExpiredWormholeFlows(&pinned, WORMHOLE_FLOW_RECLAIM_GRACE_NS + 2, cursor, &deleted);
+    expectNamed(left && deleted == 1 && lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'004), phone) == false && serverSends(50'000),
                 "cleanup_removes_only_phones_that_left");
+
+    // The update is taken back while phones are connected: the container's
+    // programs know nothing of the machine's table any more, while its rows
+    // and the host's program stay. A phone has to get through again at once,
+    // also when its first contact row is long gone.
+    constexpr uint64_t earlierNs = WORMHOLE_FLOW_UDP_IDLE_NS - 2 * WORMHOLE_QUIC_FLOW_REFRESH_NS;
+    expectNamed(lookupProgramMapElement(host, "wh_quic"_ctv, rowKey(50'000), phone) && phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS &&
+                    lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'000), row) == false && expiresIn(earlierNs),
+                "a_connected_phone_before_the_update_is_taken_back");
+    toServer = &formerIngress;
+    fromServer = &formerEgress;
+    (void)phoneSends(50'000, true);
+    bool reached = true;
+    for (uint32_t round = 0; round < 3; ++round)
+    {
+      reached = reached && phoneSends(50'000, true) && serverSends(50'000) && expiresIn(earlierNs);
+    }
+    expectNamed(reached, "a_connected_phone_outlives_an_update_that_is_taken_back");
     return;
   }
 
@@ -8386,6 +8670,12 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, bool separateTa
   });
   expectNamed(full && connects(50'005) && lookupProgramMapElement(egress, "wh_quic"_ctv, rowKey(50'005), phone) == false && serverSends(50'005),
               "a_full_table_still_connects_phones");
+  // The kernel counts a full table's rows under one lock, so the server's
+  // datagrams must not each ask for a row.
+  expectNamed(lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'005), row) && row.reserved == 0 && phoneSends(50'005, true) &&
+                  lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'005), row) && row.reserved == SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED &&
+                  serverSends(50'005) && lookupProgramMapElement(host, "wh_pending"_ctv, rowKey(50'005), row) && row.reserved == 0,
+              "a_full_table_is_asked_once_per_phone_packet");
   expectNamed(manyPhonesConnect() && serverSends(50'005) == false && phoneSends(50'005, true) && serverSends(50'005),
               "a_phone_without_a_lasting_row_returns_when_it_writes");
 }
@@ -9190,8 +9480,8 @@ int main(int argc, char **argv)
     TestSuite suite = {};
     libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
     exerciseQuicFlowTableUpdate(suite);
-    for (const bool separateTables : {false, true})
-      for (const bool ipv6 : {false, true}) exerciseQuietQuicPhones(suite, ipv6, separateTables);
+    for (const PhoneTables tables : {PhoneTables::machine, PhoneTables::separate, PhoneTables::mixed})
+      for (const bool ipv6 : {false, true}) exerciseQuietQuicPhones(suite, ipv6, tables);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -9746,8 +10036,8 @@ int main(int argc, char **argv)
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseQuicFlowTableUpdate(suite);
-  for (const bool separateTables : {false, true})
-    for (const bool ipv6 : {false, true}) exerciseQuietQuicPhones(suite, ipv6, separateTables);
+  for (const PhoneTables tables : {PhoneTables::machine, PhoneTables::separate, PhoneTables::mixed})
+    for (const bool ipv6 : {false, true}) exerciseQuietQuicPhones(suite, ipv6, tables);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_TCP);
   {
