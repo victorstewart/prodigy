@@ -50,11 +50,11 @@ static void testMachinesLeave(TestSuite& suite)
 
   ClusterStatusReport report = {};
   suite.expect(!mothershipMasterMovesWorkOffMachines(report), "leave_needs_a_master");
-  report.machineReports.emplace_back().runningProdigyVersion.assign("78"_ctv);
+  report.machineReports.emplace_back().runningProdigyVersion.assignItoa(ProdigyMachineLeaveMinimumVersion);
   suite.expect(!mothershipMasterMovesWorkOffMachines(report), "leave_asks_the_master_not_another_brain");
   report.machineReports[0].currentMaster = true;
   suite.expect(mothershipMasterMovesWorkOffMachines(report), "leave_is_known_from_its_version_on");
-  for (const char *version : {"77", "", "78b"})
+  for (const char *version : {"78", "", "79b"})
   {
     report.machineReports[0].runningProdigyVersion.assign(version);
     suite.expect(!mothershipMasterMovesWorkOffMachines(report), "leave_is_unknown_to_an_older_master");
