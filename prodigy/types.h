@@ -9046,7 +9046,10 @@ struct Wormhole {
   class QuicCidKeyState {
   public:
 
-    uint32_t rotationHours = 24;
+    // Switchboard keeps the last two keys, so a connection that keeps its IDs
+    // is cut one to two rotations after it began.
+    constexpr static uint32_t defaultRotationHours = 720;
+    uint32_t rotationHours = defaultRotationHours;
     uint8_t activeKeyIndex = 0;
     int64_t rotatedAtMs = 0;
     uint128_t keyMaterialByIndex[2] = {};

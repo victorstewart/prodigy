@@ -20593,7 +20593,7 @@ public:
     uint32_t rotationHours = wormhole.quicCidKeyState.rotationHours;
     if (rotationHours == 0)
     {
-      rotationHours = 24;
+      rotationHours = Wormhole::QuicCidKeyState::defaultRotationHours;
     }
 
     return uint64_t(rotationHours) * 60ULL * 60ULL * 1000ULL;
@@ -20617,7 +20617,7 @@ public:
     bool changed = false;
     if (wormhole.quicCidKeyState.rotationHours == 0)
     {
-      wormhole.quicCidKeyState.rotationHours = 24;
+      wormhole.quicCidKeyState.rotationHours = Wormhole::QuicCidKeyState::defaultRotationHours;
       changed = true;
     }
 

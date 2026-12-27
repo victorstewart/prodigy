@@ -16993,7 +16993,7 @@ static void testQuicWormholeRotationAndNoopPaths(TestSuite& suite)
   deployment.plan.wormholes.push_back(quic);
 
   suite.expect(brain.refreshDeploymentWormholeQuicCidState(&deployment, initialNowMs, false), "quic_wormhole_refresh_normalizes_existing_key_state");
-  suite.expect(deployment.plan.wormholes[0].quicCidKeyState.rotationHours == 24, "quic_wormhole_refresh_defaults_rotation_hours");
+  suite.expect(deployment.plan.wormholes[0].quicCidKeyState.rotationHours == 720, "quic_wormhole_refresh_defaults_rotation_hours");
   suite.expect(deployment.plan.wormholes[0].quicCidKeyState.activeKeyIndex == 1, "quic_wormhole_refresh_clamps_active_key_index");
   suite.expect(deployment.plan.wormholes[0].quicCidKeyState.rotatedAtMs == initialNowMs, "quic_wormhole_refresh_sets_missing_rotated_at");
   suite.expect(wormholeQuicCidKeyMaterialPhase(deployment.plan.wormholes[0].quicCidKeyState.keyMaterialByIndex[0]) == 0, "quic_wormhole_refresh_normalizes_key_slot_0_phase0");
