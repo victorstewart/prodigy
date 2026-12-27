@@ -470,8 +470,10 @@ qualify WAN routing, provider NAT, real DNS propagation, cloud capacity, VM/imag
 behavior, host-key trust, or provider cleanup. Those require bounded real-provider
 evidence for the exact route and candidate.
 
-Migration between independent clusters and cross-cluster database replication are
-not supported. Independent clusters exchange only BGP routes.
+Clusters in a [fleet](fleet.md) copy their replicated stores to each other, and
+a new cluster can take over from an old one by joining its fleet. Between
+clusters that are not in one fleet, migration and database replication are not
+supported; they exchange only BGP routes.
 
 ### G6 physical ingress evidence — 2026-10-18
 
