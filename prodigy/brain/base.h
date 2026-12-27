@@ -1928,6 +1928,7 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
+  virtual String requestMemberMoveCapacity(ApplicationDeployment *) { return {}; }
   virtual void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) {}
   virtual void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) = 0;
 

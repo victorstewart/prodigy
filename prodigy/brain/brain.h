@@ -42311,7 +42311,7 @@ public:
 
   // A pending allocation is neither free budget nor a placement. Wait for
   // the existing owner to publish it and for Neuron to confirm its inventory.
-  bool pendingMachineSupply(const ClusterTopology& topology, const String& slug) const
+  bool pendingMachineSupply(const ClusterTopology& topology, const String& slug, bool memberMove = false) const
   {
     for (const auto& pending : masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations)
       if (pending.machineSchema.equals(slug)) return true;
@@ -42326,15 +42326,17 @@ public:
       if (member.source != ClusterMachineSource::created || !member.cloud.schema.equals(slug)) continue;
       if (std::none_of(machines.begin(), machines.end(), [&](Machine *machine) {
             return machine && machine->slug.equals(slug) && machine->cloudID.equals(member.cloud.cloudID) &&
-                (!member.uuid || machine->uuid == member.uuid) && prodigyMachineReadyForScheduling(machine) &&
-                ApplicationDeployment::currentPlacementInventory(machine);
+                (!member.uuid || machine->uuid == member.uuid) &&
+                // A departing machine still consumes budget, but cannot arrive as a destination.
+                ((memberMove && (machine->state == MachineState::decommissioning || machine->state == MachineState::updatingOS)) ||
+                 (prodigyMachineReadyForScheduling(machine) && ApplicationDeployment::currentPlacementInventory(machine)));
           })) return true;
     }
     return false;
   }
 
   std::optional<MachineSupply> validateSupplyDemand(ApplicationDeployment& deployment, const ApplicationConfig& target,
-                                                   ApplicationLifetime lifetime, uint32_t members, bool scaling)
+                                                   ApplicationLifetime lifetime, uint32_t members, bool scaling, bool memberMove)
   {
     const auto id = target.deploymentID();
     const auto owner = deployments.find(id);
@@ -42342,6 +42344,14 @@ public:
         deployment.operatorCancellationOwnsTransition || deployment.next || deploymentLaunchFenced(id) ||
         (deployment.state != DeploymentState::deploying && deployment.state != DeploymentState::running &&
          deployment.state != DeploymentState::canaries)) return MachineSupply::unknown;
+    if (memberMove && (!scaling || lifetime != ApplicationLifetime::base || members != 1 ||
+        !deployment.plan.isStateful || !deployment.statefulRefusalMovesMember() || !deployment.nShardGroups ||
+        deployment.nShardGroups > maxStatefulShardGroups || deployment.state != DeploymentState::running ||
+        deployment.previous || deployment.statefulWorkerTopologyUpgradePending || deployment.deployingNewShardGroup ||
+        !deployment.unlaunchedPlannerReservationsQuiescent() || !statefulScaleTargetSettled(target) ||
+        !prodigyStatefulServingApplicationConfigEqual(target, deployment.plan.config) ||
+        !statefulTopologyRetirementActivationEnabled() || !statefulServingPeersCapable(false, true, false) ||
+        !containerRetirementAuthorityAcknowledged() || memberRelocation(id))) return MachineSupply::unknown;
     if (!scaling)
     {
       const auto shortfall = lifetime == ApplicationLifetime::base
@@ -42364,11 +42374,13 @@ public:
         !owner->second->ownsSupplyAdmission(origin.lifetime, origin.purpose, id, wake.admissionEpoch)) return false;
     const bool scaling = origin.purpose != ApplicationDeployment::MachineCapacityDemand::Purpose::launch;
     if (scaling && !prodigyStatefulServingApplicationConfigEqual(origin.live, owner->second->plan.config)) return false;
-    return !validateSupplyDemand(*owner->second, origin.live, origin.lifetime, origin.members, scaling);
+    return !validateSupplyDemand(*owner->second, origin.live, origin.lifetime, origin.members, scaling,
+                                 origin.purpose == ApplicationDeployment::MachineCapacityDemand::Purpose::move);
   }
 
   MachineSupply requestManagedSupply(ApplicationDeployment& deployment, const ApplicationConfig& target,
-                                     ApplicationLifetime lifetime, uint32_t members, uint32_t minimum, bool scaling)
+                                     ApplicationLifetime lifetime, uint32_t members, uint32_t minimum, bool scaling,
+                                     bool memberMove = false)
   {
     auto& state = masterAuthorityRuntimeState;
     if (thisBrain != this || !isActiveMaster() || !masterAuthorityEpoch || !recoveryAuthoritySnapshotDurable() ||
@@ -42377,7 +42389,7 @@ public:
         !state.nextPendingAddMachinesOperationID || state.nextPendingAddMachinesOperationID == UINT64_MAX ||
         state.generation == UINT64_MAX || !members || !minimum || minimum > members ||
         provisioningFrozen() || bundleUpdateOwnsMachineSet()) return MachineSupply::unknown;
-    const auto admission = validateSupplyDemand(deployment, target, lifetime, members, scaling);
+    const auto admission = validateSupplyDemand(deployment, target, lifetime, members, scaling, memberMove);
     if (admission) return *admission;
     ClusterTopology topology = {};
     AddMachines request = {};
@@ -42404,7 +42416,7 @@ public:
             prodigyStaticPlacementMaximum(deployment.nTarget(), deployment.plan.stateless.maxPerMachineRatio));
       if (!fit) return;
       uint32_t count = std::max(minimum, prodigyRoundUpDivideU64(members, fit));
-      if (scaling)
+      if (scaling && !memberMove)
       {
         uint32_t high = members;
         if (!deployment.statefulScaleCapacityFits(target, high, fit)) return;
@@ -42416,7 +42428,7 @@ public:
           else count = mid + 1;
         }
       }
-      if (pendingMachineSupply(topology, schema.schema)) { pending = true; return; }
+      if (pendingMachineSupply(topology, schema.schema, memberMove)) { pending = true; return; }
       uint64_t used = 0, brains = 0;
       if (!managedMachineSchemaUsage(topology, schema, used, brains)) { conflict = true; return; }
       const uint32_t left = uint32_t(schema.budget - used);
@@ -42439,7 +42451,7 @@ public:
       return MachineSupply::ineligible;
     using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
     const auto& live = deployment.plan.config;
-    const auto purpose = !scaling ? Purpose::launch :
+    const auto purpose = memberMove ? Purpose::move : !scaling ? Purpose::launch :
         (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB ? Purpose::shard : Purpose::resize);
     if (funded.empty())
     {
@@ -42588,6 +42600,24 @@ public:
           (authority.initialCohortV1 || authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
            !prodigyStatefulServingApplicationConfigEqual(authority.targetConfig, live))) return false;
     return true;
+  }
+
+  String requestMemberMoveCapacity(ApplicationDeployment *deployment) override
+  {
+    const std::weak_ptr<uint8_t> alive = deployment->lifetime;
+    const auto result = requestManagedSupply(*deployment, deployment->plan.config, ApplicationLifetime::base, 1, 1, true, true);
+    if (result != MachineSupply::exhausted && !alive.expired())
+      deployment->clearMachineCapacityDemand(ApplicationLifetime::base, 0, ApplicationDeployment::MachineCapacityDemand::Purpose::move);
+    String reason;
+    switch (result)
+    {
+      case MachineSupply::unknown: reason.assign("member move: managed supply unavailable"_ctv); break;
+      case MachineSupply::ineligible: reason.assign("member move: no eligible machine type"_ctv); break;
+      case MachineSupply::pending: reason.assign("member move: waiting for pending machine supply"_ctv); break;
+      case MachineSupply::exhausted: reason.assign("member move: machine budget exhausted"_ctv); break;
+      case MachineSupply::journaled: reason.assign("member move: machine requested"_ctv); break;
+    }
+    return reason;
   }
 
   void requestStatefulScaleCapacity(ApplicationDeployment *deployment, const ApplicationConfig& target,

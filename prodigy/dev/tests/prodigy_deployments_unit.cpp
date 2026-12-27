@@ -188,6 +188,15 @@ public:
   bool memberRelocationYieldsToRollout(const ApplicationDeployment *) const override { return rolloutsYield; }
 
 
+  uint32_t moveRequests = 0;
+  String requestMemberMoveCapacity(ApplicationDeployment *) override
+  {
+    ++moveRequests;
+    String reason;
+    reason.assign("waiting for member capacity"_ctv);
+    return reason;
+  }
+
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
   void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
@@ -5833,6 +5842,39 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     failed.previous = nullptr;
   }
 
+  for (bool neverShard : {false, true})
+  {
+    Fixture f(suite);
+    auto& deployment = f.deployment;
+    deployment.plan.moveConstructively = true;
+    deployment.plan.stateful.neverShard = neverShard;
+    ContainerView *member = f.existing[0];
+    MachineConfig shape = {};
+    shape.slug = f.machines[1].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(shape.slug, shape);
+    // Both machines with spare resources already hold this group.
+    f.brain.relocationSpare = &f.machines[1];
+    f.brain.secondRelocationSpare = &f.machines[2];
+    deployment.relocateDrainedMembers({member});
+    deployment.relocateDrainedMembers({member});
+    suite.expect(f.ready && member->drainAwaitingCapacity && !f.brain.scaleRequests && f.brain.moveRequests == 2 &&
+                     stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 neverShard ? "never_shard_drain_retries_member_supply" : "drain_retries_member_supply");
+
+    const auto& grant = deployment.plan.config;
+    ProdigyDeploymentTargetTestAccess::expectResize(deployment, member->uuid);
+    deployment.refuseVerticalResize(member, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                    grant.storageMB, true, f.tickMs);
+    suite.expect(deployment.relocateRefusedStatefulMember() && deployment.relocateRefusedStatefulMember() &&
+                     !f.brain.scaleRequests && f.brain.moveRequests == 4,
+                 "refused_grant_retries_member_supply");
+    f.brain.relocationSpare = &f.machines[3];
+    deployment.relocateDrainedMembers({member});
+    suite.expect(!member->drainAwaitingCapacity && f.brain.moveRequests == 4 &&
+                     !stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 "destination_ends_member_supply_wait");
+  }
+
   {
     // A member refused its grant under a plan that moves members: it does
     // not move while a failed successor's member shares its group.
@@ -6493,6 +6535,12 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
                    std::strstr(crowded.c_str(), "schema=B needed=2 available=1 purpose=resize") &&
                    !std::strstr(crowded.c_str(), "perMember") && brain.progressCount == 8,
                "combined_crowded_hold_preserves_original_shortfalls_without_partial_detail");
+  deployment.inPlaceRolloutHold.clear();
+  suite.expect(deployment.setMachineCapacityDemand(base, 0, schema, 1, 0, config, Purpose::move) &&
+                   stringContains(deployment.generateReport().rolloutHold, "needed=1 available=0 purpose=move") &&
+                   deployment.clearMachineCapacityDemand(base, 0, Purpose::move) &&
+                   deployment.generateReport().rolloutHold.equal(full),
+               "member_move_budget_is_independent_of_shard_and_resize");
   brain.deployments.erase(config.deploymentID());
   thisBrain = savedBrain;
 }

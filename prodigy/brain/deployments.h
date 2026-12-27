@@ -7859,7 +7859,6 @@ public:
     uint32_t memoryMB = 0, storageMB = 0;
     bool releasedCapacity = false;
     bool relocationPrepared = false;
-    bool shortfallRequested = false;
   };
   Vector<StatefulResizeRefusal> statefulResizeRefusals;
   uint32_t statefulResizeRefusalReports = 0;
@@ -8038,6 +8037,28 @@ public:
     return nullptr;
   }
 
+  String memberMoveCapacityHold;
+  uint64_t memberMoveCapacityEpoch = 0;
+
+  void clearMemberMoveCapacity()
+  {
+    memberMoveCapacityHold.clear();
+    clearMachineCapacityDemand(ApplicationLifetime::base, 0, MachineCapacityDemand::Purpose::move);
+  }
+
+  String requestMemberMoveCapacity()
+  {
+    const std::weak_ptr<uint8_t> alive = lifetime;
+    const auto epoch = machineDemandEpoch();
+    String reason = thisBrain->requestMemberMoveCapacity(this);
+    if (!alive.expired() && epoch && epoch == machineDemandEpoch())
+    {
+      memberMoveCapacityEpoch = epoch;
+      memberMoveCapacityHold.assign(reason);
+    }
+    return reason;
+  }
+
   // One member at a time leaves a drained machine. It serves on until its
   // replacement has taken over, and the next drain check moves the next one.
   void relocateDrainedMembers(const Vector<ContainerView *>& members)
@@ -8051,17 +8072,22 @@ public:
         continue;
       }
       Machine *destination = relocationDestination(member);
-      if (destination == nullptr && !member->drainAwaitingCapacity)
-        thisBrain->requestStatefulScaleCapacity(this, plan.config, 1);
       member->drainAwaitingCapacity = destination == nullptr;
-      if (destination != nullptr) (void)thisBrain->prepareMemberRelocations(this, member, destination, plan.config, {});
+      if (!destination)
+      {
+        requestMemberMoveCapacity();
+        return;
+      }
+      clearMemberMoveCapacity();
+      (void)thisBrain->prepareMemberRelocations(this, member, destination, plan.config, {});
+      return;
     }
   }
 
   // Move one member whose in-place step was refused to a machine where the
   // plan's grant fits, through the constructive member relocation: its
   // replacement seeds before it retires. One member at a time and one move
-  // per refused grant; when no machine fits, request one once.
+  // per refused grant; retry supply until a machine fits.
   // Returns true while a refused member is waiting to move or moving, so
   // growth waits for it.
   bool relocateRefusedStatefulMember(void)
@@ -8093,18 +8119,17 @@ public:
 
     if (Machine *destination = relocationDestination(source); destination != nullptr)
     {
-      if (thisBrain->prepareMemberRelocations(this, source, destination, plan.config, {}))
+      clearMemberMoveCapacity();
+      const auto uuid = source->uuid;
+      const std::weak_ptr<uint8_t> alive = lifetime;
+      if (thisBrain->prepareMemberRelocations(this, source, destination, plan.config, {}) && !alive.expired())
       {
-        next->relocationPrepared = true;
+        if (auto *refusal = currentStatefulResizeRefusal(uuid)) refusal->relocationPrepared = true;
         autoscaleTrace("autoscale refusedMemberMove deploymentID=%llu\n", (unsigned long long)plan.config.deploymentID());
       }
       return true;
     }
-    if (!next->shortfallRequested)
-    {
-      next->shortfallRequested = true;
-      thisBrain->requestStatefulScaleCapacity(this, plan.config, 1);
-    }
+    requestMemberMoveCapacity();
     return true;
   }
 
@@ -10562,8 +10587,10 @@ private:
       }
       // A member whose step was refused moves first; samples from the cohort
       // decide again once it serves at the plan's grant.
+      const std::weak_ptr<uint8_t> beforeMove = lifetime;
       if (relocateRefusedStatefulMember())
       {
+        if (beforeMove.expired()) co_return;
         autoscaleTrace("autoscale waiting on refused member deploymentID=%llu\n", (unsigned long long)plan.config.deploymentID());
         co_return;
       }
@@ -16271,7 +16298,9 @@ public:
         machine->upsertContainerIndexEntry(plan.config.deploymentID(), container);
       }
     }
+    const std::weak_ptr<uint8_t> alive = lifetime;
     relocateDrainedMembers(leaveByRelocation);
+    if (alive.expired()) co_return;
 
     if (failed)
     {
@@ -16291,7 +16320,6 @@ public:
       for (ContainerView *container : containersToRedeploy) thisBrain->noteSingleHolderMemberChanged(container);
     }
 
-    const std::weak_ptr<uint8_t> alive = lifetime;
     if (containersToRedeploy.size() > 0)
     {
       respinContainers(std::move(containersToRedeploy), failed);
@@ -23576,7 +23604,7 @@ public:
   // Independent pre-journal requests share the deployment/lifetime alert.
   // These observations grant no provisioning authority.
   struct MachineCapacityDemand {
-    enum class Purpose : uint8_t { launch, shard, resize };
+    enum class Purpose : uint8_t { launch, shard, resize, move };
     Purpose purpose = Purpose::launch;
     uint64_t authorityEpoch = 0;
     uint64_t deploymentID = 0;
@@ -23615,6 +23643,7 @@ public:
           shortfall(), deploymentID, phase, label, machinesNeeded, machinesAvailable);
       if (operationID) text.snprintf_add<" operationID={itoa}"_ctv>(operationID);
       if (purpose == Purpose::shard) text.append(" purpose=shard"_ctv);
+      if (purpose == Purpose::move) text.append(" purpose=move"_ctv);
       if (purpose == Purpose::resize) text.append(" purpose=resize"_ctv);
       if (includeResources)
       {
@@ -23645,9 +23674,9 @@ public:
   };
 
 private:
-  // One launch per lifetime. Only base members can request shard growth or resize.
+  // One launch per lifetime. Only base members can request growth, resize or relocation.
   static constexpr size_t launchDemandCount = 3;
-  std::array<MachineCapacityDemand, launchDemandCount + 2> machineCapacityDemands = {};
+  std::array<MachineCapacityDemand, launchDemandCount + 3> machineCapacityDemands = {};
   // An outstanding operation belongs to this object only. Copying a plan or
   // reconstructing its deployment never transfers permission to spend.
   struct AdmissionReceipt {
@@ -23656,7 +23685,7 @@ private:
     AdmissionReceipt(const AdmissionReceipt&) {}
     AdmissionReceipt& operator=(const AdmissionReceipt&) { operationID = 0; return *this; }
   };
-  std::array<AdmissionReceipt, launchDemandCount + 2> supplyAdmissions = {};
+  std::array<AdmissionReceipt, launchDemandCount + 3> supplyAdmissions = {};
 
   size_t machineDemandIndex(ApplicationLifetime lifetime, MachineCapacityDemand::Purpose purpose) const
   {
@@ -23666,6 +23695,7 @@ private:
     {
       if (purpose == Purpose::shard) return launchDemandCount;
       if (purpose == Purpose::resize) return launchDemandCount + 1;
+      if (purpose == Purpose::move) return launchDemandCount + 2;
     }
     return machineCapacityDemands.size();
   }
@@ -23706,7 +23736,7 @@ public:
   const MachineCapacityDemand *machineCapacityDemand(ApplicationLifetime lifetime) const
   {
     using Purpose = MachineCapacityDemand::Purpose;
-    for (auto purpose : {Purpose::launch, Purpose::shard, Purpose::resize})
+    for (auto purpose : {Purpose::launch, Purpose::shard, Purpose::resize, Purpose::move})
       if (const auto *demand = machineCapacityDemand(lifetime, purpose)) return demand;
     return nullptr;
   }
@@ -23890,6 +23920,13 @@ public:
     {
       report.rolloutHold.resize(holdSize);
       appendDemands(false);
+    }
+    if (!memberMoveCapacityHold.empty() && memberMoveCapacityEpoch == machineDemandEpoch() &&
+        !machineCapacityDemand(ApplicationLifetime::base, MachineCapacityDemand::Purpose::move) &&
+        report.rolloutHold.size() + 2 + memberMoveCapacityHold.size() <= 4096)
+    {
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(memberMoveCapacityHold);
     }
     reportRecoveryPendingInventory(report);
     reportMemberRecovery(report);
