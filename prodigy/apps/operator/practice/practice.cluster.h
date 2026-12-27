@@ -583,6 +583,10 @@ private:
       auto& disk = machine.hardware.disks.emplace_back();
       disk.kind = MachineDiskKind::nvme;
       disk.sizeMB = 1900 * 1024;
+      disk.name.assign("nvme0n1"_ctv);
+      MachineDiskWear wear = {};
+      wear.usedPercent = node == 5 ? 83 : uint32_t(3 + node * 4);
+      prodigySetDiskWear(disk, wear);
       for (size_t index = 0; index < machines[node].containers.size(); ++index)
       {
         const auto [application, gigabytes] = machines[node].containers[index];
@@ -627,7 +631,8 @@ private:
       add(12, Kind::deploymentFailed, 4, "Links version 18", "The canary crashed three times", 2900, 2880);
       add(13, Kind::credential, 5, "Push credential apple-push", "Expires soon", 2880, -1);
       add(14, Kind::machineUnavailable, 0, "ewr-2", "Not answering, state missing", 1500, 1494);
-      add(15, Kind::machineBudget, 1, "Web on large", "Needs 1 more, the budget has 0 left", 12, healed() ? 0 : -1);
+      add(15, Kind::machineHardware, 0, "ewr-3 disk wear", "Nearly worn out: nvme0n1 has 83% of its rated writes used, 2910.4 TB written, 2.1 TB a day, about 280 days left. Replace the machine", 240, -1);
+      add(16, Kind::machineBudget, 1, "Web on large", "Needs 1 more, the budget has 0 left", 12, healed() ? 0 : -1);
       if (healed()) monitoring.issues.back().resolvedAtMs = wall - 1000;
     }
     else if (monitoring.action == Action::budgets)

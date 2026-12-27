@@ -317,7 +317,14 @@ static void writeMachine(JSON& json, const MachineStatusReport& machine)
   for (const auto& disk : hardware.disks)
   {
     const char *kind = disk.kind == MachineDiskKind::nvme ? "NVMe" : disk.kind == MachineDiskKind::ssd ? "SSD" : disk.kind == MachineDiskKind::hdd ? "HDD" : "";
-    json.open('{').field("name", disk.name).field("model", disk.model).field("kind", kind).field("sizeMB", disk.sizeMB).close('}');
+    json.open('{').field("name", disk.name).field("model", disk.model).field("kind", kind).field("sizeMB", disk.sizeMB);
+    // usedPercent of the writes the maker rates it for, unless the drive hides it.
+    if (MachineDiskWear wear = {}; prodigyDiskWear(disk, wear) && wear.applies)
+    {
+      if (wear.measured()) json.field("usedPercent", wear.usedPercent);
+      else json.field("wearUnknown", true);
+    }
+    json.close('}');
   }
   json.close(']').key("nics").open('[');
   for (const auto& nic : hardware.network.nics)

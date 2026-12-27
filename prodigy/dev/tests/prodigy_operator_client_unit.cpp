@@ -71,6 +71,7 @@ int main(void)
   if (!session) return 1;
   answer = ask(session, "report");
   expect(has(answer, "\"name\":\"Web\"") && has(answer, "EPYC") && has(answer, "\"schema\":\"large\"") && has(answer, "\"healthy\":8"), "report");
+  expect(has(answer, "\"kind\":\"NVMe\",\"sizeMB\":1945600,\"usedPercent\":3}"), "report_tells_the_drives_wear");
   answer = ask(session, "load");
   expect(has(answer, "\"cpuPermille\":") && has(answer, "\"offersMetrics\":true"), "load");
   answer = ask(session, "metrics", "", 6);

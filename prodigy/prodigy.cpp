@@ -2654,6 +2654,8 @@ int main(int argc, char *argv[])
     std::printf("%s\n", prodigyContainerStorageProtocol);
     return EXIT_SUCCESS;
   }
+  // The Neuron starts this for each drive. It only reads the drive's log.
+  if (argc > 1 && !strcmp(argv[1], ProdigyDiskWearReader::mode)) return ProdigyDiskWearReader::answer(argc, argv);
   // Claim the predecessor's sealed exec carrier before any runtime work or
   // child launch; a malformed selector fails startup closed.
   if (!Neuron::claimInheritedWorkerBundleExecCarrier())

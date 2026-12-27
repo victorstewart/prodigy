@@ -34,6 +34,26 @@ The first OS update that fails stops the rollout, and no other machine starts on
 
 The master Brain checks the size and the digest of a stored application image each time it sends it to a machine or to another Brain. If the image is missing or damaged, the master replaces it with a copy from another Brain, and launches wait for that copy. If no Brain sends a good one in time, the launches fail. Until the image is replaced, `rolloutHold` of the deployment names the damage. The cause is usually the disk of the master's machine.
 
+## Disk wear
+
+An SSD is rated for a limited amount of writes. Each machine asks its drives how much of that they have used, right after it joins and then every six hours. `mothership clusterReport` shows the answer under each drive:
+
+```text
+wear: 81% of its rated writes used, 1234.5 TB written, 640 GB a day, about 456 days left
+```
+
+100% means the rated writes are used up. The total covers the drive's whole life, so a rented server can arrive partly worn. The daily rate and the days left cover only what this machine wrote in the last one to two months. The daily rate appears after three days, and the days left once the percentage has risen by two points in that time.
+
+Not every drive tells all of this. A SAS drive reports only the percentage, and so do some SATA drives. A SATA drive's total and daily rate appear only from 2.2 TB on, because the counter of many models starts over there. A drive without a serial number of its own shows no daily rate and no days left.
+
+`mothership listIssues` and the operator app warn about two things. A drive is nearly worn out when it has used 80% of its rated writes, has about 30 days left at the rate of at least a week, or warns that its spare blocks run out. A drive is failing when it says that it is no longer reliable or accepts no more writes. Prodigy keeps using the machine in both cases. Replace it.
+
+Some drives can't be read, and Prodigy then says so instead of guessing: `wear: unknown` with the reason, and one issue named `Disk wear` for the whole cluster. `clusterReport` lists every such drive; the issue names as many as fit. This is the case behind a RAID controller or a USB adapter, for a drive that doesn't answer or is gone, and for a SATA drive that has neither a sound standard statistic nor a wear attribute that Prodigy knows. Virtual and rotating disks have no write limit of their own and show `wear: not tracked`.
+
+If you swap a drive while Prodigy runs, restart Prodigy on that machine. Until then the old drive's wear shows as unknown, and a new drive under another name is not listed.
+
+The master Brain keeps these readings in memory only. After a change of master they return as the machines reconnect. Each machine keeps the two earlier readings that the daily rate needs in `/var/lib/prodigy/disk-wear`.
+
 Runtime update safeguards, OS-update policies, and majority requirements are documented in [Runtime and operations](../runtime.md). Bundle approval is covered by [Security](../security.md).
 
 The merged development line rejects ambiguous master-authority persistence
