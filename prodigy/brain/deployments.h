@@ -19660,6 +19660,9 @@ public:
 
     machine->removeContainerIndexEntry(container->deploymentID, container);
     container->deploymentID = record.predecessorDeploymentID;
+    // A refusal can restore the same health and readiness between two
+    // ticks. The update was cleared before ownership moved back.
+    container->runtimeRecordDeferredByUpdate = true;
     machine->upsertContainerIndexEntry(container->deploymentID, container);
     source->containers.insert(container);
     source->containersByShardGroup.insert(shardGroup, container);
