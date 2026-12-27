@@ -733,7 +733,10 @@ public:
   // RFC 4271 sections 4.2, 8 and 10. The hold time we advertise; the session
   // uses the smaller of it and the peer's. Until the peer's OPEN arrives the
   // hold timer runs with the suggested large value (4 minutes).
-  static constexpr uint16_t localHoldTimeSeconds = 180;
+  // A machine that loses its power or its link gets its clients until the
+  // router's timer runs out, so ours is far below the usual 90 or 180 seconds.
+  // Some routers refuse less than 20.
+  static constexpr uint16_t localHoldTimeSeconds = 30;
   static constexpr uint16_t largeHoldTimeSeconds = 240;
 
   // Session timers run from TCP connect until the session closes. Times are

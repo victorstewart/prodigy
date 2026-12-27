@@ -108,10 +108,10 @@ class Cluster:
         delay, preference = CONNECTIONS[self.name]
         self.mothership('configureTestClusterInternet', self.name, json.dumps({'delayMs': delay, 'preference': preference, **connection}))
 
-    def stores(self):
-        """What the members of the store call the disks that they run on."""
+    def stores(self, said='storage'):
+        """What the members of the store call the disks that they run on, or something else they said when they started."""
         logs = self.mothership('containerLogs', self.name, STORE, 262144, check=False, timeout=30)
-        return {fields(line)['storage'] for line in logs.splitlines() if 'fleet-probe start=' in line and ' storage=' in line}
+        return {fields(line)[said] for line in logs.splitlines() if 'fleet-probe start=' in line and ' storage=' in line}
 
     def copies(self):
         """{group: {member: {origin tag: (count, digest)}}}, as each member of the store said last."""
@@ -368,6 +368,7 @@ class Qualification:
         self.deploy('store-alone', alone, 'home')
         self.within(60, 'the store runs before there is a fleet', lambda: len(home.stores()) == 3)
         before = home.stores()
+        self.expect(home.stores('tag') == {str(home.tag)}, 'its members know their datacenter tag when they start')
         self.mothership('createFleet', AGGREGATE, SHARED4)
         self.mothership('addFleetCluster', 'home', timeout=120)
         self.within(30, 'every machine of home announces its slice', lambda: home.announces(home.slice) == home.machines)
@@ -391,6 +392,7 @@ class Qualification:
             self.within(30, f'every machine of {name} announces its slice', lambda c=cluster: c.announces(c.slice) == c.machines)
             self.within(180, f'{name} runs the store', lambda c=cluster: len(c.copies().get(0, {})) >= 3, every=2)
             self.expect(cluster.announces(SHARED) == 0, f'{name} takes no clients while it is held')
+            self.expect(cluster.stores('tag') == {str(cluster.tag)}, f'members of {name} know its tag when they start')
         self.expect(all(answer[2] == clusters['home'].tag for answer in self.clients[0].since(started)), 'home alone answers clients until then')
         for name in ('east', 'west'):
             self.mothership('serveFleetCluster', name)

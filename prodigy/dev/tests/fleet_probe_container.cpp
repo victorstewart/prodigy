@@ -432,9 +432,10 @@ public:
     const bool store = parameters.shardGroup != ProdigySDK::NoShardGroup;
     if (store) serveStore();
     else serveFront();
-    // `storage` stays the same as long as the member keeps its writes.
+    // `storage` stays the same as long as the member keeps its writes. `tag` is what it knew when it started.
     say("start=" + name + " role=" + (store ? "store" : "front") + " cluster=" + std::to_string(cluster) +
-        (store ? " group=" + std::to_string(parameters.shardGroup) + " storage=" + hex(member->store.identity()) : std::string()));
+        (store ? " group=" + std::to_string(parameters.shardGroup) + " storage=" + hex(member->store.identity()) +
+                      " tag=" + std::to_string(parameters.datacenterUniqueTag) : std::string()));
     for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings) apply(pairing, true);
     for (const ProdigyPairingFrame& pairing : parameters.advertisementPairings) sayPairing("open", "to", pairing);
     if (store) armTick();
