@@ -16892,6 +16892,41 @@ static void testConnectedPeopleHoldScaleDown(TestSuite& suite)
   suite.expect(h.draining() == copies[3] && h.target() == 1, "people_that_fit_into_one_copy_leave_one");
 }
 
+static void testSurplusHandsOverBeforeFurtherScaleDown(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'212);
+  h.brain.drainsPlannedStops = true;
+  h.deployment.nTargetSurge = 2;
+  Machine *machine = h.addMachine(MachineLifetime::owned, 4);
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (auto lifetime : {ApplicationLifetime::base, ApplicationLifetime::surge, ApplicationLifetime::surge})
+    h.seedHealthy(machine, lifetime)->wormholes.push_back(endpoint);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  h.feedLowQueueWait();
+  h.tick(1'000'000);
+  ContainerView *leaving = h.draining();
+  suite.expect(h.ready && h.target() == 2 && leaving != nullptr && leaving->state == ContainerState::aboutToDestroy &&
+                   leaving->replacementTCPDrain != 0 && h.queuedTopic(NeuronTopic::killContainer) == 0,
+               "autoscale_surplus_enters_drain_before_stop");
+  if (leaving == nullptr || leaving->replacementTCPDrain == 0) return;
+  h.beginClientHandover(leaving);
+  h.tick();
+  suite.expect(h.target() == 2 && h.draining() == leaving && h.deployment.waitingOnContainers.size() == 1,
+               "handover_holds_scale_down_even_before_people_report");
+  // Even a lower target already in place must not begin a second drain.
+  h.deployment.nTargetSurge = 0;
+  h.deployment.reconcileStatelessInstancesToTargets();
+  suite.expect(h.deployment.nDeployedSurge == 1 && h.deployment.waitingOnContainers.size() == 1,
+               "handover_holds_retirement_of_an_existing_surplus");
+  h.endDrain(leaving);
+  h.tick();
+  suite.expect(h.target() == 1 && h.draining() != nullptr, "surplus_can_drain_after_handover");
+  if (ContainerView *last = h.draining(); last != nullptr && last->replacementTCPDrain != 0) h.endDrain(last);
+}
+
 // A copy that is being emptied still holds its people. They count, and the
 // copies they need start while it leaves.
 static void testConnectedPeopleOnALeavingCopy(TestSuite& suite)
@@ -17220,6 +17255,7 @@ static void testStatelessAutoscale(TestSuite& suite)
   testConnectedPeopleGrowthIsBounded(suite);
   testConnectedPeopleStopAtTheMaximum(suite);
   testConnectedPeopleHoldScaleDown(suite);
+  testSurplusHandsOverBeforeFurtherScaleDown(suite);
   testConnectedPeopleOnALeavingCopy(suite);
   testConnectedPeopleStaleReports(suite);
   testConnectedPeopleNeedEveryCondition(suite);

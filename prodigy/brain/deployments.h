@@ -11914,6 +11914,7 @@ public:
     bool reported = false; // a live copy has reported; without it people decide nothing
     bool fresh = true;     // every serving copy has, recently
     bool leaving = false;  // a copy is on its way out
+    bool handingOver = false;
   };
 
   // Reads the live copies only: the history keeps a dead copy for hours, and
@@ -11921,8 +11922,17 @@ public:
   ConnectedPeople connectedPeople(int64_t nowMs) const
   {
     ConnectedPeople all = {};
-    if (scaledPeoplePerCopy() == 0) return all;
+    const bool countsPeople = scaledPeoplePerCopy() != 0;
     auto read = [&](const ApplicationDeployment& version) {
+      // A handover lets the scheduler proceed, even before a first people
+      // report or for a plan that scales only on latency.
+      for (const auto& [copy, awaited] : version.waitingOnContainers)
+        if (awaited == ContainerState::destroyed)
+        {
+          all.leaving = true;
+          all.handingOver |= copy != nullptr && copy->handsClientsOver;
+        }
+      if (!countsPeople) return;
       for (const ContainerView *copy : version.containers)
       {
         if (copy == nullptr || copy->processLost) continue;
@@ -11939,8 +11949,8 @@ public:
         all.serving += serves;
         all.fresh &= fresh || leaves;
         all.leaving |= leaves;
+        all.handingOver |= leaves && copy->handsClientsOver;
       }
-      for (const auto& [copy, awaited] : version.waitingOnContainers) all.leaving |= awaited == ContainerState::destroyed;
     };
     read(*this);
     // Their replicas fill slots of this version's targets.
@@ -11998,9 +12008,9 @@ public:
     // counts as ended. A copy that still leaves, or one that has not reported,
     // only delays it.
     const ConnectedPeople people = connectedPeople(nowMs);
-    if (people.reported && (baseDown || surgeDown))
+    if ((people.reported || people.handingOver) && (baseDown || surgeDown))
     {
-      const bool fits = ProdigyUserCapacity::oneCanGo(people.count, scaledPeoplePerCopy(),
+      const bool fits = !people.reported || ProdigyUserCapacity::oneCanGo(people.count, scaledPeoplePerCopy(),
           std::min<uint64_t>(uint64_t(nTargetBase) + nTargetSurge, people.serving));
       if (!fits || people.leaving || !people.fresh) baseDown = surgeDown = false;
       downscaleCooling |= fits && (people.leaving || !people.fresh);
@@ -12193,7 +12203,7 @@ public:
     // example a promoted base instance on durable capacity) is built before
     // the surplus it replaces is drained. While a copy's people are unknown,
     // as under a new master, no copy is a surplus.
-    if (const ConnectedPeople people = connectedPeople(statelessAutoscaleNowMs()); !people.reported || people.fresh)
+    if (const ConnectedPeople people = connectedPeople(statelessAutoscaleNowMs()); !people.handingOver && (!people.reported || people.fresh))
       retireSurplusStatelessInstances();
 
     if (toSchedule.empty() == false)
