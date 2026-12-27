@@ -1346,6 +1346,9 @@ public:
   // Why shard groups of this deployment serve no clients although a serving
   // record names the member that should.
   virtual String servingClientHold(uint64_t) const { return {}; }
+  // Which retired servers are kept, and billed, because they may hold the
+  // last copy of this application's data.
+  virtual String retiredServerHold(uint64_t) const { return {}; }
   // Why a member that has been replaced does not stop yet.
   virtual String memberMoveHold(uint64_t) const { return {}; }
   // The same for the cutover of a topology upgrade.
@@ -2239,6 +2242,9 @@ public:
   // A router that still holds another master's exec carrier refuses every route
   // until its bound reset; the replay after that reset delivers them all.
   virtual bool carrierResetOwesRoutes(const Machine *) const { return false; }
+  // A lost bare metal server inside its long windows to return. Nothing waits
+  // for it, and its reconnect replays every route.
+  virtual bool bareMetalAwaitsReturn(const Machine *) const { return false; }
   // False while a new master still collects the machines' inventories.
   virtual bool knowsEveryWormholeContainer(void) const { return true; }
   void appendNeuronWormholeContainers(Machine *machine);

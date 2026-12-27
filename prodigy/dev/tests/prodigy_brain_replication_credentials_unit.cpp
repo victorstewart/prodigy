@@ -1024,6 +1024,7 @@ public:
   uint32_t reportHardwareFailureCalls = 0;
   uint32_t destroyCalls = 0;
   String lastHardRebootCloudID = {};
+  String hardRebootFailure = {}; // Non-empty: the provider refuses the reboot.
   uint128_t lastReportedHardwareFailureUUID = 0;
   String lastDestroyedCloudID = {};
   String lastHardwareFailureReport = {};
@@ -1031,7 +1032,7 @@ public:
   void hardRebootMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
   {
     (void)coro;
-    failure.clear();
+    failure.assign(hardRebootFailure);
     hardRebootCalls += 1;
     lastHardRebootCloudID = cloudID;
   }
@@ -15095,6 +15096,17 @@ static void testOSUpdateOutlivesItsMaster(TestSuite& suite)
                  "os_update_takeover_still_fails_a_lost_machine");
   }
 
+  // A bare metal server gets twenty minutes for the same reboot.
+  {
+    OSUpdateTakeoverFixture fx;
+    Machine *machine = fx.machines[0];
+    machine->bareMetal = true;
+    fx.reboot();
+    suite.expect(machine->state == MachineState::hardRebooting && machine->hardRebootWatchdog &&
+                     machine->hardRebootWatchdog->timeoutMs() == std::max<int64_t>(prodigyBrainOSUpdateRebootWatchdogMs, 1'200'000),
+                 "os_update_gives_bare_metal_twenty_minutes_to_reboot");
+  }
+
   // It rebooted onto another version before the takeover.
   {
     OSUpdateTakeoverFixture fx;
@@ -18667,6 +18679,33 @@ static void testRemoteRouterRouteFailureIsOwedNotFatal(TestSuite& suite)
   suite.expect(retiredAlive && retired->wormholeRuntimeFailedMachines.empty() &&
                    retired->wormholeRuntimePendingMachines.empty() && deployment.containerWormholeRoutesApplied(retired),
                "wormhole_routes_retired_router_releases_owed_member");
+  // A lost bare metal server takes longer to return than a rollout may wait
+  // for its routes. Its reconnect replays them.
+  router.bareMetal = true;
+  router.state = MachineState::unresponsive;
+  router.neuron.connected = router.neuron.isFixedFile = false;
+  const int32_t routerSlot = std::exchange(router.neuron.fslot, -1);
+  if (retiredAlive)
+  {
+    brain.sendNeuronOpenSwitchboardWormholes(retired, empty);
+    const bool owedFirst = retired->wormholeRuntimePendingMachines.contains(router.fragment);
+    const bool waits = brain.awaitBareMetalReturn(&router);
+    suite.expect(owedFirst && waits && retired->wormholeRuntimePendingMachines.contains(host.fragment) &&
+                     !retired->wormholeRuntimePendingMachines.contains(router.fragment),
+                 "wormhole_routes_lost_bare_metal_server_releases_its_acknowledgements");
+    brain.sendNeuronOpenSwitchboardWormholes(retired, empty);
+    suite.expect(retired->wormholeRuntimePendingMachines.contains(host.fragment) &&
+                     !retired->wormholeRuntimePendingMachines.contains(router.fragment),
+                 "wormhole_routes_do_not_wait_for_a_lost_bare_metal_server");
+    acknowledge(host, retired, SwitchboardWormholeOperationStatus::applied);
+    suite.expect(deployment.containerWormholeRoutesApplied(retired), "wormhole_routes_apply_without_a_lost_bare_metal_server");
+  }
+  brain.cancelMachineSoftWatchdog(&router);
+  router.bareMetal = false;
+  router.bareMetalLostAtMs = 0;
+  router.state = MachineState::healthy;
+  router.neuron.connected = router.neuron.isFixedFile = true;
+  router.neuron.fslot = routerSlot;
   brain.machines.erase(&router);
   brain.machinesByUUID.erase(router.uuid);
 
@@ -45904,6 +45943,79 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
   }
 }
 
+// The server of the former master died with it. Until its deletion is certain
+// that can take half an hour on bare metal, and the new master must not wait
+// that long to replace what was lost. It waits for any other machine.
+static void testAwaitedBareMetalServerHoldsBackNoRecovery(TestSuite& suite)
+{
+  enum class Loss { cloudServer, justLost, answering, awaited };
+  for (const Loss loss : {Loss::cloudServer, Loss::justLost, Loss::answering, Loss::awaited})
+  {
+    StatefulAutoscaleMetricsFixtureOf<StreamingTestBrain> promoted(62'109, true);
+    auto& brain = promoted.brain;
+    brain.masterAuthorityEpoch = 5;
+    brain.ignited = true;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    brain.persistedMachineInventoryEnumerated = true;
+    Mesh mesh = {};
+    brain.mesh = &mesh;
+    ScopedSoleBrainTopology soleBrain(brain, uint128_t(0xA609));
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Machine& machine = promoted.machines[index];
+      const bool away = index == 2;
+      machine.neuron.isFixedFile = machine.neuron.connected = away == false || loss == Loss::answering;
+      machine.neuron.fslot = machine.neuron.connected ? 63 + int(index) : -1;
+      machine.neuron.ioGeneration = 7;
+      machine.runtimeReady = away == false;
+      if (away == false)
+      {
+        brain.persistedMachineInventoryUploaded.insert(machine.uuid);
+        machine.inventoryAcceptedEpoch = brain.masterAuthorityEpoch;
+        continue;
+      }
+      machine.state = MachineState::missing;
+      machine.bareMetal = loss != Loss::cloudServer;
+      machine.bareMetalLostAtMs = loss == Loss::justLost ? 0 : 1;
+    }
+    brain.recoveringPersistedNeuronInventory = true;
+    Machine& lost = promoted.machines[2];
+    ContainerView& member = promoted.members[2];
+    String blocker = {};
+    const bool finalized = brain.finalizePersistedNeuronInventoryRecovery(&blocker);
+    if (loss != Loss::awaited)
+    {
+      suite.expect(!finalized && blocker == "live machine inventory is not authoritative"_ctv && brain.recoveringPersistedNeuronInventory &&
+                       member.state == ContainerState::healthy,
+                   loss == Loss::cloudServer ? "recovery_waits_for_a_missing_cloud_server"
+                   : loss == Loss::justLost ? "recovery_waits_for_a_bare_metal_server_that_may_only_reconnect"
+                                            : "recovery_waits_for_the_inventory_of_a_returned_bare_metal_server");
+    }
+    else
+    {
+      if (!finalized) std::fprintf(stderr, "recovery blocked: %s\n", blocker.c_str());
+      suite.expect(finalized && !brain.recoveringPersistedNeuronInventory, "recovery_does_not_wait_for_a_lost_bare_metal_server");
+      suite.expect(member.state == ContainerState::crashedRestarting && !member.runtimeReady && member.machine == &lost &&
+                       brain.containers.contains(member.uuid) && promoted.members[0].state == ContainerState::healthy,
+                   "recovery_holds_the_database_member_of_a_lost_bare_metal_server");
+      suite.expect(brain.machinesAwaitingPostCloseInventory.contains(lost.uuid) && lost.state == MachineState::missing &&
+                       brain.machines.contains(&lost) && brain.retiredMachineIdentities.empty(),
+                   "recovery_keeps_the_lost_bare_metal_server");
+      // This master never read what the lost server had, so a later deletion
+      // assumes the worst.
+      const auto hosted = brain.hostedShardGroups.find(lost.uuid);
+      suite.expect(hosted != brain.hostedShardGroups.end() && hosted->second.groups.size() == 1 && !hosted->second.complete,
+                   "recovery_knows_the_lost_servers_groups_only_in_part");
+      brain.evacuateFailedMachineContainers(&promoted.machines[1], true);
+      const auto read = brain.hostedShardGroups.find(promoted.machines[1].uuid);
+      suite.expect(read != brain.hostedShardGroups.end() && read->second.complete, "a_server_lost_after_its_inventory_is_known_in_full");
+    }
+    while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    brain.mesh = nullptr;
+  }
+}
+
 // Dedicated cores step in place too. A promoted master that never got the
 // grown plan adopts the grant the members report; it does not take the cores
 // back from them.
@@ -54123,6 +54235,117 @@ static void testBrainMachineStateMissingWithoutSshAddressEscalates(TestSuite& su
                "cluster_health_missing_without_ssh_address_recovery_cancels_failure_deadline");
   brain.machinesByUUID.erase(cloud.uuid);
   brain.machines.erase(&cloud);
+}
+
+// A bare metal server reboots in minutes, not seconds. One that is only slow
+// must not be declared failed: that deletes it with the data on its disks.
+static void testBareMetalMachineGetsTimeToReboot(TestSuite& suite)
+{
+  for (const bool bareMetal : {true, false})
+  {
+    ScopedFreshRing ring;
+    TestBrain brain = {};
+    TrackingBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+
+    Machine machine = {};
+    machine.uuid = uint128_t(0x52136);
+    machine.cloudID.assign("server-52136"_ctv);
+    machine.bareMetal = bareMetal;
+    machine.state = MachineState::healthy;
+    machine.neuron.machine = &machine;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+    brain.handleMachineStateChange(&machine, MachineState::missing);
+    if (machine.softWatchdog) brain.dispatchTimeout(machine.softWatchdog);
+    if (bareMetal)
+    {
+      suite.expect(machine.state != MachineState::hardRebooting && iaas.hardRebootCalls == 0 && machine.softWatchdog &&
+                       machine.softWatchdog->timeoutMs() > 590'000 && machine.softWatchdog->timeoutMs() <= 600'001,
+                   "bare_metal_loss_waits_ten_minutes_for_the_server_to_return");
+      // Another loss report, or an early look, does not start the time again.
+      const int64_t lostAtMs = machine.bareMetalLostAtMs;
+      if (machine.softWatchdog) brain.dispatchTimeout(machine.softWatchdog);
+      suite.expect(iaas.hardRebootCalls == 0 && lostAtMs > 0 && machine.bareMetalLostAtMs == lostAtMs && machine.softWatchdog,
+                   "bare_metal_loss_keeps_its_first_deadline");
+      machine.bareMetalLostAtMs = Time::msSinceBoot() - 600'001;
+      iaas.hardRebootFailure.assign("server is locked"_ctv);
+      // Its Neuron connects as the time ends, but has reported nothing yet.
+      machine.neuron.connected = true;
+      machine.neuron.attemptDeadlineMs = 0;
+      if (machine.softWatchdog) brain.dispatchTimeout(machine.softWatchdog);
+      suite.expect(iaas.hardRebootCalls == 0 && machine.softWatchdog && machine.softWatchdog->timeoutMs() == 29'000,
+                   "bare_metal_server_that_just_connected_is_not_rebooted");
+      machine.neuron.connected = false;
+      if (machine.softWatchdog) brain.dispatchTimeout(machine.softWatchdog);
+    }
+    const int64_t windowMs = bareMetal ? 1'200'000 : 30'000;
+    const auto waits = [&] {
+      return machine.state == MachineState::hardRebooting && machine.hardRebootWatchdog && machine.hardRebootWatchdog->timeoutMs() == windowMs;
+    };
+    suite.expect(iaas.hardRebootCalls == 1 && waits(),
+                 bareMetal ? "bare_metal_reboot_gets_twenty_minutes" : "cloud_server_reboot_keeps_thirty_seconds");
+    if (bareMetal)
+    {
+      const auto retry = [&] {
+        TimeoutPacket *packet = new TimeoutPacket();
+        packet->flags = uint64_t(BrainTimeoutFlags::performHardReboot);
+        packet->identifier = machine.uuid;
+        packet->originator = &machine;
+        packet->dispatcher = &brain;
+        brain.dispatchTimeout(packet);
+      };
+      suite.expect(machine.hardRebootRequestFailures == 1 && iaas.reportHardwareFailureCalls == 0, "refused_reboot_is_counted_not_judged");
+      // The provider can refuse for a long time. The server is asked for
+      // again, and what was counted as its time to return does not grow.
+      const TimeoutPacket *deadline = machine.hardRebootWatchdog;
+      for (uint32_t again = 0; again < 8; ++again) retry();
+      suite.expect(iaas.hardRebootCalls == 9 && machine.hardRebootRequestFailures == 9 && machine.hardRebootWatchdog == deadline &&
+                       iaas.reportHardwareFailureCalls == 0,
+                   "refused_reboot_is_asked_for_again_within_its_first_deadline");
+      // Its Neuron answers but has not reported its containers yet.
+      iaas.hardRebootFailure.clear();
+      machine.neuron.connected = machine.neuron.isFixedFile = true;
+      machine.neuron.fslot = 2;
+      retry();
+      suite.expect(iaas.hardRebootCalls == 9 && waits(), "refused_reboot_is_not_repeated_while_the_server_answers");
+      machine.neuron.connected = machine.neuron.isFixedFile = false;
+      machine.neuron.fslot = -1;
+      retry();
+      suite.expect(iaas.hardRebootCalls == 10 && machine.hardRebootRequestFailures == 0 && waits(), "accepted_reboot_starts_the_time_to_return");
+      machine.neuron.connected = true;
+      uint32_t extensions = 1;
+      for (; machine.bareMetalReturnExtensions < prodigyBrainBareMetalReturnExtensions && extensions < 100; ++extensions)
+        if (machine.hardRebootWatchdog) brain.dispatchTimeout(machine.hardRebootWatchdog);
+      suite.expect(extensions == prodigyBrainBareMetalReturnExtensions && machine.state == MachineState::hardRebooting &&
+                       machine.hardRebootWatchdog && machine.hardRebootWatchdog->timeoutMs() == 29'000 &&
+                       iaas.reportHardwareFailureCalls == 0 && !Brain::extendBareMetalReturn(&machine),
+                   "bare_metal_server_that_just_connected_is_not_failed_for_a_few_windows");
+      machine.neuron.connected = false;
+      brain.handleMachineStateChange(&machine, MachineState::healthy);
+      retry();
+      suite.expect(machine.state == MachineState::healthy && machine.bareMetalLostAtMs == 0 && machine.bareMetalReturnExtensions == 0 && !machine.hardRebootWatchdog &&
+                       iaas.hardRebootCalls == 10 && iaas.reportHardwareFailureCalls == 0,
+                   "returned_bare_metal_server_is_never_rebooted_again");
+      // A server that returned with containers unknown here was not lost for
+      // good either: its next loss gets the full time again.
+      for (const MachineState returned : {MachineState::missing, MachineState::neuronRebooting})
+      {
+        machine.state = returned;
+        machine.bareMetalLostAtMs = 1;
+        brain.noteMachineInventoryQuarantined(&machine);
+        suite.expect(machine.state == MachineState::neuronRebooting && machine.bareMetalLostAtMs == 0,
+                     "quarantined_bare_metal_server_ends_its_loss");
+      }
+    }
+    brain.cancelMachineSoftWatchdog(&machine);
+    brain.cancelMachineHardRebootWatchdog(&machine);
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+  }
 }
 
 // A master cut off from its machines starts to recover them. Once it learns of
@@ -69986,6 +70209,7 @@ int main(void)
     TestSuite suite = {};
     testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);
     testBrainMachineStateMissingWithoutSshAddressEscalates(suite);
+    testBareMetalMachineGetsTimeToReboot(suite);
     testFormerMasterEndsItsMachineRecoveries(suite);
     testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
     testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
@@ -70148,6 +70372,7 @@ int main(void)
     testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
     testPromotedMasterFinishesUncoveredStatefulResize(suite);
+    testAwaitedBareMetalServerHoldsBackNoRecovery(suite);
     testPromotedMasterKeepsADedicatedCoreGrant(suite);
     testPromotedMasterHonoursResizeAdoptionRecords(suite);
     testInterruptedStorageGrowIsSentAgain(suite);
@@ -71855,6 +72080,7 @@ int main(void)
   testStatefulMemberMetricsReachAutoscalerCollectValues(suite);
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
   testPromotedMasterFinishesUncoveredStatefulResize(suite);
+  testAwaitedBareMetalServerHoldsBackNoRecovery(suite);
   testPromotedMasterKeepsADedicatedCoreGrant(suite);
   testPromotedMasterHonoursResizeAdoptionRecords(suite);
   testInterruptedStorageGrowIsSentAgain(suite);
@@ -71908,6 +72134,7 @@ int main(void)
   testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);
   testBrainMachineStateMissingWithoutSshAddressEscalates(suite);
+  testBareMetalMachineGetsTimeToReboot(suite);
   testFormerMasterEndsItsMachineRecoveries(suite);
   testBrainHealthyRecoveryCancelsStaleSshRemediation(suite);
   testBrainSoftEscalationTimeoutPromotesMachineToHardReboot(suite);

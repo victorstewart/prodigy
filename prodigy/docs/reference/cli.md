@@ -51,7 +51,7 @@ An already accepted duplicate can return `duplicate=1 ready=unverified` even wit
 
 A retired machine loses its internal credentials, and a retired Brain its vote on credential changes. The cluster does this by itself as long as the retirement is on record. A cluster that ran an older version can have lost that record. The Brain log then names the machine and asks for `confirmMachineGone`.
 
-Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command never deletes a machine at the provider.
+Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command deletes no machine at the provider, with one exception: a retired server that is kept because it may hold the last copy of a database. For such a server the command gives up that data, needs no last argument, and lets the deletion go on. See [Servers that Prodigy keeps](../iaas-adapters.md#servers-that-prodigy-keeps).
 
 ### Machines removed from a local cluster
 
