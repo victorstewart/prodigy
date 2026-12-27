@@ -46,7 +46,7 @@ A cluster that is away doesn't hold up the others. They pass over it after a min
 
 A version number belongs to one cluster. The fleet counts releases with a generation, which the reports show.
 
-The number of instances in the plan is per cluster, and each cluster scales on its own.
+The number of instances in the plan is per cluster, and each cluster scales on its own. Only the shard groups of a replicated store grow together, because every cluster holds the same data. A cluster that is away doesn't hold that up. One that can be reached and has no budget left does.
 
 ## Credentials and TLS
 
