@@ -1,8 +1,8 @@
 {
    "manifestVersion": 2,
    "wireSeries": "WIRE_V3",
-   "wireProtocolVersion": 8,
-   "fixtureCorpusVersion": 11,
+   "wireProtocolVersion": 9,
+   "fixtureCorpusVersion": 12,
    "containerParametersMagic": "PRDPAR04",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -21,6 +21,15 @@
          "sha256": "3f659f92b53e82a3bcfa9b135081cbc67001af2a2cfb18ef52e024750435b494",
          "size": 64,
          "topic": "advertisementPairing"
+      },
+      {
+         "description": "Cousin progress frame from the sending side of a stream",
+         "file": "frame.cousin_progress.sending.bin",
+         "kind": "frame",
+         "name": "frame.cousin_progress.sending",
+         "sha256": "534836503c5ca05b2eb39fea131a202f16b425095c582eba217ad00ba681f6f9",
+         "size": 32,
+         "topic": "cousinProgress"
       },
       {
          "description": "Credential failure report frame: an API credential",
@@ -57,6 +66,24 @@
          "sha256": "8a1fe53cce99842cb5f193148b807a425bfeaf8a6466c7f561302c428c61c122",
          "size": 16,
          "topic": "datacenterUniqueTag"
+      },
+      {
+         "description": "Last fleet notice frame of a container whose own cluster was removed",
+         "file": "frame.fleet_clusters.removed.bin",
+         "kind": "frame",
+         "name": "frame.fleet_clusters.removed",
+         "sha256": "4d3349f259e35fdcf9e831c23ec1980df95b5ce999585c0b875d73599d94fecf",
+         "size": 64,
+         "topic": "fleetClusters"
+      },
+      {
+         "description": "Fleet notice frame with three clusters",
+         "file": "frame.fleet_clusters.three.bin",
+         "kind": "frame",
+         "name": "frame.fleet_clusters.three",
+         "sha256": "37713701e97ece1166721d7ef25a10883d2bd706dd438b3ab427898dfa3d7438",
+         "size": 64,
+         "topic": "fleetClusters"
       },
       {
          "description": "Ready frame declaring resize adoption with a 45 s timeout",
@@ -239,6 +266,15 @@
          "topic": "advertisementPairing"
       },
       {
+         "description": "Packed cousin progress payload from the sending side of a stream",
+         "file": "payload.cousin_progress.sending.bin",
+         "kind": "payload",
+         "name": "payload.cousin_progress.sending",
+         "sha256": "b2f2f253e890345d9be81d37d34d1a5860011400b06b0001a74c1fe0682e1b07",
+         "size": 20,
+         "topic": "cousinProgress"
+      },
+      {
          "description": "Packed credential failure report: an API credential",
          "file": "payload.credential_failing.api.bin",
          "kind": "payload",
@@ -264,6 +300,24 @@
          "sha256": "8f11b05da785e43e713d03774c6bd3405d99cd3024af334ffd68db663aa37034",
          "size": 1,
          "topic": "datacenterUniqueTag"
+      },
+      {
+         "description": "Packed last fleet notice payload after the own cluster was removed",
+         "file": "payload.fleet_clusters.removed.bin",
+         "kind": "payload",
+         "name": "payload.fleet_clusters.removed",
+         "sha256": "7b1b36b95b0f7f363acdc91190f8477f1b859c183b5da03fe9d2419a510e84b4",
+         "size": 48,
+         "topic": "fleetClusters"
+      },
+      {
+         "description": "Packed fleet notice payload with three clusters",
+         "file": "payload.fleet_clusters.three.bin",
+         "kind": "payload",
+         "name": "payload.fleet_clusters.three",
+         "sha256": "8567090d89cb3bea0c390a5445a6a8ea3bdbe31a589f9c447593779b6f05da35",
+         "size": 56,
+         "topic": "fleetClusters"
       },
       {
          "description": "Resize adoption declaration: acknowledges, 45 s timeout",
@@ -435,6 +489,190 @@
       }
    ],
    "malformed": [
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.cluster_retired.bin",
+         "name": "fleet_clusters.cluster_retired",
+         "reason": "cluster 7 is listed and retired",
+         "sha256": "4a240f58599d5c91c4e2cd6f134f4b93db6448a7691c7bf881defba1084132c2",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.cluster_tag_0.bin",
+         "name": "fleet_clusters.cluster_tag_0",
+         "reason": "the first cluster's tag is 0",
+         "sha256": "dcec0d613ae2e27a6f6b8a05eaf7048a056d2be469be1948e13194ab1a877def",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.count_2.bin",
+         "name": "fleet_clusters.count_2",
+         "reason": "count is 2, but 3 clusters follow",
+         "sha256": "23580425e6b5fe9261665ba09918ba80be5724d6c7c4a345e86b9f08a8c108c1",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.generation_0.bin",
+         "name": "fleet_clusters.generation_0",
+         "reason": "roster_generation is 0",
+         "sha256": "48796f1eaab58275981fe5afc68f50879caf6273cfe6bc9911082e86682a483c",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.history_percent_0.bin",
+         "name": "fleet_clusters.history_percent_0",
+         "reason": "history_percent is 0",
+         "sha256": "13e3813a88715909905a01478861b6465493ff24a8513200e396688a80735aff",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.history_percent_101.bin",
+         "name": "fleet_clusters.history_percent_101",
+         "reason": "history_percent is 101, above 100",
+         "sha256": "a95bc41b2eb5c0d9a911bca26de9892819cbb508866908b97a4e410834cd7f36",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.length_43.bin",
+         "name": "fleet_clusters.length_43",
+         "reason": "43 bytes, one short of the fixed part",
+         "sha256": "c2bfe5add0d525c3ce5848571e2d5435f6fb5d228e3bbc2db190d20f46a17bc5",
+         "size": 43
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.local_missing.bin",
+         "name": "fleet_clusters.local_missing",
+         "reason": "the own cluster is neither listed nor retired",
+         "sha256": "95eaf73d04c31bf786bb5f71b59d195d9da193c1a675c7bfccee991788366a78",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.local_replicates.bin",
+         "name": "fleet_clusters.local_replicates",
+         "reason": "the own cluster replicates with itself",
+         "sha256": "d5643d04347143a5959936e608b53e5eb2feefa89d12eda3f5962223c89492cd",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.local_tag_0.bin",
+         "name": "fleet_clusters.local_tag_0",
+         "reason": "local_tag is 0",
+         "sha256": "61d4121cd7a8e17717136f055f643559de2648d32d6d9216dd06f3cbfcd5bb55",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.no_clusters.bin",
+         "name": "fleet_clusters.no_clusters",
+         "reason": "no cluster is listed and the own one is not retired",
+         "sha256": "46dee5fe1fa3d0b4b318c49c0e707ea9b1afc6f6055eb402a3e8f940eebbc4ad",
+         "size": 44
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.reachable_2.bin",
+         "name": "fleet_clusters.reachable_2",
+         "reason": "reachable is 2, not 0 or 1",
+         "sha256": "41dc08506737f26454e33f4efcdb53949dc824874d5fe848d9ba2a7babd45120",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.removed_listed.bin",
+         "name": "fleet_clusters.removed_listed",
+         "reason": "the own cluster is retired but listed",
+         "sha256": "c06a58314a2bc3ca33111fc031d2e048cfe0de54a33689606f3e2dea4b51cd3b",
+         "size": 52
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.removed_replicates.bin",
+         "name": "fleet_clusters.removed_replicates",
+         "reason": "a cluster replicates although the own one is retired",
+         "sha256": "16842022bc76b4480977d4de6cb9be639bc26359bfa31e019293d1a424171cd2",
+         "size": 48
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.replicates_2.bin",
+         "name": "fleet_clusters.replicates_2",
+         "reason": "replicates is 2, not 0 or 1",
+         "sha256": "47e3712e41333121097350410f2d619ca6a1dd47594b2f4a80c6857bb4a47696",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.state_0.bin",
+         "name": "fleet_clusters.state_0",
+         "reason": "a state is 0, below joining",
+         "sha256": "b8ac11017b33cd3cc0f361e8137b327b25e9b93684187333ab99506fe0cd5c3d",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.state_4.bin",
+         "name": "fleet_clusters.state_4",
+         "reason": "a state is 4, above draining",
+         "sha256": "6528cda0add7feaebe3081c2e90531b81d89d6274fc504c6689109f0c5b8f453",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.tag_0_retired.bin",
+         "name": "fleet_clusters.tag_0_retired",
+         "reason": "tag 0 is marked retired",
+         "sha256": "11a35d009f358c2183dcc8d8b0241796fb7ae86c414a13b0e5c5833789ffcb59",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.tags_descending.bin",
+         "name": "fleet_clusters.tags_descending",
+         "reason": "tag 7 follows tag 200",
+         "sha256": "6e311d80a099146a57e6ec5da5a78a79a5ec1ebe5efc1cba881c80290c761e84",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.tags_equal.bin",
+         "name": "fleet_clusters.tags_equal",
+         "reason": "two clusters have the tag 23",
+         "sha256": "91986ff303b79b758d4bbac6c06db678ce06fe7c7d52f9e4316eb6663609ca67",
+         "size": 56
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.trailing_byte.bin",
+         "name": "fleet_clusters.trailing_byte",
+         "reason": "one byte follows the last cluster",
+         "sha256": "cad793f2a3c70541c7210f6932465185554f4b669b5aa4adb7c55600f7fcf2e0",
+         "size": 57
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.truncated.bin",
+         "name": "fleet_clusters.truncated",
+         "reason": "one byte short of 44 + 4n",
+         "sha256": "773b598708012bcacea5a54e399ff4e7a1e62713131ef7ac99792dfd4e70f875",
+         "size": 55
+      },
+      {
+         "decoder": "fleetClustersNotice",
+         "file": "malformed/fleet_clusters.version_2.bin",
+         "name": "fleet_clusters.version_2",
+         "reason": "version is 2, not 1",
+         "sha256": "e23c0bbafd5a60f72ee0d2f2344053c8b969426d223a688598221e36b438d26c",
+         "size": 56
+      },
       {
          "decoder": "pairingHandoverNotice",
          "file": "malformed/pairing_handover.deadline_0.bin",

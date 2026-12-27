@@ -6466,12 +6466,36 @@ int main(void)
     suite.expect(reopenLocalBrainState, "reopen_local_brain_state");
     suite.expect(equalLocalBrainStates(storedLocalBrainState, loadedLocalBrainState), "reopen_local_brain_state_roundtrip");
 
+    {
+      ProdigyFleetState fleetState = {}, loadedFleetState = {};
+      failure.clear();
+      suite.expect(!store.loadFleetState(loadedFleetState, &failure) && failure.equals("record not found"_ctv), "load_fleet_state_missing");
+      suite.expect(!store.saveFleetState(fleetState, &failure), "save_fleet_state_refuses_an_empty_one");
+      fleetState.configurationGeneration = 7;
+      fleetState.fleetPublicKey.fill(0x21);
+      fleetState.clusterPrivateKey.fill(0x5a);
+      fleetState.roster.bytes.assign("roster"_ctv);
+      fleetState.roster.signature.fill(0x42);
+      suite.expect(store.saveFleetState(fleetState, &failure), "save_fleet_state");
+      suite.expect(store.loadFleetState(loadedFleetState, &failure) && loadedFleetState.configurationGeneration == 7 &&
+                       loadedFleetState.fleetPublicKey == fleetState.fleetPublicKey &&
+                       loadedFleetState.clusterPrivateKey == fleetState.clusterPrivateKey &&
+                       loadedFleetState.roster.bytes.equals("roster"_ctv) && loadedFleetState.roster.signature == fleetState.roster.signature,
+                   "load_fleet_state");
+    }
+
     bool removeSnapshot = store.removeBrainSnapshot(&failure);
     if (!removeSnapshot)
     {
       basics_log("detail remove_snapshot: %s\n", failure.c_str());
     }
     suite.expect(removeSnapshot, "remove_snapshot");
+    {
+      ProdigyFleetState removedFleetState = {};
+      String fleetFailure;
+      suite.expect(!store.loadFleetState(removedFleetState, &fleetFailure) && fleetFailure.equals("record not found"_ctv),
+                   "remove_snapshot_removes_the_fleet_state");
+    }
 
     bool missingSnapshot = store.loadBrainSnapshot(loadedSnapshot, &failure);
     suite.expect(missingSnapshot == false, "load_snapshot_missing");

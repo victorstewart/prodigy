@@ -876,7 +876,9 @@ static void testPlanDirectoryResolves(TestSuite& suite, Mothership& mothership, 
     DeploymentPlan plan = {};
     String failure = {};
     const std::string argument = "@" + path;
-    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", argument.c_str(), plan, failure);
+    // A plan for a fleet is prepared once and sent to its clusters.
+    MothershipFleetScopeRequest scope = {};
+    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", argument.c_str(), plan, failure, true, &scope);
     bool resolved = parsed && plan.config.applicationID != 0 && reservedID(plan.config.applicationID);
     uint32_t services = 0;
     auto check = [&](uint64_t service, const char *kind) {
@@ -931,6 +933,92 @@ static void testRetiredServiceReservationTopic(TestSuite& suite)
 
 // With one argument, a directory of rendered plans, the unit checks only that
 // those plans resolve (testPlanDirectoryResolves).
+static void testFleetSection(TestSuite& suite, Mothership& mothership, FakeBrainIdentity& brainIdentity)
+{
+  uint32_t versions = 0;
+  auto reserve = mothership.unitTestReserveDeploymentVersionID;
+  mothership.unitTestReserveDeploymentVersionID = [&](DeploymentVersionReserveRequest& request, DeploymentVersionReserveResponse& response) {
+    ++versions;
+    return reserve(request, response);
+  };
+  auto prepare = [&](const char *section, MothershipFleetScopeRequest *scope, DeploymentPlan& plan, String& failure) {
+    std::string json = roleReferencePlan("FleetClient", {});
+    if (section != nullptr) replaceOnce(json, "\"advertisements\": [],", std::string("\"advertisements\": [], ") + section + ",");
+    return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure, true, scope);
+  };
+  MothershipFleetScopeRequest scope = {};
+  DeploymentPlan plan = {};
+  String failure = {};
+  suite.expect(prepare("\"fleet\": {\"clusters\": [\"home\", \"east\"]}", &scope, plan, failure) && scope.present && scope.names.size() == 2 &&
+                   plan.config.applicationID != 0 && versions == 0 && plan.fleet.absent(),
+               "a_fleet_plan_resolves_names_and_leaves_the_version_to_each_cluster");
+  failure.clear();
+  suite.expect(!prepare("\"fleet\": {\"clusters\": \"every\"}", nullptr, plan, failure) && failure.size() > 0 && versions == 0,
+               "one_cluster_refuses_a_plan_for_the_fleet");
+  failure.clear();
+  suite.expect(!prepare(nullptr, &scope, plan, failure) && failure.size() > 0, "the_fleet_refuses_a_plan_without_a_fleet_section");
+  failure.clear();
+  suite.expect(!prepare("\"fleet\": {\"clusters\": \"every\", \"replicate\": true}", &scope, plan, failure) && failure.size() > 0,
+               "a_stateless_plan_does_not_replicate");
+  suite.expect(!prepare("\"fleet\": {\"clusters\": \"every\"}, \"fleet\": {\"clusters\": \"every\"}", &scope, plan, failure),
+               "a_second_fleet_section_is_refused");
+  suite.expect(prepare(nullptr, nullptr, plan, failure) && versions == 1 && plan.fleet.absent(), "a_plan_without_the_section_is_unchanged");
+  mothership.unitTestReserveDeploymentVersionID = reserve;
+
+  // Two names on one port: a shared address for each, in the same plan.
+  auto wormholes = [&](const char *first, const char *second) {
+    return prepare((std::string("\"fleet\": {\"clusters\": \"every\"}, \"wormholes\": [") +
+                    "{\"name\": \"app\", \"externalPort\": 443, \"containerPort\": 8443, \"layer4\": \"TCP\", " + first + "}, " +
+                    "{\"name\": \"web\", \"externalPort\": 443, \"containerPort\": 8444, \"layer4\": \"TCP\", " + second + "}]").c_str(),
+                   &scope, plan, failure);
+  };
+  plan = {};
+  const bool two = wormholes("\"fleetAddress\": \"ipv6\"", "\"fleetAddressIndex\": 1, \"fleetAddress\": \"ipv6\"");
+  Vector<DistributableExternalSubnet> registered;
+  IPPrefix slice = {};
+  slice.network = IPAddress("2600:db8::", true);
+  slice.cidr = 48;
+  registered.push_back(prodigyFleetSharedSubnet(slice));
+  RoutableResourceLeaseOwner owner = deploymentRoutableResourceLeaseOwner(plan);
+  bool resolved = two && plan.wormholes.size() == 2;
+  for (Wormhole& wormhole : plan.wormholes)
+    resolved = resolved && resolveWormholeRegisteredRoutablePrefix(registered, wormhole, &failure, nullptr, &owner);
+  suite.expect(resolved && plan.wormholes[0].externalPort == plan.wormholes[1].externalPort &&
+                   !plan.wormholes[0].externalAddress.equals(plan.wormholes[1].externalAddress),
+               "a_plan_serves_two_names_on_one_port_at_two_shared_addresses");
+
+  // An address of each family for one port, under one DNS name.
+  auto families = [&](const char *second) {
+    const std::string common = "\"externalPort\": 443, \"containerPort\": 8443, \"layer4\": \"UDP\", \"isQuic\": true, "
+                               "\"dns\": {\"zone\": \"example.com\", \"name\": \"app.example.com\", \"ttl\": 60}, \"fleetAddress\": ";
+    return prepare(("\"fleet\": {\"clusters\": \"every\"}, \"wormholes\": [{\"name\": \"app\", " + common + "\"ipv6\"}, " +
+                    "{\"name\": \"app-second\", " + common + second + "}]").c_str(),
+                   &scope, plan, failure);
+  };
+  suite.expect(families("\"ipv4\"") && plan.wormholes.size() == 2 && plan.wormholes[0].hasDNSConfig && plan.wormholes[1].hasDNSConfig &&
+                   wormholeTargetsShared(plan.wormholes),
+               "one_port_takes_a_shared_address_of_each_family");
+  suite.expect(!families("\"ipv6\", \"fleetAddressIndex\": 1"), "one_port_refuses_two_shared_addresses_of_one_family");
+  suite.expect(!wormholes("\"fleetAddress\": \"ipv6\"", "\"fleetAddress\": \"ipv6\", \"fleetAddressIndex\": 16"), "an_index_past_15_is_refused");
+  suite.expect(!wormholes("\"fleetAddress\": \"ipv6\"", "\"source\": \"registeredRoutablePrefix\", \"routablePrefixUUID\": \"dd4401\", \"fleetAddressIndex\": 1"),
+               "an_index_without_a_fleet_address_is_refused");
+
+  DeploymentPlan admitted = {};
+  admitted.config.applicationID = 40'003;
+  admitted.config.type = ApplicationType::stateless;
+  suite.expect(prodigyValidateDeploymentPlanFleet(admitted, failure), "brain_admits_a_plan_without_a_fleet_section");
+  admitted.fleet.scope = DeploymentFleetScope::every;
+  suite.expect(prodigyValidateDeploymentPlanFleet(admitted, failure), "brain_admits_a_fleet_section");
+  admitted.fleet.replicate = true;
+  const bool stateless = prodigyValidateDeploymentPlanFleet(admitted, failure);
+  admitted.fleet.replicate = false;
+  admitted.config.type = ApplicationType::task;
+  const bool task = prodigyValidateDeploymentPlanFleet(admitted, failure);
+  admitted.config.type = ApplicationType::stateless;
+  admitted.fleet.tags.push_back(3);
+  suite.expect(!stateless && !task && !prodigyValidateDeploymentPlanFleet(admitted, failure), "brain_refuses_a_fleet_section_that_cannot_hold");
+}
+
 int main(int argc, char **argv)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -974,6 +1062,7 @@ int main(int argc, char **argv)
     testDeploymentSelector(suite, mothership, brainIdentity);
     testDeploymentReleaseDigests(suite, mothership, brainIdentity, directory);
     testRetiredServiceReservationTopic(suite);
+    testFleetSection(suite, mothership, brainIdentity);
   }
 
   ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");

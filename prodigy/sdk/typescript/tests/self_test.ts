@@ -546,6 +546,82 @@ function testPairingHandover(parameters: sdk.ContainerParameters): void
    assert.deepEqual(hub.handleFrame(capable).map((value) => value.topic), [sdk.ContainerTopic.CredentialFailing, sdk.ContainerTopic.PairingHandover])
 }
 
+const COUSIN_PROGRESS: sdk.CousinProgress = {
+   fromTag: 23,
+   toTag: 7,
+   state: sdk.CousinStreamState.Streaming,
+   bytesBehind: 0x1112131415161718n,
+   oldestWaitingMs: 1500n
+}
+
+// The hub keeps the latest notice across connections, but reports progress only
+// on one that carried a notice.
+function testFleetClusters(parameters: sdk.ContainerParameters): void
+{
+   const { Joining, Serving, Draining } = sdk.FleetClusterState
+   const retiredTags = (notice: sdk.FleetClusters): number[] =>
+      Array.from({ length: 258 }, (_, index) => index - 1).filter((tag) => sdk.fleetTagRetired(notice, tag))
+   const three = sdk.decodeFleetClustersNotice(fixtureBytes("payload.fleet_clusters.three.bin"))
+   assert.deepEqual([three.localTag, three.historyPercent, three.rosterGeneration], [23, 40, 0x0102030405060708n])
+   assert.deepEqual(retiredTags(three), [1, 130, 255])
+   assert.deepEqual(three.clusters, [
+      { tag: 7, state: Draining, reachable: false, replicates: true },
+      { tag: 23, state: Serving, reachable: true, replicates: false },
+      { tag: 200, state: Joining, reachable: true, replicates: true }
+   ])
+   const removed = sdk.decodeFleetClustersNotice(fixtureBytes("payload.fleet_clusters.removed.bin"))
+   assert.deepEqual(retiredTags(removed), [1, 23, 130, 255])
+   assert.deepEqual(removed.clusters, [{ tag: 7, state: Serving, reachable: true, replicates: false }])
+   const report = fixtureBytes("frame.cousin_progress.sending.bin")
+   assert.deepEqual(sdk.buildCousinProgressPayload(COUSIN_PROGRESS), fixtureBytes("payload.cousin_progress.sending.bin"))
+   assert.deepEqual(sdk.buildCousinProgressFrame(COUSIN_PROGRESS), report)
+
+   class Dispatch extends sdk.NeuronHubDispatch
+   {
+      notices: sdk.FleetClusters[] = []
+
+      override fleetClusters(hub: sdk.NeuronHub, notice: sdk.FleetClusters): void
+      {
+         assert.equal(hub.fleetClusters(), notice)
+         this.notices.push(notice)
+      }
+   }
+
+   const sent: Buffer[] = []
+   const dispatch = new Dispatch()
+   const hub = new sdk.NeuronHub(dispatch, parameters, 0, false, { listenerFD: null, write: (bytes) => { sent.push(bytes) } })
+   const threeFrame = sdk.parseMessageFrame(fixtureBytes("frame.fleet_clusters.three.bin"))
+   assert.equal(threeFrame.topic, 46)
+   assert.equal(hub.fleetClusters(), null)
+   hub.reportCousinProgress(COUSIN_PROGRESS)
+   assert.deepEqual(sent, [])
+   assert.deepEqual(hub.handleFrame(threeFrame), [])
+   hub.reportCousinProgress(COUSIN_PROGRESS)
+   assert.deepEqual(sent, [report])
+   for (const defect of [{ fromTag: 0 }, { toTag: 0 }, { fromTag: 256 }, { fromTag: 1.5 }, { toTag: 23 }, { state: 0 }, { state: 5 }, { bytesBehind: -1n }, { oldestWaitingMs: 1n << 64n }])
+   {
+      assert.throws(() => hub.reportCousinProgress({ ...COUSIN_PROGRESS, ...defect } as sdk.CousinProgress), RangeError)
+   }
+   for (const payload of [Buffer.alloc(0), fixtureBytes("malformed/fleet_clusters.removed_listed.bin")])
+   {
+      assert.throws(() => hub.handleFrame({ topic: sdk.ContainerTopic.FleetClusters, payload }), sdk.ProtocolError)
+   }
+   assert.deepEqual(dispatch.notices, [three])
+   assert.deepEqual(hub.fleetClusters(), three)
+
+   assert.deepEqual(hub.reattachFrames(), [])
+   hub.reportCousinProgress(COUSIN_PROGRESS)
+   assert.equal(sent.length, 1)
+   assert.deepEqual(hub.fleetClusters(), three)
+   hub.handleFrame(sdk.parseMessageFrame(fixtureBytes("frame.fleet_clusters.removed.bin")))
+   assert.deepEqual(hub.fleetClusters(), removed)
+   assert.deepEqual(dispatch.notices, [three, removed])
+   hub.reportCousinProgress(COUSIN_PROGRESS)
+   assert.deepEqual(sent, [report, report])
+   assert.throws(() => hub.handleFrame(sdk.parseMessageFrame(report)), sdk.ProtocolError)
+   assert.deepEqual(new sdk.NeuronHub(new sdk.DefaultDispatch(), parameters, 0, false, { listenerFD: null }).handleFrame(threeFrame), [])
+}
+
 function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
 {
    const payload = fixtureBytes("payload.stateful_member_retired.notice.bin")
@@ -925,7 +1001,7 @@ function testContainerParametersRejections(): void
    const startup = fixtureBytes("startup.container_parameters.full.bin")
    assert.equal(sdk.SDK_VERSION, "2.0.0")
    assert.equal(sdk.WIRE_SERIES, "WIRE_V3")
-   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 8)
+   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 9)
    for (const magic of ["PRDPAR01", "PRDPAR02", "PRDPAR03", "PRDPBF03"])
    {
       const unsupported = Buffer.from(startup)
@@ -976,9 +1052,10 @@ function testMalformedFixtures(): void
       singleHolderNotice: sdk.decodeSingleHolderNotice,
       statefulMemberRetiredNotice: sdk.decodeStatefulMemberRetirementPayload,
       pairingHandoverNotice: sdk.decodePairingHandoverNotice,
+      fleetClustersNotice: sdk.decodeFleetClustersNotice,
    }
    assert.equal(manifest.manifestVersion, 2)
-   assert.equal(manifest.fixtureCorpusVersion, 11)
+   assert.equal(manifest.fixtureCorpusVersion, 12)
    assert.equal(manifest.wireSeries, sdk.WIRE_SERIES)
    assert.equal(manifest.wireProtocolVersion, sdk.WIRE_PROTOCOL_VERSION)
    assert.ok(manifest.malformed.length > 0)
@@ -1364,6 +1441,41 @@ async function testAsyncNeuronPairingHandover(dir: string): Promise<void>
    assert.equal(await run.exit, 0)
 }
 
+// The next Neuron hears no progress report made while no Neuron stream was
+// open, and none before its own fleet notice.
+async function testAsyncNeuronFleetClusters(dir: string): Promise<void>
+{
+   const listenerPath = path.join(dir, "fleet.sock")
+   const listener = await listenUnix(listenerPath)
+   const run = await startContainerChild(dir, "fleet-clusters", listener, [dir])
+   const reachablePath = `${listenerPath}.reachable`
+   fs.renameSync(listenerPath, reachablePath)
+   listener.close()
+
+   const notice = fixtureBytes("payload.fleet_clusters.three.bin")
+   const report = sdk.parseMessageFrame(fixtureBytes("frame.cousin_progress.sending.bin"))
+   const noticed = { localTag: 23, latest: true, tags: [7, 23, 200] }
+   run.neuron.send(sdk.ContainerTopic.FleetClusters, notice)
+   assert.deepEqual(await run.lines.next(), noticed)
+   assert.deepEqual(await run.neuron.next(), report)
+
+   run.neuron.socket.end()
+   await new Promise((resolve) => setTimeout(resolve, 100))
+   fs.writeFileSync(path.join(dir, "fleet-stream-lost"), "")
+   assert.deepEqual(await run.lines.next(), { queued: true })
+
+   const restarted = new NeuronEnd(await connectUnix(reachablePath))
+   assert.equal((await restarted.next()).topic, sdk.ContainerTopic.Statistics)
+   restarted.send(sdk.ContainerTopic.FleetClusters, notice)
+   assert.deepEqual(await run.lines.next(), noticed)
+   assert.deepEqual(await restarted.next(), report)
+
+   restarted.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   restarted.socket.end()
+   assert.equal(await run.exit, 0)
+}
+
 // AsyncNeuron construction listens on PRODIGY_NEURON_LISTENER_FD and fails
 // for a socket that is not listening or not AF_UNIX (Node cannot getsockopt).
 async function testAsyncNeuronListenerValidation(dir: string): Promise<void>
@@ -1583,6 +1695,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronReattach(dir)
       await testAsyncNeuronReattachQueued(dir)
       await testAsyncNeuronPairingHandover(dir)
+      await testAsyncNeuronFleetClusters(dir)
       await testAsyncNeuronListenerValidation(dir)
       await testAsyncNeuronClusterWorker(dir)
       await testAsyncNeuronSequentialListener(dir)
@@ -1702,6 +1815,7 @@ async function main(): Promise<void>
    testStatefulMemberRetired(parameters)
    testCredentialFailing(parameters)
    testPairingHandover(parameters)
+   testFleetClusters(parameters)
    testSingleHolder(parameters)
    testResourceDelta(parameters)
    class Dispatch extends sdk.NeuronHubDispatch

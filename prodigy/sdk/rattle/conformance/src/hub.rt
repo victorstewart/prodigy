@@ -4,7 +4,7 @@
 //! The hub with no transport.
 
 use crate::Checks;
-use crate::wire::{advertisement, handover, retirement, subscription};
+use crate::wire::{advertisement, fleet, handover, progress, retirement, subscription};
 use prodigy_sdk::*;
 
 #[derive(Default)]
@@ -66,6 +66,12 @@ impl Dispatch for Recorder
       self.events.push(format!("handover {}", it.deadline_ms));
       let _ = hub.queue_pairing_handover_confirmation(&it.retiring);
    }
+
+   fn fleet_clusters(&mut self, hub: &mut NeuronHub<Recorder>, it: FleetClusters)
+   {
+      self.events.push(format!("fleet {} {}", it.local_tag, hub.fleet_clusters() == Some(&it)));
+      let _ = hub.queue_cousin_progress(&progress());
+   }
 }
 
 pub fn parameters(checks: &mut Checks) -> ContainerParameters
@@ -102,6 +108,7 @@ pub fn check(checks: &mut Checks)
    resizes(checks);
    failures(checks);
    handovers(checks);
+   cousins(checks);
    book(checks);
 }
 
@@ -148,6 +155,8 @@ fn dispatches(checks: &mut Checks)
       (ContainerTopic::DatacenterUniqueTag, vec![1, 2]),
       (ContainerTopic::StatefulMemberRetired, vec![2]),
       (ContainerTopic::PairingHandover, Vec::new()),
+      (ContainerTopic::FleetClusters, vec![1; 43]),
+      (ContainerTopic::CousinProgress, checks.fixture("payload.cousin_progress.sending.bin")),
    ]
    {
       checks.that("malformed payload is refused", later.handle_frame(&message(topic, &payload)).is_err());
@@ -284,6 +293,26 @@ fn handovers(checks: &mut Checks)
    checks.that("confirmation of nothing", hub.queue_pairing_handover_confirmation(&[0; 16]).is_err());
    checks.that("a lost connection", hub.reattach_frames().is_ok());
    checks.that("no confirmation before the declaration", hub.queue_pairing_handover_confirmation(&retiring).is_ok() && hub.drain_outbound().is_empty());
+}
+
+fn cousins(checks: &mut Checks)
+{
+   let mut hub = new_hub(checks, Recorder::default());
+   let [three, removed] = fleet();
+   let report = checks.fixture("frame.cousin_progress.sending.bin");
+   checks.that("no notice yet", hub.fleet_clusters().is_none());
+   checks.that("no notice, no progress", hub.queue_cousin_progress(&progress()).is_ok() && hub.drain_outbound().is_empty());
+   give(checks, &mut hub, "frame.fleet_clusters.three.bin", &[&report]);
+   checks.that("the notice", hub.fleet_clusters() == Some(&three));
+   give(checks, &mut hub, "frame.fleet_clusters.removed.bin", &[&report]);
+   checks.that("a later notice", hub.fleet_clusters() == Some(&removed) && events(&hub) == ["fleet 23 true", "fleet 23 true"]);
+   checks.that("a bad notice", hub.handle_frame(&message(ContainerTopic::FleetClusters, &[1])).is_err());
+   checks.that("the latest stays", hub.fleet_clusters() == Some(&removed));
+   let nowhere = CousinProgress { to_tag: 0, ..progress() };
+   checks.that("progress to nowhere", hub.queue_cousin_progress(&nowhere).is_err() && hub.drain_outbound().is_empty());
+   checks.that("a lost connection", hub.reattach_frames().ok() == Some(Vec::new()));
+   checks.that("keeps the notice", hub.fleet_clusters() == Some(&removed));
+   checks.that("but not the reports", hub.queue_cousin_progress(&progress()).is_ok() && hub.drain_outbound().is_empty());
 }
 
 fn book(checks: &mut Checks)

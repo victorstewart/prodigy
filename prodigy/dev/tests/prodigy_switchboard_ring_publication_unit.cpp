@@ -3150,6 +3150,61 @@ static void runTCPInventoryReplayOwnerReproduction(TestSuite& suite)
   neuron.finish(router, ingress);
 }
 
+// A port of a container with an IPv4 and an IPv6 address: each family has a
+// portal and a reply binding of its own, and they come and go one by one.
+static void runOnePortInBothFamilies(TestSuite& suite)
+{
+  TestRing ring = {};
+  fakeKernel.reset();
+  BPFProgram router = {}, ingress = {};
+  PortalReplayNeuron neuron;
+  Switchboard& board = neuron.prepare(0x2470, 3, router, ingress);
+  board.setHostEgressRouter(&ingress);
+  Vector<IPPrefix> prefixes = {};
+  prefixes.push_back(IPPrefix("2001:db8::44", true, 128));
+  prefixes.push_back(IPPrefix("203.0.113.44", false, 32));
+  board.setHostedIngressPrefixes(prefixes);
+
+  constexpr uint32_t containerID = 0x02010208u;
+  Wormhole ipv6 = {};
+  ipv6.externalAddress = IPAddress("2001:db8::44", true);
+  ipv6.externalPort = 443;
+  ipv6.containerPort = 8443;
+  ipv6.layer4 = IPPROTO_TCP;
+  Wormhole ipv4 = ipv6;
+  ipv4.externalAddress = IPAddress("203.0.113.44", false);
+  const auto open = [&](std::initializer_list<Wormhole> wormholes) {
+    SwitchboardWormholeDesiredState desired = {};
+    for (const Wormhole& wormhole : wormholes) desired.wormholes.push_back(wormhole);
+    if (board.openWormholes(containerID, desired) != SwitchboardWormholeOperationStatus::applied) return false;
+    bool receipt = false, result = false;
+    board.whenRingsReady(containerID, [&](bool ready) { receipt = true; result = ready; });
+    return ring.runUntil([&] { return receipt; }) && result;
+  };
+  const auto binding = [&](bool family4) {
+    switchboard_wormhole_egress_key key = {};
+    switchboard_wormhole_egress_binding found = {};
+    if (!SwitchboardRingTestAccess::egressKey(board, containerID, 8443, IPPROTO_TCP, key, family4) ||
+        bpf_map_lookup_elem(ingressEgressMapFD, &key, &found) != 0) found = {};
+    return found;
+  };
+  suite.expect(open({ipv6, ipv4}), "switchboard_one_port_opens_in_both_families");
+  const auto first6 = binding(false), first4 = binding(true);
+  suite.expect(first6.owner_generation && first6.is_ipv6 && std::memcmp(first6.addr6, ipv6.externalAddress.v6, 16) == 0 &&
+                   first4.owner_generation && !first4.is_ipv6 && first4.addr4 == ipv4.externalAddress.v4,
+               "switchboard_one_port_answers_each_family_from_its_own_address");
+  suite.expect(open({ipv6}) && binding(false).owner_generation == first6.owner_generation && !binding(true).owner_generation,
+               "switchboard_one_port_loses_one_family_and_keeps_the_other");
+  Wormhole second4 = ipv4;
+  second4.externalPort = 444;
+  SwitchboardWormholeDesiredState ambiguous = {};
+  for (const Wormhole& wormhole : {ipv6, ipv4, second4}) ambiguous.wormholes.push_back(wormhole);
+  suite.expect(board.openWormholes(containerID, ambiguous) == SwitchboardWormholeOperationStatus::rejected,
+               "switchboard_one_port_refuses_two_addresses_of_one_family");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }), "switchboard_one_port_completes_fake_ring_tasks");
+  neuron.finish(router, ingress);
+}
+
 // Moving a portal to another slot withdraws its definition until every map
 // holds its rows under the new one, so opening or closing one portal must not
 // move another.
@@ -3549,6 +3604,7 @@ int main()
   runNonQuicPortalRetirementBeforeRingReassignment(suite);
   runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(suite);
   runPortalSlotsStayWithTheirPortals(suite);
+  runOnePortInBothFamilies(suite);
   runQuicCidResetCancelsPending(suite);
   runQuicCidEmptyAdoptedMap(suite);
   runQuicCidTwoProgramCoalescing(suite);

@@ -29,7 +29,7 @@
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "2.0.0";
 constexpr inline char WireSeries[] = "WIRE_V3";
-constexpr inline std::uint32_t WireProtocolVersion = 8;
+constexpr inline std::uint32_t WireProtocolVersion = 9;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -436,6 +436,10 @@ enum class ContainerTopic : std::uint16_t {
   // Move from one subscription pairing to another: the container declares that
   // it handles the notice, the Neuron sends it, the container confirms.
   pairingHandover = 45,
+  // Neuron -> container only: the clusters of the fleet, whole each time.
+  fleetClusters = 46,
+  // Container -> Neuron only: how far one cousin stream has got.
+  cousinProgress = 47,
 };
 
 // Part of a panel's file, or data the panel asked for. The application gives
@@ -602,6 +606,140 @@ inline Result decodePairingHandoverNotice(const Bytes& payload, PairingHandover&
   return decodePairingHandoverNotice(payload.data(), payload.size(), notice);
 }
 
+// Joining takes no traffic at the shared client addresses yet; draining has
+// stopped taking it. Both still replicate.
+enum class FleetClusterState : std::uint8_t {
+  joining = 1,
+  serving = 2,
+  draining = 3,
+};
+
+struct FleetCluster {
+  // The cluster's datacenter tag.
+  std::uint8_t tag = 0;
+  FleetClusterState state = FleetClusterState::joining;
+  // What this container's cluster sees of its link: a hint, never a vote.
+  bool reachable = false;
+  // Whether this store's cousins there exchange writes with it.
+  bool replicates = false;
+
+  bool operator==(const FleetCluster&) const = default;
+};
+
+// The fleet notice: 44 + 4n bytes, little-endian, packed: version u8 (1),
+// local_tag u8, history_percent u8 (1-100), count u8, roster_generation u64
+// (never 0), retired_tags 32 bytes, then count of { tag u8, state u8,
+// reachable u8, replicates u8 } by ascending tag.
+constexpr inline std::uint8_t FleetClustersNoticeVersion = 1;
+constexpr inline std::size_t FleetClustersNoticeFixedBytes = 44;
+
+// The clusters of this container's fleet. A store keeps the writes that a
+// replicating cluster has not confirmed, reachable or not, up to
+// historyPercent of its storage, and drops them once that cluster is retired.
+// It never waits for one.
+struct FleetClusters {
+  // This container's own cluster. Once that was removed from the fleet it is
+  // retired and missing from clusters, and nothing replicates.
+  std::uint8_t localTag = 0;
+  std::uint8_t historyPercent = 0;
+  std::uint64_t rosterGeneration = 0;
+  // One bit for each tag whose cluster left for good; see retired.
+  std::array<std::uint8_t, 32> retiredTags {};
+  // Ascending by tag, with this container's own cluster among them.
+  std::vector<FleetCluster> clusters;
+
+  bool retired(std::uint8_t tag) const
+  {
+    return (retiredTags[tag >> 3] & (1u << (tag & 7))) != 0;
+  }
+
+  bool operator==(const FleetClusters&) const = default;
+};
+
+// Strict: exactly 44 + 4n bytes, version 1, and a roster in which every listed
+// tag is nonzero, ascending and not retired. The own cluster is listed without
+// replicating, or it is retired and nothing replicates.
+inline Result decodeFleetClustersNotice(const std::uint8_t *payload, std::size_t payloadSize, FleetClusters& notice)
+{
+  notice = {};
+  if (payload == nullptr || payloadSize < FleetClustersNoticeFixedBytes || payload[0] != FleetClustersNoticeVersion ||
+      payloadSize != FleetClustersNoticeFixedBytes + 4 * std::size_t(payload[3]))
+  {
+    return Result::protocol;
+  }
+
+  FleetClusters decoded;
+  decoded.localTag = payload[1];
+  decoded.historyPercent = payload[2];
+  for (std::size_t index = 0; index < 8; ++index)
+  {
+    decoded.rosterGeneration |= std::uint64_t(payload[4 + index]) << (8 * index);
+  }
+  std::copy_n(payload + 12, decoded.retiredTags.size(), decoded.retiredTags.begin());
+  if (decoded.localTag == 0 || decoded.historyPercent == 0 || decoded.historyPercent > 100 ||
+      decoded.rosterGeneration == 0 || decoded.retired(0))
+  {
+    return Result::protocol;
+  }
+
+  const bool removed = decoded.retired(decoded.localTag);
+  bool localListed = false;
+  std::uint8_t previous = 0;
+  decoded.clusters.reserve(payload[3]);
+  for (const std::uint8_t *entry = payload + FleetClustersNoticeFixedBytes; entry != payload + payloadSize; entry += 4)
+  {
+    const bool local = entry[0] == decoded.localTag;
+    if (entry[0] <= previous || decoded.retired(entry[0]) ||
+        entry[1] < std::uint8_t(FleetClusterState::joining) || entry[1] > std::uint8_t(FleetClusterState::draining) ||
+        entry[2] > 1 || entry[3] > 1 || (entry[3] == 1 && (local || removed)))
+    {
+      return Result::protocol;
+    }
+    localListed = localListed || local;
+    previous = entry[0];
+    decoded.clusters.push_back({entry[0], FleetClusterState(entry[1]), entry[2] == 1, entry[3] == 1});
+  }
+  if (localListed == removed)
+  {
+    return Result::protocol;
+  }
+
+  notice = std::move(decoded);
+  return Result::ok;
+}
+
+inline Result decodeFleetClustersNotice(const Bytes& payload, FleetClusters& notice)
+{
+  return decodeFleetClustersNotice(payload.data(), payload.size(), notice);
+}
+
+enum class CousinStreamState : std::uint8_t {
+  // No cousin of that cluster is connected.
+  waiting = 1,
+  // Taking or giving a full copy.
+  copying = 2,
+  // Following writes.
+  streaming = 3,
+  // Past its history, so the cousin must take a fresh copy.
+  behind = 4,
+};
+
+constexpr inline std::uint8_t CousinProgressVersion = 1;
+constexpr inline std::size_t CousinProgressBytes = 20;
+
+// How far one stream of this container's shard group has got. Exactly one of
+// the two tags is this container's own cluster. Only the sending side knows
+// the two amounts; a receiving store leaves them 0.
+struct CousinProgress {
+  std::uint8_t fromTag = 0;
+  std::uint8_t toTag = 0;
+  CousinStreamState state = CousinStreamState::waiting;
+  std::uint64_t bytesBehind = 0;
+  std::uint64_t oldestWaitingMs = 0;
+
+  bool operator==(const CousinProgress&) const = default;
+};
+
 inline void encodeSingleHolderNotice(const SingleHolderNotice& notice, Bytes& output)
 {
   output.assign(SingleHolderNoticeBytes, 0);
@@ -741,6 +879,16 @@ public:
     (void)retiring;
     (void)replacement;
     (void)deadlineMs;
+  }
+
+  // The clusters of the fleet, whole each time; only a container whose plan
+  // has a fleet section hears it, on every Neuron connection and on every
+  // change. `notice` is what NeuronHub::fleetClusters() returns; copy what must
+  // outlive the next notice.
+  virtual void fleetClusters(NeuronHub& hub, const FleetClusters& notice)
+  {
+    (void)hub;
+    (void)notice;
   }
 };
 
@@ -1624,7 +1772,9 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::applicationMetrics) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::panel) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::pairingHandover);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::pairingHandover) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::fleetClusters) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::cousinProgress);
 }
 } // namespace Detail
 
@@ -2065,6 +2215,22 @@ inline Result buildPairingHandoverConfirmPayload(Bytes& output, const U128& reti
   }
 
   output.assign(retiring.begin(), retiring.end());
+  return Result::ok;
+}
+
+// version u8 (1), from_tag u8, to_tag u8, state u8, bytes_behind u64,
+// oldest_waiting_ms u64.
+inline Result buildCousinProgressPayload(Bytes& output, const CousinProgress& progress)
+{
+  if (progress.fromTag == 0 || progress.toTag == 0 || progress.fromTag == progress.toTag ||
+      progress.state < CousinStreamState::waiting || progress.state > CousinStreamState::behind)
+  {
+    return Result::argument;
+  }
+
+  output.assign({CousinProgressVersion, progress.fromTag, progress.toTag, std::uint8_t(progress.state)});
+  Detail::appendU64LE(output, progress.bytesBehind);
+  Detail::appendU64LE(output, progress.oldestWaitingMs);
   return Result::ok;
 }
 
@@ -2591,6 +2757,9 @@ private:
   bool pairingHandoverDeclared = false;
   bool pairingHandoverDeclarationQueued = false;
   bool neuronAcceptsPairingHandover = false;
+  // The latest fleet notice, and whether this connection carried one.
+  FleetClusters latestFleetClusters;
+  bool fleetClustersReceived = false;
 
   void queuePairingHandoverDeclaration(void)
   {
@@ -2840,6 +3009,13 @@ public:
     return {};
   }
 
+  // The latest fleet notice; localTag is 0 before the first one. It outlives a
+  // lost Neuron connection.
+  const FleetClusters& fleetClusters(void) const
+  {
+    return latestFleetClusters;
+  }
+
   explicit NeuronHub(Dispatch *target, ContainerParameters startupParameters)
       : dispatch(target),
         parameters(std::move(startupParameters))
@@ -3058,6 +3234,7 @@ public:
     applicationMetricsOfferQueued = false;
     pairingHandoverDeclarationQueued = false;
     neuronAcceptsPairingHandover = false;
+    fleetClustersReceived = false;
     queueCredentialFailures();
     queueApplicationMetricsOffer();
     queuePairingHandoverDeclaration();
@@ -3163,6 +3340,22 @@ public:
     if (result == Result::ok && pairingHandoverDeclarationQueued)
     {
       queuedResponses.push_back(MessageFrame {ContainerTopic::pairingHandover, std::move(payload)});
+    }
+    return result;
+  }
+
+  // Tell Prodigy how far one cousin stream of this container's shard group has
+  // got: at most once a second for each stream while it changes, and every 30
+  // seconds while it does not. Queues nothing before this connection has
+  // carried a fleet notice, so report again after the next one. Refuses a
+  // malformed report.
+  Result reportCousinProgress(const CousinProgress& progress)
+  {
+    Bytes payload;
+    Result result = buildCousinProgressPayload(payload, progress);
+    if (result == Result::ok && fleetClustersReceived)
+    {
+      queuedResponses.push_back(MessageFrame {ContainerTopic::cousinProgress, std::move(payload)});
     }
     return result;
   }
@@ -3541,6 +3734,25 @@ public:
 
           return Result::ok;
         }
+      case ContainerTopic::fleetClusters:
+        {
+          FleetClusters notice;
+          Result result = decodeFleetClustersNotice(frame.payload, notice);
+          if (result != Result::ok)
+          {
+            return result;
+          }
+
+          latestFleetClusters = std::move(notice);
+          fleetClustersReceived = true;
+          if (dispatch != nullptr)
+          {
+            dispatch->fleetClusters(*this, latestFleetClusters);
+          }
+
+          return Result::ok;
+        }
+      case ContainerTopic::cousinProgress:
       case ContainerTopic::reserved11:
       case ContainerTopic::reserved16:
       case ContainerTopic::reserved17:

@@ -14,10 +14,11 @@ use crate::failures::{ask_capabilities, CredentialFailures};
 use crate::listener::listener_from_environment;
 use crate::process::{invalid, invalid_text, parameters_from_process};
 use prodigy_wire::{
-   build_frame, decode_retirement, pairing_handover_confirm_payload, parse_header, retirement_ack_payload,
-   statistics_payload, ContainerParameters, ContainerTopic, CpuMode, CredentialDelta, CredentialKind, FrameDecoder,
-   MessageFrame, MetricPair, Pairing, PairingHandover, ReasonCode, ResizeAdoptionDeclaration, ResourceDelta,
-   ResourceDeltaPhase, ServiceRole, SingleHolderNotice, StatefulMemberRetirement, WireError,
+   build_frame, cousin_progress_payload, decode_retirement, pairing_handover_confirm_payload, parse_header,
+   retirement_ack_payload, statistics_payload, ContainerParameters, ContainerTopic, CousinProgress, CpuMode,
+   CredentialDelta, CredentialKind, FleetClusters, FrameDecoder, MessageFrame, MetricPair, Pairing, PairingHandover,
+   ReasonCode, ResizeAdoptionDeclaration, ResourceDelta, ResourceDeltaPhase, ServiceRole, SingleHolderNotice,
+   StatefulMemberRetirement, WireError,
 };
 
 /// This member's latest status for one of its single-holder services. Before the first notice it isn't known.
@@ -66,6 +67,10 @@ pub trait Dispatch: Sized
    /// replacement is revoked first, the retiring one is in normal use again. Ignore a pairing that isn't held. A notice
    /// may come again.
    fn pairing_handover(&mut self, _hub: &mut NeuronHub<Self>, _handover: PairingHandover) {}
+
+   /// The clusters of the fleet, whole each time. Only a container whose plan has a fleet section hears it, on every
+   /// Neuron connection and on every change. `NeuronHub::fleet_clusters` already gives this notice.
+   fn fleet_clusters(&mut self, _hub: &mut NeuronHub<Self>, _notice: FleetClusters) {}
 }
 
 pub struct DefaultDispatch;
@@ -99,6 +104,9 @@ pub struct NeuronHub<D: Dispatch>
    handles_handovers: bool,
    has_declared_handovers: bool,
    accepts_handovers: bool,
+   /// The latest fleet notice, and whether this connection carried one.
+   fleet: Option<FleetClusters>,
+   has_fleet: bool,
 }
 
 impl<D: Dispatch> NeuronHub<D>
@@ -147,6 +155,8 @@ impl<D: Dispatch> NeuronHub<D>
          handles_handovers: false,
          has_declared_handovers: false,
          accepts_handovers: false,
+         fleet: None,
+         has_fleet: false,
       }
    }
 
@@ -287,6 +297,7 @@ impl<D: Dispatch> NeuronHub<D>
       self.failures.forget_neuron();
       self.has_declared_handovers = false;
       self.accepts_handovers = false;
+      self.has_fleet = false;
       frames.extend(self.failures.take_frames(&mut self.has_asked));
       frames.extend(self.handover_declaration());
       Ok(frames)
@@ -378,6 +389,13 @@ impl<D: Dispatch> NeuronHub<D>
             let handover = PairingHandover::decode_payload(payload).map_err(invalid)?;
             self.with_dispatch(|it, hub| it.pairing_handover(hub, handover));
          }
+         ContainerTopic::FleetClusters => {
+            let notice = FleetClusters::decode_payload(payload).map_err(invalid)?;
+            self.fleet = Some(notice.clone());
+            self.has_fleet = true;
+            self.with_dispatch(|it, hub| it.fleet_clusters(hub, notice));
+         }
+         ContainerTopic::CousinProgress => return Err(invalid_text("cousin progress goes only to the Neuron")),
          ContainerTopic::Healthy
          | ContainerTopic::RuntimeReady
          | ContainerTopic::Statistics
@@ -693,6 +711,36 @@ impl<D: Dispatch> NeuronHub<D>
       if self.has_declared_handovers
       {
          self.queued.push(MessageFrame { topic: ContainerTopic::PairingHandover, payload });
+      }
+      Ok(())
+   }
+
+   /// The latest fleet notice, or `None` before the first one. It outlives a lost connection.
+   pub fn fleet_clusters(&self) -> Option<&FleetClusters>
+   {
+      self.fleet.as_ref()
+   }
+
+   /// Tells Prodigy how far one cousin stream of this container's shard group has got: at most once a second for each
+   /// stream while it changes, and every 30 seconds while it doesn't. A connection that hasn't carried a fleet notice
+   /// sends nothing, so report again after the next one.
+   #[unconfined]
+   pub fn report_cousin_progress(&mut self, progress: &CousinProgress) -> io::Result<()>
+   {
+      let payload = cousin_progress_payload(progress).map_err(invalid)?;
+      if self.has_fleet
+      {
+         self.send_frame(&MessageFrame { topic: ContainerTopic::CousinProgress, payload })?;
+      }
+      Ok(())
+   }
+
+   pub fn queue_cousin_progress(&mut self, progress: &CousinProgress) -> io::Result<()>
+   {
+      let payload = cousin_progress_payload(progress).map_err(invalid)?;
+      if self.has_fleet
+      {
+         self.queued.push(MessageFrame { topic: ContainerTopic::CousinProgress, payload });
       }
       Ok(())
    }

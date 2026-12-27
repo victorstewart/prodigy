@@ -320,6 +320,22 @@ int main(void)
     resolveFailure.clear();
     suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure), "wormhole_routable_prefix_uuid_allocates_from_ipv6_48");
     suite.expect(wormhole.externalAddress.equals(IPAddress("2001:db8:44::1", true)), "wormhole_routable_prefix_uuid_sets_first_ipv6_48_address");
+
+    const IPPrefix reserved("2001:db8:44:ffff::", true, 64), nothing = {};
+    wormhole.externalAddress = IPAddress("2001:db8:44:ffff::2", true);
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &reserved) == false &&
+                     resolveFailure.equal("wormhole externalAddress is in the subnet reserved for the fleet's gateway and link"_ctv),
+                 "a_new_claim_in_the_fleets_reserved_subnet_is_refused");
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &nothing) &&
+                     resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure),
+                 "outside_a_fleet_nothing_is_reserved");
+    wormhole.externalAddress = IPAddress("2001:db8:44:fffe::2", true);
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &reserved), "its_neighbour_is_free");
+    registeredPrefixes[0].subnet = reserved;
+    wormhole.externalAddress = {};
+    suite.expect(resolveWormholeRegisteredRoutablePrefix(registeredPrefixes, wormhole, &resolveFailure, nullptr, nullptr, &reserved) == false &&
+                     wormhole.externalAddress.isNull(),
+                 "no_address_is_allocated_from_the_fleets_reserved_subnet");
   }
 
   ClusterMachine adoptedIdentityByUUID = {};

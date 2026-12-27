@@ -4925,8 +4925,8 @@ public:
     {
       for (const switchboard_runtime::Wormhole *wormhole : existing->second)
       {
-        if (wormhole != nullptr && wormhole->port == requestedWormhole.containerPort &&
-            wormhole->proto == requestedWormhole.layer4)
+        if (wormhole != nullptr && wormholesShareTarget(wormhole->definition, requestedWormhole) &&
+            !wormholeFamiliesDiffer(wormhole->definition, requestedWormhole))
         {
           return false;
         }

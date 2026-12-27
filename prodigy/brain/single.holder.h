@@ -147,6 +147,7 @@ inline bool BrainBase::singleHolderPairingGated(const ContainerView *advertiser,
   {
     return false;
   }
+  if (clientsRefused(advertiser->applicationID)) return true;
   const DeploymentPlan *plan = prodigySingleHolderPlanFor(this, advertiser->deploymentID);
   if (plan == nullptr || prodigyPlanHasSingleHolder(*plan) == false)
   {

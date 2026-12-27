@@ -14,8 +14,13 @@ public:
     return routableResourceDNSPartEquals(provider, "cloudflare"_ctv, false);
   }
 
-  ProdigyHostTask<bool> upsert(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  ProdigyHostTask<bool> upsert(CoroutineStack *coro, const ProdigyDNSRecordBinding& declared, const ApiCredential& credential, String& failure) override
   {
+    ProdigyDNSRecordBinding record = declared;
+    if (co_await resolveZone(coro, record, credential, failure) == false)
+    {
+      co_return false;
+    }
     String id = {};
     ProdigyDNSRecordPresence presence = {};
     uint32_t liveTTL = 0;
@@ -31,8 +36,13 @@ public:
     co_return co_await write(coro, record, credential, id, failure);
   }
 
-  ProdigyHostTask<bool> remove(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  ProdigyHostTask<bool> remove(CoroutineStack *coro, const ProdigyDNSRecordBinding& declared, const ApiCredential& credential, String& failure) override
   {
+    ProdigyDNSRecordBinding record = declared;
+    if (co_await resolveZone(coro, record, credential, failure) == false)
+    {
+      co_return false;
+    }
     String id = {};
     ProdigyDNSRecordPresence presence = {};
     if (co_await findRecord(coro, record, credential, presence, id, failure) == false)
@@ -60,6 +70,97 @@ public:
 
 private:
 
+  // The IDs of zones that a record names by their domain, by the credential
+  // that found them and that name.
+  bytell_hash_map<String, String> zoneIDs;
+
+  // An ID is 32 hexadecimal digits and never has a dot; a domain always does.
+  static bool namesDomain(const String& zone)
+  {
+    for (uint64_t index = 0; index < zone.size(); index += 1)
+    {
+      if (zone[index] == '.')
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Cloudflare's own calls take only the zone's ID. A plan may name the domain
+  // instead, which its token then has to be allowed to look up.
+  ProdigyHostTask<bool> resolveZone(CoroutineStack *coro, ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)
+  {
+    failure.clear();
+    if (namesDomain(record.zone) == false)
+    {
+      co_return true;
+    }
+    const String domain = cloudflareRecordName(record.zone);
+    String key = {};
+    key.snprintf<"{}\n{}"_ctv>(credential.name, domain);
+    if (auto known = zoneIDs.find(key); known != zoneIDs.end())
+    {
+      record.zone = known->second;
+      co_return true;
+    }
+    String encoded = {};
+    if (prodigyDNSEncodePathPart(domain, encoded, failure) == false)
+    {
+      co_return false;
+    }
+    ProdigyDNSHTTPRequest request = {};
+    request.method = MultiCurlClient::Method::get;
+    request.url.snprintf<"https://api.cloudflare.com/client/v4/zones?name={}"_ctv>(encoded);
+    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    {
+      co_return false;
+    }
+    String response = {};
+    long httpCode = 0;
+    if (acceptCloudflareResponse(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure,
+                                 "cloudflare zone lookup failed; the token needs Zone Read, or dns.zone the zone's ID") == false)
+    {
+      co_return false;
+    }
+    String json = {};
+    json.assign(response);
+    json.need(simdjson::SIMDJSON_PADDING);
+    simdjson::dom::parser parser;
+    simdjson::dom::element document;
+    simdjson::dom::array zones;
+    String found = {};
+    uint32_t matches = 0;
+    if (parser.parse(json.data(), json.size()).get(document) == simdjson::SUCCESS && document["result"].get(zones) == simdjson::SUCCESS)
+    {
+      for (simdjson::dom::element zone : zones)
+      {
+        std::string_view name = {}, id = {};
+        String zoneName = {}, zoneID = {};
+        if (zone["name"].get(name) != simdjson::SUCCESS || zone["id"].get(id) != simdjson::SUCCESS)
+        {
+          continue;
+        }
+        zoneName.assign(reinterpret_cast<const uint8_t *>(name.data()), name.size());
+        zoneID.assign(reinterpret_cast<const uint8_t *>(id.data()), id.size());
+        if (routableResourceDNSPartEquals(zoneName, domain, true) && zoneID.size() > 0)
+        {
+          found = zoneID;
+          matches += 1;
+        }
+      }
+    }
+    if (matches != 1)
+    {
+      failure.assign(matches == 0 ? "cloudflare has no zone with the name of dns.zone that the token can read" :
+                                    "cloudflare has several zones with the name of dns.zone; give the zone's ID");
+      co_return false;
+    }
+    zoneIDs.insert_or_assign(key, found);
+    record.zone = found;
+    co_return true;
+  }
+
   bool cloudflareURL(const ProdigyDNSRecordBinding& record, const String& id, String& url, String& failure)
   {
     String zone = {};
@@ -80,8 +181,13 @@ private:
     return true;
   }
 
-  ProdigyHostTask<bool> changeTXT(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)
+  ProdigyHostTask<bool> changeTXT(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& declared, const ApiCredential& credential, String& failure)
   {
+    ProdigyDNSRecordBinding record = declared;
+    if (co_await resolveZone(coro, record, credential, failure) == false)
+    {
+      co_return false;
+    }
     String ignored = {};
     if (prodigyDNSRecordSingleTXTValue(record, ignored, failure) == false)
     {

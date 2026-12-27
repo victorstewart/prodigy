@@ -18,6 +18,7 @@
 #include <prodigy/types.h>
 #include <prodigy/brain/authority.enrollment.h>
 #include <prodigy/container.retirement.h>
+#include <prodigy/fleet.h>
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/brain/metric.checkpoint.h>
 #include <services/base64.h>
@@ -5221,6 +5222,7 @@ private:
   constexpr static const char *bootKey = "local";
   constexpr static const char *brainSnapshotKey = "snapshot";
   constexpr static const char *localBrainStateKey = "local_brain_state";
+  constexpr static const char *fleetStateKey = "fleet_state";
   constexpr static const char *consumedBootstrapBundleSupersessionReceiptKey = "consumed_bootstrap_bundle_supersession_receipt";
   constexpr static const char *legacyControllerBootstrapConsumptionWitnessKey =
       "legacy_controller_bootstrap_consumption_witness";
@@ -6078,6 +6080,46 @@ public:
     return ok;
   }
 
+  // The fleet state stands apart from the snapshot: any Brain may hold the
+  // newest one, whoever is the master. All of it is sealed, because it carries
+  // the private key of this cluster.
+  bool loadFleetState(ProdigyFleetState& state, String *failure = nullptr)
+  {
+    state = {};
+    String serialized = {};
+    if (secretsDb.read(brainColumnFamily, fleetStateKey, serialized, failure) == false) return false;
+    const bool ok = BitseryEngine::deserializeSafe(serialized, state) && !state.empty();
+    Vault::secureClearString(serialized);
+    if (!ok)
+    {
+      state = {};
+      if (failure) failure->assign("invalid fleet state");
+    }
+    return ok;
+  }
+
+  bool saveFleetState(const ProdigyFleetState& state, String *failure = nullptr)
+  {
+    if (state.empty())
+    {
+      if (failure) failure->assign("a fleet state without a generation cannot be stored");
+      return false;
+    }
+    String serialized = {};
+    BitseryEngine::serialize(serialized, state);
+    const bool ok = secretsDb.write(brainColumnFamily, fleetStateKey, serialized, failure);
+    Vault::secureClearString(serialized);
+    return ok;
+  }
+
+  bool removeFleetState(String *failure = nullptr)
+  {
+    String removeFailure;
+    if (secretsDb.remove(brainColumnFamily, fleetStateKey, &removeFailure) || removeFailure == "record not found"_ctv) return true;
+    if (failure) *failure = removeFailure;
+    return false;
+  }
+
   bool loadConsumedBootstrapBundleSupersessionReceipt(
       ProdigyPersistentConsumedBootstrapBundleSupersessionReceipt& receipt,
       String *failure = nullptr)
@@ -6190,6 +6232,9 @@ public:
 
   bool removeBrainSnapshot(String *failure = nullptr)
   {
+    // Without its snapshot the Brain no longer belongs to the cluster whose
+    // place in a fleet this is.
+    if (!removeFleetState(failure)) return false;
     String removeFailure;
     const bool removed = db.remove(brainColumnFamily, brainSnapshotKey, &removeFailure);
     if (!removed && removeFailure != "record not found"_ctv)

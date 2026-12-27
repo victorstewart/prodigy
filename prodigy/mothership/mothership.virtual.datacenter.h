@@ -281,9 +281,13 @@ static inline void mothershipVirtualDatacenterMachineAddresses(
   {
     public6.snprintf<"2602:fac0:0:12ab:34cd::{}"_ctv>(String(host));
   }
-  else
+  else if (domain == 0)
   {
     public6.snprintf<"2001:db8:100::{}"_ctv>(String(host));
+  }
+  else
+  {
+    public6.snprintf<"2001:db8:100:{}::{}"_ctv>(String(private6Domain), String(host));
   }
 }
 

@@ -5,8 +5,13 @@
 enum class ReservedPorts : uint16_t {
   neuron = 312,
   brain = 313,
-  mothership = 314
+  mothership = 314,
   // 315 was the retired cross-cluster pair-control listener. Never reuse it.
+  // TCP: the link between the master Brains of two clusters of a fleet
+  // (prodigy/fleet.link.h), served at the fleet link address of each slice.
+  fleet = 316
+  // 317 is UDP, never a listener: the wrapper of packets between clusters
+  // (switchboard/common/fleet.wrap.h).
 };
 
 enum class ApplicationLifetime : uint8_t {
@@ -187,11 +192,35 @@ enum class MothershipTopic : uint16_t {
   // return, so its credentials end. One shared payload for request and reply.
   // Appended so an older Brain rejects the request.
   confirmMachineGone,
+  // Gives a cluster the fleet it belongs to (ProdigyFleetConfigure), or takes
+  // it out. One shared payload for request and reply. Appended so an older
+  // Brain rejects the request.
+  configureFleet,
+  // This cluster's view of the fleet: links, pairings and how far behind each
+  // replicated application is (ProdigyFleetStatus). One shared payload for
+  // request and reply. Appended so an older Brain rejects the request.
+  pullFleetStatus,
+  // Every application name and ID this cluster has reserved, for the fleet's
+  // own reservations. Read only; one shared payload for request and reply.
+  // Appended so an older Brain rejects the request.
+  pullApplicationIDs,
+  // Gives a cluster one signed entry of the fleet's release catalogue
+  // (prodigy/fleet.release.h); the clusters pass it on among themselves. One
+  // shared payload for request and reply. Appended so an older Brain rejects
+  // the request.
+  publishFleetRelease,
+  // The catalogue this cluster holds and how far each release has got. One
+  // shared payload for request and reply. Appended so an older Brain rejects
+  // the request.
+  pullFleetReleases,
+  // Machines are about to leave the cluster: move what they run elsewhere, or
+  // keep them after all (ProdigyMachinesLeave). One shared payload for request
+  // and reply. Appended so an older Brain rejects the request.
+  drainMachines,
   // The operator states how many machines of one managed type the cluster
   // should own, and the master orders the missing ones within that type's
   // budget. Master only; one shared payload for request and reply. Appended so
-  // an older Brain rejects the request. The branch for several clusters, not
-  // merged yet, uses 91 to 96.
+  // an older Brain rejects the request.
   growMachines = 97
 };
 
@@ -287,6 +316,18 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "resolveMachinePurchase";
     case MothershipTopic::confirmMachineGone:
       return "confirmMachineGone";
+    case MothershipTopic::configureFleet:
+      return "configureFleet";
+    case MothershipTopic::pullFleetStatus:
+      return "pullFleetStatus";
+    case MothershipTopic::pullApplicationIDs:
+      return "pullApplicationIDs";
+    case MothershipTopic::publishFleetRelease:
+      return "publishFleetRelease";
+    case MothershipTopic::pullFleetReleases:
+      return "pullFleetReleases";
+    case MothershipTopic::drainMachines:
+      return "drainMachines";
     case MothershipTopic::growMachines:
       return "growMachines";
     case MothershipTopic::freezeProvisioning:
@@ -436,7 +477,13 @@ enum class BrainTopic : uint16_t {
   retainContainerRuntimeStates,
   // Every machine with an OS update command out, from the master to a peer
   // that reconciled with it, and once from that peer to the next master.
-  replicateIssuedOSUpdates
+  replicateIssuedOSUpdates,
+  // The master's ProdigyFleetState, whole, to every peer that acknowledged
+  // ProdigyFleetCapability.
+  replicateFleetState,
+  // Entries of the fleet's release catalogue, to every peer that acknowledged
+  // ProdigyFleetCapability (prodigy/fleet.release.h).
+  replicateFleetCatalogue
 };
 
 enum class NeuronTopic : uint16_t {
@@ -626,7 +673,24 @@ enum class NeuronTopic : uint16_t {
   // container can send to the peer. The Neuron repeats the frame once the
   // container's encapsulation table reaches it, and says nothing before that.
   // A question ends with the connection that carried it.
-  pairingForwarding = 100
+  pairingForwarding = 100,
+  // 101 to 103 are for changes that were numbered before these and merge after
+  // them.
+  // Brain -> Neuron: one ProdigyFleetRouting{4}, whole each time; only to a
+  // Neuron running the Brain's own bundle. Neuron -> Brain: generation(8) once
+  // the host programs hold it, before which no pairing with another cluster is
+  // announced to a container on that machine.
+  fleetRouting = 104,
+  // Brain -> Neuron: containerUUID(16) body{4}, the body of
+  // ContainerTopic::fleetClusters, under the same rule.
+  fleetClusters = 105,
+  // Neuron -> Brain: containerUUID(16) body{4}, the body of
+  // ContainerTopic::cousinProgress, only once this connection's Brain sent
+  // fleetRouting.
+  cousinProgress = 106,
+  // Neuron -> Brain, only once this connection's Brain sent fleetRouting: the
+  // prefixes this machine announces over established BGP sessions now.
+  fleetAnnouncing = 107
 };
 
 enum class ContainerTopic : uint16_t {
@@ -722,7 +786,15 @@ enum class ContainerTopic : uint16_t {
   // ProdigyNeuronCapabilityPairingHandover. Neuron -> Container:
   // retiring(16) replacement(16) deadlineMs(4): move from one subscription
   // pairing to the other. Container -> Neuron: retiring(16), no longer in use.
-  pairingHandover = 45
+  pairingHandover = 45,
+  // Neuron -> Container: the clusters of the fleet
+  // (prodigy/fleet.container.wire.h), whole each time. Sent only to a
+  // container whose plan has a fleet section.
+  fleetClusters = 46,
+  // Container -> Neuron: how far one of its shard group's cousin streams has
+  // got (prodigy/fleet.container.wire.h). Sent only after fleetClusters. No
+  // reply.
+  cousinProgress = 47
 };
 
 enum class PulseTopic : uint16_t {

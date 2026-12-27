@@ -289,6 +289,16 @@ func (handle *NeuronHandle) ConfirmPairingHandover(retiring U128) error {
 	return handle.hub.ConfirmPairingHandover(retiring)
 }
 
+// FleetClusters is NeuronHub.FleetClusters.
+func (handle *NeuronHandle) FleetClusters() (FleetClusters, bool) {
+	return handle.hub.FleetClusters()
+}
+
+// ReportCousinProgress is NeuronHub.ReportCousinProgress.
+func (handle *NeuronHandle) ReportCousinProgress(progress CousinProgress) error {
+	return handle.hub.ReportCousinProgress(progress)
+}
+
 func (sink ReactorSink[T]) Emit(event T) {
 	eventCopy := event
 	sink.queue.push(ReactorResult[T]{

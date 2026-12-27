@@ -372,6 +372,22 @@ int main(void)
   wormholes.push_back(first);
   suite.expect(wormholeTargetBindingsUnique(wormholes) == false, "wormhole_admission_rejects_ambiguous_duplicate_target_binding");
 
+  // One port may have an address of each family.
+  auto pair = [&](auto&& left, auto&& right) {
+    Vector<Wormhole> both = {first, first};
+    left(both[0]);
+    right(both[1]);
+    return wormholeTargetsShared(both) && wormholeTargetBindingsUnique(both);
+  };
+  auto v4 = [](Wormhole& wormhole) { wormhole.externalAddress = IPAddress("203.0.113.9", false); };
+  auto v6 = [](Wormhole& wormhole) { wormhole.externalAddress = IPAddress("2001:db8::9", true); };
+  auto shared4 = [](Wormhole& wormhole) { wormhole.routablePrefixUUID = prodigyFleetSharedAddressUUID(false, 1); };
+  auto shared6 = [](Wormhole& wormhole) { wormhole.routablePrefixUUID = prodigyFleetSharedAddressUUID(true, 1); };
+  auto registered = [](Wormhole& wormhole) { wormhole.routablePrefixUUID = 0x4401; };
+  suite.expect(pair(v4, v6) && pair(shared6, shared4) && pair(shared4, v6), "one_port_takes_an_ipv4_and_an_ipv6_wormhole");
+  suite.expect(!pair(v4, v4) && !pair(v6, shared6) && !pair(shared4, shared4), "one_port_takes_one_wormhole_of_a_family");
+  suite.expect(!pair(v4, registered) && !pair(registered, registered), "a_wormhole_of_unknown_family_does_not_share_its_port");
+
   suite.expect(switchboardPortalCountWithinCapacity(MAX_PORTALS), "switchboard_portal_capacity_accepts_exact_limit");
   suite.expect(switchboardPortalCountWithinCapacity(uint64_t(MAX_PORTALS) + 1u) == false, "switchboard_portal_capacity_rejects_first_overflow");
 
