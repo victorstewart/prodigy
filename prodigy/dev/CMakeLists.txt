@@ -836,6 +836,7 @@ add_executable(prodigy_mothership_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/p
 add_executable(prodigy_mothership_fleet_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_command_unit.cpp)
 add_executable(prodigy_mothership_fleet_release_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_release_command_unit.cpp)
 target_compile_definitions(prodigy_mothership_fleet_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
+
 add_executable(prodigy_fleet_client_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_unit.cpp)
 add_executable(prodigy_fleet_client_brain_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_brain_unit.cpp)
 target_compile_definitions(prodigy_mothership_fleet_release_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
@@ -1006,6 +1007,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_fleet_probe_unit
    prodigy_mothership_fleet_unit
    prodigy_mothership_fleet_command_unit
+
    prodigy_fleet_client_unit
    prodigy_fleet_client_brain_unit
    prodigy_mothership_fleet_release_command_unit

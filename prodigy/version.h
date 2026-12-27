@@ -38,6 +38,8 @@ constexpr inline uint64_t ProdigyServingRecordEndMinimumVersion = 77;
 // An older Brain or Neuron refuses the fleet topics and a plan that carries a
 // fleet section.
 constexpr inline uint64_t ProdigyFleetMinimumVersion = 78;
+// An older Brain does not know the drainMachines topic.
+constexpr inline uint64_t ProdigyMachineLeaveMinimumVersion = 78;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is
