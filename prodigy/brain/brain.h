@@ -11563,7 +11563,8 @@ public:
     Vector<String> left = {};
     for (const auto& machine : operation.plannedTopology.machines)
       if (machine.source == ClusterMachineSource::created && machine.backing == ClusterMachineBacking::cloud &&
-          !machine.cloud.cloudID.empty() && !clusterTopologyContainsMachineIdentity(topology, machine))
+          !machine.cloud.cloudID.empty() && !clusterTopologyContainsMachineIdentity(topology, machine) &&
+          !addMachinesPlanMemberRetired(machine, topology))
         left.push_back(machine.cloud.cloudID);
     const auto lists = [](const Vector<String>& ids, const String& id) {
       return std::any_of(ids.begin(), ids.end(), [&](const String& candidate) { return candidate.equals(id); });
