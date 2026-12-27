@@ -3044,6 +3044,7 @@ public:
   Vector<PendingAuthorityReply<ResolveMachinePurchase>> pendingMachinePurchaseResolutionReplies;
   Vector<PendingAuthorityReply<ConfirmMachineGone>> pendingMachineGoneReplies;
   Vector<PendingAuthorityReply<GrowMachines>> pendingMachineGrowthReplies;
+  Vector<PendingAuthorityReply<RetireMachineType>> pendingMachineTypeReplies;
   // The last machine outside the topology that tried to connect as a Brain.
   String unlistedBrainAddress;
   int64_t unlistedBrainSeenMs = 0;
@@ -23574,6 +23575,8 @@ public:
             failure.assign("statement indeterminate, awaiting Brain receipts; repeat the command"_ctv);
           else if constexpr (std::is_same_v<Response, ResolveMachinePurchase>)
             failure.assign("purchase resolution indeterminate, awaiting Brain receipts; check it with listMachinePurchases"_ctv);
+          else if constexpr (std::is_same_v<Response, RetireMachineType>)
+            failure.assign("retirement mark awaiting Brain receipts, repeat the command"_ctv);
           else if constexpr (std::is_same_v<Response, GrowMachines>)
             failure.assign("order indeterminate, awaiting Brain receipts; repeat the command, which never orders twice"_ctv);
           appendBrainsWithoutReceipt(failure, pending.requiredGeneration);
@@ -23593,6 +23596,8 @@ public:
                           MothershipTopic::resolveMachinePurchase, "machine-purchase-resolved", true);
     flushAuthorityReplies(pendingMachineGoneReplies,
                           MothershipTopic::confirmMachineGone, "machine-gone-recorded", true);
+    flushAuthorityReplies(pendingMachineTypeReplies,
+                          MothershipTopic::retireMachineType, "retirement-mark-recorded", true);
     flushAuthorityReplies(pendingMachineGrowthReplies,
                           MothershipTopic::growMachines, "machine-growth-recorded", true);
     flushAuthorityReplies(pendingProvisioningFreezeReplies,
@@ -43532,6 +43537,7 @@ public:
   }
 
   // prodigy/brain/machine.leave.h: machines that are about to be removed.
+  bool planMachineTypeRetirement(RetireMachineType& reply, bool& commit, String& failure);
   void answerMachinesLeave(const ProdigyMachinesLeave& request, ProdigyMachinesLeave& reply);
   bool recheckLeavingMachines(void);
   String machineRemovalRefusal(const Vector<Machine *>& leaving);
@@ -66623,6 +66629,7 @@ public:
 
             MachineStatusReport& mreport = report.machineReports.emplace_back();
             mreport.state.assign(machineStateName(machine->state));
+            if (machineSchemaRetiring(machine->slug)) mreport.state.append(" (machine type retiring)"_ctv);
             mreport.isBrain = machine->isBrain;
             mreport.controlPlaneReachable = neuronControlStreamActive(machine);
             mreport.runtimeReady = machine->runtimeReady && mreport.controlPlaneReachable;
@@ -68273,6 +68280,49 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::drainMachines, bytes);
             break;
           }
+      case MothershipTopic::retireMachineType:
+        {
+          PendingAuthorityReply<RetireMachineType> pending = {};
+          pending.stream = mothership;
+          pending.streamIncarnation = mothership->connectionIncarnation;
+          pending.authorityEpoch = masterAuthorityEpoch;
+          auto& response = pending.response;
+          if (!ProdigyIngressValidation::extractRetireMachineTypeRequest(args, message->terminal(), response))
+          {
+            queueCloseIfActive(mothership, "invalid-retire-machine-type");
+            return;
+          }
+          String failure = {};
+          bool commit = false;
+          response.success = planMachineTypeRetirement(response, commit, failure);
+          if (!response.success) refuseAuthorityReply(response, failure);
+          // All Brains must hold the mark before the operator proceeds.
+          pending.requiredGeneration = masterAuthorityRuntimeState.generation + (commit ? 1 : 0);
+          if (response.success && boundedAuthorityEffects())
+          {
+            if (commit) commitMasterAuthorityStateChangeAsync({});
+            awaitAuthorityReply(std::move(pending), MothershipTopic::retireMachineType, "retirement-mark-recorded");
+            break;
+          }
+          if (!response.success)
+          {
+            String bytes = {};
+            BitseryEngine::serialize(bytes, response);
+            Message::construct(mothership->wBuffer, MothershipTopic::retireMachineType, bytes);
+            break;
+          }
+          pending.deadlineMs = Time::msSinceBoot() + 30000;
+          pendingMachineTypeReplies.push_back(std::move(pending));
+          if (commit)
+          {
+            const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+            commitMasterAuthorityStateChangeAsync([this, lifetime](bool) {
+              if (!lifetime.expired()) flushCommittedAuthorityReplies();
+            });
+          }
+          flushCommittedAuthorityReplies();
+          break;
+        }
       case MothershipTopic::growMachines:
         {
           PendingAuthorityReply<GrowMachines> pending = {};
@@ -74003,3 +74053,4 @@ public:
 #include <prodigy/brain/deployments.h>
 #include <prodigy/brain/fleet.client.control.h>
 #include <prodigy/brain/machine.leave.h>
+#include <prodigy/brain/machine.retire.h>

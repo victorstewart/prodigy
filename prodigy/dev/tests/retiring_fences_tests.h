@@ -57,7 +57,29 @@ static void testRetiringFences(TestSuite& suite, const auto& prepareFresh, const
                    state.pendingAddMachinesOperations.empty() && !provider.spinCalls,
                "retiring_machine_rejects_stale_order_before_reservation");
 
-  state.machineSchemas.front().retiring = false;
+  TestNeuron local = {};
+  local.uuid = brain.authoritativeTopology.machines.front().uuid;
+  auto *savedNeuron = thisNeuron;
+  thisNeuron = &local;
+  BrainView old = {};
+  old.connected = true;
+  old.version = ProdigyRetireMachineTypeMinimumVersion - 1;
+  brain.brains.insert(&old);
+  RetireMachineType requestMark = {};
+  requestMark.clusterUUID = brain.brainConfig.clusterUUID;
+  requestMark.schema = schema.schema;
+  requestMark.action = RetireMachineTypeAction::begin;
+  failure.clear();
+  suite.expect(!brain.planMachineTypeRetirement(requestMark, commit, failure) && !commit &&
+                   textContains(failure, "cannot read a retirement mark"),
+               "retiring_command_refuses_an_older_connected_brain");
+  brain.brains.erase(&old);
+  requestMark.action = RetireMachineTypeAction::cancel;
+  failure.clear();
+  suite.expect(brain.planMachineTypeRetirement(requestMark, commit, failure) && commit &&
+                   requestMark.done && !state.machineSchemas.front().retiring,
+               "retiring_command_clears_the_mark_on_cancel");
+  thisNeuron = savedNeuron;
   suite.expect(prodigyMachineReadyForScheduling(&machine) && fits(), "retiring_cancel_restores_placement");
   const auto unmarked = state.machineSchemas;
   ++state.machineSchemas.front().budget;
