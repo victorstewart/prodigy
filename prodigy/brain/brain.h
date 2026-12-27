@@ -10527,8 +10527,15 @@ public:
       const auto addsBrain = [](const auto& machines) {
         return std::any_of(machines.begin(), machines.end(), [](const auto& machine) { return machine.isBrain; });
       };
-      if (!mergePendingAddMachinesTopology(*persistedOperation, projected, failure) ||
-          !validateAddMachinesBrainCount(projected, addsBrain(persistedOperation->request.readyMachines) ||
+      const bool merged = mergePendingAddMachinesTopology(*persistedOperation, projected, failure);
+      if (merged)
+      {
+        // Rented departures remain published until journal settlement.
+        std::erase_if(projected.machines, [&](const ClusterMachine& machine) {
+          return prodigyFindClusterMachineByIdentity(persistedOperation->request.removedMachines, machine) != nullptr;
+        });
+      }
+      if (!merged || !validateAddMachinesBrainCount(projected, addsBrain(persistedOperation->request.readyMachines) ||
                                          addsBrain(persistedOperation->machinesToBootstrap),
                                          brainConfig.requiredBrainCount, failure, recordedIntent->instructions,
                                          recordedIntent->confirmedCloudIDs.size()))
