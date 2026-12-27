@@ -2,7 +2,7 @@
 
 **Result** — Partly done. Linux qualification remains open.
 
-**Branch** — prodigy `codex/scale-prodigy-metrics`, base `2142fe61378ff58065106170e8e5b00d5acb2c89`, last implementation commit `288d5fc1`.
+**Branch** — prodigy `codex/scale-prodigy-metrics`, base `2142fe61378ff58065106170e8e5b00d5acb2c89`, last implementation commit `1e6635ad`.
 
 ## Findings and changes
 
@@ -23,3 +23,7 @@ On macOS arm64, `git diff --check 2142fe61` exited 0 with no output. `git grep -
 ## Not done and recommendation
 
 Another session owns the one Linux guest. Neither the seven unit programs at the parent and branch, nor the seven mutation runs, nor the 1,000 and 10,000 container charge and tick measurements have run yet. Run focused persistence and replication selectors and obtain idle-machine timings before deciding whether to replace the per-tick scan. No performance claim. No other bugs observed outside this scope.
+
+## Second reading
+
+A fresh reviewer found a refusal between ticks can restore the same healthy predecessor without a visible transition. The update has cleared before ownership returns since d4a35d8a (2026-12-08). The scan added in 2142fe61 (2026-12-27) missed that case. 1e6635ad flags restored ownership explicitly and extends the refusal test. `git diff --check 2142fe61 HEAD` exited 0, no output.
