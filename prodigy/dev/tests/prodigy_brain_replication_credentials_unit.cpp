@@ -10882,6 +10882,8 @@ static void testBrainHandlerReplicationPaths(TestSuite& suite)
   suite.expect(brain.masterAuthorityApplyCalls == 2, "replicate_master_authority_ignores_duplicate_state");
   suite.expect(brain.persistCalls == 8, "replicate_master_authority_duplicate_does_not_persist");
 
+  // The cull above removed the plan. A follower without one keeps every key.
+  brain.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
   Vector<ProdigyMetricSample> metricSamples;
   ProdigyMetricSample metric = {};
   metric.ms = Time::now<TimeResolution::ms>() - 1'000;
@@ -28980,6 +28982,8 @@ static void testMasterAuthorityPersistenceRetryAfterRejectedReceipt(TestSuite& s
   tlsContainer.machine = &tlsMachine;
   tlsContainer.deploymentID = tlsPlan.config.deploymentID();
   tlsContainer.state = ContainerState::healthy;
+  // This existing container has no health change to save ahead of the retry.
+  tlsRetry.noteContainerRuntimeStateRecorded(&tlsContainer);
   tlsDeployment.containers.insert(&tlsContainer);
   tlsRetry.deployments.insert_or_assign(tlsPlan.config.deploymentID(), &tlsDeployment);
   tlsRetry.containers.insert_or_assign(tlsContainer.uuid, &tlsContainer);
