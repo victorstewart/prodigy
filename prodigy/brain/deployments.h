@@ -246,7 +246,8 @@ static inline bool prodigyMachineServes(const Machine *machine)
 
 static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
 {
-  return prodigyMachineServes(machine) && machine->leavingUntilMs == 0;
+  return prodigyMachineServes(machine) && machine->leavingUntilMs == 0 &&
+      (!thisBrain || !thisBrain->machineSchemaRetiring(machine->slug));
 }
 
 class MachineResourcesDelta {
@@ -1986,6 +1987,7 @@ private:
     Machine *machine = deferred.machine;
     if (brain == nullptr || machine == nullptr ||
         brain->neuronControlStreamActive(machine) == false ||
+        brain->machineSchemaRetiring(machine->slug) ||
         machine->state != MachineState::healthy ||
         machine->runtimeReady == false ||
         !machine->storageReservationsFit() ||
@@ -6705,6 +6707,8 @@ public:
       if (!committedEligibleMachineUUIDs.empty() &&
           !std::binary_search(committedEligibleMachineUUIDs.begin(), committedEligibleMachineUUIDs.end(), machine->uuid)) continue;
       if (!observed.insert(machine->uuid).second) return false;
+      // Its identity is accounted for, but its inventory cannot add capacity.
+      if (thisBrain->machineSchemaRetiring(machine->slug)) continue;
       if (machine->lifetime != MachineLifetime::spot &&
           (!currentPlacementInventory(machine) || !prodigyMachineReadyForScheduling(machine))) return false;
     }
@@ -8650,6 +8654,7 @@ public:
     for (const auto& schema : *schemas)
     {
       if (!names.insert(schema.schema).second) return false;
+      if (schema.retiring) continue;
       if ((schema.lifetime == MachineLifetime::spot) != spot) continue;
       if (!spot && schema.lifetime != MachineLifetime::ondemand && schema.lifetime != MachineLifetime::reserved) return false;
       if (schema.region.empty() || (zonal && schema.zone.empty())) return false;
@@ -14574,7 +14579,7 @@ public:
 
   static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = noResourceDelta, const ApplicationConfig *configOverride = nullptr, bool providerClaim = false, bool reportExclusion = true)
   {
-    if (deployment == nullptr || machine == nullptr)
+    if (deployment == nullptr || machine == nullptr || (thisBrain && thisBrain->machineSchemaRetiring(machine->slug)))
     {
       return 0;
     }
@@ -14602,7 +14607,7 @@ public:
 
     uint128_t requiredWormholeMachineUUID = 0;
     auto logWormholeReject = [&](const char *reason) -> uint32_t {
-      if (deployment == nullptr || machine == nullptr || deployment->plan.wormholes.empty())
+      if (!reportExclusion || deployment->plan.wormholes.empty())
       {
         return 0;
       }
@@ -14640,7 +14645,7 @@ public:
 
     uint128_t requiredWhiteholeMachineUUID = 0;
     auto logWhiteholeReject = [&](const char *reason) -> uint32_t {
-      if (deployment == nullptr || machine == nullptr || deployment->plan.whiteholes.empty())
+      if (!reportExclusion || deployment->plan.whiteholes.empty())
       {
         return 0;
       }
@@ -14680,7 +14685,7 @@ public:
       if (resolveWhiteholeSourceAddressForScheduling(machine, resolvedWhitehole, &whiteholeMachineUUID) == false)
       {
         requiredWhiteholeMachineUUID = whiteholeMachineUUID;
-        deployment->reportUnusableWhiteholePrefix(whiteholeTemplate);
+        if (reportExclusion) deployment->reportUnusableWhiteholePrefix(whiteholeTemplate);
         return logWhiteholeReject("whitehole-source-resolution");
       }
 
@@ -14741,7 +14746,7 @@ public:
     if (!providerClaim || machine->state != MachineState::deploying || machine->hasCurrentStorageInventory())
       budget = machine->storagePoolFit(config, budget, deltas.storageReserved);
     uint32_t fit = nFitOntoResources(deployment, uCores, uSharedCPU, uMemory, uStorage, availableGPUMemoryMBs, budget, &config);
-    if (fit == 0 && deployment != nullptr && deployment->plan.whiteholes.empty() == false)
+    if (reportExclusion && fit == 0 && deployment->plan.whiteholes.empty() == false)
     {
       String machineUUIDText = {};
       machineUUIDText.assignItoh(machine->uuid);
@@ -18401,6 +18406,14 @@ public:
             const bool canAbandonUnlaunchedStatefulWhiteholeTransfer =
                 retainsStatefulWhiteholeTransfer || rejectedStatefulWhiteholeTransfers.contains(container) ||
                 reservedUnlaunchedStatefulWhiteholeTransfers.contains(container);
+            // Work may have waited on compaction or a provider since placement.
+            if (machine && thisBrain->machineSchemaRetiring(machine->slug))
+            {
+              refuseLaunch("container destination machine type is retiring"_ctv);
+              if (canAbandonUnlaunchedStatefulWhiteholeTransfer)
+                (void)abandonUnlaunchedStatefulWhiteholeTransfer(container);
+              break;
+            }
             String credentialFailure = {};
             if (thisBrain->deploymentApiCredentialsAvailableForLaunch(plan, &credentialFailure) == false)
             {

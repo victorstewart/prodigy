@@ -24664,6 +24664,8 @@ static void testResumePendingAddMachinesRefreshesProvisionalCreatedMachine(TestS
   suite.expect(foundRefreshedMachine, "resume_pending_addmachines_refresh_finds_persisted_cloud_machine");
 }
 
+#include "retiring_fences_tests.h"
+
 static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain;
@@ -24807,6 +24809,8 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     candidate.deploymentsByApp.clear();
     thisBrain = savedBrain;
   };
+
+  testRetiringFences(suite, prepareFresh, releaseFresh);
 
   enum class Receipt { ambiguous, duplicateUUID, duplicateCloudID, staleConfig, staleIntent, wrongTopology };
   for (Receipt receipt : {Receipt::ambiguous, Receipt::duplicateUUID, Receipt::duplicateCloudID,

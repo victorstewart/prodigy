@@ -1295,6 +1295,12 @@ public:
   enum class StatefulServingLaunchAdmission : uint8_t { ready, pending, rejected };
   enum class StatefulServingResourceAdjustmentAdmission : uint8_t { ready, pending, rejected };
   virtual const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const { return nullptr; }
+  virtual bool machineSchemaRetiring(const String& slug) const
+  {
+    const auto *schemas = approvedMachineSchemas();
+    const auto *schema = schemas ? prodigyFindManagedMachineSchema(*schemas, slug) : nullptr;
+    return schema && schema->retiring;
+  }
   virtual bool statefulServingDecisionExists(uint64_t) const { return false; }
   virtual bool statefulScaleTargetSettled(const ApplicationConfig& live) const
   {
