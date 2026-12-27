@@ -64400,6 +64400,8 @@ static void testNestedNamespacesNeedEveryReader(TestSuite& suite)
                "nested_namespaces_need_a_version_from_the_live_stream");
 
   // The same for an IPv4 and an IPv6 wormhole of one port.
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
   neuron.ioGeneration = 5;
   neuron.reportedBinaryVersion = ProdigySharedWormholeTargetMinimumVersion - 1;
   ApplicationDeployment both = {};
@@ -64419,6 +64421,7 @@ static void testNestedNamespacesNeedEveryReader(TestSuite& suite)
                "two_wormholes_of_a_port_refused_while_a_neuron_cannot_read_them");
   neuron.reportedBinaryVersion = ProdigySharedWormholeTargetMinimumVersion;
   suite.expect(!textContains(refusal(both), "two wormholes") && fits(both) == 1, "two_wormholes_of_a_port_placed_once_the_neuron_reads_them");
+  thisBrain = previousBrain;
   brain.machines.clear();
   brain.brains.clear();
 }

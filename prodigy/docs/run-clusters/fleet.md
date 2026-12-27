@@ -7,7 +7,7 @@ All clusters share one public IPv6 `/40`. Each has a datacenter tag from 1 to 25
 ## Before you start
 
 - Give each cluster a route to its `/48`: a BGP session, or a prefix that your router sends to it. See [geographic fleets](cloud.md#geographic-fleets).
-- Run a version of Prodigy that supports fleets in every cluster.
+- Run a version of Prodigy that supports fleets, 79 or newer, in every cluster. It brings new packet programs, and a cluster with public applications updates in place only [between versions with the same ones](upgrade-and-relocation.md#serial-upgrade-release-gate). Move such a cluster by creating a new one with this version and restoring its data there. From then on a new cluster takes over from an old one by joining its fleet.
 - Keep the last `/64` of each slice free. Prodigy uses it for the cluster's gateway and for the link between clusters, and gives no application an address from it. `addFleetCluster` refuses a cluster that already uses an address there, and names what uses it.
 - Set up [1Password copies](../security.md#keep-keys-and-credentials-in-1password). Without the key that signs the roster, the clusters go on as they are, but nobody can add or remove one again.
 
