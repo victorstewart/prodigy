@@ -19,9 +19,9 @@
 // member repair, or a removed version.
 // Version 78 lets a Neuron accept the list of the containers whose wormholes
 // the master still knows, and confirm that a container can send to a peer.
-// Version 79 lets a Neuron scale the ring weights of the copies behind a public
+// Version 80 lets a Neuron scale the ring weights of the copies behind a public
 // port, and ask a container to hand its clients over before it stops.
-constexpr inline uint64_t ProdigyBinaryVersion = 79;
+constexpr inline uint64_t ProdigyBinaryVersion = 80;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
@@ -42,10 +42,10 @@ constexpr inline uint64_t ProdigyWormholeContainersMinimumVersion = 78;
 // An older Neuron refuses NeuronTopic::pairingForwarding.
 constexpr inline uint64_t ProdigyPairingForwardingMinimumVersion = 78;
 // An older Neuron refuses NeuronTopic::switchboardIngressWeights.
-constexpr inline uint64_t ProdigyIngressWeightsMinimumVersion = 79;
+constexpr inline uint64_t ProdigyIngressWeightsMinimumVersion = 80;
 // An older Neuron refuses NeuronTopic::clientHandover, and cannot open the
 // endpoints of a draining container again after its routing was reset.
-constexpr inline uint64_t ProdigyClientHandoverMinimumVersion = 79;
+constexpr inline uint64_t ProdigyClientHandoverMinimumVersion = 80;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is

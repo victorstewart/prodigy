@@ -622,7 +622,7 @@ enum class NeuronTopic : uint16_t {
   // Brain -> Neuron: the shares of new connections that the copies behind each
   // public port take, as one variable field (prodigy/ingress.weights.h). It
   // replaces the former table. No reply.
-  switchboardIngressWeights = 101,
+  switchboardIngressWeights = 105,
   // Brain -> Neuron: containerUUID(16) perSecond(4) limitMs(4): have the
   // container move its clients to other copies. The Neuron's clock runs from
   // the first request, so the Brain may repeat it. With limitMs 0 nothing
@@ -631,7 +631,7 @@ enum class NeuronTopic : uint16_t {
   // containerUUID(16) state(1) remaining(4), a ProdigyClientHandover::State
   // and the clients that are left, or ProdigyClientHandover::uncounted. A
   // container that takes part and was not asked yet is running.
-  clientHandover = 102
+  clientHandover = 106
 };
 
 enum class ContainerTopic : uint16_t {
@@ -735,7 +735,7 @@ enum class ContainerTopic : uint16_t {
   // connect to another copy; the container gets no new connections meanwhile.
   // remainingMs 0: stop closing them, the container stays. Container ->
   // Neuron: remaining(4), the clients that are left; 0 when it is done.
-  clientHandover = 46
+  clientHandover = 48
 };
 
 enum class PulseTopic : uint16_t {

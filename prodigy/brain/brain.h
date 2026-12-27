@@ -1189,6 +1189,8 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     return;
   }
 
+  // Before the wormholes, so that their first rings already have these shares.
+  appendNeuronIngressWeights(machine);
   for (const auto& [uuid, container] : containers)
   {
     (void)uuid;
@@ -45845,6 +45847,7 @@ public:
           expireContainerLogRequests();
           expireUnconfirmedContainerLaunches(Time::now<TimeResolution::ms>());
           reconcileTaskExecutions();
+          driveIngressWeights(Time::msSinceBoot());
           brainPeerHeartbeatTicker.setTimeoutMs(brainPeerHeartbeatIntervalMs);
           Ring::queueTimeout(&brainPeerHeartbeatTicker);
           break;
@@ -60069,6 +60072,189 @@ public:
     container->launchConfirmationDeadlineMs = 0;
   }
 
+  // Live shares of new connections (prodigy/ingress.weights.h). Only the
+  // master weighs the copies, and none of this is stored or replicated.
+  struct IngressBalancer
+  {
+    constexpr static int64_t weighEveryMs = 10'000;
+    constexpr static int64_t rebalanceEveryMs = 30'000;
+    constexpr static int64_t repeatEveryMs = 60'000; // well within Switchboard's ingressFactorsLifetimeMs
+    constexpr static int64_t freshMs = 30'000;
+    constexpr static int64_t hearingMs = 90'000;
+
+    int64_t sinceMs = 0; // since when this master knows every copy, 0: not yet
+    bool heard = false;  // and the copies have had time to report
+    int64_t weighedAtMs = 0;
+    int64_t rebalancedAtMs = 0;
+    int64_t sentAtMs = 0;
+    bool published = false;
+    String table; // what the Neurons were told last
+  };
+  IngressBalancer ingress;
+
+  void appendNeuronIngressWeights(Machine *machine) override
+  {
+    if (!ingress.published || machine->neuron.reportedBinaryVersionIOGeneration != machine->neuron.ioGeneration ||
+        machine->neuron.reportedBinaryVersion < ProdigyIngressWeightsMinimumVersion) return;
+    Message::construct(machine->neuron.wBuffer, NeuronTopic::switchboardIngressWeights, ingress.table);
+  }
+
+  // Called about once a second. Looks for copies that started or stopped
+  // taking new connections, and weighs all copies then and every 10 seconds.
+  void driveIngressWeights(int64_t nowMs)
+  {
+    if (!weAreMaster)
+    {
+      ingress = {};
+      return;
+    }
+    if (!isActiveMaster() || !knowsEveryWormholeContainer()) return;
+    const bool first = ingress.sinceMs == 0;
+    if (first) ingress.sinceMs = nowMs;
+    bool moved = false;
+    bool heard = false, unheard = false;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->wormholes.empty()) continue;
+      const bool open = container->takesNewConnections();
+      if (first)
+      {
+        // The copies that this master found were started long ago, or a
+        // failover would send them all through the slow start again.
+        for (ContainerView::IngressShare& share : container->ingressShares) share.factor = ProdigyIngressFactor::neutral;
+        container->ingressOpenSinceMs.reset();
+        if (container->state != ContainerState::none && container->state != ContainerState::planned &&
+            container->state != ContainerState::scheduled)
+          container->ingressOpenSinceMs = nowMs - int64_t(ProdigyIngressBalance::slowStartMs);
+      }
+      else if (open != container->ingressOpen)
+      {
+        moved = true;
+        if (open) container->ingressOpenSinceMs = nowMs;
+      }
+      container->ingressOpen = open;
+      if (!ingress.heard && container->ingressOpenSinceMs)
+        for (const ContainerView::IngressShare& share : container->matchIngressShares())
+          (share.reportedAtMs != 0 && nowMs - share.reportedAtMs <= IngressBalancer::freshMs ? heard : unheard) = true;
+    }
+    if (!ingress.heard)
+    {
+      // Until then the Neurons keep the former master's table. A weighing with
+      // only some of the loads would undo it.
+      if ((!heard || unheard) && nowMs - ingress.sinceMs < IngressBalancer::hearingMs) return;
+      ingress.heard = moved = true;
+    }
+    if ((moved || nowMs - ingress.weighedAtMs >= IngressBalancer::weighEveryMs) && weighIngress(nowMs))
+      sendIngressWeights(nowMs);
+    else if (ingress.published && ingress.table.size() > ProdigyIngressFactor::headerBytes &&
+             nowMs - ingress.sentAtMs >= IngressBalancer::repeatEveryMs)
+      sendIngressWeights(nowMs);
+  }
+
+  // Weighs the copies of every public port against each other, whatever
+  // deployment they belong to. True if the Neurons need the table.
+  bool weighIngress(int64_t nowMs)
+  {
+    struct Port
+    {
+      std::vector<ProdigyIngressLoad> loads;
+      std::vector<ContainerView::IngressShare *> shares;
+    };
+    using PortKey = std::tuple<std::array<uint8_t, 17>, uint16_t, uint8_t>; // external address, port, layer 4
+    std::map<PortKey, Port> ports;
+    ingress.weighedAtMs = nowMs;
+    // A copy that never took new connections gets no share yet, and one that
+    // is gone may have left its container ID to another.
+    const auto weighed = [](const ContainerView *container) {
+      return container != nullptr && container->ingressOpenSinceMs && container->state != ContainerState::destroyed &&
+          container->machine != nullptr && container->machine->fragment != 0 && container->fragment != 0;
+    };
+    bool anyReported = false;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (!weighed(container)) continue;
+      auto& shares = container->matchIngressShares();
+      for (uint32_t index = 0; index < shares.size(); ++index)
+      {
+        ContainerView::IngressShare& share = shares[index];
+        const IPAddress& address = wormholeSwitchboardAddress(container->wormholes[index]);
+        std::array<uint8_t, 17> bytes = {};
+        std::memcpy(bytes.data(), address.v6, 16);
+        bytes[16] = address.is6;
+        Port& port = ports[{bytes, container->wormholes[index].externalPort, share.layer4}];
+        ProdigyIngressLoad load = {};
+        load.permille = share.permille;
+        load.ageMs = uint64_t(std::max<int64_t>(nowMs - *container->ingressOpenSinceMs, 0));
+        load.previous = share.factor;
+        load.reported = share.reportedAtMs != 0;
+        load.fresh = load.reported && nowMs - share.reportedAtMs <= IngressBalancer::freshMs;
+        load.open = container->ingressOpen;
+        anyReported = anyReported || load.reported;
+        port.loads.push_back(load);
+        port.shares.push_back(&share);
+      }
+    }
+
+    // Each change makes every machine build a new ring, so a new balance waits
+    // its turn. A copy that starts or stops taking new connections does not.
+    const bool rebalance = !ingress.published || nowMs - ingress.rebalancedAtMs >= IngressBalancer::rebalanceEveryMs;
+    for (auto& [key, port] : ports)
+    {
+      // Without a report the planned weights stay, also those of a copy that
+      // leaves.
+      const bool reported = std::any_of(port.loads.begin(), port.loads.end(), [](const ProdigyIngressLoad& load) { return load.reported; });
+      const std::vector<uint16_t> factors = reported ? prodigyIngressFactors(port.loads, std::get<2>(key) == IPPROTO_TCP)
+                                                     : std::vector<uint16_t>(port.loads.size(), ProdigyIngressFactor::neutral);
+      bool changed = false, toggled = false;
+      for (size_t index = 0; index < factors.size(); ++index)
+      {
+        changed = changed || factors[index] != port.shares[index]->factor;
+        toggled = toggled || (factors[index] == 0) != (port.shares[index]->factor == 0);
+      }
+      if (!changed || (!rebalance && !toggled)) continue;
+      for (size_t index = 0; index < factors.size(); ++index) port.shares[index]->factor = factors[index];
+      if (rebalance) ingress.rebalancedAtMs = nowMs;
+    }
+
+    std::vector<ProdigyIngressFactor> rows;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (!weighed(container)) continue;
+      for (const ContainerView::IngressShare& share : container->ingressShares)
+        if (share.factor != ProdigyIngressFactor::neutral)
+          rows.push_back({container->generateContainerID(), share.containerPort, share.layer4, share.factor});
+    }
+    std::sort(rows.begin(), rows.end(), [](const ProdigyIngressFactor& lhs, const ProdigyIngressFactor& rhs) {
+      return std::tie(lhs.containerID, lhs.containerPort, lhs.layer4) < std::tie(rhs.containerID, rhs.containerPort, rhs.layer4);
+    });
+    String table = {};
+    if (!prodigyEncodeIngressFactors(rows, table))
+    {
+      basics_log("brain ingress weights not sent: %llu rows are too many\n", (unsigned long long)rows.size());
+      return false;
+    }
+    // The first table goes out even if it is empty, because a former master's
+    // may still be in use. A cluster whose copies never report gets none.
+    if (ingress.published ? table.equals(ingress.table) : !anyReported) return false;
+    ingress.table = std::move(table);
+    ingress.published = true;
+    return true;
+  }
+
+  void sendIngressWeights(int64_t nowMs)
+  {
+    ingress.sentAtMs = nowMs;
+    for (Machine *machine : machines)
+    {
+      if (!neuronControlStreamActive(machine)) continue;
+      appendNeuronIngressWeights(machine);
+      Ring::queueSend(&machine->neuron);
+    }
+  }
+
   // Bounds Brain's belief that a container is launching or running when its
   // Neuron never confirmed the start. A request that belonged to an older
   // stream is asked again on the live one; a Neuron that cannot confirm is
@@ -72563,6 +72749,11 @@ public:
             break;
           }
 
+          // The machines' clocks can differ, so the age of a load counts from
+          // its arrival here.
+          const int64_t arrivedAtMs = Time::msSinceBoot();
+          (void)containerIt->second->matchIngressShares();
+
           while (args < terminal)
           {
             if (size_t(terminal - args) < (sizeof(uint64_t) * 2))
@@ -72575,6 +72766,10 @@ public:
 
             Message::extractArg<ArgumentNature::fixed>(args, metricKey);
             Message::extractArg<ArgumentNature::fixed>(args, metricValue);
+
+            // Only the latest load counts, for the ring weights: no history,
+            // and no copy at the followers.
+            if (containerIt->second->applyIngressLoadMetric(metricKey, metricValue, arrivedAtMs)) continue;
 
             recordContainerMetric(deploymentID, containerUUID, metricKey, sampleTimeMs, static_cast<double>(metricValue));
             forwardMetricSampleToMaster(deploymentID, containerUUID, sampleTimeMs, metricKey, metricValue);

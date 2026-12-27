@@ -424,7 +424,7 @@ const ContainerTopicPairingHandover ContainerTopic = 45
 // ContainerTopicClientHandover asks a container to move its clients to other
 // copies before it stops. This SDK does not take part yet, so the Neuron never
 // asks; it accepts the topic and ignores the body.
-const ContainerTopicClientHandover ContainerTopic = 46
+const ContainerTopicClientHandover ContainerTopic = 48
 
 // CredentialKind says which delivered credential a failure report names. The
 // name is, in order: ApiCredential.Name, TlsIdentity.Name and

@@ -477,7 +477,7 @@ class ContainerTopic(IntEnum):
    # Move the clients to other copies before the stop. This SDK does not take
    # part yet, so the Neuron never asks; it accepts the topic and ignores the
    # body.
-   CLIENT_HANDOVER = 46
+   CLIENT_HANDOVER = 48
 
 
 class CredentialKind(IntEnum):

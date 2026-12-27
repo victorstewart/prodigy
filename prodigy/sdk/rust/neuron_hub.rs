@@ -1568,7 +1568,7 @@ pub enum ContainerTopic
    // Move the clients to other copies before the stop. This SDK does not take
    // part yet, so the Neuron never asks; it accepts the topic and ignores the
    // body.
-   ClientHandover = 46,
+   ClientHandover = 48,
 }
 
 impl ContainerTopic
@@ -1603,7 +1603,7 @@ impl ContainerTopic
          43 => Ok(Self::ApplicationMetrics),
          44 => Ok(Self::Panel),
          45 => Ok(Self::PairingHandover),
-         46 => Ok(Self::ClientHandover),
+         48 => Ok(Self::ClientHandover),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }

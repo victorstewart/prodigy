@@ -77,7 +77,7 @@ topic ContainerTopic.CredentialFailing = 42
 topic ContainerTopic.ApplicationMetrics = 43
 topic ContainerTopic.Panel = 44
 topic ContainerTopic.PairingHandover = 45
-topic ContainerTopic.ClientHandover = 46
+topic ContainerTopic.ClientHandover = 48
 
 abbrev pub header : ContainerTopic → (size padding : ℕ) → List ℕ
 header it size padding = little_endian 4 size ++ little_endian 2 (topic it) ++ [ padding, 8 ]

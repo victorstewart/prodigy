@@ -43,6 +43,7 @@
 #include <ebpf/common/structs.h>
 
 #include <switchboard/gateway.mac.h>
+#include <prodigy/ingress.weights.h>
 #include <prodigy/quic.cid.generator.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/base.h>
@@ -592,6 +593,23 @@ public:
         affected.push_back(wormhole->portal);
     for (auto *portal : affected) (void)generateRingForPortal(portal);
   }
+
+  // Replace the table of live shares and rebuild only the rings it changes.
+  void setIngressFactors(const std::vector<ProdigyIngressFactor>& rows)
+  {
+    IngressFactors next;
+    for (const ProdigyIngressFactor& row : rows)
+      if (row.factor != ProdigyIngressFactor::neutral)
+        next.insert_or_assign(ingressFactorKey(row.containerID, row.containerPort, row.layer4), row.factor);
+    const IngressFactors former = std::exchange(ingressFactors, std::move(next));
+    if (ingressFactors != former)
+      for (auto *portal : portals)
+        if (std::any_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *wormhole) {
+              return ingressFactorIn(former, wormhole) != ingressFactorIn(ingressFactors, wormhole);
+            })) (void)generateRingForPortal(portal);
+    ingressFactorsExpiry = std::chrono::steady_clock::now() + std::chrono::milliseconds(ingressFactorsLifetimeMs);
+    armIngressFactorsExpiry();
+  }
 private:
 
   bool wormholeAdmitsNewFlows(const switchboard_runtime::Wormhole *wormhole) const
@@ -848,10 +866,58 @@ private:
   QuicCidReconcileWake *ringRetryWake = nullptr;
   static constexpr uint32_t ringRetryMs = 5'000;
 
+  void cancelWake(QuicCidReconcileWake::Slot slot)
+  {
+    if (QuicCidReconcileWake *wake = std::exchange(this->*slot, nullptr)) wake->cancel();
+  }
+
   void cancelRoutingWakes(void)
   {
-    for (auto slot : {&Switchboard::quicCidReconcileWake, &Switchboard::ringRetryWake})
-      if (QuicCidReconcileWake *wake = std::exchange(this->*slot, nullptr)) wake->cancel();
+    for (auto slot : {&Switchboard::quicCidReconcileWake, &Switchboard::ringRetryWake}) cancelWake(slot);
+  }
+
+  // The master's live shares of new connections (prodigy/ingress.weights.h),
+  // by container, container port and protocol. They stay beside the wormholes
+  // and change only the rings, so a reset with its replay, or a key rotation
+  // that reopens a container's wormholes, builds the same rings again. The
+  // master repeats its table; without a master for this long, the rings return
+  // to the planned weights.
+  using IngressFactors = std::unordered_map<uint64_t, uint16_t>;
+  static constexpr uint32_t ingressFactorsLifetimeMs = 300'000;
+  IngressFactors ingressFactors;
+  std::chrono::steady_clock::time_point ingressFactorsExpiry;
+  QuicCidReconcileWake *ingressFactorsWake = nullptr;
+
+  static uint64_t ingressFactorKey(uint32_t containerID, uint16_t containerPort, uint8_t proto)
+  {
+    return uint64_t(containerID) << 32 | uint64_t(containerPort) << 16 | proto;
+  }
+
+  static uint16_t ingressFactorIn(const IngressFactors& factors, const switchboard_runtime::Wormhole *wormhole)
+  {
+    const auto found = factors.find(ingressFactorKey(wormhole->containerID, wormhole->port, wormhole->proto));
+    return found == factors.end() ? ProdigyIngressFactor::neutral : found->second;
+  }
+
+  void armIngressFactorsExpiry(void)
+  {
+    if (ingressFactors.empty() || ingressFactorsWake != nullptr || ringPreparationQuiescing) return;
+    ingressFactorsWake = new QuicCidReconcileWake(this, quicCidReconcileWakeLifetime,
+                                                  &Switchboard::ingressFactorsWake, &Switchboard::expireIngressFactors);
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        ingressFactorsExpiry - std::chrono::steady_clock::now()).count();
+    ingressFactorsWake->packet.setTimeoutMs(uint32_t(std::max<int64_t>(left, 0)) + 1);
+    Ring::queueTimeout(&ingressFactorsWake->packet);
+  }
+
+  void expireIngressFactors(void)
+  {
+    if (!ingressFactors.empty() && std::chrono::steady_clock::now() >= ingressFactorsExpiry)
+    {
+      basics_log("Switchboard returns to the planned ring weights: no master sent a table ifidx=%u\n", eth.ifidx);
+      setIngressFactors({});
+    }
+    armIngressFactorsExpiry();
   }
 
   // The kernel refused a ring, for want of memory for example. Nothing else
@@ -3146,6 +3212,12 @@ private:
     std::vector<uint64_t> stateFingerprints;
     endpoints.reserve(portal->wormholes.size());
     stateFingerprints.reserve(portal->wormholes.size());
+    // Machines can admit different copies for a moment. If the table leaves
+    // out all of those admitted here, the planned weights serve.
+    const bool steered = !ingressFactors.empty() &&
+        std::any_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *wormhole) {
+          return wormholeAdmitsNewFlows(wormhole) && ingressFactorIn(ingressFactors, wormhole) != 0;
+        });
     for (const auto *wormhole : portal->wormholes)
     {
       // hash() is the machine-independent Maglev identity. Owner and routing
@@ -3154,7 +3226,10 @@ private:
       // so new TCP SYNs no longer select them. A local container that has not
       // proven healthy stays out the same way.
       if (!wormholeAdmitsNewFlows(wormhole)) continue;
-      endpoints.push_back({wormhole->containerID, wormhole->weight ? wormhole->weight : 1, wormhole->hash()});
+      const uint16_t factor = steered ? ingressFactorIn(ingressFactors, wormhole) : ProdigyIngressFactor::neutral;
+      if (factor == 0) continue;
+      // Only the ratios matter, so an equal factor for all changes no slot.
+      endpoints.push_back({wormhole->containerID, uint64_t(wormhole->weight ? wormhole->weight : 1) * factor, wormhole->hash()});
       stateFingerprints.push_back(wormhole->ringStateFingerprint());
     }
     // portal->wormholes iterates in heap-address order. Canonicalize so the
@@ -3636,6 +3711,7 @@ public:
     ringPreparationQuiescing = true;
     ringWaiters.clear();
     cancelRoutingWakes();
+    cancelWake(&Switchboard::ingressFactorsWake);
     const bool preparationQuiesced = !ringPreparation || ringPreparation->quiesceForExec();
     return preparationQuiesced && quicCidReconcileWakeLifetime->pending == 0;
   }
@@ -3659,6 +3735,7 @@ public:
     ringPreparationQuiescing = true;
     ringWaiters.clear();
     cancelRoutingWakes();
+    cancelWake(&Switchboard::ingressFactorsWake);
     ringPreparation.reset();
     resetState();
   }

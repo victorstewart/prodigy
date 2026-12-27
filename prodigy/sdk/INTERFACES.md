@@ -294,7 +294,7 @@ Topic values:
 - `43`: `applicationMetrics` (offered and answered by the C++ SDK only so far; no other SDK offers it, so its Neuron never asks)
 - `44`: `panel` (asked only of an application whose plan declares `panels`; answered by the C++ SDK only so far)
 - `45`: `pairingHandover` (sent only to a container that declared it; every SDK)
-- `46`: `clientHandover` (sent only to a container that declared it, which no SDK does so far; each accepts it and ignores the body)
+- `48`: `clientHandover` (sent only to a container that declared it, which no SDK does so far; each accepts it and ignores the body)
 
 Inbound semantics for the shared frame handler:
 

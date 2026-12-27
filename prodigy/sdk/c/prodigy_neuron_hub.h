@@ -110,7 +110,7 @@ typedef enum prodigy_container_topic {
   /* Move the clients to other copies before the stop. This SDK does not take
    * part yet, so the Neuron never asks; it accepts the topic and ignores the
    * body. */
-  PRODIGY_CONTAINER_TOPIC_CLIENT_HANDOVER = 46
+  PRODIGY_CONTAINER_TOPIC_CLIENT_HANDOVER = 48
 } prodigy_container_topic;
 
 /* Which delivered credential a failure report names. The name is, in order:

@@ -439,7 +439,7 @@ enum class ContainerTopic : std::uint16_t {
   // Move the clients to other copies before the stop. This SDK does not take
   // part yet, so the Neuron never asks; it accepts the topic and ignores the
   // body.
-  clientHandover = 46,
+  clientHandover = 48,
 };
 
 // Part of a panel's file, or data the panel asked for. The application gives

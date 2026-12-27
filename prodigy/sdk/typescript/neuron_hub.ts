@@ -548,7 +548,7 @@ export const ContainerTopic =
    // Move the clients to other copies before the stop. This SDK does not take
    // part yet, so the Neuron never asks; it accepts the topic and ignores the
    // body.
-   ClientHandover: 46
+   ClientHandover: 48
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
