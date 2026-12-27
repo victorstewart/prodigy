@@ -17905,6 +17905,61 @@ static void testMovingReplicaThatFailsKeepsItsReplacementOnly(TestSuite& suite, 
 // member serves on where it is, and the next drain check moves it again. The
 // same with a newer version queued, which also ends a move not started yet.
 enum class LostReplacement { cannotStart, machineLost, cannotStartOneOfTwo, machineOfTwoLost, machineLostNewerVersion, machineOfTwoLostNewerVersion };
+// A new master sees two healthy inventory entries without the move link or queued stop.
+static void testRecoveredStatelessDrainSurplus(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'291);
+  ApplicationDeployment& deployment = h.deployment;
+  Machine *source = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(source, ApplicationLifetime::base);
+  h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  source->state = MachineState::updatingOS;
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(h.ready && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 1,
+               "recovered_stateless_drain_stops_only_the_source");
+  h.acknowledgeKills();
+  suite.expect(deployment.nHealthyBase == 1 && deployment.nDeployedBase == 1 && deployment.containers.size() == 1,
+               "recovered_stateless_drain_keeps_the_target_serving");
+}
+
+static void testRecoveredStatefulDrainSurplus(TestSuite& suite)
+{
+  GrowthFixture f(suite, StatefulWriterMode::allMasters);
+  ApplicationDeployment& deployment = *f.deployment;
+  auto *replacement = new ContainerView();
+  replacement->uuid = f.earlier[2]->uuid + 1;
+  replacement->deploymentID = deployment.plan.config.deploymentID();
+  replacement->applicationID = deployment.plan.config.applicationID;
+  replacement->machine = &f.machines[3];
+  replacement->isStateful = true;
+  replacement->lifetime = ApplicationLifetime::base;
+  replacement->state = ContainerState::healthy;
+  replacement->runtimeReady = true;
+  replacement->explicitStatefulMeshRoles = f.earlier[0]->explicitStatefulMeshRoles;
+  deployment.containers.insert(replacement);
+  deployment.containersByShardGroup.insert(0, replacement);
+  deployment.racksByShardGroup[0].insert(replacement->machine->rack);
+  f.brain.containers.insert_or_assign(replacement->uuid, replacement);
+  replacement->machine->upsertContainerIndexEntry(replacement->deploymentID, replacement);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(f.ready && f.killsQueued() == 0 && f.brain.progressContaining("no machine is leaving") == 1,
+               "recovered_store_without_a_leaving_machine_keeps_every_member");
+
+  Machine *source = f.earlier[1]->machine;
+  source->compactionDonorRetiring = true;
+  replacement->runtimeReady = false;
+  deployment.recoverAfterReboot();
+  suite.expect(f.killsQueued() == 0, "recovered_store_waits_for_the_group_to_serve");
+  replacement->runtimeReady = true;
+  deployment.recoverAfterReboot();
+  suite.expect(f.killsQueued() == 1 && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&
+                   deployment.nHealthyBase == 3 && deployment.nDeployedBase == 3,
+               "recovered_store_stops_only_the_leaving_member");
+}
+
 static void testMoveWithoutAReplacementKeepsTheMember(TestSuite& suite, LostReplacement loss)
 {
   StatelessAutoscaleHarness h(suite, uint16_t(31'260 + uint32_t(loss)));
@@ -21813,6 +21868,8 @@ static void testDeploymentAuditFixes(TestSuite& suite)
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::running); });
   expectChildScenario(suite, "moving_replica_that_fails_in_a_rollout",
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::deploying); });
+  expectChildScenario(suite, "recovered_stateless_drain_surplus", testRecoveredStatelessDrainSurplus);
+  expectChildScenario(suite, "recovered_stateful_drain_surplus", testRecoveredStatefulDrainSurplus);
   for (LostReplacement loss : {LostReplacement::cannotStart, LostReplacement::machineLost, LostReplacement::cannotStartOneOfTwo,
                                LostReplacement::machineOfTwoLost, LostReplacement::machineLostNewerVersion, LostReplacement::machineOfTwoLostNewerVersion})
     expectChildScenario(suite, "move_without_a_replacement_keeps_the_member",

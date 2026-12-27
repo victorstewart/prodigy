@@ -12743,6 +12743,60 @@ public:
            brain.deploymentIsIndexedApplicationChainMember(this);
   }
 
+  // The old master's queued stop was transient. Reconstruct one only when
+  // the entire target serves elsewhere and the source is still leaving.
+  void retireRecoveredDrainSurplus(void)
+  {
+    if (state != DeploymentState::running || !nTargetBase || nDeployedBase <= nTargetBase ||
+        previous || next || failedRemnant || !toSchedule.empty() || !waitingOnContainers.empty() ||
+        schedulingStack.execution || waitingOnCompactions || machineWaits || holdForCredentials()) return;
+    if (plan.isStateful && (statefulWorkerTopologyUpgradePending || deployingNewShardGroup ||
+        thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) ||
+        thisBrain->memberRelocation(plan.config.deploymentID()))) return;
+
+    uint32_t serving = 0;
+    Vector<uint32_t> byGroup(plan.isStateful ? nShardGroups : 0, 0);
+    Vector<ContainerView *> leaving;
+    for (ContainerView *member : containers)
+    {
+      if (!member || member->lifetime != ApplicationLifetime::base || member->state != ContainerState::healthy ||
+          member->processLost || member->recoveryHeld || member->plannedWork || !member->machine ||
+          !member->runtimeReady || !containerWormholeRoutesApplied(member) ||
+          (plan.isStateful && member->shardGroup >= nShardGroups)) continue;
+      Machine *machine = member->machine;
+      if (machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued &&
+          machine->runtimeReady && BrainBase::neuronControlStreamActive(machine))
+        leaving.push_back(member);
+      else if (prodigyMachineReadyForScheduling(machine))
+      {
+        if (machine->compactionDonorRetiring) leaving.push_back(member);
+        else
+        {
+          ++serving;
+          if (plan.isStateful) ++byGroup[member->shardGroup];
+        }
+      }
+    }
+    if (serving < nTargetBase) return;
+    for (ContainerView *source : leaving)
+    {
+      if (plan.isStateful && byGroup[source->shardGroup] < desiredReplicaCountForShardGroup(source->shardGroup)) continue;
+      releaseContainerPlacementCounts(source);
+      if (plan.isStateful) scheduleStatefulDestruction(source);
+      else
+      {
+        // Rebuilding excluded a host updating its OS. Destruction subtracts
+        // every healthy retiring member, so account for this one until then.
+        if (!recoveredStatelessContainerHostIsLive(source)) ++nHealthyBase;
+        scheduleStatelessDestruction(source);
+      }
+      schedule(nullptr);
+      return;
+    }
+    if (leaving.empty() && serving > nTargetBase)
+      thisBrain->pushSpinApplicationProgressToMothership(this, "surplus healthy members retained: no machine is leaving"_ctv);
+  }
+
   // Reconcile pending work and close target deficits after master/brain recovery.
   void recoverAfterReboot(void)
   {
@@ -13031,10 +13085,13 @@ public:
         thisBrain->pushSpinApplicationProgressToMothership(this, message);
         return;
       }
+      const std::weak_ptr<uint8_t> alive = lifetime;
       setDeploymentRunning();
+      if (alive.expired()) return;
       if (isDecommissioning())
       {
         rollForward();
+        return;
       }
     }
     // Running since an earlier term of this Brain, and idle: nothing it still
@@ -13042,7 +13099,9 @@ public:
     else if (schedulingStack.execution == nullptr && queuedSuccessorAwaitsThis())
     {
       rollForward();
+      return;
     }
+    retireRecoveredDrainSurplus();
   }
 
   // A recovered deployment whose healthy inventory is complete but whose
