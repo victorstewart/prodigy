@@ -430,10 +430,11 @@ public:
     std::memcpy(&address, parameters.private6.network.v6, 16);
     cluster = clusterOf(address);
     const bool store = parameters.shardGroup != ProdigySDK::NoShardGroup;
-    say("start=" + name + " role=" + (store ? "store" : "front") + " cluster=" + std::to_string(cluster) +
-        (store ? " group=" + std::to_string(parameters.shardGroup) : std::string()));
     if (store) serveStore();
     else serveFront();
+    // `storage` stays the same as long as the member keeps its writes.
+    say("start=" + name + " role=" + (store ? "store" : "front") + " cluster=" + std::to_string(cluster) +
+        (store ? " group=" + std::to_string(parameters.shardGroup) + " storage=" + hex(member->store.identity()) : std::string()));
     for (const ProdigyPairingFrame& pairing : parameters.subscriptionPairings) apply(pairing, true);
     for (const ProdigyPairingFrame& pairing : parameters.advertisementPairings) sayPairing("open", "to", pairing);
     if (store) armTick();

@@ -7,8 +7,8 @@ removes everything. The script asks, watches and judges.
 
     prodigy_dev_fleet_qualification.py PRODIGY MOTHERSHIP [last phase]
 
-It tells one story, and a phase needs those before it: a fleet starts as the
-cluster `home`, which serves clients. `east` and `west` join, copy its data and
+It tells one story, and a phase needs those before it: the cluster `home` runs a
+store on its own, becomes a fleet and serves clients. `east` and `west` join, copy its data and
 serve too. The store grows in all three at once. A master and then a whole site
 fail. In the end the clients move away from `home`, and it is removed. Clients
 write all the while, and at the end every write that was confirmed to a client
@@ -103,6 +103,11 @@ class Cluster:
         """Changes the connection. What is not named is as at the start."""
         delay, preference = CONNECTIONS[self.name]
         self.mothership('configureTestClusterInternet', self.name, json.dumps({'delayMs': delay, 'preference': preference, **connection}))
+
+    def stores(self):
+        """What the members of the store call the disks that they run on."""
+        logs = self.mothership('containerLogs', self.name, STORE, 262144, check=False, timeout=30)
+        return {fields(line)['storage'] for line in logs.splitlines() if 'fleet-probe start=' in line and ' storage=' in line}
 
     def copies(self):
         """{group: {member: {origin tag: (count, digest)}}}, as each member of the store said last."""
@@ -273,10 +278,10 @@ class Qualification:
             raise Failure(f'{command} failed: {done.stdout[-1000:]}{done.stderr[-1000:]}')
         return done.stdout
 
-    def deploy(self, name, plan, timeout=240):
+    def deploy(self, name, plan, target='fleet', timeout=240):
         path = self.evidence / f'{name}.json'
         path.write_text(json.dumps(plan, indent=2))
-        self.mothership('deploy', 'fleet', f'@{path}', self.image, f'--wait={timeout}', timeout=timeout + 30)
+        self.mothership('deploy', target, f'@{path}', self.image, f'--wait={timeout}', timeout=timeout + 30)
 
     def store_plan(self, grows):
         plan = json.loads(self.shell('prodigy_dev_fleet_probe_store_plan', STORE, self.architecture, CORES))
@@ -332,16 +337,22 @@ class Qualification:
     # ---- the story
 
     def home(self):
-        """A fleet of one cluster, as somebody would begin at home."""
+        """A cluster that has run on its own becomes a fleet of one, with its store."""
         home = self.fleet.clusters['home']
         self.architecture = 'aarch64' if os.uname().machine in ('aarch64', 'arm64') else 'x86_64'
         self.image = self.evidence / 'fleet-probe.zst'
         self.shell('prodigy_dev_fleet_probe_artifact', self.prodigy.parent / 'prodigy_fleet_probe_container', self.prodigy.parent, self.architecture,
                    self.evidence / 'image', self.image, timeout=600)
+        alone = self.store_plan(grows=False)
+        del alone['fleet']
+        self.deploy('store-alone', alone, 'home')
+        self.within(60, 'the store runs before there is a fleet', lambda: len(home.stores()) == 3)
+        before = home.stores()
         self.mothership('createFleet', AGGREGATE)
         self.mothership('addFleetCluster', 'home', timeout=120)
         self.within(30, 'every machine of home announces its slice', lambda: home.announces(home.slice) == home.machines)
         self.deploy('store', self.store_plan(grows=False))
+        self.within(60, 'the store goes on in the fleet with its data', lambda: home.stores() == before)
         self.deploy('front', json.loads(self.shell('prodigy_dev_fleet_probe_front_plan', FRONT, STORE, self.architecture, *CLIENTS)))
         self.within(60, 'every machine of home announces the shared prefix', lambda: home.announces(SHARED) == home.machines)
         self.write_to(0)
