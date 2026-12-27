@@ -3,14 +3,32 @@
 #include <switchboard/kernel/portal.routing.h>
 #include <switchboard/kernel/wormhole.flow.h>
 
+// Every packet with a short header reaches this point through the connection ID
+// it carries: here, or on the machine that sent it through the overlay.
+__attribute__((__always_inline__)) static inline void switchboardNoteQuicServerID(struct __sk_buff *skb,
+                                                                                  struct packet_description *packet,
+                                                                                  const struct portal_meta *portalMeta,
+                                                                                  bool isIPv6)
+{
+  __u8 firstByte = QUIC_V1_LONG_HEADER;
+  if ((portalMeta->flags & F_QUIC_PORTAL) && packet->flow.proto == IPPROTO_UDP &&
+      bpf_skb_load_bytes(skb, calc_offset(isIPv6) + sizeof(struct udphdr), &firstByte, sizeof(firstByte)) == 0 &&
+      (firstByte & QUIC_V1_LONG_HEADER) == 0)
+  {
+    packet->flags |= F_QUIC_SERVER_ID;
+  }
+}
+
 // Host ingress and same-machine public hairpins resolve owner conflicts
 // against the same pinned target set. Private claims have no portal slot.
 __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewriteLocalWormholeIPv6(struct __sk_buff *skb,
                                                                                                    struct packet_description *packet,
                                                                                                    const struct container_id *containerID,
                                                                                                    __be16 targetPort,
-                                                                                                   __u32 slot)
+                                                                                                   const struct portal_meta *portalMeta)
 {
+  const __u32 slot = portalMeta->slot;
+  switchboardNoteQuicServerID(skb, packet, portalMeta, true);
   struct portal_definition portal = {};
   if (switchboardPacketPortalDefinition(packet, true, &portal) == false ||
       switchboardLearnPublicWormholeFlowIPv6(packet, containerID, targetPort, &portal, slot) == false ||
@@ -28,8 +46,10 @@ __attribute__((__always_inline__)) static inline bool switchboardLearnAndRewrite
                                                                                                    struct packet_description *packet,
                                                                                                    struct container_id *containerID,
                                                                                                    __be16 targetPort,
-                                                                                                   __u32 slot)
+                                                                                                   const struct portal_meta *portalMeta)
 {
+  const __u32 slot = portalMeta->slot;
+  switchboardNoteQuicServerID(skb, packet, portalMeta, false);
   struct portal_definition portal = {};
   if (switchboardPacketPortalDefinition(packet, false, &portal) == false)
   {

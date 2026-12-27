@@ -381,16 +381,18 @@ void testPinnedTransaction(const std::filesystem::path& path, const ProdigyRunti
   if (!failure.empty()) std::printf("  %s\n", failure.c_str());
 }
 
-// A source runtime from before the shared affinity table prepares, and may
-// already exchange, host successors that each hold a table of their own. The
-// installed runtime must converge them on one pinned table before it adopts.
-void testHostAffinityUpgrade(const std::filesystem::path& fixtures, uint32_t ifindex, bool exchangedBySource)
+// A source runtime from before the shared affinity table, or the table of
+// connected QUIC phones, prepares, and may already exchange, host successors
+// that each hold a table of their own. The installed runtime must converge
+// them on one pinned table before it adopts.
+void testSharedHostMapUpgrade(const std::filesystem::path& fixtures, uint32_t ifindex, bool exchangedBySource)
 {
   using namespace ProdigyRuntimeBPFUpgrade;
-  String before, after, failure, affinityPin;
+  String before, after, failure, affinityPin, phonesPin;
   before.assign((fixtures / "host_affinity_fixture.before.ebpf.o").c_str());
   after.assign((fixtures / "host_affinity_fixture.after.ebpf.o").c_str());
   switchboardHostAffinityPinPath(affinityPin, ifindex);
+  switchboardQuicFlowPinPath(phonesPin, ifindex);
   Journal journal;
   journal.clusterUUID = 0xc1;
   journal.operationID = exchangedBySource ? 0xaf2 : 0xaf1;
@@ -400,7 +402,7 @@ void testHostAffinityUpgrade(const std::filesystem::path& fixtures, uint32_t ifi
   constexpr const char *names[] = {"bal_ingress", "host_ingress", "host_egress"};
   constexpr ProdigyRuntimeBPFAttachKind kinds[] = {ProdigyRuntimeBPFAttachKind::xdp, ProdigyRuntimeBPFAttachKind::tcxIngress,
                                                    ProdigyRuntimeBPFAttachKind::tcxEgress};
-  // The list the source runtime knows: the new table is not in it.
+  // The list the source runtime knows: the new tables are not in it.
   static constexpr const char *sourceShared[] = {"white_replies", "wh_targets", "wh_flows", "wh_pending", "ct_tcp_flows"};
   BPFProgram predecessors[3];
   bpf_link *links[3] = {};
@@ -428,24 +430,32 @@ void testHostAffinityUpgrade(const std::filesystem::path& fixtures, uint32_t ifi
   kernel.persistJournal = [](const Journal&, String&) { return true; };
   if (exchangedBySource) ready = ready && prodigyApplyRuntimeBPFHandoff(journal, kernel, failure) == Outcome::successor;
   bool split = false;
-  expect(ready && journal.valid() && hostAffinitySplit(journal, split, failure) && split,
+  expect(ready && journal.valid() && hostMapsSplit(journal, split, failure) && split,
          "source_runtime_hands_over_separate_affinity_tables");
-  expect(ready && shareHostAffinity(journal, [&](uint8_t) { return after; }, kernel, failure) &&
-             hostAffinitySplit(journal, split, failure) && !split &&
+  expect(ready && shareHostMaps(journal, [&](uint8_t) { return after; }, kernel, failure) &&
+             hostMapsSplit(journal, split, failure) && !split &&
              prodigyRecoverRuntimeBPFHandoff(journal, true, kernel, failure) == Outcome::successor,
          exchangedBySource ? "exchanged_host_hooks_converge_on_one_affinity_table"
                            : "prepared_host_hooks_converge_on_one_affinity_table");
-  std::set<uint32_t> tables;
+  std::set<uint32_t> tables, phones;
   for (const auto& hook : journal.hooks)
   {
     uint32_t id = 0;
-    if (kernel.attached(hook) == hook.successorProgramID && hostAffinityID(journal.operationID, hook.successorProgramID, id)) tables.insert(id);
+    if (kernel.attached(hook) == hook.successorProgramID && programMapID(journal.operationID, hook.successorProgramID, switchboardHostAffinityMapName, id)) tables.insert(id);
     else tables.insert(0);
+    if (hook.object != 0) phones.insert(programMapID(journal.operationID, hook.successorProgramID, switchboardQuicFlowMapName, id) ? id : 0);
   }
   const int pin = bpf_obj_get(affinityPin.c_str());
   expect(tables.size() == 1 && *tables.begin() != 0 && *tables.begin() == switchboardKernelMapID(pin),
          "every_attached_host_hook_uses_the_pinned_affinity_table");
   if (pin >= 0) ::close(pin);
+  bpf_map_info table = {};
+  __u32 bytes = sizeof(table);
+  const int phonesFD = bpf_obj_get(phonesPin.c_str());
+  expect(phonesFD >= 0 && bpf_map_get_info_by_fd(phonesFD, &table, &bytes) == 0 && phones.size() == 1 && *phones.begin() == table.id &&
+             table.max_entries == switchboardQuicFlowEntries(),
+         "both_attached_tcx_hooks_use_the_machines_table_of_phones");
+  if (phonesFD >= 0) ::close(phonesFD);
   expect(prodigyRecoverRuntimeBPFHandoff(journal, false, kernel, failure) == Outcome::predecessor,
          "the_source_bundle_still_rolls_back");
   if (!failure.empty()) std::printf("  %s\n", failure.c_str());
@@ -453,6 +463,7 @@ void testHostAffinityUpgrade(const std::filesystem::path& fixtures, uint32_t ifi
     if (link) bpf_link__destroy(link);
   (void)bpf_xdp_attach(int(ifindex), -1, XDP_FLAGS_SKB_MODE, nullptr);
   (void)::unlink(affinityPin.c_str());
+  (void)::unlink(phonesPin.c_str());
   expect(sweep(0, failure), "affinity_upgrade_releases_its_pins");
 }
 
@@ -644,8 +655,8 @@ int main(void)
 
   const auto fixtures = path.parent_path();
   (void)bpf_xdp_attach(int(veth), -1, XDP_FLAGS_SKB_MODE, nullptr);
-  testHostAffinityUpgrade(fixtures, veth, false);
-  testHostAffinityUpgrade(fixtures, veth, true);
+  testSharedHostMapUpgrade(fixtures, veth, false);
+  testSharedHostMapUpgrade(fixtures, veth, true);
   testRuntimeObjects(fixtures.parent_path());
   testStateCopyUnderLoad((fixtures / "runtime_bpf_layout_fixture.v0.ebpf.o").c_str(),
                          (fixtures / "runtime_bpf_layout_fixture.v1.ebpf.o").c_str());

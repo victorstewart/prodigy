@@ -16,6 +16,8 @@
 //     after the swap);
 //   - a map the predecessor lacks starts empty; a new shared map must be the
 //     host interface's pinned instance, which the first successor creates;
+//   - wh_quic is always the host interface's pinned instance, because an older
+//     runtime gave each program a small one of its own;
 //   - global data (.rodata, .data, .bss) is the successor's own.
 // A refused conversion, or any layout change to a shared pinned map, fails
 // with a named reason before anything is attached.
@@ -143,11 +145,20 @@ inline bool switchboardLoadRuntimeBPFSuccessor(String objectPath, String program
   std::vector<ProdigyBPFMapLayout> target;
   const bool loaded = candidate->load(objectPath, programName, [&](struct bpf_object *object, Vector<int>& retained) {
     switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
-    if (!prodigyDescribeBPFObjectMaps(object, target, failure) ||
-        !prodigyClassifyRuntimeBPFObjectChange(source, target, shared, change, failure)) return;
+    if (!prodigyDescribeBPFObjectMaps(object, target, failure)) return;
+    // This map's size is the machine's, not the object's.
+    const auto isQuic = [](const ProdigyBPFMapLayout& map) { return map.name == switchboardQuicFlowMapName; };
+    const auto liveQuic = std::find_if(source.begin(), source.end(), isQuic), nextQuic = std::find_if(target.begin(), target.end(), isQuic);
+    if (liveQuic != source.end() && nextQuic != target.end()) nextQuic->maxEntries = liveQuic->maxEntries;
+    if (!prodigyClassifyRuntimeBPFObjectChange(source, target, shared, change, failure)) return;
     for (size_t i = 0; i < change.maps.size(); ++i)
     {
       const auto& plan = change.maps[i];
+      if (hostIfindex && plan.name == switchboardQuicFlowMapName)
+      {
+        switchboardProvideQuicFlowMap(object, hostIfindex, retained);
+        continue;
+      }
       if (plan.added)
       {
         if (hostIfindex && plan.name == switchboardHostAffinityMapName &&
@@ -185,6 +196,12 @@ inline bool switchboardLoadRuntimeBPFSuccessor(String objectPath, String program
   if (!mapIDsForProgram(candidate->prog_fd, mapIDs, failure)) return false;
   for (const auto& plan : change.maps)
   {
+    if (plan.name == switchboardQuicFlowMapName)
+    {
+      // Programs that do not share this table still carry every flow.
+      if (hostIfindex) (void)switchboardPinQuicFlowMap(candidate.get(), hostIfindex);
+      continue;
+    }
     if (!plan.added || std::find(std::begin(shared), std::end(shared), plan.name) == std::end(shared)) continue;
     auto *map = bpf_object__find_map_by_name(candidate->obj, plan.name.c_str());
     const uint32_t id = map ? switchboardKernelMapID(bpf_map__fd(map)) : 0;

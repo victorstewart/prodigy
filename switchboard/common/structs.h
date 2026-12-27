@@ -149,6 +149,9 @@ struct switchboard_wormhole_flow {
   // wh_pending rows from older releases are retired, never accepted, when it
   // is nonzero.
   __u8 reserved_admission_profile;
+  // On a pending UDP row, SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED. Zero in
+  // rows of older releases, which ignore it. The name is part of the pinned
+  // layout.
   __u8 reserved;
   // Retired cross-cluster admission identity. Kept only so pinned flow maps
   // retain their value size across zero-downtime upgrades; always zero.
@@ -180,6 +183,30 @@ SWITCHBOARD_STATIC_ASSERT(__builtin_offsetof(struct switchboard_wormhole_flow, t
                           "switchboard_wormhole_flow transition offset changed");
 SWITCHBOARD_STATIC_ASSERT(sizeof(struct switchboard_wormhole_flow) == 112,
                           "switchboard_wormhole_flow pinned layout changed");
+
+// The owner sent this pending row's client a connection ID and the client used
+// it, which an unanswered or spoofed first packet cannot do.
+#define SWITCHBOARD_WORMHOLE_FLOW_QUIC_CONNECTED 1
+
+enum {
+  SWITCHBOARD_QUIC_FLOW_CONTAINER_EGRESS = 1,
+  SWITCHBOARD_QUIC_FLOW_CONTAINER_INGRESS = 2,
+  SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS = 3,
+};
+
+// The owner of a connected QUIC phone's address, in wh_quic. The key and the
+// owner's current exposure hold the rest of what a pending row repeats. A
+// machine keeps one row per connected phone, and the kernel allocates exactly
+// 128 bytes for one of this size.
+struct switchboard_quic_flow {
+  __u64 expiresAtNs;
+  __u64 endpoint_generation; // as in switchboard_wormhole_egress_binding.flow4, zero for IPv6
+  __u8 container[5];
+  __u8 programs; // SWITCHBOARD_QUIC_FLOW_*: which of the container's programs have used this row
+  __u16 reserved;
+};
+
+SWITCHBOARD_STATIC_ASSERT(sizeof(struct switchboard_quic_flow) == 24, "switchboard_quic_flow pinned layout changed");
 
 static inline __u64 switchboardWormholeFlowTransition(__u32 phase, __be32 expectedAck)
 {

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <bit>
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <cerrno>
@@ -27,6 +29,20 @@ static constexpr uint32_t switchboardDevelopmentWhiteholeMapEntries = 4096;
 // The three host hooks agree on a TCP connection's target through this one
 // table: XDP and both TCX programs of a machine hold the same instance.
 static constexpr const char *switchboardHostAffinityMapName = "host_affinity";
+
+// The machine's one table of connected QUIC phones, which host and container
+// programs share.
+static constexpr const char *switchboardQuicFlowMapName = "wh_quic";
+
+// A connected phone costs its app server about 16 KiB, so this many rows are
+// enough for every phone the machine can hold. The kernel sets aside 16 bytes
+// for each possible row, 0.1 to 0.2% of the machine's memory, and 128 bytes for
+// each row in use: 4,194,304 rows on a 64 GiB machine, 64 MiB when empty and
+// 235 MiB with 1.4 million phones.
+static constexpr uint32_t switchboardQuicFlowEntriesFor(uint64_t memoryBytes)
+{
+  return uint32_t(std::bit_ceil(std::clamp<uint64_t>(memoryBytes / 16'384, 1u << 16, 1u << 24)));
+}
 
 static inline void switchboardConfigureDevelopmentWhiteholeMapAllocation(struct bpf_object *object)
 {
@@ -116,6 +132,8 @@ struct SwitchboardWormholeFlowMapGCCursor {
 struct SwitchboardWormholeFlowGCCursor {
   SwitchboardWormholeFlowMapGCCursor established = {};
   SwitchboardWormholeFlowMapGCCursor pending = {};
+  SwitchboardWormholeFlowMapGCCursor quic = {};
+  uint64_t quicPassStartedNs = 0;
 };
 
 static inline bool switchboardPortalDefinitionEquals(const portal_definition& lhs, const portal_definition& rhs)
@@ -204,6 +222,11 @@ static inline void switchboardWormholePendingFlowPinPath(String& path, uint32_t 
   path.snprintf<"/sys/fs/bpf/prodigy_wormhole_pending_flows_{itoa}"_ctv>(ifindex);
 }
 
+static inline void switchboardQuicFlowPinPath(String& path, uint32_t ifindex)
+{
+  path.snprintf<"/sys/fs/bpf/prodigy_quic_flows_{itoa}"_ctv>(ifindex);
+}
+
 static inline void switchboardWormholeTargetPinPathAt(String& path, StringType auto&& root, uint32_t ifindex)
 {
   path.snprintf<"{}/prodigy_wormhole_targets_{itoa}"_ctv>(root, ifindex);
@@ -280,13 +303,14 @@ class SwitchboardWormholeFlowGCPinnedMaps {
     }
   };
 
-  Map established, pending;
+  Map established, pending, quic;
 
 public:
   explicit SwitchboardWormholeFlowGCPinnedMaps(uint32_t ifindex)
   {
     switchboardWormholeFlowPinPath(established.path, ifindex);
     switchboardWormholePendingFlowPinPath(pending.path, ifindex);
+    switchboardQuicFlowPinPath(quic.path, ifindex);
   }
   SwitchboardWormholeFlowGCPinnedMaps(const SwitchboardWormholeFlowGCPinnedMaps&) = delete;
   SwitchboardWormholeFlowGCPinnedMaps& operator=(const SwitchboardWormholeFlowGCPinnedMaps&) = delete;
@@ -296,6 +320,7 @@ public:
   {
     established.release();
     pending.release();
+    quic.release();
   }
 
   template <typename Name, typename Callback>
@@ -304,6 +329,7 @@ public:
     Map *map = nullptr;
     if (name.equal("wh_flows"_ctv)) map = &established;
     else if (name.equal("wh_pending"_ctv)) map = &pending;
+    else if (name.equal("wh_quic"_ctv)) map = &quic;
     bool changed = false;
     const int fd = map ? map->verifiedFD(validator, changed) : -1;
     callback(fd, changed);
@@ -345,6 +371,18 @@ static inline bool switchboardWormholePendingFlowMapCompatibleFD(int fd)
          info.key_size == sizeof(switchboard_wormhole_flow_key) &&
          info.value_size == sizeof(switchboard_wormhole_flow) &&
          info.max_entries == WORMHOLE_PENDING_FLOW_MAX_ENTRIES;
+}
+
+static inline bool switchboardQuicFlowMapCompatibleFD(int fd)
+{
+  // The size is the machine's own.
+  struct bpf_map_info info = {};
+  __u32 bytes = sizeof(info);
+  return fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &bytes) == 0 &&
+         info.type == BPF_MAP_TYPE_HASH &&
+         info.key_size == sizeof(switchboard_wormhole_flow_key) &&
+         info.value_size == sizeof(switchboard_quic_flow) &&
+         info.map_flags == BPF_F_NO_PREALLOC;
 }
 
 static inline bool switchboardWormholeTargetMapCompatibleFD(int fd)
@@ -400,7 +438,7 @@ static inline bool switchboardProgramHasCompatibleWormholeFlowMaps(Program *prog
   return established && pending;
 }
 
-template <typename Program>
+template <typename Row, typename Program>
 static inline bool switchboardCleanupExpiredWormholeFlowMap(Program *program,
                                                              const char *mapName,
                                                              bool (*compatible)(int),
@@ -417,7 +455,7 @@ static inline bool switchboardCleanupExpiredWormholeFlowMap(Program *program,
     }
 
     static thread_local std::array<switchboard_wormhole_flow_key, WORMHOLE_FLOW_GC_BATCH_SIZE> keys = {};
-    static thread_local std::array<switchboard_wormhole_flow, WORMHOLE_FLOW_GC_BATCH_SIZE> values = {};
+    static thread_local std::array<Row, WORMHOLE_FLOW_GC_BATCH_SIZE> values = {};
     switchboard_wormhole_flow_key nextBatch = {};
     __u32 count = WORMHOLE_FLOW_GC_BATCH_SIZE;
     errno = 0;
@@ -436,7 +474,7 @@ static inline bool switchboardCleanupExpiredWormholeFlowMap(Program *program,
     {
       if (cursor.deferredExpired)
       {
-        switchboard_wormhole_flow current = {};
+        Row current = {};
         if (bpf_map_lookup_elem(mapFD, &cursor.deferred, &current) == 0 && current.expiresAtNs <= reclaimBeforeNs)
         {
           deleted += bpf_map_delete_elem(mapFD, &cursor.deferred) == 0 ? 1u : 0u;
@@ -449,7 +487,7 @@ static inline bool switchboardCleanupExpiredWormholeFlowMap(Program *program,
 
     if (cursor.deferredExpired)
     {
-      switchboard_wormhole_flow current = {};
+      Row current = {};
       if (bpf_map_lookup_elem(mapFD, &cursor.deferred, &current) == 0 && current.expiresAtNs <= reclaimBeforeNs)
       {
         deleted += bpf_map_delete_elem(mapFD, &cursor.deferred) == 0 ? 1u : 0u;
@@ -472,7 +510,7 @@ static inline bool switchboardCleanupExpiredWormholeFlowMap(Program *program,
       }
       else
       {
-        switchboard_wormhole_flow current = {};
+        Row current = {};
         if (bpf_map_lookup_elem(mapFD, &keys[index], &current) == 0 && current.expiresAtNs <= reclaimBeforeNs)
         {
           deleted += bpf_map_delete_elem(mapFD, &keys[index]) == 0 ? 1u : 0u;
@@ -510,18 +548,31 @@ static inline bool switchboardCleanupExpiredWormholeFlows(Program *program,
                                        : 0;
 
   uint32_t deleted = 0;
-  bool establishedCleaned = switchboardCleanupExpiredWormholeFlowMap(program,
+  bool establishedCleaned = switchboardCleanupExpiredWormholeFlowMap<switchboard_wormhole_flow>(program,
                                                                       "wh_flows",
                                                                       switchboardWormholeEstablishedFlowMapCompatibleFD,
                                                                       reclaimBeforeNs,
                                                                       cursor.established,
                                                                       deleted);
-  bool pendingCleaned = switchboardCleanupExpiredWormholeFlowMap(program,
+  bool pendingCleaned = switchboardCleanupExpiredWormholeFlowMap<switchboard_wormhole_flow>(program,
                                                                   "wh_pending",
                                                                   switchboardWormholePendingFlowMapCompatibleFD,
                                                                   reclaimBeforeNs,
                                                                   cursor.pending,
                                                                   deleted);
+  // This table holds millions of rows and most outlive many passes, so a pass
+  // over it rests until the next is due.
+  if (cursor.quic.active || cursor.quicPassStartedNs == 0 || nowNs - cursor.quicPassStartedNs >= WORMHOLE_QUIC_FLOW_GC_PASS_NS)
+  {
+    if (!cursor.quic.active) cursor.quicPassStartedNs = nowNs;
+    // A machine whose programs predate the table has none.
+    (void)switchboardCleanupExpiredWormholeFlowMap<switchboard_quic_flow>(program,
+                                                                         switchboardQuicFlowMapName,
+                                                                         switchboardQuicFlowMapCompatibleFD,
+                                                                         reclaimBeforeNs,
+                                                                         cursor.quic,
+                                                                         deleted);
+  }
 
   if (deletedCount)
   {
@@ -745,6 +796,66 @@ static inline bool switchboardReusePinnedHostAffinity(struct bpf_object *obj, ui
                                           inner_map_fds, switchboardHostAffinityMapCompatibleFD);
 }
 
+static inline uint32_t switchboardQuicFlowEntries(void)
+{
+  const char *devMode = std::getenv("PRODIGY_DEV_MODE");
+  if (devMode && std::strcmp(devMode, "1") == 0) return switchboardDevelopmentWhiteholeMapEntries;
+  const long pages = ::sysconf(_SC_PHYS_PAGES), pageBytes = ::sysconf(_SC_PAGESIZE);
+  return switchboardQuicFlowEntriesFor(pages > 0 && pageBytes > 0 ? uint64_t(pages) * uint64_t(pageBytes) : 0);
+}
+
+// Hands an object the machine's table. Without a pinned one, or in an object
+// that has no such map, the program works with what it has.
+static inline bool switchboardReusePinnedQuicFlowMap(struct bpf_object *obj, uint32_t ifindex, Vector<int>& inner_map_fds)
+{
+  String path = {};
+  switchboardQuicFlowPinPath(path, ifindex);
+  const int fd = bpf_obj_get(path.c_str());
+  if (fd < 0 || obj == nullptr || bpf_object__find_map_by_name(obj, switchboardQuicFlowMapName) == nullptr)
+  {
+    if (fd >= 0) ::close(fd);
+    return false;
+  }
+  ::close(fd);
+  return switchboardReusePinnedProgramMap(obj, ifindex, switchboardQuicFlowMapName, switchboardQuicFlowPinPath, inner_map_fds,
+                                          switchboardQuicFlowMapCompatibleFD);
+}
+
+// For a host program, whose table becomes the machine's when none is pinned.
+// The caller pins it with switchboardPinQuicFlowMap once the object is loaded.
+static inline void switchboardProvideQuicFlowMap(struct bpf_object *obj, uint32_t ifindex, Vector<int>& inner_map_fds)
+{
+  if (switchboardReusePinnedQuicFlowMap(obj, ifindex, inner_map_fds)) return;
+  struct bpf_map *map = obj ? bpf_object__find_map_by_name(obj, switchboardQuicFlowMapName) : nullptr;
+  if (map && bpf_map__set_max_entries(map, switchboardQuicFlowEntries()) != 0)
+  {
+    basics_log("Switchboard could not size %s ifidx=%u errno=%d\n", switchboardQuicFlowMapName, ifindex, errno);
+  }
+}
+
+// Pins the program's table unless the machine has one. A program loaded by a
+// release that did not know the table holds a private one of the declared
+// size, which must not become the machine's.
+template <typename Program>
+static inline bool switchboardPinQuicFlowMap(Program *program, uint32_t ifindex)
+{
+  if (program == nullptr || ifindex == 0) return false;
+  String path = {};
+  switchboardQuicFlowPinPath(path, ifindex);
+  const int pinned = bpf_obj_get(path.c_str());
+  const bool usable = switchboardQuicFlowMapCompatibleFD(pinned);
+  if (pinned >= 0) ::close(pinned);
+  if (usable) return switchboardProgramUsesPinnedMap(program, ifindex, switchboardQuicFlowMapName, switchboardQuicFlowPinPath);
+  bool sized = false;
+  program->openMap(String(switchboardQuicFlowMapName), [&](int fd) -> void {
+    struct bpf_map_info info = {};
+    __u32 bytes = sizeof(info);
+    sized = switchboardQuicFlowMapCompatibleFD(fd) && bpf_map_get_info_by_fd(fd, &info, &bytes) == 0 &&
+            info.max_entries == switchboardQuicFlowEntries();
+  });
+  return sized && switchboardPinProgramMap(program, ifindex, switchboardQuicFlowMapName, switchboardQuicFlowPinPath);
+}
+
 template <typename Program>
 static inline bool switchboardProgramUsesPinnedWormholeTargets(Program *program, uint32_t ifindex)
 {
@@ -772,6 +883,8 @@ template <typename Program>
 static inline bool switchboardPinWormholeFlowMaps(Program *program, uint32_t ifindex)
 {
   if (!switchboardProgramHasCompatibleWormholeFlowMaps(program)) return false;
+  // Programs that do not share this table still carry every flow.
+  (void)switchboardPinQuicFlowMap(program, ifindex);
   bool compatible = false;
   program->openMap("wh_targets"_ctv, [&](int fd) { compatible = switchboardWormholeTargetMapCompatibleFD(fd); });
   return compatible &&
@@ -793,6 +906,7 @@ static inline bool switchboardReusePinnedWormholeFlowMaps(struct bpf_object *obj
   {
     return false;
   }
+  (void)switchboardReusePinnedQuicFlowMap(obj, ifindex, inner_map_fds);
   return switchboardReusePinnedProgramMap(obj, ifindex, "wh_targets", switchboardWormholeTargetPinPath, inner_map_fds,
                                            switchboardWormholeTargetMapCompatibleFD) &&
          switchboardReusePinnedProgramMap(obj, ifindex, "wh_flows", switchboardWormholeFlowPinPath, inner_map_fds) &&
