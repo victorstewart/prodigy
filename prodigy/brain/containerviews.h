@@ -149,26 +149,71 @@ public:
   // Restored from the revision-bound desired bytes, never from a terminal ACK.
   uint64_t replacementTCPDrain = 0;
   bytell_hash_map<uint32_t, uint64_t> replacementTCPRouterAcks;
-  // Brain-local: when this Brain first drove the drain, and which router
-  // control streams it renewed after the withdrawal bound, and when.
+  // Brain-local: since when some router has not confirmed the drain on its
+  // current control stream, zero once all have, and which router control
+  // streams this Brain renewed after the withdrawal bound, and when.
   struct ReplacementTCPRouterRenewal
   {
     uint64_t generation = 0;
     int64_t atMs = 0;
   };
-  int64_t replacementTCPDrainStartedAtMs = 0;
+  int64_t replacementTCPUnconfirmedSinceMs = 0;
   bytell_hash_map<uint32_t, ReplacementTCPRouterRenewal> replacementTCPRouterRenewals;
   uint64_t replacementTCPStopGeneration = 0;
   int64_t replacementTCPStopSentAtMs = 0;
   // Since when the owner's Neuron has not answered, on one stream.
   int64_t replacementTCPStopUnansweredSinceMs = 0;
   bool replacementTCPStopSent = false;
+  // What this Brain knows about one drain ends with it.
+  void forgetReplacementProgress(void)
+  {
+    replacementTCPRouterAcks.clear();
+    replacementTCPRouterRenewals.clear();
+    replacementTCPUnconfirmedSinceMs = 0;
+    replacementTCPStopGeneration = 0;
+    replacementTCPStopSent = false;
+    replacementDrainInherited = false;
+    clientHandover = {};
+    replacementSuccessorMissingSinceMs = 0;
+  }
   // The successor was lost before the stop: the restore marker is out and
   // the source returns to the rings once every router confirms it. Restored
   // from the revision-bound desired bytes like replacementTCPDrain.
   bool replacementRestoring = false;
   // Brain-local: the restore passed its bound while nothing else served.
   bool replacementRestoreHeld = false;
+  // Brain-local: another Brain began this drain, or its restore.
+  bool replacementDrainInherited = false;
+  // Brain-local: how far the source's clients are on their way to the copies
+  // that succeed it. That follows the withdrawal and comes before the stop
+  // (NeuronTopic::clientHandover). A promoted master learns it again from the
+  // source's Neuron, which keeps the clock.
+  struct ClientHandover
+  {
+    enum class Phase : uint8_t {
+      // Its Neuron has not said whether it takes part.
+      unknown = 0,
+      // It takes part, and as many copies hand over as can receive.
+      waits,
+      runs,
+      // Finished, out of time, or nothing to do: the stop may follow.
+      ended
+    };
+    Phase phase = Phase::unknown;
+    int64_t phaseSinceMs = 0;
+    uint64_t askedGeneration = 0;
+    int64_t askedAtMs = 0;
+    uint32_t remaining = 0;
+
+    // It has clients to move, now or once it is its turn.
+    bool active(void) const { return phase == Phase::waits || phase == Phase::runs; }
+  } clientHandover;
+  // Since when no successor covers a source that hands its clients over.
+  int64_t replacementSuccessorMissingSinceMs = 0;
+  // The source takes part in client handovers, so that its retirement takes
+  // minutes. The operation that retires it still ends only with it, but holds
+  // back nothing else for it (ApplicationDeployment::schedulerAwaitsContainers).
+  bool handsClientsOver = false;
   // Brain-local: after a restore, the successor deployment this source
   // still waits on; the drain starts again once it covers every endpoint.
   uint64_t replacementAwaitingSuccessor = 0;

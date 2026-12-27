@@ -70996,7 +70996,12 @@ int main(void)
     testReplacementDrainSurvivesTakeover(suite);
     testReplacementDrainEndsWhenTheMachineLostTheSource(suite);
     testPlannedStopDrainsBehindOwnDeployment(suite);
-    testPlannedStopDrainEndsWhenDeploymentIsRemoved(suite);
+    for (const bool handsClientsOver : {false, true}) testPlannedStopDrainEndsWhenDeploymentIsRemoved(suite, handsClientsOver);
+    testClientHandoverComesBeforeTheStop(suite);
+    testClientHandoverOutlivesLostStreams(suite);
+    testClientHandoverSurvivesTakeover(suite);
+    testClientHandoverPace(suite);
+    testReplayBringsADrainingSourceBack(suite);
     testContainerHealthyWaitsForTCPListeners(suite);
     testLocalIngressAdmissionFollowsHealth(suite);
     std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));

@@ -198,6 +198,8 @@ public:
   Mesh meshStorage = {};
   uint32_t recordLimit = UINT32_MAX;
   uint32_t containerRecordLimit() const override { return recordLimit; }
+  bool drainsPlannedStops = false;
+  bool replacementTCPHasSuccessor(ContainerView *) override { return drainsPlannedStops; }
   Vector<uint128_t> lostTaskAttempts = {};
   void noteTaskAttemptTerminal(ApplicationDeployment *, ContainerView *container, const TaskTermination& termination) override
   {
@@ -15793,7 +15795,9 @@ public:
   }
 
   // A recovered, healthy instance as Neuron inventory reports it.
-  ContainerView *seedHealthy(Machine *machine, ApplicationLifetime lifetime)
+  ContainerView *seedHealthy(Machine *machine, ApplicationLifetime lifetime) { return seedHealthy(deployment, machine, lifetime); }
+
+  ContainerView *seedHealthy(ApplicationDeployment& deployment, Machine *machine, ApplicationLifetime lifetime)
   {
     ContainerView *container = new ContainerView();
     container->uuid = nextUUID++;
@@ -15917,6 +15921,23 @@ public:
       deployment.containerDestroyed(container);
     }
     return killed.size();
+  }
+
+  // Its Neuron says that a draining copy takes part in client handovers.
+  static void beginClientHandover(ContainerView *container)
+  {
+    container->handsClientsOver = true;
+    ApplicationDeployment::continueBesideClientHandover(container);
+  }
+
+  // Mirrors Brain::completeReplacementTCPRetirement for a copy that ended.
+  void endDrain(ContainerView *container)
+  {
+    brain.deployments[container->deploymentID]->destructContainer(container, false, true);
+    container->replacementTCPDrain = 0;
+    ApplicationDeployment *waiter = brain.deployments[container->destructionWaiterDeploymentID];
+    container->destructionWaiterDeploymentID = 0;
+    waiter->containerDestroyed(container);
   }
 
   ContainerView *draining(void)
@@ -17707,6 +17728,146 @@ static void testExitCrossingAKill(TestSuite& suite)
   suite.expect(h.acknowledgeKills() == 1 && h.deployment.waitingOnContainers.empty() && h.live(ApplicationLifetime::base) == 1 &&
                    serving->state == ContainerState::healthy,
                "exit_crossing_a_kill_completes_on_its_acknowledgement");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A copy that a scale-in retires hands its clients over for minutes. If more
+// copies are needed meanwhile, they start at once.
+static void testScaleUpStartsBesideACopyThatHandsOver(TestSuite& suite, bool handsOver)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'270 + handsOver));
+  h.brain.drainsPlannedStops = true;
+  ApplicationDeployment& deployment = h.deployment;
+  ContainerView *leaving = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  ContainerView *staying = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (ContainerView *container : {leaving, staying}) container->wormholes.push_back(endpoint);
+  deployment.toSchedule.push_back(deployment.planStatelessDestruction(leaving));
+  deployment.countPerMachine[leaving->machine] = deployment.countPerRack[leaving->machine->rack] = 0;
+  deployment.nDeployedBase = 1;
+  deployment.schedule(nullptr);
+  suite.expect(h.ready && leaving->state == ContainerState::aboutToDestroy && leaving->replacementTCPDrain != 0 && h.draining() == leaving,
+               "scale_in_waits_for_the_copy_that_it_drains");
+  if (handsOver) h.beginClientHandover(leaving);
+
+  deployment.nTargetBase = 2;
+  deployment.architect(nullptr, false, false, false);
+  deployment.schedule(nullptr);
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == handsOver && h.draining() == leaving &&
+                   h.liveOn(spare, ApplicationLifetime::base) == handsOver,
+               handsOver ? "scale_up_starts_beside_a_copy_that_hands_over" : "scale_up_waits_for_an_ordinary_drain");
+  if (handsOver)
+  {
+    h.markScheduledHealthy();
+    suite.expect(deployment.state == DeploymentState::running && deployment.nHealthyBase == 3 && h.draining() == leaving,
+                 "scaled_up_copy_serves_while_the_other_hands_over");
+    h.endDrain(leaving);
+    suite.expect(deployment.waitingOnContainers.empty() && deployment.state == DeploymentState::running &&
+                     deployment.nDeployedBase == 2 && deployment.nHealthyBase == 2 && h.live(ApplicationLifetime::base) == 2 &&
+                     h.queuedTopic(NeuronTopic::spinContainer) == 1 && staying->state == ContainerState::healthy,
+                 "copy_that_handed_over_leaves_exactly_the_target");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class HandoverRollout { constructive, destroyFirst, newMaster };
+
+// Each copy that a new version replaces hands its clients over for minutes.
+// A constructive rollout goes on meanwhile, so that several do it at once,
+// but it is complete, and its predecessor gone, only once all of them have
+// ended. A destroy-first rollout may need the room of the copy before.
+static void testRolloutGoesOnWhileCopiesHandOver(TestSuite& suite, HandoverRollout kind)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'272 + uint32_t(kind)));
+  h.brain.drainsPlannedStops = true;
+  ApplicationDeployment& current = h.deployment;
+  ApplicationDeployment *previous = new ApplicationDeployment();
+  current.plan.moveConstructively = kind != HandoverRollout::destroyFirst;
+  current.plan.stateless.nBase = current.nTargetBase = 2;
+  previous->plan = current.plan;
+  previous->nTargetBase = 2;
+  previous->state = DeploymentState::running;
+  const uint64_t previousID = previous->plan.config.deploymentID();
+  h.brain.deployments.insert_or_assign(previousID, previous);
+  current.plan.config.versionID += 1;
+  current.state = DeploymentState::waitingToDeploy;
+  h.brain.deployments.insert_or_assign(current.plan.config.deploymentID(), &current);
+  h.brain.deploymentsByApp.insert_or_assign(current.plan.config.applicationID, &current);
+  previous->next = &current;
+  current.previous = previous;
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (uint32_t index = 0; index < 2; ++index)
+    h.seedHealthy(*previous, h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base)->wormholes.push_back(endpoint);
+  for (uint32_t index = 0; index < 2; ++index) h.addMachine(MachineLifetime::owned, 1);
+  const auto need = [&](bool holds, const char *name) {
+    suite.expect(holds, name);
+    std::fflush(stdout);
+    if (holds == false) _exit(1);
+  };
+  const auto launches = [&] { return h.queuedTopic(NeuronTopic::spinContainer); };
+  const auto newlyDraining = [&]() -> ContainerView * {
+    for (const auto& [container, awaited] : current.waitingOnContainers)
+      if (awaited == ContainerState::destroyed && container->handsClientsOver == false) return container;
+    return nullptr;
+  };
+  const auto finished = [&] {
+    TimeoutPacket due = {};
+    due.flags = uint64_t(DeploymentTimeoutFlags::compactionsReleased);
+    current.dispatchTimeout(&due);
+    return current.state == DeploymentState::running;
+  };
+
+  previous->rollForward();
+  if (kind == HandoverRollout::destroyFirst)
+  {
+    ContainerView *first = newlyDraining();
+    need(h.ready && first != nullptr && launches() == 0, "destroy_first_rollout_begins_with_a_drain");
+    h.beginClientHandover(first);
+    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_copy_that_hands_over");
+    h.endDrain(first);
+    suite.expect(launches() == 1, "destroy_first_rollout_goes_on_once_the_copy_has_ended");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+  need(h.ready && launches() == 1 && h.markScheduledHealthy() == 1, "handover_rollout_starts_its_first_copy");
+  ContainerView *first = newlyDraining();
+  need(first != nullptr && launches() == 1, "handover_rollout_waits_until_it_knows_that_a_copy_hands_over");
+  h.beginClientHandover(first);
+  suite.expect(launches() == 2 && previous->containers.contains(first), "handover_rollout_starts_the_next_copy_meanwhile");
+  need(h.markScheduledHealthy() == 1, "handover_rollout_second_copy_serves");
+  ContainerView *second = newlyDraining();
+  need(second != nullptr && second != first, "handover_rollout_retires_the_next_copy_meanwhile");
+  if (kind == HandoverRollout::newMaster)
+  {
+    // A new master has their drains, but its scheduler never waited for them.
+    current.waitingOnContainers.clear();
+    first->handsClientsOver = false;
+    suite.expect(!finished() && first->handsClientsOver && second->handsClientsOver, "handover_rollout_of_a_new_master_finds_the_copies_that_leave");
+  }
+  else h.beginClientHandover(second);
+  suite.expect(current.state == DeploymentState::deploying && current.previous == previous && current.waitingOnContainers.size() == 2 &&
+                   current.schedulerAwaitsContainers() == false && h.brain.progressContaining("still hand their clients over") == 1,
+               "handover_rollout_is_not_complete_while_copies_hand_over");
+  suite.expect(!finished(), "handover_rollout_resumed_early_goes_on_waiting");
+  // A router is lost for long, after every copy has been routed once.
+  ContainerView *unrouted = *current.containers.begin();
+  unrouted->wormholes.push_back(endpoint);
+  unrouted->wormholeRuntimeAwaitingSinceMs = 1'000;
+  current.expireRolloutRouteWait(2'000, 1'000);
+  suite.expect(current.state == DeploymentState::deploying && h.brain.failureCount == 0, "handover_rollout_outlives_a_lost_router");
+  h.endDrain(first);
+  suite.expect(!finished() && h.brain.deployments.contains(previousID), "handover_rollout_waits_for_the_last_copy");
+  h.endDrain(second);
+  suite.expect(finished() && current.previous == nullptr && !h.brain.deployments.contains(previousID) &&
+                   current.waitingOnContainers.empty() && current.nHealthyBase == 2 && launches() == 2,
+               "handover_rollout_completes_with_the_last_copy");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -21316,6 +21477,12 @@ static void testDeploymentAuditFixes(TestSuite& suite)
     testLostDrainingPredecessorReleasesItsSuccessor(local, false);
   });
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
+  for (bool handsOver : {false, true})
+    expectChildScenario(suite, "scale_up_beside_a_client_handover",
+                        [handsOver](TestSuite& local) { testScaleUpStartsBesideACopyThatHandsOver(local, handsOver); });
+  for (HandoverRollout kind : {HandoverRollout::constructive, HandoverRollout::destroyFirst, HandoverRollout::newMaster})
+    expectChildScenario(suite, "rollout_beside_client_handovers",
+                        [kind](TestSuite& local) { testRolloutGoesOnWhileCopiesHandOver(local, kind); });
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
   expectChildScenario(suite, "canary_lifetime_restarts", testCanaryLifetimeRestartsAfterAnIgnoredExpiry);
   expectChildScenario(suite, "expired_windows_wait_for_the_authority", testExpiredWindowsWaitForTheAuthority);

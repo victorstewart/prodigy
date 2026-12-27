@@ -937,6 +937,7 @@ public:
   void notePairingHandoverAnswer(const Machine *machine, uint128_t subscriber, uint128_t retiring, bool confirmed, int64_t nowMs);
   // A subscriber is told of a pairing once the advertiser can send to it.
   static bool confirmsPairingForwarding(const Machine *machine);
+  static bool neuronHandsClientsOver(const Machine *machine);
   void askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress);
   void notePairingForwarding(const Machine *machine, uint128_t advertiser, uint128_t subscriberAddress);
   void releasePairingsAwaiting(const Machine *machine);
