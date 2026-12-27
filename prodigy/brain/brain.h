@@ -42104,7 +42104,8 @@ public:
                                           const ApplicationConfig& config, uint32_t nMore, String& selectedSlug,
                                           const MachineConfig *& selectedConfig, uint32_t *selectedCount = nullptr,
                                           uint32_t minimumMachines = 1,
-                                          const bytell_hash_map<String, uint32_t> *placementCounts = nullptr)
+                                          const bytell_hash_map<String, uint32_t> *placementCounts = nullptr,
+                                          const MachineTypePolicy& machineTypes = {})
   {
     selectedSlug.clear();
     selectedConfig = nullptr;
@@ -42141,6 +42142,7 @@ public:
     uint64_t requiredMemoryMB = uint64_t(nMore) * config.totalMemoryMB();
     uint64_t requiredStorageMB = uint64_t(nMore) * config.totalStorageMB();
 
+    size_t bestPreference = SIZE_MAX;
     uint32_t bestMachineCount = UINT32_MAX;
     uint128_t bestWasteCores = UINT64_MAX;
     uint64_t bestWasteMemoryMB = UINT64_MAX;
@@ -42148,6 +42150,7 @@ public:
 
     for (const auto& [candidateSlug, candidateConfig] : configBySlug)
     {
+      if (!machineTypes.allows(candidateSlug)) continue;
       if (config.architecture != MachineCpuArchitecture::unknown)
       {
         if (candidateConfig.cpu.architecture == MachineCpuArchitecture::unknown || candidateConfig.cpu.architecture != config.architecture)
@@ -42183,8 +42186,10 @@ public:
       uint64_t wasteMemoryMB = (uint64_t(machineCount) * candidateConfig.nMemoryMB) - requiredMemoryMB;
       uint64_t wasteStorageMB = (uint64_t(machineCount) * candidateConfig.nStorageMB) - requiredStorageMB;
 
+      const auto preference = machineTypes.preference(candidateSlug);
+      if (preference > bestPreference) continue;
       bool takeCandidate = false;
-      if (selectedConfig == nullptr)
+      if (selectedConfig == nullptr || preference < bestPreference)
       {
         takeCandidate = true;
       }
@@ -42223,6 +42228,7 @@ public:
         selectedSlug = candidateSlug;
         selectedConfig = &candidateConfig;
         if (selectedCount) *selectedCount = machineCount;
+        bestPreference = preference;
         bestMachineCount = machineCount;
         bestWasteCores = wasteCores;
         bestWasteMemoryMB = wasteMemoryMB;
@@ -42288,6 +42294,14 @@ public:
     const auto owner = deployments.find(origin.live.deploymentID());
     if (owner == deployments.end() || !owner->second ||
         !owner->second->ownsSupplyAdmission(origin.lifetime, origin.purpose, id, wake.admissionEpoch)) return false;
+    // A plan can tighten its allowed types while a reservation awaits durable receipts.
+    const auto& types = owner->second->plan.machineTypes;
+    if (!types.allowed.empty())
+    {
+      const auto *intent = findPendingAddMachinesProvisioningIntent(id);
+      if (!intent || intent->instructions.empty() || !types.allows(intent->instructions.front().cloud.schema))
+        return false;
+    }
     const bool scaling = origin.purpose != ApplicationDeployment::MachineCapacityDemand::Purpose::launch;
     if (scaling && !prodigyStatefulServingApplicationConfigEqual(origin.live, owner->second->plan.config)) return false;
     return !validateSupplyDemand(*owner->second, origin.live, origin.lifetime, origin.members, scaling);
@@ -42361,7 +42375,7 @@ public:
     const MachineConfig *selected = nullptr;
     uint32_t count = 0;
     if (!selectScaleOutMachineConfig(funded.empty() ? exhausted : funded, target, scaling ? minimum : members,
-                                     slug, selected, &count, minimum, &counts))
+                                     slug, selected, &count, minimum, &counts, deployment.plan.machineTypes))
       return MachineSupply::ineligible;
     using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
     const auto& live = deployment.plan.config;
@@ -42611,47 +42625,24 @@ public:
     ticket->deployment = deployment;
     ticket->lifetime = lifetime;
     const ApplicationConfig config = deployment->plan.config;
+    Vector<Machine *> candidates;
     for (Machine *machine : machines)
     {
-      if (machine->state == MachineState::deploying)
-      {
-        switch (lifetime)
-        {
-          case ApplicationLifetime::base:
-          case ApplicationLifetime::canary:
-            {
-              if (machine->lifetime == MachineLifetime::spot)
-              {
-                continue;
-              }
-              break;
-            }
-          case ApplicationLifetime::surge:
-            {
-              if (machine->lifetime != MachineLifetime::spot)
-              {
-                continue;
-              }
-              break;
-            }
-        }
-
-        // we need to log claims on machines otherwise it's impossible to know from one invocation of requestMachines to the next
-        // how many of the resources of previously requested machines are spoken for, and thus would have to spin up new machines for
-        // each invocation
-
-        uint32_t nFit = deployment->nFitOnMachineClaim(ticket, machine, nMore);
-
-        if (nFit > 0)
-        {
-          nMore -= nFit;
-
-          if (nMore == 0)
-          {
-            break;
-          }
-        }
-      }
+      if (machine->state != MachineState::deploying) continue;
+      if ((lifetime == ApplicationLifetime::surge) != (machine->lifetime == MachineLifetime::spot)) continue;
+      candidates.push_back(machine);
+    }
+    if (candidates.size() > 1)
+    {
+      ProdigyMachineTypeRanks ranks(deployment);
+      std::stable_sort(candidates.begin(), candidates.end(),
+                       [&](Machine *a, Machine *b) { return ranks.before(a, b); });
+    }
+    // Claims reserve capacity for subsequent requests while the machine boots.
+    for (Machine *machine : candidates)
+    {
+      nMore -= deployment->nFitOnMachineClaim(ticket, machine, nMore);
+      if (!nMore) break;
     }
 
     if (nMore > 0 && containerRecordRoom() == 0)

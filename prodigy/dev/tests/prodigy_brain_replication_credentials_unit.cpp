@@ -8094,6 +8094,23 @@ static void testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTic
   machineA.claims.clear();
   machineB.claims.clear();
   machineC.claims.clear();
+
+  // Deliberately prefer the last candidate in the original traversal.
+  Vector<Machine *> order;
+  for (auto *machine : brain.machines) order.push_back(machine);
+  ApplicationDeployment ranked = {};
+  seedStatefulDeployRequestPlan(ranked.plan, 62'004);
+  ranked.nShardGroups = 1;
+  ranked.nTargetBase = 3;
+  ranked.plan.machineTypes.allowed.push_back(order[1]->slug);
+  ranked.plan.machineTypes.allowed.push_back(order[2]->slug);
+  ranked.plan.machineTypes.preferred.push_back(order[2]->slug);
+  MachineTicket single = {};
+  single.shardGroups.push_back(0);
+  brain.requestMachines(&single, &ranked, ApplicationLifetime::base, 1);
+  suite.expect(order[0]->claims.empty() && order[1]->claims.empty() && order[2]->claims.size() == 1,
+               "managed_demand_claim_prefers_allowed_machine");
+  for (auto *machine : order) machine->claims.clear();
   delete ticket.coro;
 
   brain.machinesByUUID.erase(machineA.uuid);
@@ -8150,7 +8167,8 @@ static void testScaleOutRequiresWholeMembers(TestSuite& suite)
 
 enum class ManagedReceiptCut {
   immediate, backpressure, backpressureDeposed, failed, superseded, lostAuthority, replacedDelegate,
-  attemptAck, attemptFailed, staleEpoch, canceled, changedDemand, explicitFailure
+  preferred, fallback, allowedOnly,
+  attemptAck, attemptFailed, staleEpoch, canceled, changedDemand, changedAllowed, explicitFailure
 };
 
 static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
@@ -8251,6 +8269,37 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
     brain.mesh = nullptr;
   };
   schema.budget = 6;
+  if (cut == ManagedReceiptCut::preferred || cut == ManagedReceiptCut::fallback ||
+      cut == ManagedReceiptCut::allowedOnly || cut == ManagedReceiptCut::changedAllowed)
+  {
+    auto other = schema;
+    other.schema = "second"_ctv;
+    other.providerMachineType = "second-vm"_ctv;
+    other.deployable.logicalCores = 16;
+    if (cut == ManagedReceiptCut::fallback) other.budget = 2;
+    state.machineSchemas.push_back(other);
+    brain.upsertManagedMachineSchemaConfig(other);
+    if (cut != ManagedReceiptCut::changedAllowed)
+    {
+      auto& policy = deployment.plan.machineTypes;
+      if (cut == ManagedReceiptCut::allowedOnly) policy.allowed.push_back(other.schema);
+      else
+      {
+        policy.preferred.push_back(other.schema);
+        if (cut == ManagedReceiptCut::preferred) policy.preferred.push_back(state.machineSchemas.front().schema);
+      }
+      request();
+      const auto& intents = state.pendingAddMachinesProvisioningIntents;
+      const auto& expected = cut == ManagedReceiptCut::fallback ? state.machineSchemas.front().schema : other.schema;
+      suite.expect(provider.purchasePermits == 1 && intents.size() == 1 && intents.front().instructions.size() == 1 &&
+                       intents.front().instructions.front().cloud.schema == expected,
+                   cut == ManagedReceiptCut::preferred ? "managed_demand_first_funded_preference" :
+                   cut == ManagedReceiptCut::fallback ? "managed_demand_unfunded_preference_falls_back" :
+                                                        "managed_demand_excludes_cheaper_disallowed_type");
+      cleanup();
+      return;
+    }
+  }
   const bool attemptCut = cut >= ManagedReceiptCut::attemptAck;
   brain.holdNext = !attemptCut && cut != ManagedReceiptCut::immediate;
   brain.holdAttempt = attemptCut;
@@ -8265,6 +8314,7 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
     if (cut == ManagedReceiptCut::staleEpoch) brain.advanceMasterAuthorityEpoch();
     if (cut == ManagedReceiptCut::canceled) deployment.operatorCancellationOwnsTransition = true;
     if (cut == ManagedReceiptCut::changedDemand) --deployment.nTargetBase;
+    if (cut == ManagedReceiptCut::changedAllowed) deployment.plan.machineTypes.allowed.emplace_back("second"_ctv);
   };
   const auto originalID = state.nextPendingAddMachinesOperationID;
   request();
@@ -8530,7 +8580,9 @@ static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
                    ManagedReceiptCut::failed,
                    ManagedReceiptCut::superseded, ManagedReceiptCut::lostAuthority, ManagedReceiptCut::replacedDelegate,
                    ManagedReceiptCut::attemptAck, ManagedReceiptCut::attemptFailed, ManagedReceiptCut::staleEpoch,
-                   ManagedReceiptCut::canceled, ManagedReceiptCut::changedDemand, ManagedReceiptCut::explicitFailure})
+                   ManagedReceiptCut::preferred, ManagedReceiptCut::fallback, ManagedReceiptCut::allowedOnly,
+                   ManagedReceiptCut::canceled, ManagedReceiptCut::changedDemand, ManagedReceiptCut::changedAllowed,
+                   ManagedReceiptCut::explicitFailure})
     runManagedMachineDemand(suite, cut);
 }
 
