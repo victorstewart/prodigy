@@ -209,7 +209,8 @@ static void testMissingSecretsStore(TestSuite& suite,
   suite.expect(readRawTidesDBRecord(path, "brain"_ctv, "snapshot"_ctv, before, &failure),
                "missing_secrets_read_original_snapshot");
   std::error_code error;
-  suite.expect(std::filesystem::remove_all(store.secretsPath().c_str(), error) > 0 && !error,
+  String secretsPath(store.secretsPath());
+  suite.expect(std::filesystem::remove_all(secretsPath.c_str(), error) > 0 && !error,
                "missing_secrets_remove_only_sidecar");
 
   auto missing = [&] {
