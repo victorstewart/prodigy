@@ -6156,7 +6156,7 @@ protected:
         // leave a journal naming these pins. Release them only once no
         // journal can survive to name them; otherwise recovery needs them.
         String withdrawFailure = {};
-        if (!ContainerStore::removeRuntimeFile(path, &withdrawFailure))
+        if (!ProdigyHandoffJournalBoot::remove(path, withdrawFailure))
         {
           basics_log("primary balancer handoff journal not withdrawn; keeping its pins reason=%s\n",
                      withdrawFailure.c_str());

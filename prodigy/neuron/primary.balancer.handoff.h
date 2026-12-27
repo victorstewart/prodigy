@@ -1,7 +1,7 @@
 #pragma once
 
 #include <prodigy/bundle.upgrade.h>
-#include <prodigy/containerstore.h>
+#include <prodigy/neuron/handoff.journal.boot.h>
 #include <switchboard/switchboard.h>
 
 #include <dirent.h>
@@ -33,7 +33,7 @@ struct ProdigyPrimaryBalancerHandoffJournal {
   bool retire(Switchboard& owner, const String& journalPath, String& failure) const
   {
     return owner.releasePrimaryBalancerHandoff(receipt, &failure) &&
-        ContainerStore::removeRuntimeFile(journalPath, &failure);
+        ProdigyHandoffJournalBoot::remove(journalPath, failure);
   }
 
   bool commitForNextAdmission(Switchboard& owner, const String& journalPath,
@@ -113,7 +113,7 @@ inline bool ProdigyPrimaryBalancerHandoffJournal::persist(const String& journalP
     failure.assign("primary balancer handoff journal serialization failed"_ctv);
     return false;
   }
-  return ContainerStore::atomicWriteRuntimeFile(journalPath, bytes, &failure);
+  return ProdigyHandoffJournalBoot::persistBytes(journalPath, bytes, failure);
 }
 
 inline ProdigyPrimaryBalancerHandoffJournal::LoadResult ProdigyPrimaryBalancerHandoffJournal::load(
@@ -142,7 +142,12 @@ inline ProdigyPrimaryBalancerHandoffJournal::LoadResult ProdigyPrimaryBalancerHa
       prodigyIsSHA256HexDigest(result.receipt.targetObjectSHA256) &&
       prodigyIsSHA256HexDigest(result.sourceObjectSHA256) &&
       prodigyIsSHA256HexDigest(result.sourceBundleSHA256) && prodigyIsSHA256HexDigest(result.targetBundleSHA256) &&
-      result.sourceBundleSHA256 != result.targetBundleSHA256) return LoadResult::valid;
+      result.sourceBundleSHA256 != result.targetBundleSHA256)
+  {
+    if (!ProdigyHandoffJournalBoot::recordedBeforeThisBoot(journalPath)) return LoadResult::valid;
+    // A reboot already released the pins. Never reconcile their IDs against this boot.
+    return ProdigyHandoffJournalBoot::remove(journalPath, failure) ? LoadResult::absent : LoadResult::invalid;
+  }
 
   failure.assign("primary balancer handoff journal identity is invalid"_ctv);
   return LoadResult::invalid;
