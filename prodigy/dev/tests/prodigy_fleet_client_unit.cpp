@@ -5,7 +5,11 @@
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/routable.address.helpers.h>
 #include <cstdio>
+#include <cstring>
+#include <optional>
 #include <random>
+#include <set>
+#include <vector>
 
 static int failures = 0;
 static void expect(bool ok, const char *name)
@@ -174,6 +178,111 @@ static void prefixes(void)
   expect(inside, "no_application_gets_the_network_or_broadcast_address");
   Vector<DistributableExternalSubnet> bare;
   expect(!resolve(bare, 9, true, nullptr, none, a, failure), "a_cluster_outside_a_fleet_has_no_shared_address");
+}
+
+// The further shared addresses of one application, "fleetAddressIndex".
+static void indexes(void)
+{
+  const ProdigyFleetRoster roster = fleetOf(2);
+  const IPPrefix slice = prefix("2600:db8::", true, 48);
+  Vector<DistributableExternalSubnet> here, there;
+  here.push_back(prodigyFleetSharedSubnet(slice));
+  here.push_back(prodigyFleetSharedSubnet(roster.sharedIPv4));
+  there = here;
+  there[0].uuid = 4242;
+  there[1].uuid = 4243;
+
+  auto resolve = [](const Vector<DistributableExternalSubnet>& registered, uint16_t applicationID, bool is6, uint32_t index,
+                    const Vector<RoutableResourceLease>& leases, Wormhole& wormhole, String& failure) {
+    wormhole = {};
+    wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+    wormhole.routablePrefixUUID = prodigyFleetSharedAddressUUID(is6, index);
+    RoutableResourceLeaseOwner owner = {};
+    owner.applicationID = owner.lineageID = applicationID;
+    owner.deploymentID = applicationID * 100u;
+    return resolveWormholeRegisteredRoutablePrefix(registered, wormhole, &failure, &leases, &owner);
+  };
+  Vector<RoutableResourceLease> none;
+  Wormhole a = {}, b = {};
+  String failure = {};
+
+  std::set<uint128_t> names;
+  bool same = true;
+  for (uint32_t index = 0; index < prodigyFleetSharedAddressCount; ++index)
+    for (const bool is6 : {true, false})
+    {
+      const uint128_t uuid = prodigyFleetSharedAddressUUID(is6, index);
+      names.insert(uuid);
+      same = same && prodigyFleetSharedPrefixUUID(uuid) && prodigyFleetSharedPrefixUUIDIs6(uuid) == is6 && prodigyFleetSharedAddressIndex(uuid) == index &&
+             findRegisteredRoutablePrefix(here, uuid) == &here[is6 ? 0 : 1] && findRegisteredRoutablePrefix(there, uuid) == &there[is6 ? 0 : 1] &&
+             resolve(here, 9, is6, index, none, a, failure) && resolve(there, 9, is6, index, none, b, failure) &&
+             a.externalAddress.equals(b.externalAddress) && a.routablePrefixUUID == here[is6 ? 0 : 1].uuid && b.routablePrefixUUID == there[is6 ? 0 : 1].uuid;
+      // A stored plan is resolved again and again.
+      const IPAddress first = a.externalAddress;
+      RoutableResourceLeaseOwner owner = {};
+      owner.applicationID = owner.lineageID = 9;
+      same = same && resolveWormholeRegisteredRoutablePrefix(here, a, &failure, &none, &owner) && a.externalAddress.equals(first);
+    }
+  expect(same && names.size() == 2 * prodigyFleetSharedAddressCount, "each_index_names_one_address_in_every_cluster");
+  expect(!prodigyFleetSharedPrefixUUID(prodigyFleetSharedIPv6UUID ^ (uint128_t(1) << 124)) && !prodigyFleetSharedPrefixUUID(prodigyFleetSharedIPv6UUID ^ 1) && !prodigyFleetSharedPrefixUUID(0),
+         "nothing_else_names_a_shared_prefix");
+  expect(resolve(here, 9, true, 0, none, a, failure) && a.externalAddress.equals(IPAddress("2600:db8::9", true)) && resolve(here, 9, true, 1, none, b, failure) &&
+             b.externalAddress.equals(IPAddress("2600:db8::1:9", true)),
+         "index_0_is_the_address_of_before_and_1_another");
+
+  // Every index of every application, in the slice.
+  std::vector<bool> taken(size_t(1) << 20);
+  bool distinct = true;
+  for (uint32_t id = 1; id <= UINT16_MAX; ++id)
+    for (uint32_t index = 0; index < prodigyFleetSharedAddressCount; ++index)
+    {
+      IPAddress address = {};
+      distinct = distinct && prodigyFleetSharedAddress(slice, uint16_t(id), address, index) && slice.containsAddress(address);
+      const size_t low = (size_t(address.v6[13]) << 16) | (size_t(address.v6[14]) << 8) | address.v6[15];
+      distinct = distinct && low < taken.size() && !taken[low];
+      if (!distinct) break;
+      taken[low] = true;
+    }
+  expect(distinct, "no_two_applications_meet_in_the_slice");
+
+  bool own = true;
+  for (const uint8_t cidr : {uint8_t(8), uint8_t(12), uint8_t(16), uint8_t(22), uint8_t(24), uint8_t(27), uint8_t(28), uint8_t(29), uint8_t(30)})
+  {
+    IPPrefix small = prefix("198.51.100.0", false, cidr);
+    small.canonicalize();
+    const uint32_t network = ntohl(small.network.v4), broadcast = network | ((uint32_t(1) << (32 - cidr)) - 1);
+    for (const uint32_t id : {1u, 2u, 13u, 14u, 253u, 254u, 255u, 1000u, 65'535u})
+    {
+      std::set<uint32_t> addresses;
+      uint32_t given = 0;
+      for (uint32_t index = 0; index < prodigyFleetSharedAddressCount; ++index)
+      {
+        IPAddress address = {};
+        if (!prodigyFleetSharedAddress(small, uint16_t(id), address, index)) continue;
+        ++given;
+        const uint32_t value = ntohl(address.v4);
+        own = own && value > network && value < broadcast;
+        addresses.insert(value);
+      }
+      own = own && addresses.size() == given && given == std::min<uint32_t>(prodigyFleetSharedAddressCount, broadcast - network - 1);
+    }
+  }
+  expect(own, "an_application_never_meets_itself_in_an_ipv4_prefix");
+  Vector<DistributableExternalSubnet> tiny;
+  tiny.push_back(prodigyFleetSharedSubnet(prefix("198.51.100.0", false, 30)));
+  expect(resolve(tiny, 9, false, 1, none, a, failure) && !resolve(tiny, 9, false, 2, none, a, failure) && std::strstr(failure.c_str(), "fleetAddressIndex"),
+         "a_prefix_with_no_room_for_an_index_refuses_it");
+
+  // Another application already has the address of index 1.
+  Vector<RoutableResourceLease> busy;
+  RoutableResourceLease lease = {};
+  prodigyFleetSharedAddress(roster.sharedIPv4, 9, lease.address, 1);
+  lease.registeredPrefixUUID = here[1].uuid;
+  lease.owner.applicationID = lease.owner.lineageID = lease.owner.deploymentID = 77;
+  busy.push_back(lease);
+  expect(!resolve(here, 9, false, 1, busy, a, failure) && std::strstr(failure.c_str(), "taken by another application") && resolve(here, 9, false, 0, busy, a, failure) &&
+             resolve(here, 9, false, 2, busy, a, failure),
+         "a_taken_index_is_refused_and_the_others_stay");
 }
 
 static void starting(void)
@@ -653,27 +762,46 @@ static void plans(void)
     const simdjson::padded_string padded(text, std::strlen(text));
     return parser.parse(padded).get(value) == simdjson::SUCCESS && mothershipParseWormholeFleetAddress(value, wormhole);
   };
+  auto finish = [](Wormhole& target, bool address, bool source, bool uuid, std::optional<uint32_t> index = {}) {
+    return mothershipFinishWormholeFleetAddress(target, true, index, address, source, uuid);
+  };
   Wormhole wormhole = {};
   expect(!parse("true", wormhole) && !parse("\"ipv5\"", wormhole), "a_fleet_address_names_a_family");
   expect(parse("\"ipv4\"", wormhole) && wormhole.routablePrefixUUID == prodigyFleetSharedIPv4UUID, "ipv4_names_the_shared_ipv4_prefix");
   expect(parse("\"ipv6\"", wormhole) && wormhole.routablePrefixUUID == prodigyFleetSharedIPv6UUID &&
-             mothershipFinishWormholeFleetAddress(wormhole, false, false, false) && wormhole.source == ExternalAddressSource::registeredRoutablePrefix,
+             finish(wormhole, false, false, false) && wormhole.source == ExternalAddressSource::registeredRoutablePrefix,
          "ipv6_names_the_shared_slice_and_needs_no_source");
-  expect(!mothershipFinishWormholeFleetAddress(wormhole, false, true, true), "it_excludes_a_prefix_of_one_cluster");
+  expect(!finish(wormhole, false, true, true), "it_excludes_a_prefix_of_one_cluster");
   wormhole.externalAddress = IPAddress("203.0.113.9", false);
-  expect(!mothershipFinishWormholeFleetAddress(wormhole, true, false, false), "a_chosen_address_is_of_that_family");
+  expect(!finish(wormhole, true, false, false), "a_chosen_address_is_of_that_family");
   wormhole.externalAddress = IPAddress("2600:100::9", true);
-  expect(mothershipFinishWormholeFleetAddress(wormhole, true, false, false), "and_may_be_chosen");
+  expect(finish(wormhole, true, false, false) && wormhole.routablePrefixUUID == prodigyFleetSharedIPv6UUID, "and_may_be_chosen");
+  expect(!finish(wormhole, true, false, false, 1), "but_not_with_an_index");
+  wormhole.externalAddress = {};
+  expect(finish(wormhole, false, false, false, 15) && wormhole.routablePrefixUUID == prodigyFleetSharedAddressUUID(true, 15), "an_index_goes_with_the_prefix");
+  expect(finish(wormhole, false, false, false, 0) && wormhole.routablePrefixUUID == prodigyFleetSharedIPv6UUID, "index_0_is_the_same_as_none");
+  expect(!mothershipFinishWormholeFleetAddress(wormhole, false, 1, false, false, false), "an_index_needs_a_fleet_address");
+  auto number = [](const char *text, std::optional<uint32_t>& index) {
+    simdjson::dom::parser parser;
+    simdjson::dom::element value;
+    const simdjson::padded_string padded(text, std::strlen(text));
+    return parser.parse(padded).get(value) == simdjson::SUCCESS && mothershipParseWormholeFleetAddressIndex(value, index);
+  };
+  std::optional<uint32_t> index = {};
+  bool refused = true;
+  for (const char *bad : {"16", "-1", "1.0", "\"1\"", "true", "null", "18446744073709551615"}) refused = refused && !number(bad, index) && !index;
+  expect(refused && number("0", index) && index == 0u && number("15", index) && index == 15u, "an_index_is_an_integer_from_0_to_15");
   wormhole.source = ExternalAddressSource::distributableSubnet;
-  expect(!mothershipFinishWormholeFleetAddress(wormhole, false, true, false), "another_source_is_refused");
+  expect(!finish(wormhole, false, true, false), "another_source_is_refused");
   wormhole.hasDNSConfig = true;
   wormhole.dns.bindingName.assign("api"_ctv);
-  expect(!mothershipFinishWormholeFleetAddress(wormhole, false, false, false), "a_dns_binding_already_names_an_address");
+  expect(!finish(wormhole, false, false, false), "a_dns_binding_already_names_an_address");
 }
 
 int main(void)
 {
   prefixes();
+  indexes();
   starting();
   joiningAFleet();
   returning();

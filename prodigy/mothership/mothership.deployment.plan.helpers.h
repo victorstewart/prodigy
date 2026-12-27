@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <simdjson.h>
 
@@ -1582,27 +1583,50 @@ static inline bool mothershipParseWormholeFleetAddress(
   return true;
 }
 
-// Run once every field of the wormhole is read.
+// "fleetAddressIndex": which of the application's shared addresses, for one
+// that needs several, as for two names on one port. 0 when it is left out.
+static inline bool mothershipParseWormholeFleetAddressIndex(
+    const simdjson::dom::element& value,
+    std::optional<uint32_t>& index,
+    String *failure = nullptr)
+{
+  uint64_t number = 0;
+  if (value.get(number) != simdjson::SUCCESS || number >= prodigyFleetSharedAddressCount)
+  {
+    if (failure) failure->assign("wormhole.fleetAddressIndex requires an integer from 0 to 15"_ctv);
+    return false;
+  }
+  index = uint32_t(number);
+  return true;
+}
+
+// Run once every field of the wormhole is read, if one of the two was there.
 static inline bool mothershipFinishWormholeFleetAddress(
     Wormhole& wormhole,
+    bool fleetAddressWasSet,
+    std::optional<uint32_t> index,
     bool addressWasSet,
     bool sourceWasSet,
     bool routablePrefixUUIDWasSet,
     String *failure = nullptr)
 {
   const char *problem = nullptr;
-  if (routablePrefixUUIDWasSet) problem = "wormhole.fleetAddress and wormhole.routablePrefixUUID are mutually exclusive";
+  if (!fleetAddressWasSet) problem = "wormhole.fleetAddressIndex requires wormhole.fleetAddress";
+  else if (routablePrefixUUIDWasSet) problem = "wormhole.fleetAddress and wormhole.routablePrefixUUID are mutually exclusive";
   else if (sourceWasSet && wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
     problem = "wormhole.fleetAddress requires source=registeredRoutablePrefix, or no source";
   else if (wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0)
     problem = "wormhole.fleetAddress and wormhole.dns.bindingName are mutually exclusive";
-  else if (addressWasSet && wormhole.externalAddress.is6 != (wormhole.routablePrefixUUID == prodigyFleetSharedIPv6UUID))
+  else if (addressWasSet && wormhole.externalAddress.is6 != prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID))
     problem = "wormhole.externalAddress is not of the family wormhole.fleetAddress names";
+  else if (addressWasSet && index)
+    problem = "wormhole.fleetAddressIndex and wormhole.externalAddress are mutually exclusive";
   if (problem)
   {
     if (failure) failure->assign(problem);
     return false;
   }
+  wormhole.routablePrefixUUID = prodigyFleetSharedAddressUUID(prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID), index.value_or(0));
   wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
   return true;
 }

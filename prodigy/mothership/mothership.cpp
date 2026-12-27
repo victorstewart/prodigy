@@ -25214,6 +25214,7 @@ LOCAL_RUNTIME
           bool sourceWasSet = false;
           bool quicCidKeyRotationHoursWasSet = false;
           bool fleetAddressWasSet = false;
+          std::optional<uint32_t> fleetAddressIndex = {};
           WormholePublicTLSConfig publicTLS = {};
           bool publicTLSEnabled = false;
 
@@ -25409,6 +25410,15 @@ LOCAL_RUNTIME
               }
               fleetAddressWasSet = true;
             }
+            else if (key.equal("fleetAddressIndex"_ctv))
+            {
+              if (String failure = {}; mothershipParseWormholeFleetAddressIndex(item.value, fleetAddressIndex, &failure) == false)
+              {
+                basics_log("%s\n", failure.c_str());
+                deploymentFailure.assign("deployment request rejected"_ctv);
+                return false;
+              }
+            }
             else if (key.equal("tlsResumption"_ctv))
             {
               String failure = {};
@@ -25451,9 +25461,9 @@ LOCAL_RUNTIME
             }
           }
 
-          if (fleetAddressWasSet)
+          if (fleetAddressWasSet || fleetAddressIndex)
           {
-            if (String failure = {}; mothershipFinishWormholeFleetAddress(wormhole, addressWasSet, sourceWasSet, routablePrefixUUIDWasSet, &failure) == false)
+            if (String failure = {}; mothershipFinishWormholeFleetAddress(wormhole, fleetAddressWasSet, fleetAddressIndex, addressWasSet, sourceWasSet, routablePrefixUUIDWasSet, &failure) == false)
             {
               basics_log("%s\n", failure.c_str());
               deploymentFailure.assign("deployment request rejected"_ctv);

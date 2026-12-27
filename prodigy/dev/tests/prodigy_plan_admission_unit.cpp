@@ -963,6 +963,31 @@ static void testFleetSection(TestSuite& suite, Mothership& mothership, FakeBrain
   suite.expect(prepare(nullptr, nullptr, plan, failure) && versions == 1 && plan.fleet.absent(), "a_plan_without_the_section_is_unchanged");
   mothership.unitTestReserveDeploymentVersionID = reserve;
 
+  // Two names on one port: a shared address for each, in the same plan.
+  auto wormholes = [&](const char *first, const char *second) {
+    return prepare((std::string("\"fleet\": {\"clusters\": \"every\"}, \"wormholes\": [") +
+                    "{\"name\": \"app\", \"externalPort\": 443, \"containerPort\": 8443, \"layer4\": \"TCP\", " + first + "}, " +
+                    "{\"name\": \"web\", \"externalPort\": 443, \"containerPort\": 8444, \"layer4\": \"TCP\", " + second + "}]").c_str(),
+                   &scope, plan, failure);
+  };
+  plan = {};
+  const bool two = wormholes("\"fleetAddress\": \"ipv6\"", "\"fleetAddressIndex\": 1, \"fleetAddress\": \"ipv6\"");
+  Vector<DistributableExternalSubnet> registered;
+  IPPrefix slice = {};
+  slice.network = IPAddress("2600:db8::", true);
+  slice.cidr = 48;
+  registered.push_back(prodigyFleetSharedSubnet(slice));
+  RoutableResourceLeaseOwner owner = deploymentRoutableResourceLeaseOwner(plan);
+  bool resolved = two && plan.wormholes.size() == 2;
+  for (Wormhole& wormhole : plan.wormholes)
+    resolved = resolved && resolveWormholeRegisteredRoutablePrefix(registered, wormhole, &failure, nullptr, &owner);
+  suite.expect(resolved && plan.wormholes[0].externalPort == plan.wormholes[1].externalPort &&
+                   !plan.wormholes[0].externalAddress.equals(plan.wormholes[1].externalAddress),
+               "a_plan_serves_two_names_on_one_port_at_two_shared_addresses");
+  suite.expect(!wormholes("\"fleetAddress\": \"ipv6\"", "\"fleetAddress\": \"ipv6\", \"fleetAddressIndex\": 16"), "an_index_past_15_is_refused");
+  suite.expect(!wormholes("\"fleetAddress\": \"ipv6\"", "\"source\": \"registeredRoutablePrefix\", \"routablePrefixUUID\": \"dd4401\", \"fleetAddressIndex\": 1"),
+               "an_index_without_a_fleet_address_is_refused");
+
   DeploymentPlan admitted = {};
   admitted.config.applicationID = 40'003;
   admitted.config.type = ApplicationType::stateless;
