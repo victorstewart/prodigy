@@ -5481,6 +5481,12 @@ static void testContestedTopologyPlacement(TestSuite& suite)
                    deployment.statefulScaleCapacityFits(target, 1, 2) &&
                    deployment.statefulScaleCapacityFits(target, 2, 1) && !select(),
                "relocation_prices_whole_members_across_groups_without_using_pending_supply");
+  ordered[0]->runtimeReady = true;
+  ordered[0]->leavingUntilMs = INT64_MAX;
+  suite.expect(!prodigyMachineReadyForScheduling(ordered[0]) && !deployment.statefulScaleCapacityFits(target, 1, 1) &&
+                   deployment.statefulScaleCapacityFits(target, 1, 2),
+               "relocation_is_priced_while_a_machine_leaves_the_cluster");
+  ordered[0]->leavingUntilMs = 0;
   deployment.requestStatefulShortfall(target);
   suite.expect(brain.scaleRequests == 1 && brain.minimumMachines == 1 && brain.requestedScale.memoryMB == 768 &&
                    !brain.relocationPreparations && deployment.toSchedule.empty(),

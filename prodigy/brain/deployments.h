@@ -6705,8 +6705,9 @@ public:
       if (!committedEligibleMachineUUIDs.empty() &&
           !std::binary_search(committedEligibleMachineUUIDs.begin(), committedEligibleMachineUUIDs.end(), machine->uuid)) continue;
       if (!observed.insert(machine->uuid).second) return false;
+      // One that leaves the cluster is known too. It only takes nothing new.
       if (machine->lifetime != MachineLifetime::spot &&
-          (!currentPlacementInventory(machine) || !prodigyMachineReadyForScheduling(machine))) return false;
+          (!currentPlacementInventory(machine) || !prodigyMachineServes(machine))) return false;
     }
     return committedEligibleMachineUUIDs.empty() || observed.size() == committedEligibleMachineUUIDs.size();
   }
