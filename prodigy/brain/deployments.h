@@ -23977,6 +23977,15 @@ public:
     reportLaunchHold(report, credentialHold, credentialHoldSinceMs);
     reportLaunchHold(report, launchRecordHold, launchRecordHoldSinceMs);
     reportMemberDrainHolds(report);
+    if ((!memberMoveCapacityHold.empty() ||
+         machineCapacityDemand(ApplicationLifetime::base, MachineCapacityDemand::Purpose::move)) &&
+        std::none_of(statefulResizeRefusals.begin(), statefulResizeRefusals.end(),
+                     [](const auto& refusal) { return !refusal.relocationPrepared; }) &&
+        std::none_of(containers.begin(), containers.end(), [](const ContainerView *member) {
+          return member && member->drainAwaitingCapacity && !member->processLost && member->machine &&
+              (member->machine->state == MachineState::updatingOS || member->machine->state == MachineState::decommissioning);
+        }))
+      clearMemberMoveCapacity();
     // Preserve every previously visible approval count when the 4096-byte
     // report cannot fit all the per-member details alongside existing holds.
     const auto holdSize = report.rolloutHold.size();

@@ -5858,6 +5858,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     MachineConfig shape = {};
     shape.slug = f.machines[1].slug;
     f.brain.brainConfig.configBySlug.insert_or_assign(shape.slug, shape);
+    member->machine->state = MachineState::updatingOS;
     // Both machines with spare resources already hold this group.
     f.brain.relocationSpare = &f.machines[1];
     f.brain.secondRelocationSpare = &f.machines[2];
@@ -5866,6 +5867,9 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(f.ready && member->drainAwaitingCapacity && !f.brain.scaleRequests && f.brain.moveRequests == 2 &&
                      stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
                  neverShard ? "never_shard_drain_retries_member_supply" : "drain_retries_member_supply");
+    member->machine->state = MachineState::healthy;
+    suite.expect(!stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 "withdrawn_drain_discards_its_capacity_wait");
 
     const auto& grant = deployment.plan.config;
     ProdigyDeploymentTargetTestAccess::expectResize(deployment, member->uuid);
