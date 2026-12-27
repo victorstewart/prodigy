@@ -2060,6 +2060,34 @@ public:
     return hardwareProfile;
   }
 
+  // What the drives answer next. No test opens a drive of its host.
+  std::vector<ProdigyDiskWearReading> diskWearAnswers;
+  uint32_t diskWearReadings = 0;
+
+  void startDiskWearWorker(void) override
+  {
+    diskWearHandoff = std::make_shared<DiskWearHandoff>();
+    diskWearHandoff->disks = diskWearAnswers;
+    diskWearHandoff->ready = true;
+    diskWearReadings += 1;
+  }
+
+  void enableDiskWearForTest(void)
+  {
+    diskWearEnabled = true;
+  }
+
+  // Starts a reading and takes its result.
+  void readDiskWearForTest(void)
+  {
+    for (int step = 0; step < 2; ++step)
+    {
+      abandonNeuronWake(&TestNeuron::diskWearWake);
+      driveDiskWear();
+    }
+    abandonNeuronWake(&TestNeuron::diskWearWake);
+  }
+
   void deliverDeferredHardwareInventoryWakeForTest(void)
   {
     pollHandler(&deferredHardwareInventoryWake, POLLIN);
@@ -32467,6 +32495,109 @@ static void testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(TestSuite& sui
   (void)::rmdir(directory.c_str());
 }
 
+static MachineHardwareProfile diskWearHardwareForTest(void)
+{
+  MachineHardwareProfile hardware = {};
+  hardware.inventoryComplete = true;
+  hardware.cpu.logicalCores = 12;
+  hardware.memory.totalMB = 32'768;
+  MachineDiskHardwareProfile& disk = hardware.disks.emplace_back();
+  disk.name.assign("sda"_ctv);
+  disk.path.assign("/dev/sda"_ctv);
+  disk.model.assign("Micron_5300_MTFDDAK960TDS"_ctv);
+  disk.serial.assign("2103ABCDEF"_ctv);
+  disk.kind = MachineDiskKind::ssd;
+  disk.sizeMB = 915'715;
+  return hardware;
+}
+
+// Read once the machine has joined, sent with the hardware profile, and sent
+// again only when it says something new.
+static void testNeuronPublishesDiskWear(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  neuron.seedRegistrationState(13'579, "7.0.0-test"_ctv, false);
+  neuron.seedBrainStreamForTest(true);
+  const MachineHardwareProfile hardware = diskWearHardwareForTest();
+  String serializedHardware = {};
+  BitseryEngine::serialize(serializedHardware, const_cast<MachineHardwareProfile&>(hardware));
+  const auto frames = [&](MachineDiskWear& wear) {
+    uint32_t count = 0;
+    wear = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::machineHardwareProfile) return;
+      count += 1;
+      uint8_t *args = message->args;
+      String payload = {};
+      Message::extractToStringView(args, payload);
+      MachineHardwareProfile published = {};
+      if (BitseryEngine::deserializeSafe(payload, published) && published.disks.size() == 1) (void)prodigyDiskWear(published.disks[0], wear);
+    });
+    return count;
+  };
+
+  MachineDiskWear sent = {};
+  neuron.adoptHardwareInventoryForTest(hardware, serializedHardware);
+  suite.expect(neuron.diskWearReadings == 0 && frames(sent) == 1, "neuron_disk_wear_stays_off_outside_boot");
+
+  constexpr int64_t hourMs = 60LL * 60 * 1000, startMs = 1'800'000'000'000;
+  ProdigyDiskWearReading& answer = neuron.diskWearAnswers.emplace_back();
+  answer.name = "sda";
+  answer.path = "/dev/sda";
+  answer.model = "Micron_5300_MTFDDAK960TDS";
+  answer.serial = "2103ABCDEF";
+  answer.wear.usedPercent = 41;
+  answer.wear.writtenBytes = 500'000'000'000'000;
+  answer.wear.readAtMs = startMs;
+  neuron.enableDiskWearForTest();
+  neuron.adoptHardwareInventoryForTest(hardware, serializedHardware);
+  suite.expect(neuron.diskWearReadings == 1 && frames(sent) == 1, "neuron_disk_wear_does_not_hold_up_joining");
+  neuron.readDiskWearForTest();
+  suite.expect(frames(sent) == 2 && sent.measured() && sent.usedPercent == 41, "neuron_disk_wear_reaches_the_brain");
+
+  answer.wear.readAtMs = startMs + 6 * hourMs;
+  answer.wear.writtenBytes += 1'000'000'000;
+  neuron.readDiskWearForTest();
+  neuron.readDiskWearForTest();
+  suite.expect(frames(sent) == 2, "neuron_disk_wear_moving_counters_send_nothing");
+  answer.wear.usedPercent = 42;
+  neuron.readDiskWearForTest();
+  neuron.readDiskWearForTest();
+  suite.expect(frames(sent) == 3 && sent.usedPercent == 42, "neuron_disk_wear_sends_a_new_percentage_once");
+  answer.wear.readAtMs += 25 * hourMs;
+  answer.wear.writtenBytes += 1'000'000'000;
+  neuron.readDiskWearForTest();
+  neuron.readDiskWearForTest();
+  suite.expect(frames(sent) == 4 && sent.writtenBytes == answer.wear.writtenBytes, "neuron_disk_wear_sends_the_counters_daily");
+
+  // A new inventory has no wear of its own.
+  neuron.adoptHardwareInventoryForTest(hardware, serializedHardware);
+  MachineDiskWear kept = {};
+  suite.expect(prodigyDiskWear(neuron.hardwareProfileForTest().disks[0], kept) && kept.usedPercent == 42, "neuron_disk_wear_survives_a_new_inventory");
+
+  // One refusal hides nothing; a drive that stays silent is unknown.
+  const uint32_t before = frames(sent);
+  answer.wear.reason.assign(MachineDiskWear::silent);
+  answer.wear.usedPercent = 0;
+  answer.wear.readAtMs += 6 * hourMs;
+  neuron.readDiskWearForTest();
+  neuron.readDiskWearForTest();
+  suite.expect(frames(sent) == before && prodigyDiskWear(neuron.hardwareProfileForTest().disks[0], kept) && kept.measured(), "neuron_disk_wear_one_refusal_keeps_the_reading");
+  answer.wear.readAtMs += 48 * hourMs;
+  neuron.readDiskWearForTest();
+  neuron.readDiskWearForTest();
+  suite.expect(frames(sent) == before + 1 && sent.applies && !sent.measured() && sent.reason.equal(String(MachineDiskWear::silent)), "neuron_disk_wear_lasting_silence_is_unknown");
+
+  // Another drive in the same place gets no reading that is not its own.
+  answer.serial = "another";
+  answer.wear = {};
+  answer.wear.usedPercent = 99;
+  answer.wear.readAtMs = startMs + 100 * hourMs;
+  neuron.readDiskWearForTest();
+  neuron.readDiskWearForTest();
+  suite.expect(frames(sent) == before + 1, "neuron_disk_wear_belongs_to_one_drive");
+}
+
 static void testNeuronOverlayRoutingSyncWithoutPrograms(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -58437,6 +58568,155 @@ static void testBrainNeuronHandlerAppliesMachineHardwareProfile(TestSuite& suite
                "brain_neuron_hardware_persists_cluster_topology");
 }
 
+// Wear stays in the master's memory: it writes no durable state, and it opens
+// an issue without touching the machine.
+static void testBrainKeepsDiskWearInMemory(TestSuite& suite)
+{
+  ResumableAddMachinesBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  ClusterMachine clusterMachine = makeCreatedBrainClusterMachineForTest(0x4206, "worn-1"_ctv, "10.128.15.218"_ctv, "34.10.44.23"_ctv);
+  brain.authoritativeTopology.machines.push_back(clusterMachine);
+  Machine machine = {};
+  machine.uuid = clusterMachine.uuid;
+  machine.isBrain = true;
+  machine.state = MachineState::healthy;
+  machine.slug = clusterMachine.cloud.schema;
+  machine.type = clusterMachine.cloud.providerMachineType;
+  machine.cloudID = clusterMachine.cloud.cloudID;
+  machine.privateAddress = "10.128.15.218"_ctv;
+  machine.publicAddress = "34.10.44.23"_ctv;
+  machine.private4 = IPAddress("10.128.15.218", false).v4;
+  machine.fragment = 1;
+  machine.neuron.machine = &machine;
+  machine.neuron.connected = true;
+  machine.neuron.fd = 9;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 16;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+  Vector<OperatorIssueTracker::Condition> conditions = {};
+  const auto told = [&](const String& subject) {
+    conditions.clear();
+    brain.collectOperatorIssueConditions(conditions);
+    String text = {};
+    for (const auto& condition : conditions)
+      if (condition.subject.equals(subject) && condition.kind == OperatorIssue::Kind::machineHardware) text.append(condition.detail);
+    return text;
+  };
+
+  MachineHardwareProfile hardware = diskWearHardwareForTest();
+  hardware.collectedAtMs = 111'222'336;
+  brain.applyMachineHardwareProfile(&machine, hardware);
+  const uint64_t version = brain.authoritativeTopology.version;
+  const String worn = "10.128.15.218 disk wear"_ctv, failing = "10.128.15.218 disks"_ctv, unknown = "Disk wear"_ctv;
+  suite.expect(machine.state == MachineState::healthy && told(worn).size() == 0 && told(failing).size() == 0 && told(unknown).size() == 0,
+               "brain_disk_wear_not_read_yet_is_no_issue");
+
+  // A container holds memory on the machine.
+  machine.memoryMB_available -= 4096;
+  const int32_t held = machine.memoryMB_available;
+  MachineDiskWear wear = {};
+  wear.usedPercent = 85;
+  wear.readAtMs = 1'800'000'000'000;
+  prodigySetDiskWear(hardware.disks[0], wear);
+  // The local Neuron hands over raw captures, a remote one a stripped frame.
+  hardware.disks[0].captures.push_back(MachineToolCapture {.tool = "fio"_ctv, .phase = "benchmark"_ctv, .output = "raw"_ctv, .attempted = true, .succeeded = true});
+  brain.applyMachineHardwareProfile(&machine, hardware);
+  const auto unchanged = [&] { return brain.authoritativeTopology.version == version && machine.state == MachineState::healthy && machine.memoryMB_available == held; };
+  suite.expect(told(worn).equals("Nearly worn out: sda has 85% of its rated writes used. Replace the machine"_ctv) && told(failing).size() == 0, "brain_disk_wear_opens_an_issue");
+  suite.expect(unchanged(), "brain_disk_wear_leaves_the_machine_alone");
+  suite.expect(brain.authoritativeTopology.machines.size() == 1 && brain.authoritativeTopology.machines[0].hardware.disks.size() == 1 &&
+                   brain.authoritativeTopology.machines[0].hardware.disks[0].captures.empty(), "brain_disk_wear_is_not_durable");
+
+  // A Neuron that has just restarted has read neither its drives nor its
+  // Internet link. What it reads first about the drives is no change.
+  machine.hardware.network.internet.attempted = true;
+  machine.hardware.network.internet.downloadMbps = 940;
+  MachineHardwareProfile restarted = diskWearHardwareForTest();
+  restarted.collectedAtMs = hardware.collectedAtMs;
+  brain.applyMachineHardwareProfile(&machine, restarted);
+  suite.expect(told(worn).size() > 0 && machine.hardware.network.internet.downloadMbps == 940 && unchanged(), "brain_disk_wear_survives_a_neuron_restart");
+  wear.usedPercent = 86;
+  prodigySetDiskWear(restarted.disks[0], wear);
+  brain.applyMachineHardwareProfile(&machine, restarted);
+  suite.expect(stringContainsText(told(worn), "sda has 86%"_ctv) && machine.hardware.network.internet.downloadMbps == 940 && unchanged(), "brain_disk_wear_beside_an_old_benchmark_makes_no_new_topology");
+
+  // One refusal hides nothing here either, also when the Neuron forgot.
+  const int64_t readAtMs = wear.readAtMs;
+  wear = {};
+  wear.reason.assign(MachineDiskWear::silent);
+  wear.readAtMs = readAtMs + 6 * 60 * 60 * 1000;
+  prodigySetDiskWear(restarted.disks[0], wear);
+  brain.applyMachineHardwareProfile(&machine, restarted);
+  suite.expect(stringContainsText(told(worn), "sda has 86%"_ctv) && told(unknown).size() == 0 && unchanged(), "brain_disk_wear_one_refusal_keeps_the_reading");
+  wear.readAtMs = readAtMs + 3 * 24 * 60 * 60 * 1000LL;
+  prodigySetDiskWear(restarted.disks[0], wear);
+  brain.applyMachineHardwareProfile(&machine, restarted);
+  suite.expect(told(worn).size() == 0 && told(unknown).equals("Unknown wear: 10.128.15.218 sda. Prodigy can't warn before these drives wear out"_ctv) && unchanged(),
+               "brain_disk_wear_unknown_is_an_issue_of_its_own");
+
+  wear = {};
+  wear.usedPercent = 85;
+  wear.unreliable = true;
+  prodigySetDiskWear(restarted.disks[0], wear);
+  brain.applyMachineHardwareProfile(&machine, restarted);
+  suite.expect(told(worn).size() > 0 && told(failing).equals("Failing: sda has 85% of its rated writes used, the drive warns that it is no longer reliable. Replace the machine"_ctv),
+               "brain_disk_wear_failing_is_an_issue_of_its_own");
+
+  // Another master restores the machine without its wear. The open issues
+  // stay until its Neuron has read the drives.
+  constexpr int64_t startMs = 1'800'000'000'000;
+  OperatorIssueTracker& tracker = brain.operatorIssueTracker;
+  conditions.push_back({OperatorIssue::Kind::machineHardware, 0, unknown, "Unknown wear: 10.128.15.218 sdb"_ctv, 0});
+  (void)tracker.observe(conditions, startMs, true);
+  const auto open = [&](int64_t minutes) {
+    (void)told(worn);
+    (void)tracker.observe(conditions, startMs + minutes * 60 * 1000, true);
+    return std::ranges::count_if(tracker.issues, [&](const OperatorIssue& issue) {
+      return issue.resolvedAtMs == 0 && (issue.subject.equals(worn) || issue.subject.equals(failing) || issue.subject.equals(unknown));
+    });
+  };
+  const String detail = told(worn);
+  machine.hardware = diskWearHardwareForTest();
+  suite.expect(open(5) == 3 && open(60) == 3 && told(worn).equals(detail) && detail.size() > 0, "brain_disk_wear_issues_outlast_a_new_master");
+  // One that was master before does not go by what it knew then.
+  wear = {};
+  wear.usedPercent = 1;
+  prodigySetDiskWear(machine.hardware.disks[0], wear);
+  brain.endMachineRecoveriesWithoutRole();
+  machine.state = MachineState::healthy;
+  suite.expect(open(61) == 3 && open(65) == 3 && told(worn).equals(detail), "brain_disk_wear_issues_outlast_a_master_that_returns");
+  prodigySetDiskWear(machine.hardware.disks[0], wear);
+  suite.expect(open(66) == 3 && open(68) == 0, "brain_disk_wear_issues_end_with_a_reading");
+  // The issue does not wait for a machine that it never named.
+  machine.hardware = diskWearHardwareForTest();
+  conditions.clear();
+  conditions.push_back({OperatorIssue::Kind::machineHardware, 0, unknown, "Unknown wear: 10.128.15.21 sdb. Prodigy can't warn before these drives wear out"_ctv, 0});
+  (void)tracker.observe(conditions, startMs + 70 * 60 * 1000, true);
+  suite.expect(open(71) == 1 && open(73) == 0, "brain_disk_wear_unknown_ends_with_its_machine");
+
+  // Two parts of one drive have one serial number and are read in turn.
+  hardware = diskWearHardwareForTest();
+  hardware.collectedAtMs = 111'222'338;
+  hardware.disks.push_back(hardware.disks[0]);
+  hardware.disks[1].path.assign("/dev/sdb"_ctv);
+  hardware.disks[1].name.assign("sdb"_ctv);
+  brain.applyMachineHardwareProfile(&machine, hardware);
+  const uint64_t twinVersion = brain.authoritativeTopology.version;
+  for (MachineDiskHardwareProfile& disk : hardware.disks)
+  {
+    wear.writtenBytes += 512'000;
+    prodigySetDiskWear(disk, wear);
+  }
+  brain.applyMachineHardwareProfile(&machine, hardware);
+  brain.applyMachineHardwareProfile(&machine, hardware);
+  suite.expect(twinVersion > version && brain.authoritativeTopology.version == twinVersion, "brain_disk_wear_of_twins_makes_no_new_topology");
+}
+
 static void testBrainHardwareProfileAppliesMachineReservationProfile(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain = {};
@@ -71039,6 +71319,7 @@ int main(void)
         "deferred-stateful-recovery",
         "deployment-version",
         "designated-handoff-authority",
+        "disk-wear",
         "dns-lease-completion",
         "duplicate-inventory-recovery",
         "durable-container-launch",
@@ -72594,6 +72875,14 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "disk-wear") == 0)
+  {
+    testNeuronPublishesDiskWear(suite);
+    testBrainKeepsDiskWearInMemory(suite);
+    if (createdRing) Ring::shutdownForExec();
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "retained-store-failure") == 0)
   {
     testBrainNeuronHandlerHandlesRestartingContainerFailure(suite);
@@ -72949,6 +73238,8 @@ int main(void)
   testBrainNeuronHandlerRestartingContainerFailurePreservesAnySubscribersWithoutDeadReplay(suite);
   testNeuronQueuesCachedHardwareProfileWhenBrainStreamBecomesActive(suite);
   testNeuronMeasuresInternetBenchmarkOnJoinAndRefreshes(suite);
+  testNeuronPublishesDiskWear(suite);
+  testBrainKeepsDiskWearInMemory(suite);
   testNeuronOverlayRoutingSyncWithoutPrograms(suite);
   testNeuronWhiteholeBindingBookkeepingWithoutPrograms(suite);
   testNeuronResolveOptionalHostRouterBPFPaths(suite);

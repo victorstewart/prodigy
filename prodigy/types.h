@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include <prodigy/disk.wear.h>
 #include <prodigy/machine.hardware.types.h>
 #include <prodigy/runtime.environment.h>
 #include <prodigy/enums/datacenter.h>
@@ -7995,7 +7996,17 @@ static inline void prodigyStringifyMachineHardwareProfile(const MachineHardwareP
         disk.benchmark.randomWriteIops,
         disk.benchmark.randomReadLatencyP99Us,
         disk.benchmark.randomWriteLatencyP99Us);
-    prodigyStringifyMachineToolCaptures(disk.captures, string, nTabs + 2);
+    Vector<MachineToolCapture> captures = {};
+    for (const MachineToolCapture& capture : disk.captures)
+    {
+      if (!prodigyIsDiskWearCapture(capture)) captures.push_back(capture);
+    }
+    if (MachineDiskWear wear = {}; prodigyDiskWear(disk, wear))
+    {
+      string.appendTabs(nTabs + 2);
+      string.snprintf_add<"wear: {}\n"_ctv>(prodigyDescribeDiskWear(wear));
+    }
+    prodigyStringifyMachineToolCaptures(captures, string, nTabs + 2);
     prodigyStringifyMachineToolCaptures(disk.benchmark.captures, string, nTabs + 2);
   }
 
@@ -8922,7 +8933,7 @@ static inline void prodigyStripMachineHardwareCapturesForClusterReport(MachineHa
 
   for (MachineDiskHardwareProfile& disk : hardware.disks)
   {
-    disk.captures.clear();
+    prodigyKeepDiskWearCaptures(disk.captures);
     disk.benchmark.captures.clear();
   }
 
@@ -8954,11 +8965,19 @@ static inline void prodigyStripMachineHardwareCapturesForBrainTransport(MachineH
   hardware.network.captures = std::move(kernelIPv6Routes);
 }
 
+// Disk wear changes for as long as a machine writes. The topology leaves it
+// out, so a new reading neither writes durable state nor makes a new version.
+static inline void prodigyStripMachineHardwareCapturesForTopology(MachineHardwareProfile& hardware)
+{
+  prodigyStripMachineHardwareCapturesForClusterReport(hardware);
+  for (MachineDiskHardwareProfile& disk : hardware.disks) disk.captures.clear();
+}
+
 static inline void prodigyStripMachineHardwareCapturesFromClusterTopology(ClusterTopology& topology)
 {
   for (ClusterMachine& machine : topology.machines)
   {
-    prodigyStripMachineHardwareCapturesForClusterReport(machine.hardware);
+    prodigyStripMachineHardwareCapturesForTopology(machine.hardware);
   }
 }
 

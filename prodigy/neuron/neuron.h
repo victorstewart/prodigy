@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstring>
+#include <fstream>
 #include <services/debug.h>
 #include <chrono>
 #include <deque>
@@ -61,6 +63,7 @@
 #include <prodigy/storage.usage.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/machine.hardware.h>
+#include <prodigy/disk.wear.reader.h>
 #include <prodigy/machine.load.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/transport.artifact.h>
@@ -1141,8 +1144,24 @@ protected:
   // a speedtest on its own.
   bool internetBenchmarkTimersEnabled = false;
   std::shared_ptr<InternetBenchmarkHandoff> internetBenchmarkHandoff;
-  class InternetBenchmarkWake;
-  InternetBenchmarkWake *internetBenchmarkWake = nullptr;
+  class NeuronWake;
+  NeuronWake *internetBenchmarkWake = nullptr;
+
+  // How worn the drives are, read off the boot path like the benchmark and
+  // published in hardwareProfile.disks. The worker owns only this handoff.
+  struct DiskWearHandoff {
+
+    std::mutex mutex;
+    bool ready = false;
+    std::vector<ProdigyDiskWearReading> disks;
+  };
+
+  // Only boot() enables it: a test's Neuron must not open the host's drives.
+  bool diskWearEnabled = false;
+  std::shared_ptr<DiskWearHandoff> diskWearHandoff;
+  // Only the worker uses it, and there is one at a time.
+  std::shared_ptr<ProdigyDiskWearReader> diskWearReader = std::make_shared<ProdigyDiskWearReader>();
+  NeuronWake *diskWearWake = nullptr;
 
   struct ContainerMetricSampleState {
 
@@ -3172,14 +3191,16 @@ protected:
 
   // Heap-owned like DeferredHardwareInventoryRetryWake: a canceled timeout may
   // complete after the Neuron is gone, so the packet must outlive it.
-  class InternetBenchmarkWake final : public TimeoutDispatcher {
+  class NeuronWake final : public TimeoutDispatcher {
   private:
     Neuron *owner = nullptr;
+    NeuronWake *Neuron::*slot = nullptr;
+    void (Neuron::*woken)(void) = nullptr;
     TimeoutPacket packet = {};
 
   public:
-    InternetBenchmarkWake(Neuron& requestedOwner, uint32_t delayMs)
-        : owner(&requestedOwner)
+    NeuronWake(Neuron& requestedOwner, NeuronWake *Neuron::*requestedSlot, void (Neuron::*requestedWoken)(void), uint32_t delayMs)
+        : owner(&requestedOwner), slot(requestedSlot), woken(requestedWoken)
     {
       packet.dispatcher = this;
       packet.setTimeoutMs(delayMs);
@@ -3202,26 +3223,24 @@ protected:
       owner = nullptr;
       if (completedOwner != nullptr)
       {
-        completedOwner->internetBenchmarkWake = nullptr;
-        completedOwner->driveInternetBenchmark(internetBenchmarkClockMs());
+        completedOwner->*slot = nullptr;
+        (completedOwner->*woken)();
       }
       delete this;
     }
   };
 
+  void abandonNeuronWake(NeuronWake *Neuron::*slot)
+  {
+    if (NeuronWake *wake = std::exchange(this->*slot, nullptr); wake != nullptr)
+    {
+      wake->abandon();
+    }
+  }
+
   static int64_t internetBenchmarkClockMs(void)
   {
     return prodigyMonotonicNs() / 1'000'000LL;
-  }
-
-  void abandonInternetBenchmarkWake(void)
-  {
-    if (internetBenchmarkWake != nullptr)
-    {
-      InternetBenchmarkWake *wake = internetBenchmarkWake;
-      internetBenchmarkWake = nullptr;
-      wake->abandon();
-    }
   }
 
   void armInternetBenchmarkWake(int64_t delayMs)
@@ -3232,7 +3251,8 @@ protected:
     }
 
     constexpr int64_t maximumDelayMs = 7LL * 24LL * 60LL * 60LL * 1000LL;
-    internetBenchmarkWake = new InternetBenchmarkWake(*this, uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
+    internetBenchmarkWake = new NeuronWake(*this, &Neuron::internetBenchmarkWake, &Neuron::driveInternetBenchmarkNow,
+                                           uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
   }
 
   // Artifact downloads are the Neuron's own bulk link traffic; never measure
@@ -3252,6 +3272,11 @@ protected:
     const int64_t nowMs = internetBenchmarkClockMs();
     internetBenchmarkSchedule.noteJoined(nowMs);
     driveInternetBenchmark(nowMs);
+  }
+
+  void driveInternetBenchmarkNow(void)
+  {
+    driveInternetBenchmark(internetBenchmarkClockMs());
   }
 
   void driveInternetBenchmark(int64_t nowMs)
@@ -3374,6 +3399,11 @@ protected:
     }
 
     hardwareProfile.network.internet = std::move(benchmark);
+    republishMachineHardwareProfile("internet-benchmark");
+  }
+
+  void republishMachineHardwareProfile(const char *reason)
+  {
     serializeMachineHardwareProfileForBrainTransport(hardwareProfile, serializedHardwareProfile);
     if (thisBrain != nullptr)
     {
@@ -3384,7 +3414,93 @@ protected:
       // The profile frame is the one channel every Brain version accepts.
       brain->initialMachineHardwareProfileQueued = false;
     }
-    (void)queueMachineHardwareProfileToBrainIfReady("internet-benchmark");
+    (void)queueMachineHardwareProfileToBrainIfReady(reason);
+  }
+
+  // Takes a finished reading, or starts one, and sets the next wake.
+  void driveDiskWear(void)
+  {
+    static constexpr uint32_t everyMs = 6 * 60 * 60 * 1000, pollMs = 1'000;
+    if (diskWearEnabled == false || diskWearWake != nullptr)
+    {
+      return;
+    }
+    uint32_t delayMs = pollMs;
+    if (diskWearHandoff == nullptr)
+    {
+      startDiskWearWorker();
+    }
+    else
+    {
+      std::unique_lock<std::mutex> lock(diskWearHandoff->mutex);
+      if (diskWearHandoff->ready)
+      {
+        const std::vector<ProdigyDiskWearReading> disks = std::move(diskWearHandoff->disks);
+        lock.unlock();
+        diskWearHandoff.reset();
+        completeDiskWear(disks);
+        delayMs = everyMs;
+      }
+    }
+    if (Ring::getRingFD() > 0)
+    {
+      diskWearWake = new NeuronWake(*this, &Neuron::diskWearWake, &Neuron::driveDiskWear, delayMs);
+    }
+  }
+
+  virtual void startDiskWearWorker(void)
+  {
+    diskWearHandoff = std::make_shared<DiskWearHandoff>();
+    std::vector<ProdigyDiskWearReading> disks;
+    for (const MachineDiskHardwareProfile& disk : hardwareProfile.disks)
+    {
+      // The others are filesystems on these.
+      if (ProdigyDiskWearReading reading = ProdigyDiskWearReading::of(disk); reading.path.starts_with("/dev/")) disks.push_back(std::move(reading));
+    }
+    std::thread([handoff = diskWearHandoff, reader = diskWearReader, disks = std::move(disks)]() mutable {
+      static constexpr auto directory = "/var/lib/prodigy"_ctv;
+      String path = {}, text = {}, failure = {};
+      path.snprintf<"{}/disk-wear"_ctv>(directory);
+      ProdigyDiskWearHistory history = {};
+      std::ifstream file(path.c_str());
+      history.load(file);
+      if (prodigyReadDiskWear(disks, *reader, history, Time::now<TimeResolution::ms>()))
+      {
+        text.assign(history.text());
+        if (!ContainerStore::ensureDirectoryTree(directory, 0755, &failure) || !ContainerStore::atomicWriteRuntimeFile(path, text, &failure))
+          std::fprintf(stderr, "could not keep the disk wear history: %s\n", failure.c_str());
+      }
+      std::lock_guard<std::mutex> lock(handoff->mutex);
+      handoff->disks = std::move(disks);
+      handoff->ready = true;
+    }).detach();
+  }
+
+  // Publishes what is new. The counters move with every write, so those alone
+  // go out once a day.
+  void completeDiskWear(const std::vector<ProdigyDiskWearReading>& disks)
+  {
+    static constexpr int64_t dayMs = 24LL * 60 * 60 * 1000;
+    bool changed = false;
+    for (const ProdigyDiskWearReading& read : disks)
+    {
+      basics_log("neuron disk wear %s model=%s %s\n", read.name.c_str(), read.model.c_str(), prodigyDescribeDiskWear(read.wear).c_str());
+      for (MachineDiskHardwareProfile& disk : hardwareProfile.disks)
+      {
+        // The inventory can have changed while the worker read.
+        if (!read.isOf(disk)) continue;
+        if (MachineDiskWear known = {}; prodigyDiskWear(disk, known))
+        {
+          if (known.outlasts(read.wear) || (known.sameFinding(read.wear) && read.wear.readAtMs - known.readAtMs < dayMs)) continue;
+        }
+        prodigySetDiskWear(disk, read.wear);
+        changed = true;
+      }
+    }
+    if (changed)
+    {
+      republishMachineHardwareProfile("disk-wear");
+    }
   }
 
   void armDeferredHardwareInventoryWakePoll(void)
@@ -3778,6 +3894,8 @@ protected:
     {
       measuredInternet = std::move(hardwareProfile.network.internet);
     }
+    // The inventory does not read the drives' wear either.
+    const bool keepDiskWear = prodigyCopyDiskWear(hardwareProfile, result.hardware, false);
     hardwareProfile = std::move(result.hardware);
     if (prodigyMachineHardwareInventoryReady(hardwareProfile))
       prodigyTraceMachineStage("neuron-inventory-ready", uuid);
@@ -3788,6 +3906,9 @@ protected:
     {
       // A later inventory pass does not re-measure; keep the last result.
       hardwareProfile.network.internet = std::move(measuredInternet);
+    }
+    if (keepMeasuredInternet || keepDiskWear)
+    {
       serializeMachineHardwareProfileForBrainTransport(hardwareProfile, serializedHardwareProfile);
     }
     resetDeferredHardwareInventoryRetry();
@@ -3836,6 +3957,7 @@ protected:
       // The boot-path inventory deliberately skips benchmarks. The machine
       // has joined: schedule its Internet measurement off that path.
       noteInternetBenchmarkJoined();
+      driveDiskWear();
     }
     PRODIGY_DEBUG_LOG(
                  "neuron deferred hardware adopt-end brainPresent=%d brainActive=%d queued=%d serializedBytes=%llu fd=%d fslot=%d pendingSend=%d pendingRecv=%d tlsNegotiated=%d peerVerified=%d\n",
@@ -7424,7 +7546,8 @@ public:
   {
     stopStorageTelemetry.store(true, std::memory_order_relaxed);
     resetDeferredHardwareInventoryRetry();
-    abandonInternetBenchmarkWake();
+    abandonNeuronWake(&Neuron::internetBenchmarkWake);
+    abandonNeuronWake(&Neuron::diskWearWake);
     asyncOperationLifetime.reset();
     bgpConfigurationRefresh.reset();
     // Cancel HostTask awaiters before their retained containers or this Ring
@@ -7942,6 +8065,9 @@ public:
     ensureFailedContainerArtifactGCTickQueued();
     prodigyLoadInternetBenchmarkPolicyFromEnvironment(internetBenchmarkSchedule.policy);
     internetBenchmarkTimersEnabled = true;
+    // Test machines share their host's drives.
+    const char *devMode = std::getenv("PRODIGY_DEV_MODE");
+    diskWearEnabled = devMode == nullptr || std::strcmp(devMode, "1") != 0;
     beginDeferredHardwareInventoryCollection();
   }
 

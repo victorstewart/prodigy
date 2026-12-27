@@ -35740,13 +35740,26 @@ public:
       machine->hardwareInventoryFailure.clear();
     }
 
+    // The local Neuron hands over its raw profile and a remote one the frame
+    // it sends. Compare one form, or the master's own machine changes each time.
+    MachineHardwareProfile reported = hardware;
+    prodigyStripMachineHardwareCapturesForBrainTransport(reported);
+    // Drives wear all the time. That stays in memory and is no change of the
+    // machine. A Neuron that has just started has not read its drives yet.
+    prodigyCopyDiskWear(machine->hardware, reported, false);
+    prodigyCopyDiskWear(reported, machine->hardware, true);
+    // Nor has it measured its Internet link, and the machine keeps what an
+    // earlier one measured.
+    if (!reported.network.internet.attempted && machine->hardware.network.internet.attempted)
+      reported.network.internet = machine->hardware.network.internet;
+
     // A live report always replaces a restored profile, even an identical one.
-    bool changed = (machine->hardware != hardware) || machine->hardwareRestoredFromTopology;
+    bool changed = (machine->hardware != reported) || machine->hardwareRestoredFromTopology;
     const bool benchmarkOnly = changed && prodigyMachineLiveHardwareInventoryReady(*machine) &&
-        prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine->hardware, hardware);
+        prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine->hardware, reported);
     if (changed)
     {
-      prodigyApplyHardwareProfileToMachine(*machine, hardware, brainConfig.machineReservedResources);
+      prodigyApplyHardwareProfileToMachine(*machine, reported, brainConfig.machineReservedResources);
     }
     // Applying a live inventory resets gross capacity. Restore all pending
     // and materialized debits before advertising or spending any of it.
@@ -38992,7 +39005,7 @@ public:
       // creator durably admits its ClusterMachine. Compare the durable shape:
       // topology intentionally strips tool captures from hardware profiles.
       MachineHardwareProfile durableHardware = machine->hardware;
-      prodigyStripMachineHardwareCapturesForClusterReport(durableHardware);
+      prodigyStripMachineHardwareCapturesForTopology(durableHardware);
       // A restored profile came from topology and must never be written back
       // over a newer one.
       if (knownMachine && machine->hardwareRestoredFromTopology == false &&
@@ -40214,12 +40227,39 @@ public:
     const auto add = [&](Kind kind, uint16_t applicationID, int64_t holdMs, const String& subject, const String& detail) {
       conditions.push_back({kind, applicationID, subject, detail, holdMs});
     };
+    // A new master knows nothing of a machine's drives until their Neuron
+    // reads them. Until then an open issue about them stays, with the text of
+    // the last time that the cluster's issues were kept.
+    const auto open = [&](const String& subject) {
+      for (const OperatorIssue& issue : operatorIssueTracker.issues)
+        if (issue.resolvedAtMs == 0 && issue.kind == Kind::machineHardware && issue.subject.equals(subject)) return issue.detail;
+      return String();
+    };
+    const String unknownBefore = open("Disk wear"_ctv);
+    bool wearUnread = false;
+    std::vector<std::string> unknownWear; // machines, each with the drives that do not tell theirs
     for (Machine *machine : machines)
     {
       if (machine == nullptr || machine->uuid == 0) continue;
       const String name = operatorMachineName(*machine);
       if (machine->state == MachineState::hardwareFailure || machine->hardwareFailureReport.size() > 0)
         add(Kind::machineHardware, 0, 0, name, machine->hardwareFailureReport.size() ? machine->hardwareFailureReport : String("Hardware failure"_ctv));
+      // Subjects of their own: what comes later must still open an issue.
+      String failing = {}, worn = {};
+      failing.snprintf<"{} disks"_ctv>(name);
+      worn.snprintf<"{} disk wear"_ctv>(name);
+      if (!prodigyDiskWearRead(machine->hardware))
+      {
+        wearUnread = true;
+        for (const String *subject : {&failing, &worn})
+          if (const String detail = open(*subject); detail.size() > 0) add(Kind::machineHardware, 0, 0, *subject, detail);
+        if (std::string drives = prodigyUnknownWearOf(name, unknownBefore); !drives.empty()) unknownWear.push_back(std::move(drives));
+      }
+      if (const String detail = prodigyDescribeFailingDisks(machine->hardware, OperatorIssue::textLimit); detail.size() > 0)
+        add(Kind::machineHardware, 0, 0, failing, detail);
+      if (const String detail = prodigyDescribeWornDisks(machine->hardware, OperatorIssue::textLimit); detail.size() > 0)
+        add(Kind::machineHardware, 0, 0, worn, detail);
+      if (std::string drives = prodigyDisksOfUnknownWear(name, machine->hardware); !drives.empty()) unknownWear.push_back(std::move(drives));
       const bool expected = machine->state != MachineState::deploying && machine->state != MachineState::updatingOS &&
           machine->state != MachineState::decommissioning && machine->state != MachineState::hardwareFailure && !machine->inBinaryUpdate;
       if (expected && !neuronControlStreamActive(machine))
@@ -40235,6 +40275,9 @@ public:
         add(Kind::machineUnavailable, 0, 0, name, detail);
       }
     }
+    // One issue for the cluster: its machines mostly have the same drives.
+    if (!unknownWear.empty()) add(Kind::machineHardware, 0, 0, "Disk wear"_ctv, prodigyDescribeUnknownWear(std::move(unknownWear), OperatorIssue::textLimit));
+    else if (wearUnread && prodigyUnknownWearLeavesOut(unknownBefore)) add(Kind::machineHardware, 0, 0, "Disk wear"_ctv, unknownBefore);
     if (const ProdigyOSUpdateStop& stop = osUpdateStop(); stop.active() && brainConfig.osUpdatesEnabled == false)
     {
       String detail = {};
@@ -41236,6 +41279,9 @@ public:
       machine->osUpdateCommandIssued = false;
       machine->sshRestartAttempts = 0;
       machine->bareMetalLostAtMs = 0;
+      // The next master hears of the drives from here on.
+      if (!machine->isThisMachine)
+        for (MachineDiskHardwareProfile& disk : machine->hardware.disks) disk.captures.clear();
       // A journaled retirement is durable, and a failure that the machine
       // itself reported stays true.
       if (machine->state == MachineState::healthy || machine->state == MachineState::deploying ||
