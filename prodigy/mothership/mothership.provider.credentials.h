@@ -576,7 +576,10 @@ public:
           String resolved;
           resolveDefaultDBPath(resolved);
           return resolved;
-        }(), TidesDB::Durability::inherit, {MothershipInlineTidesDBStore::text(credentialsColumnFamily)})
+        }(),
+           // A durable cluster record can name a credential as soon as its
+           // write is answered, so the credential must be on disk by then too.
+           TidesDB::Durability::full, {MothershipInlineTidesDBStore::text(credentialsColumnFamily)})
   {
   }
 

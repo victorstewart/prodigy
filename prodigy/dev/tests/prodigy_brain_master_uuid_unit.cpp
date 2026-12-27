@@ -7176,7 +7176,7 @@ int main(void)
     TrackingBrainIaaS restoredProvider = {};
     TestBrain restored = {};
     restored.iaas = &restoredProvider;
-    restored.enableMachineRetirementAuthority();
+    // A Brain restores its package before it can be elected.
     suite.expect(restored.applyPersistentMasterAuthorityPackage(package),
                  "machine_retirement_crash_before_evacuation_restores_journal");
     suite.expect(restored.retiredMachineIdentities.size() == 1 &&
@@ -7186,6 +7186,27 @@ int main(void)
     suite.expect(restoredProvider.destroyCalls == 0 &&
                      TestBrain::machineRetirementJournalPresent(restored.masterAuthorityRuntimeState),
                  "machine_retirement_crash_before_evacuation_blocks_provider_destroy_and_clear");
+
+    // Once it is the master, an object made from the record stands in for the
+    // machine. Its close has to come back before anything is destroyed.
+    ScopedRing scopedRing = {};
+    restored.enableMachineRetirementAuthority();
+    restored.testReapRetiringMachines();
+    suite.expect(restored.retiringMachinesByNeuron.size() == 1 &&
+                     Ring::socketIsClosing(restored.retiringMachinesByNeuron.begin()->first) &&
+                     restored.machines.empty() && restoredProvider.destroyCalls == 0 &&
+                     TestBrain::machineRetirementJournalPresent(restored.masterAuthorityRuntimeState),
+                 "machine_retirement_crash_before_evacuation_master_closes_a_stand_in_first");
+    if (restored.retiringMachinesByNeuron.size() == 1)
+    {
+      NeuronView *neuron = restored.retiringMachinesByNeuron.begin()->first;
+      Machine *standIn = restored.retiringMachinesByNeuron.begin()->second.machine;
+      Ring::shutdownForExec();
+      scopedRing.created = false;
+      restored.retiringMachinesByNeuron.clear();
+      RingDispatcher::eraseMultiplexee(neuron);
+      delete standIn;
+    }
   }
 
   {

@@ -1749,6 +1749,89 @@ static void testClusterSweepSurvivesARefusedMachine(TestSuite& suite)
   }
 }
 
+// A sweep outlives a failed listing for a while, and reports an empty cluster
+// only from a complete one.
+static void testClusterSweepOutlivesTransientListFailures(TestSuite& suite)
+{
+  const String busy = R"json({"error":{"message":"busy"}})json"_ctv;
+  enum class Poll { recovers, neverRecovers, incomplete };
+  for (Poll poll : {Poll::recovers, Poll::neverRecovers, Poll::incomplete})
+  {
+    ScriptedAzure provider = {};
+    ScriptedDelay delay = {};
+    configureAzure(provider, nullptr, &delay);
+    provider.script(busy, 503);
+    provider.script(azurePage({}, azureNextLink));
+    provider.script(busy, 429);
+    provider.script(azurePage({azureVM("vm-live", "0x1234")}));
+    provider.script({}, 202);
+    if (poll == Poll::incomplete) provider.script("{}"_ctv);
+    else for (uint32_t index = 0; index < (poll == Poll::recovers ? 3 : 60); ++index) provider.script(busy, 503);
+    if (poll == Poll::recovers) provider.script(azurePage({}));
+    CoroutineStack stack = {};
+    uint32_t destroyed = 0;
+    String failure = {};
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    for (uint32_t step = 0; step < 100 && delay.complete(); ++step) {}
+    suite.expect(!stack.hasSuspendedCoroutines() && destroyed == 1 && provider.count(MultiCurlClient::Method::delete_) == 1 &&
+                     failure.empty() == (poll == Poll::recovers),
+                 poll == Poll::recovers        ? "azure_cluster_sweep_outlives_transient_list_failures"
+                 : poll == Poll::neverRecovers ? "azure_cluster_sweep_failed_polls_never_prove_an_empty_cluster"
+                                               : "azure_cluster_sweep_page_without_rows_never_proves_an_empty_cluster");
+  }
+  for (bool transient : {true, false})
+  {
+    ScriptedAzure provider = {};
+    ScriptedDelay delay = {};
+    configureAzure(provider, nullptr, &delay);
+    for (uint32_t index = 0; index < 20; ++index) provider.script(busy, transient ? 503 : 403);
+    CoroutineStack stack = {};
+    uint32_t destroyed = 0;
+    String failure = {};
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    while (delay.complete()) {}
+    suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && provider.urls.size() == (transient ? 5 : 1),
+                 transient ? "azure_cluster_sweep_list_retries_are_bounded" : "azure_cluster_sweep_refused_list_is_not_retried");
+  }
+
+  for (bool recovers : {true, false})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http, &delay);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    uint32_t failures = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    for (uint32_t step = 0; step < 200 && stack.hasSuspendedCoroutines(); ++step)
+    {
+      if (delay.complete()) continue;
+      const MultiCurlClient::Request& request = http.last();
+      const bool deleted = http.count(MultiCurlClient::Method::delete_) != 0;
+      const char *rows = stringContains(request.url, "/instances?")     ? "instances"
+                         : stringContains(request.url, "/bare-metals?") ? "bare_metals"
+                         : stringContains(request.url, "/blocks?")      ? "blocks"
+                                                                        : "vpcs";
+      if (request.method == MultiCurlClient::Method::delete_) http.ok({}, 204);
+      // Every other list request fails, or every one after the deletion.
+      else if (recovers ? ++failures % 2 != 0 : deleted) http.ok({}, 503);
+      else
+      {
+        String body = {};
+        body.snprintf<"{\"{}\":[{}],\"meta\":{\"total\":0,\"links\":{\"next\":\"\"}}}"_ctv>(
+            String(rows), !deleted && String(rows) == "instances"_ctv ? String("{\"id\":\"vm-live\",\"label\":\"a\",\"tags\":[\"prodigy\",\"prodigy-cluster-0x1234\"]}") : String());
+        http.ok(body);
+      }
+    }
+    suite.expect(!stack.hasSuspendedCoroutines() && destroyed == 1 && http.count(MultiCurlClient::Method::delete_) == 1 &&
+                     failure.empty() == recovers && (recovers || http.requests.size() < 12),
+                 recovers ? "vultr_cluster_sweep_outlives_transient_list_failures"
+                          : "vultr_cluster_sweep_failed_polls_never_prove_an_empty_cluster");
+  }
+}
+
 static void testClusterSweepSkipsCloudIDs(TestSuite& suite)
 {
   {
@@ -2185,7 +2268,8 @@ static void serve(ScriptedHttp& http, ScriptedDelay& delay, Responder responder,
     {
       const MultiCurlClient::Request& request = http.requests[http.pending[0].ticket.identifier - 1];
       ScriptedReply reply = responder(request);
-      http.complete(MultiCurlClient::Status::success, reply.statusCode, reply.body);
+      if (reply.statusCode == 0) http.complete(MultiCurlClient::Status::transportFailure, 0);
+      else http.complete(MultiCurlClient::Status::success, reply.statusCode, reply.body);
       continue;
     }
     if (!delay.complete()) return;
@@ -2796,6 +2880,8 @@ static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
            Case {"azure_rollback_names_a_vm_that_outlives_its_accepted_delete", 201, 202, 202, true, 1, "timed out"},
            Case {"azure_rollback_repeats_a_busy_delete_until_the_vm_is_gone", 201, 409, 202, false, 2, nullptr},
            Case {"azure_rollback_deletes_a_vm_whose_create_had_no_clear_answer", 503, 202, 202, false, 1, nullptr},
+           Case {"azure_rollback_deletes_a_vm_whose_create_had_no_answer", 0, 202, 202, false, 1, nullptr},
+           Case {"azure_create_leaves_an_existing_vm_of_its_name_alone", 412, 202, 202, false, 0, nullptr},
            Case {"azure_rollback_reports_no_vm_after_a_refused_create", 403, 403, 403, false, 0, nullptr}})
   {
     ScriptedHttp http = {};
@@ -2823,6 +2909,7 @@ static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
     bool standardAddress = false;
     bool deleting = false;
     uint32_t deletes = 0;
+    uint32_t creates = 0;
     provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, true, machines, failure);
     serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
       if (stringContains(request.url, "/virtualNetworks/") || stringContains(request.url, "/networkSecurityGroups/"))
@@ -2832,6 +2919,10 @@ static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
       if (request.method == MultiCurlClient::Method::put)
       {
         vmURL.assign(request.url);
+        creates += 1;
+        const bool onlyCreates = std::any_of(request.headers.begin(), request.headers.end(), [](const auto& header) {
+          return header.name == "If-None-Match"_ctv && header.value == "*"_ctv;
+        });
         simdjson::dom::parser parser;
         simdjson::dom::element body;
         std::string_view sku = {};
@@ -2839,6 +2930,8 @@ static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
         standardAddress = !parser.parse(text.c_str(), text.size()).get(body) &&
                           !body.at_pointer("/properties/networkProfile/networkInterfaceConfigurations/0/properties/ipConfigurations/0/properties/publicIPAddressConfiguration/sku/name").get(sku) &&
                           sku == "Standard";
+        // The name is taken: only the precondition keeps that VM as it is.
+        if (scenario.createStatus == 412 && !onlyCreates) return {200, "{}"_ctv};
         return {scenario.createStatus, "{\"error\":{\"message\":\"create answer\"}}"_ctv};
       }
       if (request.method == MultiCurlClient::Method::delete_)
@@ -2856,7 +2949,7 @@ static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
     const char *query = std::strchr(vmURL.c_str(), '?');
     if (resource && query) vmID.assign(std::string_view(resource, size_t(query - resource)));
     suite.expect(standardAddress, "azure_seed_vm_requests_a_standard_public_address");
-    suite.expect(!stack.hasSuspendedCoroutines() && machines.empty() && deletes == scenario.deletes && vmID.size() > 0 &&
+    suite.expect(!stack.hasSuspendedCoroutines() && machines.empty() && creates == 1 && deletes == scenario.deletes && vmID.size() > 0 &&
                      (scenario.reason ? stringContains(failure, "azure VM may still exist: ") && stringContains(failure, vmID.c_str()) &&
                                             stringContains(failure, scenario.reason)
                                       : failure.empty() == false && stringContains(failure, "may still exist") == false),
@@ -3212,6 +3305,7 @@ int main(void)
   testAzureDestroyConfirmsAbsence(suite);
   testAwsClusterSweepWaitsForShuttingDown(suite);
   testAwsClusterSweepInventory(suite);
+  testClusterSweepOutlivesTransientListFailures(suite);
   testClusterSweepSkipsCloudIDs(suite);
   testClusterSweepSurvivesARefusedMachine(suite);
   testAwsClusterScoping(suite);

@@ -71,6 +71,8 @@ struct prodigy_neuron_hub {
   uint8_t neuron_accepts_pairing_handover;
   /* Set when a read or write on fd found the Neuron stream gone. */
   uint8_t connection_lost;
+  /* Set while a reactor queues frames for fd. */
+  prodigy_neuron_hub_frame_queue frame_queue;
 };
 
 typedef struct prodigy_reader {
@@ -3022,6 +3024,42 @@ static prodigy_result prodigy_neuron_hub_write(prodigy_neuron_hub *hub, const ui
   return result;
 }
 
+/* Writes a frame of one of the hub's own calls, behind what a reactor has
+ * queued. */
+static prodigy_result prodigy_neuron_hub_send(
+    prodigy_neuron_hub *hub,
+    const prodigy_bytes *frames,
+    uint8_t this_stream_only)
+{
+  if (hub->frame_queue.queue != NULL)
+  {
+    prodigy_result result = hub->frame_queue.queue(hub->frame_queue.context, frames->data, frames->size, this_stream_only);
+    if (result != PRODIGY_RESULT_AGAIN)
+    {
+      return result;
+    }
+  }
+  return prodigy_neuron_hub_write(hub, frames->data, frames->size);
+}
+
+void prodigy_neuron_hub_set_frame_queue(
+    prodigy_neuron_hub *hub,
+    const prodigy_neuron_hub_frame_queue *frame_queue)
+{
+  if (hub != NULL && frame_queue != NULL)
+  {
+    hub->frame_queue = *frame_queue;
+  }
+}
+
+void prodigy_neuron_hub_clear_frame_queue(prodigy_neuron_hub *hub, const void *context)
+{
+  if (hub != NULL && hub->frame_queue.context == context)
+  {
+    memset(&hub->frame_queue, 0, sizeof(hub->frame_queue));
+  }
+}
+
 static prodigy_result prodigy_send_frame(
     prodigy_neuron_hub *hub,
     prodigy_container_topic topic,
@@ -3529,6 +3567,10 @@ void prodigy_neuron_hub_destroy(prodigy_neuron_hub *hub)
     return;
   }
 
+  if (hub->frame_queue.hub_destroyed != NULL)
+  {
+    hub->frame_queue.hub_destroyed(hub->frame_queue.context);
+  }
   if (hub->preserve_fd == 0)
   {
     prodigy_close_fd(hub->fd);
@@ -3801,7 +3843,7 @@ static prodigy_result prodigy_neuron_hub_write_frames(
 {
   if (result == PRODIGY_RESULT_OK && frames->size != 0u)
   {
-    result = prodigy_neuron_hub_write(hub, frames->data, frames->size);
+    result = prodigy_neuron_hub_send(hub, frames, 1u);
   }
   prodigy_bytes_free(frames);
   return result;
@@ -3883,6 +3925,7 @@ prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)
 
   memset(&frame, 0, sizeof(frame));
   memset(&automatic_response, 0, sizeof(automatic_response));
+  hub->connection_lost = 0u;
 
   result = prodigy_read_exact_fd(hub->fd, header, sizeof(header));
   if (result != PRODIGY_RESULT_OK)
@@ -3949,7 +3992,14 @@ prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)
   {
     result = prodigy_neuron_hub_send_credential_failures(hub);
   }
-  return (result == PRODIGY_RESULT_OK) ? prodigy_neuron_hub_send_pairing_handover(hub) : result;
+  if (result == PRODIGY_RESULT_OK)
+  {
+    result = prodigy_neuron_hub_send_pairing_handover(hub);
+  }
+  /* A Neuron that has closed the stream no longer hears an answer, but what it
+   * sent before is still there to read. The read that finds the end of the
+   * stream reports the loss. */
+  return (result == PRODIGY_RESULT_IO && hub->connection_lost != 0u) ? PRODIGY_RESULT_OK : result;
 }
 
 prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub)
@@ -4258,7 +4308,7 @@ prodigy_result prodigy_neuron_hub_signal_ready(prodigy_neuron_hub *hub)
     return result;
   }
 
-  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
+  result = prodigy_neuron_hub_send(hub, &frame, 1u);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -4281,7 +4331,7 @@ prodigy_result prodigy_neuron_hub_signal_runtime_ready(prodigy_neuron_hub *hub)
     return result;
   }
 
-  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
+  result = prodigy_neuron_hub_send(hub, &frame, 1u);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -4302,23 +4352,37 @@ prodigy_result prodigy_neuron_hub_publish_statistics(
     const prodigy_metric_pair *metrics,
     size_t metric_count)
 {
-  prodigy_bytes frame;
+  prodigy_bytes frames;
   prodigy_result result = PRODIGY_RESULT_OK;
+  size_t published = 0;
 
-  if (hub == NULL)
+  if (hub == NULL || (metrics == NULL && metric_count > 0u))
   {
     return PRODIGY_RESULT_ARGUMENT;
   }
 
-  memset(&frame, 0, sizeof(frame));
-  result = prodigy_build_statistics_frame(metrics, metric_count, &frame);
-  if (result != PRODIGY_RESULT_OK)
+  /* All frames are built before any is sent, so a failure sends none. */
+  memset(&frames, 0, sizeof(frames));
+  do
   {
-    return result;
-  }
+    const size_t left = metric_count - published;
+    const size_t count = left < PRODIGY_MAX_METRIC_PAIRS_PER_FRAME ? left : PRODIGY_MAX_METRIC_PAIRS_PER_FRAME;
+    prodigy_bytes frame;
 
-  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
-  prodigy_bytes_free(&frame);
+    memset(&frame, 0, sizeof(frame));
+    result = prodigy_build_statistics_frame(count == 0u ? NULL : metrics + published, count, &frame);
+    if (result == PRODIGY_RESULT_OK)
+    {
+      result = prodigy_bytes_append(&frames, &frame);
+    }
+    published += count;
+  } while (result == PRODIGY_RESULT_OK && published < metric_count);
+
+  if (result == PRODIGY_RESULT_OK)
+  {
+    result = prodigy_neuron_hub_send(hub, &frames, 0u);
+  }
+  prodigy_bytes_free(&frames);
   return result;
 }
 
@@ -4357,7 +4421,7 @@ static prodigy_result prodigy_neuron_hub_answer_resource_delta(
   }
   prodigy_bytes_free(&hub->pending_resource_delta_reply);
   hub->pending_resource_delta_reply = payload;
-  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
+  result = prodigy_neuron_hub_send(hub, &frame, hub->ready_latched);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -4497,7 +4561,7 @@ prodigy_result prodigy_neuron_hub_acknowledge_credentials_refresh_payload(
     return result;
   }
 
-  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
+  result = prodigy_neuron_hub_send(hub, &frame, 0u);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -4521,7 +4585,7 @@ prodigy_result prodigy_neuron_hub_acknowledge_stateful_member_retired(
     return result;
   }
 
-  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
+  result = prodigy_neuron_hub_send(hub, &frame, 0u);
   prodigy_bytes_free(&frame);
   return result;
 }

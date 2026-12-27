@@ -112,6 +112,7 @@ public:
   bool operatorDevicesCapabilityAcknowledged = false;
   bool osUpdateStopCapabilityAcknowledged = false;
   bool shardGrowthCapabilityAcknowledged = false;
+  bool clientTrustCapabilityAcknowledged = false;
   bool transportCredentialCompactionCapabilityAcknowledged = false;
   bool retainedContainersCapabilityAcknowledged = false;
   // It reconciled with this master and has not been told which containers exist.
@@ -241,6 +242,7 @@ public:
     operatorDevicesCapabilityAcknowledged = false;
     osUpdateStopCapabilityAcknowledged = false;
     shardGrowthCapabilityAcknowledged = false;
+    clientTrustCapabilityAcknowledged = false;
     transportCredentialCompactionCapabilityAcknowledged = false;
     retainedContainersCapabilityAcknowledged = false;
     retainedContainersDue = false;
@@ -805,6 +807,13 @@ public:
   bytell_hash_set<uint64_t> copiesLackedAtPromotion;
   // Live versions whose image is not in this master's store.
   bytell_hash_set<uint64_t> imagesLacked;
+  // Those of them whose file is still there but could not be read as the image
+  // that the plan names, or was gone when it was needed.
+  bytell_hash_set<uint64_t> imagesDamaged;
+  virtual void noteStoredImageDamaged(uint64_t deploymentID)
+  {
+    std::fprintf(stderr, "the stored image of deploymentID=%llu is missing or damaged\n", (unsigned long long)deploymentID);
+  }
   // Every deployment that has completed a rollout.  Deployment state is not
   // replicated, so this is how a promoted master tells a deployment that
   // has served from an interrupted first rollout.  While the history is not
@@ -901,6 +910,7 @@ public:
     uint64_t service = 0;
     int64_t overlapEndsMs = 0;
     int64_t dueMs = 0; // the retiring pairing is withdrawn then
+    bool announced = false; // the subscriber was told of the replacement
   };
   struct PairingDrain {
     uint128_t member = 0;
@@ -915,7 +925,8 @@ public:
   bool pairingIsMovableClient(const ContainerView *advertiser, MeshNode *subscriber, uint64_t service) const;
   bool pairingMoveAllowed(ContainerView *from, ContainerView *to, ContainerView *subscriber, uint64_t service) const;
   bool startPairingSwap(ContainerView *from, ContainerView *to, ContainerView *subscriber, uint64_t service, int64_t nowMs);
-  bool settlePairingSwap(const PairingSwap& swap, int64_t nowMs);
+  void announcePairingSwap(PairingSwap& swap, ContainerView *subscriber, int64_t nowMs);
+  bool settlePairingSwap(PairingSwap& swap, int64_t nowMs);
   void settlePairingSwaps(int64_t nowMs);
   bool moveClientsFrom(ContainerView *member, int64_t nowMs);
   void drainPairings(ContainerView *member, int64_t nowMs, std::function<void()> resume);
@@ -924,6 +935,11 @@ public:
   bool rebalancePairings(uint64_t service, int64_t nowMs);
   void drivePairingHandovers(int64_t nowMs);
   void notePairingHandoverAnswer(const Machine *machine, uint128_t subscriber, uint128_t retiring, bool confirmed, int64_t nowMs);
+  // A subscriber is told of a pairing once the advertiser can send to it.
+  static bool confirmsPairingForwarding(const Machine *machine);
+  void askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress);
+  void notePairingForwarding(const Machine *machine, uint128_t advertiser, uint128_t subscriberAddress);
+  void releasePairingsAwaiting(const Machine *machine);
   void demoteSingleHolderForStreamLoss(ContainerView *holder);
   void revokeSingleHolderStreamDemotedUpload(ContainerView *container);
   void restoreSingleHolderStreamDemotedMembers(const Machine *machine);
@@ -2059,7 +2075,7 @@ public:
     if (brain == nullptr || brain->canQueueSend() == false ||
         !BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) ||
         deploymentPlan.config.deploymentID() != deploymentID) return false;
-    if (imagesLacked.contains(deploymentID)) return false; // a failed read closes the stream
+    if (imagesLacked.contains(deploymentID)) return false;
     const uint32_t transportEpoch = brain->transportEpoch;
     auto queued = brain->queuedStoreArtifactTransportEpochs.find(deploymentID);
     if (queued != brain->queuedStoreArtifactTransportEpochs.end())
@@ -2095,26 +2111,27 @@ public:
     auto result = std::make_shared<ReadResult>();
     const uint64_t generation = brain->ioGeneration;
     const uint128_t peerUUID = brain->uuid;
-    const String path = ContainerStore::pathForContainerImage(deploymentID);
+    const String& expectedDigest = deploymentPlan.config.containerBlobSHA256;
+    const String digest(expectedDigest.data(), expectedDigest.size(), Copy::yes, expectedDigest.size());
     const String plan = serializedPlan.substr(0, serializedPlan.size(), Copy::yes);
     const bool submitted = artifactIO->submit(appendBytes + containerBlobBytes,
-        [result, path, plan, containerBlobBytes] {
+        [result, deploymentID, digest, plan, containerBlobBytes] {
           String blob;
-          Filesystem::openReadAtClose(-1, path, blob);
-          if (blob.size() != containerBlobBytes) return;
+          if (!ContainerStore::readAppArtifact(deploymentID, digest, containerBlobBytes, blob)) return;
           Message::construct(result->frame, BrainTopic::replicateDeployment, plan, blob);
           result->success = true;
         },
         [this, brain, generation, peerUUID, deploymentID, transportEpoch, appendBytes, result] {
+          if (result->success == false) noteStoredImageDamaged(deploymentID);
           if (brains.contains(brain) == false || brain->ioGeneration != generation ||
               brain->uuid != peerUUID || brain->canQueueSend() == false) return;
           String failure;
           if (result->success == false)
           {
-            std::fprintf(stderr, "brain stored artifact read/queue failed: %s\n", failure.c_str());
+            // The next read would fail as well, and the stream carries the
+            // quorum, so it is not closed for one image.
             brain->discardArtifactMessageReservation(appendBytes);
-            brain->noteCloseQueuedForCurrentTransport();
-            Ring::queueClose(brain);
+            if (brain->transportEpoch == transportEpoch) brain->queuedStoreArtifactTransportEpochs.erase(deploymentID);
             return;
           }
           if (brain->queueReservedArtifactMessage(std::move(result->frame), appendBytes, &failure) == false)
@@ -2222,6 +2239,9 @@ public:
   // A router that still holds another master's exec carrier refuses every route
   // until its bound reset; the replay after that reset delivers them all.
   virtual bool carrierResetOwesRoutes(const Machine *) const { return false; }
+  // False while a new master still collects the machines' inventories.
+  virtual bool knowsEveryWormholeContainer(void) const { return true; }
+  void appendNeuronWormholeContainers(Machine *machine);
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

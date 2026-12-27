@@ -142,6 +142,15 @@ static void createFreshTestRing()
 class TestBrain : public Brain {
 public:
 
+  std::optional<ClusterTopology> servedTopology;
+
+  bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
+  {
+    if (servedTopology.has_value() == false) return Brain::loadAuthoritativeClusterTopology(topology);
+    topology = *servedTopology;
+    return true;
+  }
+
   void timeoutHandlerForTest(TimeoutPacket *packet, int result)
   {
     timeoutHandler(packet, result);
@@ -1507,6 +1516,9 @@ public:
   using DeferredHardwareInventoryResult = Neuron::DeferredHardwareInventoryResult;
   using ContainerMetricSampleState = Neuron::ContainerMetricSampleState;
   using Neuron::replaySingleHolderNotices;
+  using Neuron::stopDrainedReplacement;
+  using Neuron::taskAttemptJournal;
+  using Neuron::containerControlSettled;
   using Neuron::singleHolderNotices;
   using Neuron::deferStartupPairing;
   using Neuron::loadTaskAttemptJournal;
@@ -2305,6 +2317,11 @@ public:
   void queueContainerDownloadRequestForTest(uint64_t deploymentID)
   {
     Neuron::downloadContainer(nullptr, deploymentID);
+  }
+
+  bool containerDownloadPendingForTest(uint64_t deploymentID)
+  {
+    return pendingContainerDownloads.contains(deploymentID);
   }
 
   uint64_t activeMetricsMaskForTest(const Container *container) const
@@ -4746,6 +4763,9 @@ static void testSpinApplicationProgressStaysOnOriginalDeployStream(TestSuite& su
 static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(TestSuite& suite)
 {
   ScopedAsyncMothershipRing scopedRing = {};
+  ScopedTempDir store = {};
+  if (suite.require(store.valid(), "spin_application_stage_blob_store_created") == false) return;
+  ScopedContainerStoreRoot storeRoot(String(store.path.c_str()));
   TestBrain brain = {};
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
@@ -4773,6 +4793,8 @@ static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(T
   ContainerStore::destroy(deployment->plan.config.deploymentID());
   deployment->plan.config.containerBlobBytes = containerBlob.size();
   String containerBlobPath = ContainerStore::pathForContainerImage(deployment->plan.config.deploymentID());
+  std::error_code directoryError = {};
+  std::filesystem::create_directories(std::filesystem::path(containerBlobPath.c_str()).parent_path(), directoryError);
   suite.expect(
       Filesystem::openWriteAtClose(-1, containerBlobPath, containerBlob) == int(containerBlob.size()),
       "spin_application_stage_blob_store_fixture");
@@ -6933,6 +6955,135 @@ static void testMasterFetchesACopyThatItLacks(TestSuite& suite)
   brain.neurons.erase(&machine.neuron);
   brain.machinesByUUID.erase(machine.uuid);
   brain.machines.erase(&machine);
+}
+
+// The master cannot read its own image of a live version. No stream closes for
+// it: another Brain's copy replaces it, or the launch fails.
+static void testDamagedStoredImageCostsNoStream(TestSuite& suite)
+{
+  enum class Damage { missing, truncated, altered };
+  const std::pair<Damage, const char *> damages[] = {{Damage::missing, "missing_"}, {Damage::truncated, "truncated_"}, {Damage::altered, "altered_"}};
+  uint16_t applicationID = 62'051;
+  for (const auto& [damage, name] : damages)
+  {
+    auto check = [name = name](const char *text) { return std::string("stored_image_") + name + text; };
+    ScopedAsyncMothershipRing scopedRing = {};
+    ScopedTempDir store = {};
+    if (suite.require(store.valid(), check("store_created")) == false) return;
+    ReplicationDeadlineFixture fixture(suite, scopedRing);
+    ScopedContainerStoreRoot storeRoot(String(store.path.c_str()));
+    StreamingTestBrain& brain = fixture.brain;
+    ApplicationDeployment *deployment = fixture.acknowledged(applicationID++);
+    String blob = prodigyDiscombobulatorBlobHeaderText();
+    blob.append("image-of-a-live-version"_ctv);
+    suite.require(prodigyComputeSHA256Hex(blob, deployment->plan.config.containerBlobSHA256), check("digest"));
+    deployment->plan.config.containerBlobBytes = blob.size();
+    const uint64_t deploymentID = deployment->plan.config.deploymentID();
+    suite.require(ContainerStore::store(deploymentID, blob), check("stored"));
+    auto damageIt = [&] {
+      String bytes = {};
+      bytes.append(blob.data(), damage == Damage::truncated ? blob.size() / 2 : blob.size());
+      bytes[bytes.size() - 1] ^= 1;
+      const String path = ContainerStore::pathForContainerImage(deploymentID);
+      (void)Filesystem::eraseFile(path);
+      if (damage != Damage::missing) (void)ContainerStore::atomicWriteRuntimeFile(path, bytes);
+    };
+    damageIt();
+
+    Machine machine = {};
+    machine.uuid = uint128_t(0x62'051'11);
+    machine.neuron.machine = &machine;
+    machine.neuron.connected = machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 23;
+    brain.neurons.insert(&machine.neuron);
+    auto request = [&] {
+      String frame = {};
+      uint32_t header = Message::appendHeader(frame, NeuronTopic::requestContainerBlob);
+      Message::append(frame, deploymentID);
+      Message::finish(frame, header);
+      brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(frame.data()));
+      (void)fixture.settle();
+    };
+    // How many answers came, and whether one had the image.
+    auto answers = [&](bool image, uint64_t ofDeploymentID) {
+      uint32_t count = 0;
+      forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::requestContainerBlob) return;
+        uint8_t *args = message->args;
+        uint64_t answered = 0;
+        String bytes = {};
+        Message::extractArg<ArgumentNature::fixed>(args, answered);
+        Message::extractToStringView(args, bytes);
+        count += answered == ofDeploymentID && (image ? bytes.equals(blob) : bytes.empty()) ? 1 : 0;
+      });
+      machine.neuron.wBuffer.clear();
+      return count;
+    };
+    auto open = [&] {
+      return !Ring::socketIsClosing(&machine.neuron) && !Ring::socketIsClosing(&fixture.followerA) && !Ring::socketIsClosing(&fixture.followerB) &&
+             machine.neuron.connected && fixture.followerA.connected && fixture.followerB.connected;
+    };
+    auto asked = [&](BrainView& peer) {
+      const uint32_t requests = countTopicFrames(peer.wBuffer, BrainTopic::replicateDeployment);
+      peer.wBuffer.clear();
+      return requests;
+    };
+    auto reported = [&] { return textContains(deployment->generateReport().rolloutHold, "stored on the master Brain is missing or damaged"); };
+    fixture.followerA.authorityElectionYieldAcknowledged = true;
+
+    // A peer that lacks the image is what finds the damage.
+    deployment->brainBlobEchoPeerKeys.erase(fixture.followerB.uuid);
+    suite.expect(!reported(), check("is_not_reported_before"));
+    brain.replayUnacknowledgedDeploymentsToRegisteredBrain(&fixture.followerB);
+    (void)fixture.settle();
+    suite.expect(open() && brain.imagesDamaged.contains(deploymentID) && !fixture.followerB.queuedStoreArtifactTransportEpochs.contains(deploymentID) && reported(),
+                 check("costs_no_brain_its_stream"));
+    suite.expect(asked(fixture.followerA) == 1, check("is_asked_of_a_brain_with_a_receipt"));
+
+    // A Neuron waits for the copy.
+    request();
+    brain.driveCopyFetches(Time::msSinceBoot());
+    suite.expect(open() && answers(false, deploymentID) == 0 && brain.imagesLacked.contains(deploymentID) && brain.copyFetches[deploymentID].neurons.size() == 1, check("is_awaited"));
+    String serializedPlan = {}, frame = {};
+    BitseryEngine::serialize(serializedPlan, deployment->plan);
+    brain.brainHandler(&fixture.followerA, buildBrainMessage(frame, BrainTopic::replicateDeployment, serializedPlan, blob));
+    (void)fixture.settle([&] { return brain.imagesLacked.empty(); });
+    (void)fixture.settle();
+    scopedRing.runFor(20);
+    suite.expect(brain.imagesLacked.empty() && brain.imagesDamaged.empty() && brain.copyFetches.empty() && !reported() &&
+                     ContainerStore::verify(deploymentID, deployment->plan.config.containerBlobSHA256, blob.size()),
+                 check("is_replaced"));
+    suite.expect(open() && (machine.neuron.artifacts.queuedTransfers() == 1 || answers(true, deploymentID) == 1), check("replacement_reaches_the_neuron"));
+    machine.neuron.wBuffer.clear();
+
+    // The Neuron's request finds it, and no other Brain has a copy.
+    damageIt();
+    brain.brains.clear();
+    deployment->brainBlobEchoPeerKeys.clear();
+    for (uint32_t attempt = 0; attempt < 2; ++attempt)
+    {
+      request();
+      suite.expect(answers(false, deploymentID) == 1 && open() && reported(), check(attempt == 0 ? "fails_the_launch" : "fails_the_next_launch"));
+    }
+    suite.require(ContainerStore::atomicWriteRuntimeFile(ContainerStore::pathForContainerImage(deploymentID), blob), check("repaired_by_hand"));
+    request();
+    suite.expect(answers(false, deploymentID) == 0 && open() && !reported() && brain.imagesLacked.empty(), check("ends_once_it_can_be_read"));
+
+    // A plan that this master still lacks is waited for as well.
+    const uint64_t lackedID = deploymentID + 1;
+    fixture.followerA.wBuffer.clear();
+    brain.brains.insert(&fixture.followerA);
+    brain.brains.insert(&fixture.followerB);
+    brain.copiesLackedAtPromotion.insert(lackedID);
+    brain.noteCopyHolder(&fixture.followerA, lackedID);
+    suite.expect(brain.queueNeuronStoredArtifact(&machine.neuron, lackedID) && brain.copyFetches[lackedID].neurons.size() == 1 && open(), check("waits_for_a_lacked_plan"));
+    brain.copyFetchProgressAtMs = Time::msSinceBoot() - 3'600'000;
+    machine.neuron.wBuffer.clear();
+    brain.resumeNeuronsAwaitingImage(lackedID);
+    suite.expect(answers(false, lackedID) == 1 && open(), check("does_not_wait_for_a_plan_without_end"));
+    brain.resetCopyFetches();
+    brain.neurons.erase(&machine.neuron);
+  }
 }
 
 // A holder that does not answer is followed by the next one, an image that
@@ -24475,6 +24626,14 @@ struct LostManagedBrainFixture {
       lost->second.topologyVersion = brain.authoritativeTopology.version;
     }
     acknowledge();
+    // This Brain has no object for the lost machine, so its retirement may
+    // have made one from the record. That one closes and leaves first.
+    Vector<NeuronView *> closing;
+    for (auto& [neuron, retirement] : brain.retiringMachinesByNeuron)
+      if (!retirement.ringCloseObserved) closing.push_back(neuron);
+    for (NeuronView *neuron : closing) brain.closeHandler(neuron);
+    brain.reapRetiringMachines();
+    acknowledge();
     brain.settleRetiredMachineIdentities();
     exchange();
   }
@@ -30865,7 +31024,11 @@ static void testTlsIdentityAckAndStaleState(TestSuite& suite)
   suite.expect(brain.containerTlsIdentitiesFresh(plan, container, &pending, nullptr) == false && pending == false, "tls_identity_freshness_rejected_is_stale_not_pending");
 
   machine.neuron.wBuffer.clear();
+  // One that serves on until its planned retirement needs valid certificates too.
+  ApplicationDeployment::planRetirement(&container);
   suite.expect(brain.retryStaleTlsIdentityDeltas() == 1, "tls_identity_freshness_retries_after_typed_reject");
+  suite.expect(brain.pushCredentialDeltaToLiveContainers(plan, pushedDelta) == 1, "tls_identity_push_reaches_a_member_that_waits_for_retirement");
+  container.state = ContainerState::healthy;
   tlsApply.success = true;
   tlsApply.failureReason.clear();
   CredentialApplyAck acceptedAck = {};
@@ -36594,28 +36757,63 @@ static bool loadDiscombobulatorAppArtifactFixture(String& blob, String& failure)
   return prodigyValidateDiscombobulatorBlobHeaderText(header, &failure);
 }
 
+struct ScopedArtifactStore final {
+  String root = {};
+  ScopedArtifactStore()
+  {
+    std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-artifact-XXXXXX");
+    char *pattern = patternTemplate.data();
+    if (char *created = ::mkdtemp(pattern)) root.assign(created);
+  }
+  ~ScopedArtifactStore()
+  {
+    if (root.size())
+    {
+      std::error_code error = {};
+      std::filesystem::remove_all(std::filesystem::path(root.c_str()), error);
+    }
+  }
+  bool valid(void) const { return root.size() > 0; }
+};
+
+// An image that this machine cannot keep settles the launches that wait for
+// it. Closing the control stream would only fetch the next copy of it.
+static void testNeuronSettlesAnImageItCannotStore(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  ScopedSocketPair brainSockets = {};
+  ScopedArtifactStore store = {};
+  suite.require(store.valid() && brainSockets.create(suite, "unstorable_image_creates_brain_control_socket"),
+                "unstorable_image_fixture_created");
+  ScopedContainerStoreRoot storeRoot(store.root);
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(true);
+  neuron.brainStreamForTest()->fslot = brainSockets.adoptLeftIntoFixedFileSlot();
+  neuron.brainStreamForTest()->pendingSend = true;
+  suite.require(neuron.brainStreamForTest()->fslot >= 0 && neuron.startContainerArtifactIOForTest(),
+                "unstorable_image_starts_worker_and_control_stream");
+  const auto arrives = [&](uint64_t deploymentID, const String& image) -> bool {
+    neuron.queueContainerDownloadRequestForTest(deploymentID);
+    const uint32_t before = neuron.receivedContainerArtifactCompletionsForTest;
+    String buffer = {};
+    neuron.neuronHandler(buildNeuronMessage(buffer, NeuronTopic::requestContainerBlob, deploymentID, image));
+    return pumpArtifactIOForTest([&] { return neuron.receivedContainerArtifactCompletionsForTest == before + 1; }) &&
+           neuron.receivedContainerArtifactAdoptedForTest == false;
+  };
+  constexpr uint64_t deploymentID = 0x6201200000000021ull;
+  suite.expect(arrives(deploymentID, "no image at all"_ctv) && neuron.containerDownloadPendingForTest(deploymentID) == false,
+               "unstorable_image_settles_its_waiters");
+  suite.expect(Ring::socketIsClosing(neuron.brainStreamForTest()) == false, "unstorable_image_keeps_the_control_stream");
+  suite.expect(quiesceArtifactIOForTest(neuron.containerArtifactIOForTest()), "unstorable_image_worker_stops");
+  neuron.resetContainerArtifactIOForTest();
+  Ring::shutdownForExec();
+}
+
 static void testNeuronHandlerStoresRequestedContainerBlob(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
   ScopedSocketPair brainSockets = {};
-  struct ScopedArtifactStore final {
-    String root = {};
-    ScopedArtifactStore()
-    {
-      std::string patternTemplate = prodigyTestScratchTemplate("prodigy-neuron-artifact-XXXXXX");
-      char *pattern = patternTemplate.data();
-      if (char *created = ::mkdtemp(pattern)) root.assign(created);
-    }
-    ~ScopedArtifactStore()
-    {
-      if (root.size())
-      {
-        std::error_code error = {};
-        std::filesystem::remove_all(std::filesystem::path(root.c_str()), error);
-      }
-    }
-    bool valid(void) const { return root.size() > 0; }
-  } store = {};
+  ScopedArtifactStore store = {};
   TestNeuron neuron = {};
   String containerBlob = {};
   String fixtureFailure = {};
@@ -37208,6 +37406,65 @@ static void testNeuronDrainRetiresContainerBetweenRestarts(TestSuite& suite)
                "neuron_drain_between_restarts_retires_the_container");
   suite.expect(drainedReplacementReceiptsForTest(neuron, uuid, deploymentID, containerID, successorID) == 1,
                "neuron_drain_between_restarts_answers_with_the_exact_receipt");
+  for (uint32_t attempt = 0; attempt < 200 && neuron.cancelledRestartTimeoutsForTest == 0; ++attempt)
+  {
+    scopedRing.runFor(10);
+  }
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+}
+
+// The failed process stays named by its PID until the next one starts. A drain
+// that arrives then, or whose target retirement ends then, must not wait for
+// an exit that was already observed.
+static void testNeuronDrainRetiresAnAlreadyFailedProcess(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(true);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  const pid_t failed = fork();
+  if (failed == 0) _exit(1);
+  int status = 0;
+  suite.expect(failed > 0 && waitpid(failed, &status, 0) == failed, "neuron_drain_failed_process_fixture_exited");
+
+  for (const bool whileRetiringTargets : {false, true})
+  {
+    const uint64_t successorID = (uint64_t(drainTestApplicationID) << 48) | 3;
+    Container *container = makeDrainedReplacementContainerForTest(
+        neuron, uint128_t(whileRetiringTargets ? 0x5204 : 0x5203), successorID, failed);
+    container->name.snprintf<"unit-drain-failed-process-{itoa}-{itoa}"_ctv>(uint64_t(getpid()), uint32_t(whileRetiringTargets));
+    const uint128_t uuid = container->plan.uuid;
+    const uint64_t deploymentID = container->plan.config.deploymentID();
+    const uint32_t containerID = neuron.generateLocalContainerIDForTest(container->plan.fragment);
+    if (whileRetiringTargets)
+    {
+      // The process failed after the stop was admitted: its restart waits.
+      container->restartTimer = new TimeoutPacket();
+      container->restartTimer->identifier = uuid;
+      container->restartTimer->flags = uint64_t(NeuronTimeoutFlags::restartContainer);
+      container->restartTimer->originator = &neuron;
+      container->restartTimer->setTimeoutMs(30'000);
+      Ring::queueTimeout(container->restartTimer);
+      neuron.stopDrainedReplacement(container);
+    }
+    else
+    {
+      // The restart timer fired; the control stream's close is in flight.
+      container->restartAfterClose = true;
+      String buffer = {};
+      neuron.neuronHandler(buildStopDrainedReplacementForTest(neuron, buffer, container, successorID));
+    }
+    suite.expect(neuron.containers.contains(uuid) == false, whileRetiringTargets
+        ? "neuron_drain_retires_a_process_that_failed_while_its_targets_were_retired"
+        : "neuron_drain_retires_a_failed_process_whose_control_is_closing");
+    suite.expect(drainedReplacementReceiptsForTest(neuron, uuid, deploymentID, containerID, successorID) == 1,
+        whileRetiringTargets ? "neuron_drain_answers_for_a_process_that_failed_while_its_targets_were_retired"
+                             : "neuron_drain_answers_for_a_failed_process_whose_control_is_closing");
+  }
   for (uint32_t attempt = 0; attempt < 200 && neuron.cancelledRestartTimeoutsForTest == 0; ++attempt)
   {
     scopedRing.runFor(10);
@@ -38539,6 +38796,199 @@ static void testNamelessContainerNeverReachesTheContainersRoot(TestSuite& suite)
   suite.expect(snapshotContainersTreeForTest(root, after) && after == before,
                "nameless_container_paths_leave_the_containers_root_untouched");
   if (after != before) std::fprintf(stderr, "containers root before:\n%safter:\n%s", before.c_str(), after.c_str());
+}
+
+// One container cannot fill the Neuron's memory: what its frames cause to be
+// sent, to itself or to the Brain, is bounded, and nothing of it is lost.
+static void testNeuronBoundsWhatOneContainerMakesItQueue(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(true);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  constexpr uint64_t limit = ProdigyContainerControlQueue::maximumUndeliveredBytes;
+  // What one receive can still add.
+  constexpr uint64_t slack = 8_MB;
+
+  int control[2] = {-1, -1};
+  suite.require(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, control) == 0,
+                "neuron_container_flood_fixture_creates_its_control_socket");
+  for (const int fd : control)
+  {
+    const int queueBytes = 1 << 20;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &queueBytes, sizeof(queueBytes));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &queueBytes, sizeof(queueBytes));
+  }
+  Container container = {};
+  container.plan.uuid = uint128_t(0x5131);
+  container.plan.config.applicationID = 62'022;
+  container.plan.config.versionID = 1;
+  container.plan.config.type = ApplicationType::stateless;
+  container.name.assign("unit-container-flood"_ctv);
+  container.pid = getpid();
+  container.isFixedFile = false;
+  container.fd = control[1];
+  container.rBuffer.reserve(256_KB);
+  container.wBuffer.reserve(16_KB);
+  neuron.containers.insert_or_assign(container.plan.uuid, &container);
+  RingDispatcher::installMultiplexee(&container, &neuron);
+  Ring::queueRecv(&container);
+
+  // It asks and never reads an answer.
+  String pings = {};
+  for (uint32_t index = 0; index < 4096; ++index) Message::construct(pings, ContainerTopic::ping);
+  const uint64_t pingBytes = pings.size() / 4096;
+  uint64_t sent = 0, answered = 0;
+  auto write = [&](const String& frames, uint64_t most = UINT64_MAX) -> bool {
+    const uint64_t offset = sent % frames.size();
+    const ssize_t count = ::send(control[0], frames.data() + offset, size_t(std::min(most, frames.size() - offset)), 0);
+    if (count > 0) sent += uint64_t(count);
+    return count > 0;
+  };
+  uint64_t largest = 0;
+  for (uint32_t idle = 0; idle < 20 && largest <= limit + slack;)
+  {
+    idle = write(pings) ? 0 : idle + 1;
+    scopedRing.runFor(1);
+    largest = std::max<uint64_t>(largest, container.wBuffer.outstandingBytes());
+  }
+  suite.expect(largest > limit && largest <= limit + slack, "neuron_container_that_never_reads_cannot_grow_its_queue");
+  suite.expect(TestNeuron::containerControlSettled(&container), "neuron_container_whose_reads_wait_still_has_its_connection");
+
+  // Once it reads, every question has its answer and the Neuron reads on.
+  String pong = {};
+  {
+    String capabilities = {};
+    ProdigyWire::Writer(capabilities).u64(0);
+    (void)ProdigyWire::constructPackedFrame(pong, ContainerTopic::pong, capabilities);
+  }
+  auto expected = [&]() -> uint64_t { return sent / pingBytes * pong.size(); };
+  for (uint32_t attempt = 0; attempt < 20'000 && (sent % pingBytes != 0 || answered < expected()); ++attempt)
+  {
+    // The last question may have been cut short.
+    if (sent % pingBytes != 0) (void)write(pings, pingBytes - sent % pingBytes);
+    uint8_t drain[65'536];
+    for (ssize_t count; (count = ::recv(control[0], drain, sizeof(drain), 0)) > 0;) answered += uint64_t(count);
+    scopedRing.runFor(1);
+  }
+  suite.expect(answered == expected() && container.pendingRecv && container.controlReadHeld == false,
+               "neuron_container_that_reads_again_gets_every_answer");
+
+  // The Brain takes nothing: its queue is as bounded.
+  String metrics = {};
+  for (uint32_t index = 0; index < 512; ++index)
+    Message::construct(metrics, ContainerTopic::statistics, uint64_t(7), uint64_t(index));
+  sent = 0;
+  largest = 0;
+  for (uint32_t idle = 0; idle < 20 && largest <= limit + slack;)
+  {
+    idle = write(metrics) ? 0 : idle + 1;
+    scopedRing.runFor(1);
+    largest = std::max<uint64_t>(largest, neuron.brainStreamForTest()->queuedSendOutstandingBytes());
+  }
+  suite.expect(largest > limit && largest <= limit + slack && container.pendingRecv == false,
+               "neuron_container_faster_than_the_brain_cannot_grow_its_queue");
+  // The Brain is replaced; nothing waits for it any more.
+  neuron.closeSocketForTest(neuron.brainStreamForTest());
+  suite.expect(container.pendingRecv && container.controlReadHeld == false,
+               "neuron_container_is_read_again_without_the_brain_that_took_nothing");
+
+  neuron.containers.erase(container.plan.uuid);
+  Ring::queueCancelAll(&container);
+  for (uint32_t attempt = 0; attempt < 20 && Ring::socketHasLifetimeOperations(dynamic_cast<void *>(&container)); ++attempt)
+    scopedRing.runFor(1);
+  RingDispatcher::eraseMultiplexee(&container);
+  ::close(control[0]);
+  ::close(control[1]);
+  container.fd = -1;
+  container.pid = -1;
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+}
+
+// A task writes its result and exits at once. The Neuron sees the exit while
+// part of the result is still in the socket, and must read it first.
+static void testNeuronKeepsTheResultOfATaskThatExitsAtOnce(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(true);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  String result = {};
+  while (result.size() < prodigyTaskResultMaxBytes) result.append(uint8_t('a' + result.size() % 23));
+
+  for (const bool pongFails : {false, true})
+  {
+    int control[2] = {-1, -1};
+    const bool paired = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, control) == 0;
+    suite.require(paired, "neuron_task_result_fixture_creates_its_control_socket");
+    const int queueBytes = 1 << 20;
+    (void)setsockopt(control[0], SOL_SOCKET, SO_SNDBUF, &queueBytes, sizeof(queueBytes));
+    (void)setsockopt(control[1], SOL_SOCKET, SO_RCVBUF, &queueBytes, sizeof(queueBytes));
+
+    Container *container = new Container();
+    container->plan = ContainerPlan{};
+    container->plan.uuid = uint128_t(pongFails ? 0x5122 : 0x5121);
+    container->plan.config.applicationID = 62'021;
+    container->plan.config.versionID = 1;
+    container->plan.config.type = ApplicationType::task;
+    container->plan.taskAttemptNumber = pongFails ? 2 : 1;
+    container->plan.restartOnFailure = false;
+    container->name.snprintf<"unit-task-result-{itoa}-{itoa}"_ctv>(uint64_t(getpid()), uint32_t(pongFails));
+    container->pid = 0x7fff0001;
+    container->waitidPending = true;
+    container->infop.si_pid = container->pid;
+    container->infop.si_code = CLD_EXITED;
+    container->infop.si_status = 0;
+    container->isFixedFile = false;
+    container->fd = control[1];
+    container->rBuffer.reserve(8_KB);
+    container->wBuffer.reserve(16_KB);
+    neuron.containers.insert_or_assign(container->plan.uuid, container);
+    RingDispatcher::installMultiplexee(container, &neuron);
+    Ring::queueRecv(container);
+
+    String frames = {};
+    if (pongFails) Message::construct(frames, ContainerTopic::ping);
+    const bool framed = ProdigyWire::constructPackedFrame(frames, ContainerTopic::taskResult, result);
+    const ssize_t written = ::send(control[0], frames.data(), size_t(frames.size()), 0);
+    ::close(control[0]);
+    suite.expect(framed && written == ssize_t(frames.size()), "neuron_task_result_fixture_writes_one_whole_result");
+
+    const uint128_t uuid = container->plan.uuid;
+    const auto key = prodigyTaskAttemptJournalKey(container->plan.config.deploymentID(), container->plan.taskAttemptNumber);
+    // The exit is seen before the first bytes, or after some of them.
+    if (pongFails == false) neuron.waitContainerForTest(container);
+    for (uint32_t attempt = 0; attempt < 200; ++attempt)
+    {
+      scopedRing.runFor(5);
+      auto live = neuron.containers.find(uuid);
+      if (live == neuron.containers.end()) break;
+      if (pongFails && live->second->waitidPending && live->second->pendingRecv == false && Ring::socketIsClosing(container) == false)
+        neuron.waitContainerForTest(container);
+    }
+    if (pongFails)
+      if (auto live = neuron.containers.find(uuid); live != neuron.containers.end() && live->second->waitidPending) neuron.waitContainerForTest(container);
+    for (uint32_t attempt = 0; attempt < 40 && neuron.containers.contains(uuid); ++attempt) scopedRing.runFor(5);
+
+    auto recorded = neuron.taskAttemptJournal.find(key);
+    const bool ended = recorded != neuron.taskAttemptJournal.end() && recorded->second.hasTermination;
+    suite.expect(ended && recorded->second.termination.kind == TaskTerminationKind::exited &&
+                     recorded->second.termination.exitCode == 0,
+                 pongFails ? "neuron_task_result_after_a_refused_pong_records_the_exit" : "neuron_task_result_records_the_exit");
+    suite.expect(ended && recorded->second.termination.result.equal(result),
+                 pongFails ? "neuron_task_result_survives_a_pong_the_exited_task_did_not_take"
+                           : "neuron_task_result_still_in_the_socket_at_the_exit_is_kept");
+    suite.expect(neuron.containers.contains(uuid) == false,
+                 pongFails ? "neuron_task_result_after_a_refused_pong_retires_the_task" : "neuron_task_result_retires_the_task");
+  }
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
 }
 
 // faultTestCluster kill: an externally SIGKILLed stateful member is restarted
@@ -47279,19 +47729,14 @@ static void testBrainNeuronHandlerQueuesRequestedContainerBlob(TestSuite& suite)
   String missingBuffer = {};
   Message *missingMessage = buildNeuronMessage(missingBuffer, NeuronTopic::requestContainerBlob, missingDeploymentID);
   brain.neuronHandler(&machine.neuron, missingMessage);
-  auto missingArtifactCloseObserved = [&] {
-    // queueCloseDirect invalidates a fixed slot before its close CQE arrives, so
-    // observing only the transient Ring closing flag can miss a completed close.
-    return Ring::socketIsClosing(&machine.neuron) ||
-           (!machine.neuron.isFixedFile && machine.neuron.fslot < 0);
-  };
-  suite.expect(pumpArtifactIOForTest(missingArtifactCloseObserved),
-               "brain_neuron_request_container_blob_pumps_until_missing_artifact_rejection");
+  // No other Brain holds a copy, so the Neuron is told that there is none.
+  suite.expect(pumpArtifactIOForTest([&] { return machine.neuron.wBuffer.size() > 0; }),
+               "brain_neuron_request_container_blob_answers_for_a_missing_artifact");
   suite.expect(brain.artifactIO != nullptr && quiesceArtifactIOForTest(brain.artifactIO.get()),
-               "brain_neuron_request_container_blob_quiesces_after_missing_artifact_rejection");
+               "brain_neuron_request_container_blob_quiesces_after_missing_artifact");
   brain.artifactIO.reset();
 
-  bool sawMissingResponse = false;
+  uint32_t missingReplies = 0;
   forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *frame) {
     if (NeuronTopic(frame->topic) != NeuronTopic::requestContainerBlob)
     {
@@ -47303,10 +47748,11 @@ static void testBrainNeuronHandlerQueuesRequestedContainerBlob(TestSuite& suite)
     String frameBlob = {};
     Message::extractArg<ArgumentNature::fixed>(args, frameDeploymentID);
     Message::extractToStringView(args, frameBlob);
-    sawMissingResponse = sawMissingResponse || (frameDeploymentID == missingDeploymentID && frameBlob.size() == 0);
+    if (frameDeploymentID == missingDeploymentID && frameBlob.size() == 0) missingReplies += 1;
   });
-  suite.expect(sawMissingResponse == false && missingArtifactCloseObserved(),
-               "brain_neuron_request_container_blob_missing_artifact_fails_closed_without_empty_payload");
+  suite.expect(missingReplies == 1 && !Ring::socketIsClosing(&machine.neuron) &&
+                   (machine.neuron.isFixedFile || machine.neuron.fslot >= 0),
+               "brain_neuron_request_container_blob_missing_artifact_keeps_the_control_stream");
 
   brain.neurons.erase(&machine.neuron);
   brain.machinesByUUID.erase(machine.uuid);
@@ -53187,6 +53633,85 @@ static void testSettlementRecordsRetirements(TestSuite& suite)
   }
 }
 
+// A master that restarted after the topology lost a retiring machine has only
+// the journal's record of it.
+static void testRetirementEndsWithoutMachineObject(TestSuite& suite)
+{
+  using Source = ClusterMachineSource;
+  enum Case { ownMachine, createdVM, waitsForInventory };
+  for (Case mode : {ownMachine, createdVM, waitsForInventory})
+  {
+    ReturningMachineFixture before, f;
+    before.join(0x5271, Source::adopted, "vm-kept"_ctv);
+    Machine *lost = before.join(0x5272, mode == createdVM ? Source::created : Source::adopted, mode == createdVM ? String("vm-lost") : String());
+    if (mode != createdVM) lost->cloudID.clear();
+    uint64_t identityID = 0;
+    Vector<Machine *> aliases {lost};
+    const bool staged = before.brain.stageMachineRetirement(aliases, mode == createdVM, identityID);
+    before.brain.retiredMachineIdentities[identityID].topologyVersion = 1;
+    f.join(0x5271, Source::adopted, "vm-kept"_ctv);
+    f.brain.retiredMachineIdentities = before.brain.retiredMachineIdentities;
+    const bool journaled = f.brain.writeMachineRetirementJournalCarrier();
+    f.brain.retiredMachineIdentities.clear();
+    f.brain.commitMasterAuthorityStateChangeAsync({});
+    suite.expect(staged && journaled && f.brain.restoreRetiredMachineIdentitiesFromRuntimeState() && f.brain.retiredMachineIdentities.size() == 1 &&
+                     f.brain.findMachineByUUIDForTest(0x5272) == nullptr, "restarted_master_has_only_the_retirement_record");
+    if (mode == waitsForInventory)
+    {
+      const uint32_t suspended = f.brain.brainInventoryCoroutine.nextSuspendIndex();
+      auto pendingInventory = [](CoroutineStack *stack, uint32_t index) -> void { co_await stack->suspendAtIndex(index); };
+      pendingInventory(&f.brain.brainInventoryCoroutine, suspended);
+      f.settle(""_ctv);
+      suite.expect(f.brain.retiredMachineIdentities.size() == 1 && f.brain.retiringMachinesByNeuron.empty(),
+                   "retirement_without_object_waits_for_the_inventory");
+      f.brain.brainInventoryCoroutine.co_consume();
+    }
+    f.settle(""_ctv);
+    suite.expect(f.brain.retiredMachineIdentities.empty() && !f.brain.machineRetirementJournalPresent(f.brain.masterAuthorityRuntimeState) &&
+                     f.brain.findMachineByUUIDForTest(0x5271) != nullptr && f.brain.authoritativeTopology.machines.size() == 1,
+                 mode == createdVM ? "vm_retirement_without_object_ends" : "retirement_without_object_ends");
+    suite.expect(f.iaas.destroyCalls == (mode == createdVM ? 1 : 0), "retirement_without_object_deletes_only_a_recorded_vm");
+  }
+}
+
+// The master was lost between the topology's write and the operation's
+// settlement. Its successor has no object for the removed machine.
+static void testResumedSettlementRetiresUnknownMachine(TestSuite& suite)
+{
+  using Source = ClusterMachineSource;
+  enum Case { ownMachine, createdVM, sameMemberAgain };
+  for (Case mode : {ownMachine, createdVM, sameMemberAgain})
+  {
+    ReturningMachineFixture f;
+    ResumableAddMachinesBrain& brain = f.brain;
+    f.join(0x5281, Source::adopted, "vm-kept"_ctv);
+    ProdigyPendingAddMachinesOperation operation = {};
+    operation.operationID = 1;
+    ClusterMachine removed = f.member(0x5282, mode == createdVM ? Source::created : Source::adopted, mode == ownMachine ? String() : String("vm-removed"));
+    if (mode == ownMachine) { removed.hasCloud = false; removed.backing = ClusterMachineBacking::owned; removed.cloud = {}; }
+    operation.request.removedMachines.push_back(removed);
+    operation.plannedTopology.machines.push_back(f.member(0x5281, Source::adopted, "vm-kept"_ctv));
+    // The same VM is a member under another UUID by now.
+    if (mode == sameMemberAgain) f.join(0x5283, Source::adopted, "vm-removed"_ctv);
+    brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(operation);
+    brain.masterAuthorityRuntimeState.nextPendingAddMachinesOperationID = 2;
+    brain.persistLocalRuntimeState();
+    uint32_t recorded = 0;
+    brain.resumePendingAddMachinesOperationAsync(1);
+    for (uint32_t step = 0; step < 16 && !brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(); ++step) brain.finishRuntimePersistence(true);
+    recorded = uint32_t(brain.retiredMachineIdentities.size());
+    ProdigyMachineRetirementJournal journal = {};
+    const bool decoded = brain.decodeMachineRetirementJournal(brain.masterAuthorityRuntimeState, journal);
+    suite.expect(decoded && recorded == (mode == ownMachine ? 1 : 0) && journal.retirements.size() == recorded,
+                 mode == ownMachine ? "resumed_settlement_records_an_unknown_machine" : "resumed_settlement_spares_an_uncertain_identity");
+    f.settle(""_ctv);
+    suite.expect(brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() && brain.retiredMachineIdentities.empty() &&
+                     brain.findMachineByUUIDForTest(0x5281) != nullptr && f.iaas.destroyCalls == 0 &&
+                     brain.authoritativeTopology.machines.size() == (mode == sameMemberAgain ? 2 : 1),
+                 "resumed_settlement_of_an_unknown_machine_ends");
+  }
+}
+
 // A master on machine 0x5251 with up to two more Brains.
 struct MasterRemovalFixture : ReturningMachineFixture {
   using Source = ClusterMachineSource;
@@ -57512,6 +58037,34 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
   neuron.pendingSubscriptionPairings.erase(container->plan.uuid);
   neuron.applyPendingPairings(container);
   suite.expect(handoverNotices() == 1 && container->waitingPairingHandovers.empty(), "neuron_relays_a_held_handover_once");
+
+  // The Brain hears that a container can send to a peer only once it can. No
+  // table of this container reaches the peer until the host's own does.
+  const uint128_t remotePeer = MeshNode::addressForFragment(container_network_subnet6, 1, 0x4711, 9);
+  auto forwardingAnswers = [&]() {
+    uint32_t count = 0;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::pairingForwarding ||
+          !ProdigyIngressValidation::validateNeuronPayloadForBrain(frame->topic, frame->args, frame->terminal())) return;
+      uint8_t *args = frame->args;
+      uint128_t uuid = 0, address = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, address);
+      count += uuid == container->plan.uuid && address == remotePeer;
+    });
+    return count;
+  };
+  const bool hostNetwork = container->plan.useHostNetworkNamespace;
+  container->plan.useHostNetworkNamespace = false;
+  for (uint32_t repeat = 0; repeat < 2; ++repeat)
+    neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::pairingForwarding, container->plan.uuid, remotePeer));
+  neuron.applyPendingPairings(container);
+  suite.expect(forwardingAnswers() == 0, "neuron_does_not_confirm_forwarding_that_is_not_in_place");
+  container->plan.useHostNetworkNamespace = true;
+  neuron.applyPendingPairings(container);
+  neuron.applyPendingPairings(container);
+  suite.expect(forwardingAnswers() == 1, "neuron_confirms_forwarding_once_it_is_in_place");
+  container->plan.useHostNetworkNamespace = hostNetwork;
   notify();
   suite.expect(handoverNotices() == 2 && handoverAnswers(false) == 1, "neuron_relays_a_handover_to_a_container_that_takes_part");
   String confirmation = {};
@@ -68598,6 +69151,54 @@ static void testNewFlowRingWithdrawsReplicaOnNeuronBootChange(TestSuite& suite)
                "new_flow_ring_neuron_boot_change_keeps_host_local_endpoints");
 }
 
+// The last word of a replay names every container whose wormholes remain, also
+// one that the replay leaves out, so that a restarted Neuron can drop the rows
+// of all others.
+static void testReplayNamesTheWormholeContainersThatRemain(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  f.replica.wormholes.push_back(makeTlsResumptionTestWormhole());
+  f.sibling.wormholes = f.replica.wormholes;
+  f.sibling.state = ContainerState::aboutToDestroy;
+  f.router.neuron.reportedBinaryVersion = ProdigyWormholeContainersMinimumVersion;
+  f.router.neuron.reportedBinaryVersionIOGeneration = f.router.neuron.ioGeneration;
+  const auto named = [&]() -> std::vector<uint32_t> {
+    f.clearBuffers();
+    for (ContainerView *container : {&f.replica, &f.sibling})
+    {
+      container->wormholeRuntimePendingMachines.clear();
+      container->wormholeRuntimePendingIOGenerations.clear();
+    }
+    f.brain.sendNeuronSwitchboardStateSync(&f.router);
+    std::vector<uint32_t> ids = {0};
+    forEachMessageInBuffer(f.router.neuron.wBuffer, [&](Message *queued) {
+      ids.assign(1, 0);
+      if (NeuronTopic(queued->topic) != NeuronTopic::switchboardWormholeContainers) return;
+      uint8_t *args = queued->args;
+      String serialized = {};
+      Message::extractToStringView(args, serialized);
+      ids.resize(serialized.size() / sizeof(uint32_t));
+      if (!ids.empty()) std::memcpy(ids.data(), serialized.data(), serialized.size());
+      std::sort(ids.begin(), ids.end());
+    });
+    return ids;
+  };
+  std::vector<uint32_t> both = {f.replica.generateContainerID(), f.sibling.generateContainerID()};
+  std::sort(both.begin(), both.end());
+  suite.expect(named() == both, "replay_ends_with_every_container_that_keeps_wormholes");
+  f.sibling.state = ContainerState::destroying;
+  suite.expect(named() == std::vector<uint32_t>({f.replica.generateContainerID()}), "replay_leaves_out_a_container_being_destroyed");
+  f.brain.recoveringPersistedNeuronInventory = true;
+  f.brain.recoveredNeuronPairingsUnified = false;
+  suite.expect(named() == std::vector<uint32_t>({0}), "replay_names_no_containers_before_every_inventory");
+  f.brain.recoveredNeuronPairingsUnified = true;
+  suite.expect(named() == std::vector<uint32_t>({f.replica.generateContainerID()}), "replay_after_the_last_inventory_names_containers");
+  f.brain.recoveringPersistedNeuronInventory = f.brain.recoveredNeuronPairingsUnified = false;
+  f.router.neuron.reportedBinaryVersion = ProdigyWormholeContainersMinimumVersion - 1;
+  suite.expect(named() == std::vector<uint32_t>({0}), "replay_to_an_older_neuron_stays_as_it_was");
+}
+
 static void testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -68737,12 +69338,77 @@ static void testNewFlowRingReadmitsWithdrawnReplicaOnHealth(TestSuite& suite)
                "new_flow_ring_health_readmits_relaunched_replica");
 }
 
+// A reset closes every route on the router. A member whose retirement is only
+// planned serves until that runs, so the replay after the reset includes it.
+static void testStateSyncReplaysMembersThatWaitForRetirement(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  NewFlowRingFixture f = {};
+  Whitehole whitehole = {};
+  whitehole.transport = ExternalAddressTransport::tcp;
+  whitehole.family = ExternalAddressFamily::ipv4;
+  whitehole.source = ExternalAddressSource::registeredRoutablePrefix;
+  whitehole.hasAddress = true;
+  whitehole.address = IPAddress("203.0.113.78", false);
+  whitehole.sourcePort = 55'124;
+  whitehole.bindingNonce = 100;
+  f.sibling.whiteholes.push_back(whitehole);
+  const auto whiteholesReplayed = [&]() {
+    bool sent = false;
+    forEachMessageInBuffer(f.router.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) != NeuronTopic::openSwitchboardWhiteholes) return;
+      uint8_t *args = queued->args;
+      uint32_t containerID = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, containerID);
+      sent |= containerID == f.sibling.generateContainerID();
+    });
+    return sent;
+  };
+  const auto reconnect = [&]() {
+    prodigyCancelWormholeRuntimeAckDeadline(&f.replica);
+    prodigyCancelWormholeRuntimeAckDeadline(&f.sibling);
+    for (ContainerView *container : {&f.replica, &f.sibling})
+    {
+      container->wormholeRuntimePendingMachines.clear();
+      container->wormholeRuntimePendingIOGenerations.clear();
+    }
+    f.clearBuffers();
+    f.router.neuron.ioGeneration += 1;
+    f.brain.sendNeuronSwitchboardStateSync(&f.router);
+  };
+
+  ApplicationDeployment::planRetirement(&f.replica);
+  ApplicationDeployment::planRetirement(&f.sibling);
+  reconnect();
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).equals("O"_ctv) &&
+                   NewFlowRingFixture::routeEvents(f.router, f.sibling).equals("O"_ctv),
+               "state_sync_replays_the_routes_of_members_whose_retirement_is_planned");
+  suite.expect(whiteholesReplayed(), "state_sync_replays_the_whiteholes_of_a_member_whose_retirement_is_planned");
+
+  f.sibling.replacementTCPDrain = 7'102;
+  reconnect();
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.sibling).size() == 0,
+               "state_sync_leaves_the_routes_of_a_draining_source_to_its_drain");
+  suite.expect(whiteholesReplayed(), "state_sync_replays_the_whiteholes_of_a_draining_source");
+  f.sibling.replacementTCPDrain = 0;
+
+  // It never served, so it has no routes to restore.
+  f.replica.stateBeforeRetirement = ContainerState::scheduled;
+  f.sibling.state = ContainerState::destroying;
+  reconnect();
+  suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 &&
+                   NewFlowRingFixture::routeEvents(f.router, f.sibling).size() == 0 && !whiteholesReplayed(),
+               "state_sync_replays_nothing_for_a_member_that_never_served_or_is_stopping");
+}
+
 static void runNewFlowRingWithdrawalTests(TestSuite& suite)
 {
+  testStateSyncReplaysMembersThatWaitForRetirement(suite);
   testNewFlowRingWithdrawsLostReplicaDuringPromotedRecovery(suite);
   testNewFlowRingWithdrawsLostFormerMasterReplicaAtPromotion(suite);
   testNewFlowRingWithdrawsReplicaOnNeuronBootChange(suite);
   testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(suite);
+  testReplayNamesTheWormholeContainersThatRemain(suite);
   testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
 }
 
@@ -69610,6 +70276,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "credential-artifact-transfer") == 0)
   {
     testNeuronHandlerStoresRequestedContainerBlob(suite);
+    testNeuronSettlesAnImageItCannotStore(suite);
     testBrainNeuronHandlerQueuesRequestedContainerBlob(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -69707,6 +70374,10 @@ int main(void)
     testTlsAuthorityStepsWaitForContainers(suite);
     testTlsAuthorityChangesDuringAnOverlap(suite);
     testTlsAuthorityIsReplacedAtOnce(suite);
+    testTlsRotationWaitsForLongLivedClients(suite);
+    testTlsRotationWaitsForClientsOfAHigherDefault(suite);
+    testTlsRotationNeverDropsRecordedClients(suite);
+    testTlsClientTrustOutlivesTheMaster(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "neuron-accept-control") == 0)
@@ -69839,7 +70510,8 @@ int main(void)
     testReconcileCullsWhileTheStoreRefusesAnArtifact(suite);
     testReconcileKeepsACopyTheMasterLacks(suite);
     testMasterFetchesACopyThatItLacks(suite);
-    testCopyFetchChangesHolderAndEnds(suite);
+    testDamagedStoredImageCostsNoStream(suite);
+  testCopyFetchChangesHolderAndEnds(suite);
     testPromotionWithoutPlansAwaitsTheNamedOnes(suite);
     testReplicatedArtifactInflightMasterConflictSuppressesApplyAndAck(suite);
     std::printf("DEPLOYMENT_REPLICATION_BOUND_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -69919,7 +70591,8 @@ int main(void)
     testReconcileCullsWhileTheStoreRefusesAnArtifact(suite);
     testReconcileKeepsACopyTheMasterLacks(suite);
     testMasterFetchesACopyThatItLacks(suite);
-    testCopyFetchChangesHolderAndEnds(suite);
+    testDamagedStoredImageCostsNoStream(suite);
+  testCopyFetchChangesHolderAndEnds(suite);
     testPromotionWithoutPlansAwaitsTheNamedOnes(suite);
     testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
     testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);
@@ -70044,6 +70717,7 @@ int main(void)
     testStatelessStopTimeoutIsBounded(suite);
     testNeuronDrainStopsEveryStatelessApplicationWithinBound(suite);
     testNeuronDrainRetiresContainerBetweenRestarts(suite);
+    testNeuronDrainRetiresAnAlreadyFailedProcess(suite);
     testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
     testReplacementTCPDrainAppliesToEveryApplication(suite);
     testReplacementTCPRetirementSuccessor(suite);
@@ -70056,6 +70730,7 @@ int main(void)
     testReplacementDrainRestoresOnSuccessorLoss(suite);
     testReplacementDrainRestoreRacingStop(suite);
     testReplacementDrainUnconfirmedRestoreEndsAtBound(suite);
+    testReplacementDrainKeepsTheLastServingSource(suite);
     testReplacementDrainSurvivesTakeover(suite);
     testReplacementDrainEndsWhenTheMachineLostTheSource(suite);
     testPlannedStopDrainsBehindOwnDeployment(suite);
@@ -70072,6 +70747,8 @@ int main(void)
     testNeuronHandlerKillContainerCancelsPendingRestart(suite);
     testNamelessContainerNeverReachesTheContainersRoot(suite);
     testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
+    testNeuronKeepsTheResultOfATaskThatExitsAtOnce(suite);
+    testNeuronBoundsWhatOneContainerMakesItQueue(suite);
     testNeuronHealthDeadlineReportsAMissedStart(suite);
     testContainerCgroupKillSignalsOnlyPidsStillInTheTree(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -70715,6 +71392,7 @@ int main(void)
   testReconcileCullsWhileTheStoreRefusesAnArtifact(suite);
   testReconcileKeepsACopyTheMasterLacks(suite);
   testMasterFetchesACopyThatItLacks(suite);
+  testDamagedStoredImageCostsNoStream(suite);
   testCopyFetchChangesHolderAndEnds(suite);
   testPromotionWithoutPlansAwaitsTheNamedOnes(suite);
   testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
@@ -70850,6 +71528,10 @@ int main(void)
   testTlsAuthorityStepsWaitForContainers(suite);
   testTlsAuthorityChangesDuringAnOverlap(suite);
   testTlsAuthorityIsReplacedAtOnce(suite);
+  testTlsRotationWaitsForLongLivedClients(suite);
+  testTlsRotationWaitsForClientsOfAHigherDefault(suite);
+  testTlsRotationNeverDropsRecordedClients(suite);
+  testTlsClientTrustOutlivesTheMaster(suite);
   testCertificateLifecycleSchedulers(suite);
   {
     TestNeuron elasticTestSelf;
@@ -70949,6 +71631,7 @@ int main(void)
   testNeuronContainerHandlerMarksMasterLocalContainerHealthyWithActiveBrainStream(suite);
   testNeuronContainerHandlerForwardsStatisticsToBrain(suite);
   testNeuronHandlerStoresRequestedContainerBlob(suite);
+  testNeuronSettlesAnImageItCannotStore(suite);
   testContainerStoreEvictsExternallyRemovedCachedImage(suite);
   testNeuronSpinContainerRejectReportsFailure(suite);
   testNeuronStateUploadSkipsExistingLiveContainer(suite);
@@ -70959,12 +71642,15 @@ int main(void)
   testStatelessStopTimeoutIsBounded(suite);
   testNeuronDrainStopsEveryStatelessApplicationWithinBound(suite);
   testNeuronDrainRetiresContainerBetweenRestarts(suite);
+  testNeuronDrainRetiresAnAlreadyFailedProcess(suite);
   testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
   testLocalIngressAdmissionFollowsHealth(suite);
   testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(suite);
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
   testNamelessContainerNeverReachesTheContainersRoot(suite);
   testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
+  testNeuronKeepsTheResultOfATaskThatExitsAtOnce(suite);
+  testNeuronBoundsWhatOneContainerMakesItQueue(suite);
   testNeuronHealthDeadlineReportsAMissedStart(suite);
   testContainerCgroupKillSignalsOnlyPidsStillInTheTree(suite);
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
@@ -71077,6 +71763,8 @@ int main(void)
   testOneRequestRemovesSeveralMachines(suite);
   testResumedAddMachinesRetiresRemovedMachine(suite);
   testSettlementRecordsRetirements(suite);
+  testRetirementEndsWithoutMachineObject(suite);
+  testResumedSettlementRetiresUnknownMachine(suite);
   testMasterHandsOffBeforeItsOwnRemoval(suite);
   testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);

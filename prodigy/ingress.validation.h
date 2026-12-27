@@ -1138,6 +1138,13 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
             consumeVariableBounded(cursor, terminal, ProdigyApplicationMetric::maximumBytes) && cursor == terminal;
       }
+    case NeuronTopic::pairingForwarding:
+      {
+        // containerUUID(16) peerAddress(16)
+        uint128_t containerUUID = 0, address = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, address) &&
+            address != 0 && cursor == terminal;
+      }
     case NeuronTopic::pairingHandover:
       {
         // containerUUID(16) retiring(16) confirmed(1)
@@ -1748,6 +1755,10 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         }
         return consumeVariable(cursor, terminal) && cursor == terminal;
       }
+    case NeuronTopic::switchboardWormholeContainers:
+      {
+        return consumeVariable(cursor, terminal) && cursor == terminal;
+      }
     case NeuronTopic::closeSwitchboardWormholesToContainer:
       {
         uint32_t containerID = 0;
@@ -1818,6 +1829,13 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         uint64_t requestID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
             requestID != 0 && cursor == terminal;
+      }
+    case NeuronTopic::pairingForwarding:
+      {
+        // containerUUID(16) peerAddress(16)
+        uint128_t containerUUID = 0, address = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, address) &&
+            address != 0 && cursor == terminal;
       }
     case NeuronTopic::pairingHandover:
       {

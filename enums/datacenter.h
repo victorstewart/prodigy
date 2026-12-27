@@ -608,7 +608,17 @@ enum class NeuronTopic : uint16_t {
   // Neuron running the Brain's own bundle. Neuron -> Brain, only once asked on
   // this connection: containerUUID(16) reason{4}. The running container has
   // had no control connection for some time, and why; empty once it has one.
-  containerControlAbsent = 98
+  containerControlAbsent = 98,
+  // Brain -> Neuron, after a complete replay of the wormholes: containerIDs{4},
+  // the uint32 ID of every container whose wormholes the master still knows.
+  // Routing rows that the Neuron took over from its previous process for any
+  // other container have no owner left. No reply.
+  switchboardWormholeContainers = 99,
+  // Both ways: containerUUID(16) peerAddress(16). The Brain asks whether the
+  // container can send to the peer. The Neuron repeats the frame once the
+  // container's encapsulation table reaches it, and says nothing before that.
+  // A question ends with the connection that carried it.
+  pairingForwarding = 100
 };
 
 enum class ContainerTopic : uint16_t {

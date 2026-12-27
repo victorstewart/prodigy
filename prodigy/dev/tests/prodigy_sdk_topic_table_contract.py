@@ -182,7 +182,11 @@ def sdk_topic_tables():
     ts_text = (sdk / "typescript/neuron_hub.ts").read_text()
     ts_body = ts_text[ts_text.index("export const ContainerTopic"):]
     ts_body = ts_body[:ts_body.index("} as const")]
+    # A Rattle enum has no numbers: they are in its decoder.
+    rattle_text = (sdk / "rattle/wire/src/frame.rt").read_text()
+    rattle_decoder = rattle_text[rattle_text.index("pub fn from_code"):]
     return {
+        "rattle": {int(v): n for v, n in re.findall(r'(\d+) => Ok\(ContainerTopic::([A-Za-z0-9]+)\)', rattle_decoder)},
         "c": {int(v): n for n, v in re.findall(r'PRODIGY_CONTAINER_TOPIC_([A-Z0-9_]+)\s*=\s*(\d+)', c_text)},
         "cpp": entries(enum_body((sdk / "cpp/neuron_hub.h").read_text(), "enum class ContainerTopic")),
         "rust": entries(enum_body((sdk / "rust/neuron_hub.rs").read_text(), "pub enum ContainerTopic")),

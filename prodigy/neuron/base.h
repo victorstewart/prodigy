@@ -51,14 +51,6 @@ static inline bool prodigyBGPIPv6ReadinessRetryEligible(
          attempts < prodigyBGPIPv6ReadinessRetryMaximumAttempts;
 }
 
-// A provider account read that failed (429, 5xx, a timeout) says nothing
-// about the configuration. Nothing else asks again until the control stream
-// or the environment changes, so it takes the same finite schedule.
-static inline bool prodigyBGPProviderRefreshRetryEligible(bool providerReady, uint32_t attempts)
-{
-  return providerReady == false && attempts < prodigyBGPIPv6ReadinessRetryMaximumAttempts;
-}
-
 // A Neuron that could not begin an OS update says so in a
 // NeuronTopic::hardwareFailure report with this prefix: no command ran and the
 // machine is as it was. A Brain older than the prefix takes it for a hardware

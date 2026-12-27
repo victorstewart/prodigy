@@ -282,6 +282,9 @@ public:
   {
     iaas = &provider;
     beginRuntimeEnvironmentReconfiguration();
+    // The wait for a public IPv6 address is over and does not limit how long
+    // a failing provider is asked.
+    bgpIPv6ReadinessRetryAttempts = prodigyBGPIPv6ReadinessRetryMaximumAttempts;
     scheduleRuntimeEnvironmentBGPRefresh();
   }
 
@@ -949,6 +952,68 @@ static void testLaunchOwnsItsImageFromTheDownload(TestSuite& suite)
     thisNeuron = previousNeuron;
   }
   (void)ContainerManagerStorageTestAccess::setRootCgroupSeeded(previousSeeded);
+  ContainerStore::autoDestroy = previousAutoDestroy;
+  Ring::shutdownForExec();
+}
+
+// The same holds for a member that is updated in place: refusing the update
+// for an image left here earlier would halt its whole rollout.
+static void testInPlaceUpdateReplacesARefusedStoredImage(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "in-place image scratch created") == false) return;
+  ScopedContainerStoreRoot store(String((scratch.root + "/store").c_str()));
+  const bool previousAutoDestroy = std::exchange(ContainerStore::autoDestroy, true);
+  {
+    RetainedRestoreNeuron neuron = {};
+    NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+    neuron.seed(String((scratch.root + "/cgroup").c_str()));
+    suite.require(neuron.startArtifactWorker(), "in-place image worker started");
+    NeuronContainerBootstrap bootstrap = {};
+    (void)BitseryEngine::deserializeSafe(retainedBootstrap(uint128_t(0x6217'0001u), 1), bootstrap);
+    Container member = {};
+    member.plan = bootstrap.plan;
+    member.plan.config.type = ApplicationType::stateful;
+    member.plan.isStateful = true;
+    member.plan.config.applicationID = 0x6217;
+    member.plan.config.versionID = 1;
+    IPPrefix mesh = {};
+    mesh.network.is6 = true;
+    mesh.cidr = 128;
+    memcpy(mesh.network.v6, container_network_subnet6.value, sizeof(container_network_subnet6.value));
+    mesh.network.v6[11] = neuron.lcsubnet6.dpfx;
+    memcpy(mesh.network.v6 + 12, neuron.lcsubnet6.mpfx, 3);
+    mesh.network.v6[15] = member.plan.fragment;
+    member.plan.addresses.push_back(mesh);
+    member.pid = ::getpid();
+    member.waitidPending = true;
+    member.cgroup = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    suite.require(member.cgroup >= 0 && prodigyDeriveContainerHostIDs(member.plan, member.userID, member.executionHostID),
+                  "in-place image member prepared");
+    neuron.containers.insert_or_assign(member.plan.uuid, &member);
+
+    ContainerPlan next = member.plan;
+    next.config.versionID = 2;
+    next.config.containerBlobBytes = 5;
+    (void)prodigyComputeSHA256Hex("image"_ctv, next.config.containerBlobSHA256);
+    const uint64_t deploymentID = next.config.deploymentID();
+    suite.require(storeImage(deploymentID, "older build"), "an earlier deployment's image is stored for the update");
+    ContainerManager::updateContainerInPlace(next.uuid, next, {});
+    suite.expect(runRingUntil([&] { return neuron.downloadsRequested == 1; }, 5000) && imageStored(deploymentID) == false &&
+                     member.inPlaceUpdateInProgress && member.inPlaceOutcomeRecorded == false,
+                 "an in-place update downloads its image again when the stored one is not the plan's");
+    suite.require(storeImage(deploymentID, "still another build"), "a second wrong image arrives for the update");
+    neuron.imageArrived(deploymentID);
+    suite.expect(runRingUntil([&] { return member.inPlaceOutcomeRecorded; }, 5000) && neuron.downloadsRequested == 1 &&
+                     member.inPlaceOutcome == uint8_t(ContainerInPlaceUpdateResult::refused) &&
+                     member.inPlaceUpdateInProgress == false && imageStored(deploymentID) == false,
+                 "an in-place update whose downloaded image is not the plan's is refused");
+
+    suite.expect(runRingUntil([&] { return neuron.artifactWorkerQuiet(); }, 5000), "in-place image worker stops");
+    neuron.forgetContainers();
+    thisNeuron = previousNeuron;
+  }
   ContainerStore::autoDestroy = previousAutoDestroy;
   Ring::shutdownForExec();
 }
@@ -2489,6 +2554,7 @@ int main()
   testAdoptedStartingMemberKeepsItsHealthDeadline(suite);
   testAdoptedContainerHoldsItsImage(suite);
   testLaunchOwnsItsImageFromTheDownload(suite);
+  testInPlaceUpdateReplacesARefusedStoredImage(suite);
   testUnreferencedImagesAreSweptOnceRecoverySettles(suite);
   testFailedBGPProviderRefreshIsRetried(suite);
   testFailedRetainedNetworkRestoreIsWatched(suite);

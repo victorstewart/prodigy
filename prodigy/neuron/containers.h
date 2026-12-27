@@ -1834,6 +1834,12 @@ public:
   Vector<String> executeEnv;
   String executeCwd;
   String taskResult;
+  // The process was seen to exit while its control stream still had bytes to
+  // read. The exit is handled when they are.
+  bool exitAwaitsControl = false;
+  // Nothing is read from the process while too much of what its frames caused
+  // waits to be sent. See receiveContainerControl.
+  bool controlReadHeld = false;
   MachineCpuArchitecture executeArchitecture = MachineCpuArchitecture::unknown;
   String storageRootPath;
   String storagePayloadPath;
@@ -7305,8 +7311,10 @@ private:
     if (source < 0)
     {
       if (openError == ENOENT) return true;
-      if (notRegular) *notRegular = openError == ELOOP || openError == EXDEV;
-      if (failureReport && (openError == ELOOP || openError == EXDEV))
+      // A link, a file where a directory belongs, or a socket.
+      const bool chosenByContainer = openError == ELOOP || openError == EXDEV || openError == ENOTDIR || openError == ENXIO;
+      if (notRegular) *notRegular = chosenByContainer;
+      if (failureReport && chosenByContainer)
       {
         failureReport->snprintf<"failure artifact {} is not a regular file"_ctv>(
             prodigyStringFromFilesystemPath(sourcePath));
@@ -7501,9 +7509,12 @@ private:
   // A container that keeps failing leaves one bundle, with up to several MiB
   // of its logs, at every restart. One log request returns at most
   // containerLogsMaximumEntries, newest first, so only that many are kept.
-  static void trimFailedContainerArtifactBundles(const std::filesystem::path& containerPath)
+  // No request returns a bundle that was never completed, as on a full disk:
+  // those go first, except the one that is written now.
+  static void trimFailedContainerArtifactBundles(const std::filesystem::path& containerPath, uint64_t writtenNow)
   {
     Vector<uint64_t> failureTimes = {};
+    Vector<uint64_t> removed = {};
     std::error_code error = {};
     for (std::filesystem::directory_iterator it(containerPath, error), end; !error && it != end; it.increment(error))
     {
@@ -7511,19 +7522,22 @@ private:
       uint128_t failureTime = 0;
       if (prodigyParseDecimal128(name, failureTime) && failureTime <= uint128_t(INT64_MAX))
       {
-        failureTimes.push_back(uint64_t(failureTime));
+        std::error_code markerError = {};
+        const bool complete = std::filesystem::symlink_status(it->path() / "complete", markerError).type() !=
+                              std::filesystem::file_type::not_found;
+        (complete || failureTime == writtenNow ? failureTimes : removed).push_back(uint64_t(failureTime));
       }
     }
-    if (failureTimes.size() <= containerLogsMaximumEntries) return;
     std::sort(failureTimes.begin(), failureTimes.end());
-    for (uint64_t index = 0; index < failureTimes.size() - containerLogsMaximumEntries; index += 1)
+    for (uint64_t index = 0; index + containerLogsMaximumEntries < failureTimes.size(); index += 1) removed.push_back(failureTimes[index]);
+    for (const uint64_t failureTime : removed)
     {
       std::error_code removeError = {};
-      std::filesystem::remove_all(containerPath / std::to_string(failureTimes[index]), removeError);
+      std::filesystem::remove_all(containerPath / std::to_string(failureTime), removeError);
       if (removeError)
       {
         basics_log("failed-container artifact trim failed container=%s failureTimeMs=%llu reason=%s\n",
-                   containerPath.c_str(), (unsigned long long)failureTimes[index], removeError.message().c_str());
+                   containerPath.c_str(), (unsigned long long)failureTime, removeError.message().c_str());
       }
     }
   }
@@ -7560,7 +7574,7 @@ private:
     {
       return false;
     }
-    trimFailedContainerArtifactBundles(bundlePath.parent_path());
+    trimFailedContainerArtifactBundles(bundlePath.parent_path(), uint64_t(failureTimeMs));
 
     String metadata = {};
     metadata.snprintf<
@@ -7616,8 +7630,8 @@ private:
               &reason,
               &notRegular) == false)
       {
-        // The application chose what lies at this path. A link or a pipe is
-        // left out, and what is left of the failure is still kept.
+        // The application chose what lies at this path. Anything but a
+        // regular file is left out, and the rest of the failure is kept.
         if (notRegular)
         {
           basics_log("failed-container artifact left out container=%s reason=%s\n", containerNameText.c_str(), reason.c_str());
@@ -11720,17 +11734,48 @@ public:
     return path;
   }
 
+  static void recordStorageTeardown(const Container *container)
+  {
+    const String path = storageTeardownRecordPath(container->plan.uuid);
+    if (pathExists(path)) return;
+    String payload, failure;
+    payload.snprintf<"v1 {itoa} {itoa} {itoa}\n"_ctv>(container->plan.uuid, container->plan.config.deploymentID(),
+                                                       uint64_t(container->plan.config.storageMB));
+    if (!ContainerStore::atomicWriteRuntimeFile(path, payload, &failure))
+      std::fprintf(stderr, "could not record the storage teardown of container uuid=%llu reason=%s\n",
+                   (unsigned long long)container->plan.uuid, failure.c_str());
+  }
+
+  // The grant is gone once nothing is left at its root.
+  static void dropFinishedStorageTeardownRecord(const Container *container)
+  {
+    String root;
+    prodigyContainerStorageRootPathForName(container->name, root);
+    struct stat metadata = {};
+    if (lstat(root.c_str(), &metadata) != 0 && errno == ENOENT)
+      (void)::unlink(storageTeardownRecordPath(container->plan.uuid).c_str());
+  }
+
+  // Only a stateful member's data outlives the member.
+  static bool storageEndsWithMember(const ContainerPlan& plan)
+  {
+    return plan.config.storageMB > 0 && plan.isStateful == false && plan.config.type != ApplicationType::stateful;
+  }
+
+  // Such a grant is recorded before it exists: the machine can lose power, or
+  // the Brain replace the member while the machine is away, and nothing else
+  // would name the grant afterwards. A stateful member must not inherit a
+  // record under its UUID.
+  static void noteStorageLaunch(const Container *container)
+  {
+    if (container->plan.config.storageMB == 0) return;
+    if (storageEndsWithMember(container->plan)) recordStorageTeardown(container);
+    else (void)::unlink(storageTeardownRecordPath(container->plan.uuid).c_str());
+  }
+
   static void queueUnprovenStorageTeardown(std::shared_ptr<Container> snapshot, bool record)
   {
-    if (record && snapshot->deleteStorageOnCleanUp)
-    {
-      String payload, failure;
-      payload.snprintf<"v1 {itoa} {itoa} {itoa}\n"_ctv>(snapshot->plan.uuid, snapshot->plan.config.deploymentID(),
-                                                         uint64_t(snapshot->plan.config.storageMB));
-      if (!ContainerStore::atomicWriteRuntimeFile(storageTeardownRecordPath(snapshot->plan.uuid), payload, &failure))
-        std::fprintf(stderr, "destroyContainer could not record a waiting storage teardown uuid=%llu reason=%s\n",
-                     (unsigned long long)snapshot->plan.uuid, failure.c_str());
-    }
+    if (record && snapshot->deleteStorageOnCleanUp) recordStorageTeardown(snapshot.get());
     unprovenStorageTeardownUUIDs.insert(snapshot->plan.uuid);
     unprovenStorageTeardowns.push_back(std::move(snapshot));
   }
@@ -11787,10 +11832,72 @@ public:
     for (auto& snapshot : recorded)
     {
       const uint128_t uuid = snapshot->plan.uuid;
-      if (thisNeuron->containers.contains(uuid)) (void)::unlink(storageTeardownRecordPath(uuid).c_str()); // in use again
+      if (const auto member = thisNeuron->containers.find(uuid); member != thisNeuron->containers.end())
+      {
+        // In use. Data that outlives its member must not go with the record.
+        if (member->second && !member->second->pendingDestroy && !storageEndsWithMember(member->second->plan))
+          (void)::unlink(storageTeardownRecordPath(uuid).c_str());
+      }
       else if (!mayOwn(uuid) && !unprovenStorageTeardownUUIDs.contains(uuid)) queueUnprovenStorageTeardown(std::move(snapshot), false);
     }
     resumeUnprovenStorageTeardowns();
+  }
+
+  // A decimal UUID as String::assignItoa writes it, or 0.
+  static uint128_t containerUUIDFromEntryName(std::string_view name)
+  {
+    uint128_t uuid = 0;
+    if (name.empty() || name[0] == '0') return 0;
+    for (char digit : name)
+    {
+      if (digit < '0' || digit > '9' || uuid > (~uint128_t(0) - uint128_t(digit - '0')) / 10) return 0;
+      uuid = uuid * 10 + uint128_t(digit - '0');
+    }
+    return uuid;
+  }
+
+  // The images of members nobody owns any more: their delete was cut short,
+  // or the Brain replaced them while the machine was away. Each one would
+  // stay charged against /containers at its full grant. The caller knows
+  // every member it owns and every live process.
+  static void retireForgottenArtifactRoots(const std::function<bool(uint128_t)>& mayOwn)
+  {
+    DIR *directory = opendir(ContainerStoreRoot::containersPath().c_str());
+    if (directory == nullptr) return;
+    std::vector<uint128_t> uuids;
+    while (struct dirent *entry = readdir(directory))
+      if (const uint128_t uuid = containerUUIDFromEntryName(entry->d_name)) uuids.push_back(uuid);
+    closedir(directory);
+
+    for (uint128_t uuid : uuids)
+    {
+      if (thisNeuron->containers.contains(uuid) || mayOwn(uuid) || containerInPlaceRetirement(uuid)) continue;
+      String name, path;
+      name.assignItoa(uuid);
+      if (!ContainerStoreRoot::containersEntry(name, path, "forgotten image retirement")) continue;
+      struct stat metadata = {};
+      if (lstat(path.c_str(), &metadata) != 0 || !S_ISDIR(metadata.st_mode)) continue;
+      // An in-place pair has its own recovery, an unfinished create its own
+      // janitor, and data written below the image's /storage is kept.
+      bool kept = false;
+      for (const char *suffix : {".inplace", ".inplace.journal"})
+      {
+        const std::string sibling = std::string(path.c_str()) + suffix;
+        kept = kept || lstat(sibling.c_str(), &metadata) == 0 || errno != ENOENT;
+      }
+      bool markerPresent = false;
+      pid_t creatorPID = -1;
+      uint64_t creatorStartTime = 0;
+      kept = kept || !readContainerCreatePendingMarker(path, markerPresent, creatorPID, creatorStartTime) || markerPresent;
+      const std::filesystem::path local = std::filesystem::path(path.c_str()) / "rootfs" / "storage";
+      std::error_code error;
+      const auto status = std::filesystem::symlink_status(local, error);
+      if (status.type() == std::filesystem::file_type::directory) kept = kept || !std::filesystem::is_empty(local, error) || error;
+      else kept = kept || status.type() != std::filesystem::file_type::not_found;
+      if (kept) continue;
+      basics_log("neuron retires the image of a forgotten container uuid=%s\n", name.c_str());
+      retireContainerArtifactTree(path);
+    }
   }
 
   static void resumeUnprovenStorageTeardowns(void)
@@ -11845,11 +11952,7 @@ public:
                    (unsigned long long)snapshot->plan.uuid, failure.c_str());
     }
     unprovenStorageTeardownUUIDs.erase(snapshot->plan.uuid);
-    String root;
-    prodigyContainerStorageRootPathForName(snapshot->name, root);
-    struct stat metadata = {};
-    if (lstat(root.c_str(), &metadata) != 0 && errno == ENOENT)
-      (void)::unlink(storageTeardownRecordPath(snapshot->plan.uuid).c_str());
+    dropFinishedStorageTeardownRecord(snapshot.get());
   }
 
   // A member whose process was already gone when it was restored never had its
@@ -11871,6 +11974,9 @@ public:
   {
     if (container == nullptr || container->plan.config.storageMB == 0) co_return;
     const bool deleteStorage = container->deleteStorageOnCleanUp;
+    // The Brain may forget the member before the worker gets to its grant.
+    if (deleteStorage && container->storageRootPath.size() > 0 && thisNeuron != nullptr &&
+        thisNeuron->containerArtifactIO() != nullptr) recordStorageTeardown(container);
     StorageTurn turn(container);
     if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
     auto snapshot = storageSnapshot(container);
@@ -11890,6 +11996,7 @@ public:
     if (thisNeuron == nullptr || thisNeuron->containerArtifactIO() == nullptr)
     {
       teardownContainerStorageNow(snapshot.get());
+      dropFinishedStorageTeardownRecord(snapshot.get());
       co_return;
     }
     auto ran = std::make_shared<std::atomic<bool>>(false);
@@ -11897,12 +12004,14 @@ public:
             [snapshot, ran](String *) {
               ran->store(true);
               teardownContainerStorageNow(snapshot.get());
+              dropFinishedStorageTeardownRecord(snapshot.get());
               return true;
             }, &failure) && !ran->load())
     {
       // The worker refused or stopped before running it: finish here
       // rather than leave the grant mounted.
       teardownContainerStorageNow(snapshot.get());
+      dropFinishedStorageTeardownRecord(snapshot.get());
     }
   }
 
@@ -14854,6 +14963,8 @@ public:
       String storageFailure;
       if (co_await runStorageStepOnWorker(
               [container, retained](String *stepFailure) {
+                // A predecessor's data is not this launch's to give up.
+                if (retained == nullptr) noteStorageLaunch(container);
                 return prepareGrantedContainerStorage(container, stepFailure, retained != nullptr, retained);
               },
               &storageFailure) == false)
@@ -17697,16 +17808,7 @@ public:
         co_return;
       }
 
-      // The image was here before this launch: it is damaged, or an earlier
-      // deployment with this ID left it. Unless a container still runs on it,
-      // or a Brain shares this store, it makes way for one more download.
-      if (stored && imageRefused && replaced == false && ContainerStore::autoDestroy &&
-          ContainerRegistry::heldByContainer(deploymentID) == false)
-      {
-        // Another launch may already have replaced it.
-        if (ContainerStore::imageIdentity(deploymentID) == image) ContainerStore::destroy(deploymentID);
-        continue;
-      }
+      if (stored && imageRefused && replaced == false && dropRefusedStoredImage(deploymentID, image)) continue;
       if (blobVerificationFailure.size() == 0)
       {
         blobVerificationFailure.assign("container image verification failed"_ctv);
@@ -18734,6 +18836,18 @@ public:
     if (container->pendingDestroy == false) destroyContainer(container);
   }
 
+  // The image was here before the launch or update that refused it: it is
+  // damaged, or an earlier deployment with this ID left it. Unless a container
+  // still runs on it, or a Brain shares this store, it makes way for one more
+  // download.
+  static bool dropRefusedStoredImage(uint64_t deploymentID, const ContainerStore::ImageIdentity& refused)
+  {
+    if (ContainerStore::autoDestroy == false || ContainerRegistry::heldByContainer(deploymentID)) return false;
+    // Another launch may already have replaced it.
+    if (ContainerStore::imageIdentity(deploymentID) == refused) ContainerStore::destroy(deploymentID);
+    return true;
+  }
+
   static void updateContainerInPlace(uint128_t uuid, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
   {
     const uint64_t requestedDeploymentID = plan.config.deploymentID();
@@ -18870,43 +18984,55 @@ public:
     containerInPlaceArtifactPaths(uuid, livePath, stagingName, stagingPath);
     ContainerRegistryLaunchReference updateReference(requestedDeploymentID);
     String compressedContainerPath = ContainerStore::pathForContainerImage(requestedDeploymentID);
-    if (ContainerStore::contains(requestedDeploymentID) == false)
-    {
-      CoroutineStack pullWaiter;
-      uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
-      thisNeuron->downloadContainer(&pullWaiter, requestedDeploymentID);
-      co_await pullWaiter.suspendAtIndex(suspendIndex);
-    }
-    if (stillServing() == false)
-    {
-      // A kill or crash took the member while the artifact downloaded; its
-      // own lifecycle reports that.  The update never touched it.
-      co_return;
-    }
-
     // The same turn follows the journal onto the artifact worker. The
     // process outcome and the right to reuse image space are independent.
-    ProdigyArtifactIO *io = thisNeuron->containerArtifactIO();
-    auto turn = co_await ProdigyHostCompletion<ProdigyArtifactIO::ImageLease>(
-        [io](auto resume) {
-          if (io) io->whenImageTurnAvailable(std::move(resume));
-          else resume({});
-        });
-    if (!stillServing()) co_return;
-    if (!turn || !prodigyContainerInPlaceUpdateAdmissible(container->plan, plan, &refusal))
-    {
-      container->inPlaceUpdateInProgress = false;
-      receipt(ContainerInPlaceUpdateResult::refused, turn ? refusal : String("image worker unavailable"_ctv));
-      co_return;
-    }
-
+    ProdigyArtifactIO::ImageLease turn = {};
     String failure = {};
-    if (co_await verifyCompressedContainerBlobWhileCurrentAsync(
-            compressedContainerPath, plan.config.containerBlobSHA256, plan.config.containerBlobBytes,
-            [lookup, container]() -> bool { return lookup() == container; },
-            "the member was retired during artifact verification"_ctv, &failure) == false)
+    for (bool replaced = false;; replaced = true)
     {
+      const bool stored = ContainerStore::contains(requestedDeploymentID);
+      if (stored == false)
+      {
+        CoroutineStack pullWaiter;
+        uint32_t suspendIndex = pullWaiter.nextSuspendIndex();
+        thisNeuron->downloadContainer(&pullWaiter, requestedDeploymentID);
+        co_await pullWaiter.suspendAtIndex(suspendIndex);
+      }
+      if (stillServing() == false)
+      {
+        // A kill or crash took the member while the artifact downloaded; its
+        // own lifecycle reports that.  The update never touched it.
+        co_return;
+      }
+
+      ProdigyArtifactIO *io = thisNeuron->containerArtifactIO();
+      turn = co_await ProdigyHostCompletion<ProdigyArtifactIO::ImageLease>(
+          [io](auto resume) {
+            if (io) io->whenImageTurnAvailable(std::move(resume));
+            else resume({});
+          });
+      if (!stillServing()) co_return;
+      if (!turn || !prodigyContainerInPlaceUpdateAdmissible(container->plan, plan, &refusal))
+      {
+        container->inPlaceUpdateInProgress = false;
+        receipt(ContainerInPlaceUpdateResult::refused, turn ? refusal : String("image worker unavailable"_ctv));
+        co_return;
+      }
+
+      const ContainerStore::ImageIdentity image = ContainerStore::imageIdentity(requestedDeploymentID);
+      bool imageRefused = false;
+      failure.clear();
+      if (co_await verifyCompressedContainerBlobWhileCurrentAsync(
+              compressedContainerPath, plan.config.containerBlobSHA256, plan.config.containerBlobBytes,
+              [lookup, container]() -> bool { return lookup() == container; },
+              "the member was retired during artifact verification"_ctv, &failure, &imageRefused)) break;
       if (stillServing() == false) co_return;
+      if (stored && imageRefused && replaced == false && dropRefusedStoredImage(requestedDeploymentID, image))
+      {
+        // The other images' owners go on while this one downloads.
+        turn = {};
+        continue;
+      }
       container->inPlaceUpdateInProgress = false;
       receipt(ContainerInPlaceUpdateResult::refused, failure.size() ? failure : String("container image verification failed"_ctv));
       co_return;
@@ -19466,7 +19592,10 @@ public:
     const uint32_t plannedStorageMB = container->plan.config.storageMB;
     String storageFailure = {};
     if (co_await runStorageStepOnWorker(
-            [container](String *stepFailure) { return prepareGrantedContainerStorage(container, stepFailure, true); },
+            [container](String *stepFailure) {
+              noteStorageLaunch(container);
+              return prepareGrantedContainerStorage(container, stepFailure, true);
+            },
             &storageFailure) == false)
     {
       if (failureReport)

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 class TestSuite {
 public:
@@ -57,6 +58,30 @@ static bool listContainsCredential(const Vector<MothershipProviderCredential>& c
 
   return false;
 }
+
+// Stands in for the daemon and keeps how the store of a write was declared.
+class DeclarationBackend : public MothershipStoreBackend {
+public:
+
+  std::vector<uint8_t> writes;
+
+  bool attach(const MothershipStoreIdentity&, String *) override { return true; }
+  bool repair(const MothershipStoreIdentity&, bool, MothershipInlineTidesDBReport&, String *) override { return true; }
+  bool read(const MothershipStoreIdentity&, const String&, const String&, String&, String *failure) override
+  {
+    if (failure) failure->assign("record not found"_ctv);
+    return false;
+  }
+  bool write(const MothershipStoreIdentity& store, const String&, const String&, const String&, String *) override
+  {
+    writes.push_back(store.durability);
+    return true;
+  }
+  bool remove(const MothershipStoreIdentity&, const String&, const String&, String *) override { return true; }
+  bool listValues(const MothershipStoreIdentity&, const String&, Vector<String>&, String *) override { return true; }
+  bool beginSection(String *) override { return true; }
+  void endSection(void) override {}
+};
 
 static bool writeExecutableScript(const std::filesystem::path& path, const char *text)
 {
@@ -955,6 +980,26 @@ int main(void)
                      registry.restoreCredential(fresh.name, freshExisted, freshPrevious, freshWritten, &failure) &&
                      storedMaterial("fresh-cred", material) == false,
                  "credential_restore_removes_a_record_the_command_created");
+  }
+
+  // An answered credential or account is on disk: cluster records name them.
+  {
+    DeclarationBackend backend;
+    MothershipInlineTidesDBStore::backend() = &backend;
+    MothershipProviderCredential credential = {};
+    credential.name = "durable-cred"_ctv;
+    credential.provider = MothershipClusterProvider::vultr;
+    credential.mode = MothershipProviderCredentialMode::staticMaterial;
+    credential.material = "durable-secret"_ctv;
+    MothershipACMEAccount account = {};
+    account.name = "durable-account"_ctv;
+    account.accountEmail = "ops@example.com"_ctv;
+    account.termsAgreed = true;
+    const bool stored = MothershipProviderCredentialRegistry(dbPath).createCredential(credential) &&
+                        MothershipACMEAccountRegistry(dbPath).createAccount(account);
+    MothershipInlineTidesDBStore::backend() = nullptr;
+    const uint8_t full = uint8_t(TidesDB::Durability::full);
+    suite.expect(stored && backend.writes == std::vector<uint8_t>({full, full}), "credentials_and_accounts_are_synced_before_the_answer");
   }
 
   std::error_code cleanupError;

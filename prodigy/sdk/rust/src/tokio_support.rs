@@ -430,6 +430,20 @@ where
             }
          };
 
+         // A Neuron that closed the stream can have sent frames before: a
+         // failed write must not lose them.
+         if lost.as_ref().is_some_and(neuron_connection_lost)
+         {
+            while !hub.shutdown_requested()
+            {
+               match reader.read(&mut read_buffer).await
+               {
+                  Ok(0) | Err(_) => break,
+                  Ok(count) => drop(hub.handle_bytes(&mut decoder, &read_buffer[..count])?),
+               }
+            }
+         }
+
          // A reply to the frames read with stop can fail on a stream the
          // Neuron has already closed: stop still ends the reactor, without
          // re-attaching.
@@ -969,6 +983,37 @@ mod tests
          event => panic!("unexpected reactor event: {event:?}"),
       }
       std::fs::remove_file(&path).unwrap();
+   }
+
+   #[tokio::test(flavor = "current_thread")]
+   async fn reactor_reads_what_the_neuron_sent_before_it_closed()
+   {
+      use tokio::time::{timeout, Duration};
+
+      let (container_end, neuron_end) = StdUnixStream::pair().unwrap();
+      neuron_end.set_nonblocking(true).unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+      let mut neuron_stream = UnixStream::from_std(neuron_end).unwrap();
+
+      // More than one read, so the answer to the ping fails before stop is
+      // read.
+      let mut frames = build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap();
+      frames.extend(build_message_frame(crate::ContainerTopic::Message, &[0; READ_BUFFER_BYTES + 100]).unwrap());
+      frames.extend(build_message_frame(crate::ContainerTopic::Stop, &[]).unwrap());
+      neuron_stream.write_all(&frames).await.unwrap();
+      drop(neuron_stream);
+
+      let mut reactor = TokioReactor::<()>::new();
+      let _neuron = reactor.attach_neuron(TokioNeuron::new(parameters, DefaultDispatch).unwrap());
+      let event = timeout(Duration::from_secs(5), reactor.next()).await.expect("no event at the end of the stream");
+      match event.unwrap().unwrap()
+      {
+         ReactorEvent::Neuron(NeuronEvent::Shutdown) => {}
+         event => panic!("unexpected reactor event: {event:?}"),
+      }
    }
 
    #[test]

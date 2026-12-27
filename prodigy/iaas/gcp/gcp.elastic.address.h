@@ -159,7 +159,9 @@ private:
   enum class MutationState : uint8_t
   {
     rejected,
-    accepted
+    accepted,
+    // No answer: it may have been accepted.
+    unknown
   };
 
   enum class MutationStep : uint8_t
@@ -253,6 +255,15 @@ private:
             GcpComputeTransaction::startsWith(pool, "https://compute.googleapis.com/compute/"_ctv)) &&
            GcpComputeTransaction::find(pool, uint8_t('?')) == GcpComputeTransaction::notFound &&
            GcpComputeTransaction::find(pool, uint8_t('#')) == GcpComputeTransaction::notFound;
+  }
+
+  // Compute Engine documents address labels as set only through setLabels, so a
+  // created address may come back without the label of its create request. Its
+  // name holds the 128-bit nonce of this transaction and prepare saw that name
+  // unused, which already proves whose it is. Another label is a refusal.
+  static bool ownershipMarkerAccepted(const Address& address, const String& marker)
+  {
+    return address.ownershipMarker.empty() || address.ownershipMarker == marker;
   }
 
   static bool parseUser(String uri, User& user)
@@ -760,7 +771,7 @@ private:
     if (complete == false)
     {
       failure.assign("gcp elastic mutation transport outcome ambiguous"_ctv);
-      state = MutationState::accepted;
+      state = MutationState::unknown;
       co_return;
     }
     if (successful(result) == false)
@@ -772,7 +783,7 @@ private:
         co_return;
       }
       GcpComputeTransaction::assignRequestFailure(result, "gcp elastic mutation"_ctv, failure);
-      state = GcpComputeTransaction::mutationMayBeAccepted(result) ? MutationState::accepted :
+      state = GcpComputeTransaction::mutationMayBeAccepted(result) ? MutationState::unknown :
                                                                     MutationState::rejected;
       co_return;
     }
@@ -801,9 +812,9 @@ private:
       state = MutationState::accepted;
       failure.clear();
     }
-    else if (operationState == GcpComputeTransaction::OperationState::failed)
+    else if (operationState != GcpComputeTransaction::OperationState::failed)
     {
-      state = MutationState::accepted;
+      state = MutationState::unknown;
     }
   }
 
@@ -1156,21 +1167,49 @@ private:
     body.append('}');
     MutationState state = MutationState::rejected;
     String mutationFailure;
-    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          mutate(coro,
-                 forward,
-                 forward.request(MultiCurlClient::Method::post, std::move(url), &body),
-                 String(),
-                 state,
-                 mutationFailure);
-        }))
+    // Without an answer the address may still appear after the undo found
+    // none, and stay allocated. The same request ID returns the operation of
+    // an insert that arrived, which tells when it has settled.
+    for (uint32_t attempt = 0; attempt < 3; ++attempt)
     {
-      co_await coro->suspendAtIndex(suspendIndex);
+      if (attempt != 0)
+      {
+        bool waited = false;
+        if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+              forward.wait(coro, waited);
+            }))
+        {
+          co_await coro->suspendAtIndex(suspendIndex);
+        }
+        if (waited == false)
+        {
+          break;
+        }
+      }
+      String attemptUrl;
+      attemptUrl.assign(url);
+      state = MutationState::rejected;
+      mutationFailure.clear();
+      if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+            mutate(coro,
+                   forward,
+                   forward.request(MultiCurlClient::Method::post, std::move(attemptUrl), &body),
+                   String(),
+                   state,
+                   mutationFailure);
+          }))
+      {
+        co_await coro->suspendAtIndex(suspendIndex);
+      }
+      mayExist = mayExist || state != MutationState::rejected;
+      if (state != MutationState::unknown)
+      {
+        break;
+      }
     }
-    mayExist = state != MutationState::rejected;
     Address observed;
     bool exists = false;
-    if (state != MutationState::rejected)
+    if (mayExist)
     {
       if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
             fetchAddress(coro, forward, address.name, observed, exists, failure);
@@ -1183,7 +1222,8 @@ private:
     {
       if (observed.networkTier != "PREMIUM"_ctv ||
           (providerPool.empty() == false && observed.ipCollection != providerPool) ||
-          (ownershipMarker.empty() == false && observed.ownershipMarker != ownershipMarker))
+          (ownershipMarker.empty() == false &&
+           ownershipMarkerAccepted(observed, ownershipMarker) == false))
       {
         failure.assign("gcp allocated address tier or ipCollection differs from request"_ctv);
         address = std::move(observed);
@@ -1557,7 +1597,11 @@ public:
       {
         if (failure.empty())
         {
-          failure.assign("gcp target prior address is not exactly restorable"_ctv);
+          // Inventory records a VM's external address as its SSH address: the
+          // Brains restart Prodigy there and Mothership reaches a Brain
+          // through it. An ephemeral one would be gone for good.
+          failure.snprintf<"gcp VM {} is reached by SSH at its ephemeral external address {}, which an elastic address would replace for good; use a VM without an external address"_ctv>(
+              plan.targetName, targetPrior.address);
         }
         co_return;
       }
@@ -1681,7 +1725,7 @@ public:
       desiredExists = allocated;
     }
     if (desiredExists == false || desired.name != plan.desiredName ||
-        (plan.createAllocation && desired.ownershipMarker != plan.ownershipMarker) ||
+        (plan.createAllocation && ownershipMarkerAccepted(desired, plan.ownershipMarker) == false) ||
         (plan.createAllocation == false && desired.cloudID != plan.desiredAllocationID) ||
         (plan.desiredAddress.empty() == false && desired.address != plan.desiredAddress) ||
         desired.networkTier != plan.desiredTier || desired.ipCollection != plan.desiredPool)
@@ -1894,7 +1938,7 @@ public:
       co_await coro->suspendAtIndex(suspendIndex);
     }
     if (failure.empty() == false ||
-        (desiredExists && ((plan.createAllocation && desired.ownershipMarker != plan.ownershipMarker) ||
+        (desiredExists && ((plan.createAllocation && ownershipMarkerAccepted(desired, plan.ownershipMarker) == false) ||
                            (plan.createAllocation == false && desired.cloudID != plan.desiredAllocationID) ||
                            (plan.desiredAddress.empty() == false && desired.address != plan.desiredAddress) ||
                            desired.networkTier != plan.desiredTier ||

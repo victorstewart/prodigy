@@ -575,6 +575,11 @@ public:
   enum class IngressAdmission : uint8_t { admit, withhold, undecided };
   std::function<IngressAdmission(uint32_t containerID)> ingressAdmission;
 
+  // Called whenever confirmedOrdinaryRoutableSubnets may have changed: the
+  // boundary router attaches with the first wormhole, long after the prefixes
+  // were configured, and a reset detaches it.
+  std::function<void(void)> forwardingPrefixesChanged;
+
   // Re-evaluate one container's ring eligibility after Neuron changed its
   // verdict. Rings are republished through the ordinary reconciliation.
   void refreshIngressAdmission(uint32_t containerID)
@@ -674,6 +679,10 @@ private:
   bool inheritedRuntimeAdopting = true;
   bytell_hash_set<uint32_t> inheritedRuntimeContainers;
   bytell_hash_set<uint32_t> accountedRuntimeContainers;
+  // After its replay the master names every container it still knows. An
+  // adopted one outside that set ended while no process here could be told.
+  bool masterWormholeContainersReceived = false;
+  bytell_hash_set<uint32_t> masterWormholeContainers;
 
   // Desired routing remains Ring-owned. The worker sees only copied endpoints
   // and creates private inner maps; the current owner alone publishes them.
@@ -2054,15 +2063,19 @@ private:
   }
 
   // Adoption ends once a complete pass has run with every adopted container
-  // reopened or closed by its owner. The next pass withdraws what remains.
+  // reopened or closed by its owner, or unknown to the master. The next pass
+  // withdraws what remains.
   void releaseInheritedRuntimeIfAccounted(void)
   {
     if (!inheritedRuntimeAdopting || !retainedWorkerWormholeOwners.empty()) return;
     for (uint32_t containerID : inheritedRuntimeContainers)
-      if (!accountedRuntimeContainers.contains(containerID)) return;
+      if (!accountedRuntimeContainers.contains(containerID) &&
+          (!masterWormholeContainersReceived || masterWormholeContainers.contains(containerID))) return;
     inheritedRuntimeAdopting = false;
     inheritedRuntimeContainers.clear();
     accountedRuntimeContainers.clear();
+    masterWormholeContainersReceived = false;
+    masterWormholeContainers.clear();
     for (auto& [id, state] : runtimeMaps) { (void)id; state.adopted.clear(); }
     for (auto& [id, state] : quicCidPrograms) { (void)id; state.adopted.clear(); }
     ++runtimeGeneration;
@@ -2453,6 +2466,7 @@ private:
                                installedOwnedRoutablePrefixes6,
                                desiredPrefixes6,
                                ownedRoutablePrefix6KeyLess);
+    if (forwardingPrefixesChanged) forwardingPrefixesChanged();
   }
 
   template <typename Equals>
@@ -3122,6 +3136,7 @@ private:
     installedOwnedRoutablePrefixes4.clear();
     installedOwnedRoutablePrefixes6.clear();
     installedWhiteholeBindingKeys.clear();
+    if (forwardingPrefixesChanged) forwardingPrefixesChanged();
   }
 
   bool generateRingForPortalOnProgram(BPFProgram *program, SwitchboardPortal *portal)
@@ -3613,6 +3628,7 @@ public:
 
   ~Switchboard()
   {
+    forwardingPrefixesChanged = nullptr;
     detachAdditionalIngress();
     closePrivateOverlayHostRouting();
     ringPreparationLifetime.reset();
@@ -4679,6 +4695,15 @@ public:
     return true;
   }
 
+  void noteMasterWormholeContainers(const Vector<uint32_t>& containerIDs)
+  {
+    if (!inheritedRuntimeAdopting) return;
+    masterWormholeContainers.clear();
+    for (uint32_t containerID : containerIDs) masterWormholeContainers.insert(containerID);
+    masterWormholeContainersReceived = true;
+    requestRuntimeRoutingReconciliation();
+  }
+
   void resetState(bool retainLocalWormholes = false)
   {
     // The exec carrier has already proved the pending endpoint set. Some
@@ -4687,6 +4712,9 @@ public:
     if (!ringPreparationQuiescing && !retainedWorkerWormholeOwners.empty()) retainLocalWormholes = true;
     const bool reconcile = retainLocalWormholes || wormholesByContainer.size() != 0 || host_ingress || host_egress;
     resettingRings = true;
+    // Another replay follows, and its own set after it.
+    masterWormholeContainersReceived = false;
+    masterWormholeContainers.clear();
     cancelRoutingWakes();
     runtimeMaps.clear();
     for (auto& desired : runtimeDesired) desired.clear();

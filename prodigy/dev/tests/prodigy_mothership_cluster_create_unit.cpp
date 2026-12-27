@@ -484,6 +484,19 @@ public:
     return true;
   }
 
+  Vector<MothershipProdigyCluster> recordedCreations = {};
+  bool recordedBeforeBootstrap = false;
+  bool failRecordCreatedSeed = false;
+
+  bool recordCreatedSeed(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
+  {
+    recordedCreations.push_back(mothershipUnfinishedCreationRecord(cluster));
+    recordedBeforeBootstrap = remoteBootstrapCalls == 0;
+    if (failure) failure->clear();
+    if (failRecordCreatedSeed && failure) failure->assign("registry unavailable"_ctv);
+    return failRecordCreatedSeed == false;
+  }
+
   // Machines each cleanup call's tag sweep finds, by call; none past the end.
   Vector<uint32_t> sweptClusterMachinesByCall = {};
 
@@ -2984,6 +2997,34 @@ int main(void)
     suite.expect(resumable(cluster) && mothershipVultrSeedResumeIsProviderRecovery(cluster), "resume_vultr_created_seed_first_time_is_admitted");
 
     String failure = {};
+    // A creation killed while it bootstraps its seed leaves only what it
+    // recorded before.
+    {
+      MothershipProdigyCluster killed = cluster;
+      FakeClusterCreateHooks hooks;
+      hooks.createdSeedMachine = seed;
+      hooks.failBootstrapRemoteSeed = true;
+      (void)mothershipStandUpCluster(killed, &credential, hooks, nullptr, &failure);
+      const bool recorded = hooks.recordedCreations.size() == 1 && hooks.recordedBeforeBootstrap;
+      suite.expect(recorded, "create_records_the_created_seed_before_its_bootstrap");
+      if (recorded)
+      {
+        const MothershipProdigyCluster& record = hooks.recordedCreations[0];
+        suite.expect(record.clusterUUID == cluster.clusterUUID && record.topology.machines.size() == 1 &&
+                         record.topology.machines[0].cloud.cloudID == seedID && !record.environmentConfigured,
+                     "create_record_names_the_created_seed");
+        suite.expect(resumable(record), "create_record_admits_a_resume_of_the_seed");
+      }
+
+      MothershipProdigyCluster unrecorded = cluster;
+      FakeClusterCreateHooks refusing;
+      refusing.createdSeedMachine = seed;
+      refusing.failRecordCreatedSeed = true;
+      const bool ok = mothershipStandUpCluster(unrecorded, &credential, refusing, nullptr, &failure);
+      suite.expect(!ok && failure.equals("registry unavailable"_ctv) && refusing.remoteBootstrapCalls == 0 &&
+                       refusing.destroyCreatedSeedCalls == 1,
+                   "create_destroys_a_seed_it_cannot_record");
+    }
     for (const char *attempt : {"first", "second"})
     {
       FakeClusterCreateHooks hooks;

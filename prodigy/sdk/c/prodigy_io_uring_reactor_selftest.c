@@ -382,6 +382,10 @@ static void test_disconnected_frames_follow_replay(void)
   /* A frame queued while disconnected. */
   expect_true(prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_STATISTICS, payload, sizeof(payload), &statistics) == PRODIGY_RESULT_OK, "statistics frame failed");
   expect_true(prodigy_io_uring_queue_send_bytes(state.reactor, 0u, &statistics, 0u) == PRODIGY_RESULT_OK, "queue while disconnected failed");
+  /* The hub's own calls: an acknowledgement is held as well, and a signal is
+   * left to the replay. */
+  expect_true(prodigy_neuron_hub_acknowledge_credentials_refresh(hub) == PRODIGY_RESULT_OK, "direct call while disconnected failed");
+  expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "direct ready while disconnected failed");
 
   expect_true(pthread_create(&thread, NULL, run_reactor, &state) == 0, "reactor thread failed");
   neuron = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -389,12 +393,15 @@ static void test_disconnected_frames_follow_replay(void)
   expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_HEALTHY, "ready not replayed first");
   expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, "runtimeReady not replayed second");
   expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_STATISTICS, "frame queued while disconnected not sent after the replay");
+  expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH, "direct call while disconnected not sent after the replay");
 
   append_frame(&stream, PRODIGY_CONTAINER_TOPIC_STOP);
   write_all(neuron, stream.data, stream.size);
   prodigy_bytes_free(&stream);
   expect_true(pthread_join(thread, NULL) == 0, "reactor thread join failed");
   expect_true(state.result == PRODIGY_RESULT_OK && state.shutdown_events == 1, "stop not reported");
+  usleep(100000);
+  expect_true(recv(neuron, &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN, "a signal was written twice");
 
   prodigy_io_uring_reactor_destroy(state.reactor);
   prodigy_neuron_hub_destroy(hub);
@@ -577,8 +584,7 @@ static void test_held_frames_are_bounded(void)
 
 /* Ready and runtimeReady signalled while the reactor waits for a restarted
  * Neuron are written once, by the replay, ahead of a held frame; nothing
- * is written twice. The reactor never holds a resize answer: answers go
- * through the hub, and the replay carries the latest one. */
+ * is written twice. */
 static void test_signals_while_disconnected_are_not_duplicated(void)
 {
   reactor_thread_state state;
@@ -758,6 +764,120 @@ static void test_pairing_handover(void)
   expect_true(unlink(address.sun_path) == 0 && rmdir(directory) == 0, "path cleanup failed");
 }
 
+typedef struct neuron_reader_state {
+  int fd;
+  size_t first_payload_size;
+  int done;
+} neuron_reader_state;
+
+/* Reads the large frame, then the frames of the direct calls. */
+static void *read_queued_then_direct(void *argument)
+{
+  neuron_reader_state *state = (neuron_reader_state *)argument;
+  uint8_t header[8];
+  uint8_t *body = (uint8_t *)malloc(state->first_payload_size + 16u);
+  size_t index = 0;
+
+  expect_true(body != NULL, "body allocation failed");
+  read_all(state->fd, header, sizeof(header));
+  expect_true((uint16_t)(header[4] | ((uint16_t)header[5] << 8)) == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATISTICS, "queued frame not first");
+  read_all(state->fd, body, state->first_payload_size + header[6]);
+  for (index = 0; index < state->first_payload_size; index += 1u)
+  {
+    expect_true(body[index] == 0xa5u, "a direct call wrote into the middle of a queued frame");
+  }
+  free(body);
+  expect_frame(state->fd, PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH, "direct acknowledgement lost, torn or reordered");
+  expect_frame(state->fd, PRODIGY_CONTAINER_TOPIC_STATISTICS, "direct statistics lost, torn or reordered");
+  expect_frame(state->fd, PRODIGY_CONTAINER_TOPIC_HEALTHY, "direct ready lost, torn or reordered");
+  __atomic_store_n(&state->done, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+
+static void turn_reactor(prodigy_io_uring_reactor *reactor, int readable_fd)
+{
+  prodigy_io_uring_reactor_event event;
+
+  usleep(5000);
+  expect_true(prodigy_io_uring_reactor_once_readable(reactor, readable_fd, 5u) == PRODIGY_RESULT_OK, "watch failed");
+  expect_true(prodigy_io_uring_reactor_next(reactor, &event) == PRODIGY_RESULT_OK, "next failed");
+}
+
+/* The hub's own calls share the stream with the reactor: while one of its
+ * frames is only partly written they wait behind it. With nothing queued they
+ * write at once, so an application that exits without turning the reactor
+ * again loses nothing. */
+static void test_direct_calls_wait_behind_queued_frames(void)
+{
+  prodigy_io_uring_reactor *reactor = NULL;
+  prodigy_io_uring_neuron_handle handle;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_bytes large;
+  neuron_reader_state reader;
+  pthread_t thread;
+  uint8_t *payload = NULL;
+  uint8_t byte = 1u;
+  int sockets[2] = {-1, -1};
+  int pipe_fds[2] = {-1, -1};
+  int small = 4096;
+  int round = 0;
+
+  memset(&large, 0, sizeof(large));
+  memset(&reader, 0, sizeof(reader));
+  expect_true(unsetenv("PRODIGY_NEURON_LISTENER_FD") == 0, "listener unsetenv failed");
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+  expect_true(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0, "SO_SNDBUF failed");
+  expect_true(setsockopt(sockets[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0, "SO_RCVBUF failed");
+  expect_true(pipe(pipe_fds) == 0, "pipe failed");
+  write_all(pipe_fds[1], &byte, 1u);
+  hub = create_hub(sockets[0]);
+  reactor = prodigy_io_uring_reactor_create();
+  expect_true(reactor != NULL, "reactor creation failed");
+  expect_true(prodigy_io_uring_reactor_attach_neuron(reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "attach failed");
+
+  expect_true(prodigy_neuron_hub_publish_statistic(hub, 1u, 2u) == PRODIGY_RESULT_OK, "direct statistic failed");
+  expect_true(reactor->neurons[0]->send_head == NULL, "a direct call was queued behind nothing");
+  expect_frame(sockets[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, "direct statistic not written at once");
+
+  reader.fd = sockets[1];
+  reader.first_payload_size = 1024u * 1024u;
+  payload = (uint8_t *)malloc(reader.first_payload_size);
+  expect_true(payload != NULL, "payload allocation failed");
+  memset(payload, 0xa5, reader.first_payload_size);
+  expect_true(prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_STATISTICS, payload, reader.first_payload_size, &large) == PRODIGY_RESULT_OK, "large frame failed");
+  free(payload);
+  expect_true(prodigy_io_uring_queue_send_bytes(reactor, 0u, &large, 0u) == PRODIGY_RESULT_OK, "queue failed");
+  for (round = 0; round < 50 && reactor->neurons[0]->send_head->offset == 0u; round += 1)
+  {
+    turn_reactor(reactor, pipe_fds[0]);
+  }
+  expect_true(
+      reactor->neurons[0]->send_head != NULL && reactor->neurons[0]->send_head->offset != 0u,
+      "the queued frame is not partly written");
+
+  expect_true(pthread_create(&thread, NULL, read_queued_then_direct, &reader) == 0, "reader thread failed");
+  expect_true(prodigy_neuron_hub_acknowledge_credentials_refresh(hub) == PRODIGY_RESULT_OK, "direct acknowledgement failed");
+  expect_true(prodigy_neuron_hub_publish_statistic(hub, 1u, 2u) == PRODIGY_RESULT_OK, "direct statistic failed");
+  expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "direct ready failed");
+  for (round = 0; round < 5000 && __atomic_load_n(&reader.done, __ATOMIC_ACQUIRE) == 0; round += 1)
+  {
+    turn_reactor(reactor, pipe_fds[0]);
+  }
+  expect_true(pthread_join(thread, NULL) == 0, "reader thread join failed");
+
+  /* Either side may go first: the reactor here, the hub in the next round. */
+  prodigy_io_uring_reactor_destroy(reactor);
+  expect_true(prodigy_neuron_hub_publish_statistic(hub, 1u, 2u) == PRODIGY_RESULT_OK, "direct statistic without the reactor failed");
+  expect_frame(sockets[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, "direct statistic without the reactor lost");
+  reactor = prodigy_io_uring_reactor_create();
+  expect_true(reactor != NULL, "second reactor creation failed");
+  expect_true(prodigy_io_uring_reactor_attach_neuron(reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "second attach failed");
+  prodigy_neuron_hub_destroy(hub);
+  prodigy_io_uring_reactor_destroy(reactor);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "close failed");
+  expect_true(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0, "pipe close failed");
+}
+
 int main(void)
 {
   test_watch_slots();
@@ -767,6 +887,7 @@ int main(void)
   test_held_frames_are_bounded();
   test_signals_while_disconnected_are_not_duplicated();
   test_pairing_handover();
+  test_direct_calls_wait_behind_queued_frames();
   puts("c io_uring reactor self-test passed");
   return 0;
 }

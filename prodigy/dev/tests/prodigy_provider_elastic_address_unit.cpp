@@ -657,7 +657,9 @@ static void testAwsBoundPurchase(TestSuite& suite)
   }
 }
 
-static void testAwsPreflightChecksProfileAndDryRuns(TestSuite& suite)
+enum class Instances : uint8_t { none, foreign, prodigy };
+
+static void testAwsPreflightChecksProfileAndDryRuns(TestSuite& suite, Instances instances)
 {
   FakeAwsElasticIaaS aws = {};
   aws.suite = &suite;
@@ -676,7 +678,16 @@ static void testAwsPreflightChecksProfileAndDryRuns(TestSuite& suite)
 
   call = {};
   call.bodyContains = "Action=DescribeInstances"_ctv;
-  call.response = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"_ctv;
+  const char *existing = instances == Instances::none ? "" :
+      instances == Instances::foreign ?
+          "<item><instancesSet><item><instanceId>i-foreign</instanceId></item></instancesSet></item>" :
+          "<item><instancesSet><item><instanceId>i-foreign</instanceId></item>"
+          "<item><instanceId>i-ours</instanceId><tagSet><item><key>app</key><value>prodigy</value></item></tagSet></item></instancesSet></item>";
+  String instancesResponse = {};
+  instancesResponse.append("<DescribeInstancesResponse><reservationSet>"_ctv);
+  instancesResponse.append(existing, strlen(existing));
+  instancesResponse.append("</reservationSet></DescribeInstancesResponse>"_ctv);
+  call.response = std::move(instancesResponse);
   aws.expected.push_back(call);
 
   scriptAwsBootstrapPlacement(aws);
@@ -710,18 +721,31 @@ static void testAwsPreflightChecksProfileAndDryRuns(TestSuite& suite)
   call.response = "<Response><Errors><Error><Code>DryRunOperation</Code><Message>Request would have succeeded, but DryRun flag is set.</Message></Error></Errors></Response>"_ctv;
   aws.expected.push_back(call);
 
+  if (instances == Instances::prodigy)
+  {
+    call = {};
+    call.bodyContains = "Action=TerminateInstances&Version=2016-11-15&InstanceId.1=i-ours"_ctv;
+    call.httpStatus = 412;
+    call.response = "<Response><Errors><Error><Code>DryRunOperation</Code><Message>Request would have succeeded, but DryRun flag is set.</Message></Error></Errors></Response>"_ctv;
+    aws.expected.push_back(call);
+  }
+
   MachineConfig config = {};
   config.kind = MachineConfig::MachineKind::vm;
   config.vmImageURI = "ami-123"_ctv;
   config.providerMachineType = "t3.micro"_ctv;
   BrainIaaSClusterCreatePreflight preflight = {};
   preflight.configs.push_back(config);
+  String notChecked = {};
+  preflight.notChecked = &notChecked;
 
   String error = {};
   runClusterCreatePreflight(aws, preflight, error);
   suite.expect(error.size() == 0, "aws_preflight_profile_and_dryruns_success");
   suite.expect(aws.nextExpectedIAM == aws.expectedIAM.size(), "aws_preflight_profile_and_dryruns_consumed_iam_calls");
   suite.expect(aws.nextExpected == aws.expected.size(), "aws_preflight_profile_and_dryruns_consumed_ec2_calls");
+  suite.expect(stringContains(notChecked, "TerminateInstances was not checked"_ctv) == (instances != Instances::prodigy),
+               "aws_preflight_says_when_termination_was_not_checked");
 }
 
 static void testAwsPreflightListsDryRunFailures(TestSuite& suite)
@@ -1147,7 +1171,10 @@ int main(void)
   testAwsLaunchResizesRootVolume(suite);
   testAwsBoundPurchase(suite);
   testAwsInventoryCompleteness(suite);
-  testAwsPreflightChecksProfileAndDryRuns(suite);
+  for (const Instances instances : {Instances::none, Instances::foreign, Instances::prodigy})
+  {
+    testAwsPreflightChecksProfileAndDryRuns(suite, instances);
+  }
   testAwsPreflightListsDryRunFailures(suite);
   testGcpPreflightRequiresServiceAccount(suite);
   testGcpNewMasterAcceptsJournaledElasticPlan(suite);

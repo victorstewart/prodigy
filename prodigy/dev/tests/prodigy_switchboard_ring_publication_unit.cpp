@@ -3428,6 +3428,43 @@ static void runInheritedRuntimeAdoptionKeepsRowsUntilAccounted(TestSuite& suite)
                "switchboard_inherited_adoption_drains_before_teardown");
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 
+  // A container that ended while this process was away is neither reopened nor
+  // closed. The master's set after its replay decides: a row of a container
+  // that it still names stays, and any other goes.
+  {
+    Switchboard replayed(eth);
+    SwitchboardRingTestAccess::installPrograms(replayed, router, ingress);
+    fakeKernel.reset();
+    suite.expect(inherited(served, 4601, 9, servedPortal, servedTarget) &&
+                     inherited(departed, 4602, 10, departedPortal, departedTarget),
+                 "switchboard_inherited_replay_rows_seeded");
+    auto pass = [&](uint64_t receiptID) {
+      bool receipt = false, value = false;
+      replayed.whenRingsReady(receiptID, [&](bool ready) { receipt = true; value = ready; });
+      SwitchboardRingTestAccess::syncPeerRuntime(replayed, router);
+      return ring.runUntil([&] { return receipt; }) && value;
+    };
+    auto *kept = SwitchboardRingTestAccess::addPortal(replayed, served, 4601);
+    kept->slot = 9;
+    suite.expect(SwitchboardRingTestAccess::generate(replayed, kept), "switchboard_inherited_replay_set_admits_ring");
+    SwitchboardRingTestAccess::accountContainer(replayed, served);
+    replayed.noteMasterWormholeContainers({served, departed});
+    suite.expect(pass(620) && pass(621) && SwitchboardRingTestAccess::adoptingInheritedRuntime(replayed) &&
+                     fakeKernel.routingContains(routerPortalMapFD, departedPortal) &&
+                     fakeKernel.routingContains(routerTargetMapFD, departedTarget),
+                 "switchboard_inherited_rows_of_a_container_the_master_names_stay");
+    replayed.noteMasterWormholeContainers({served});
+    suite.expect(pass(622) && pass(623) && !SwitchboardRingTestAccess::adoptingInheritedRuntime(replayed) &&
+                     fakeKernel.routingContains(routerPortalMapFD, servedPortal) &&
+                     fakeKernel.routingContains(routerTargetMapFD, servedTarget) &&
+                     !fakeKernel.routingContains(routerPortalMapFD, departedPortal) &&
+                     !fakeKernel.routingContains(routerTargetMapFD, departedTarget),
+                 "switchboard_inherited_rows_of_a_container_unknown_to_the_master_are_withdrawn");
+    suite.expect(ring.runUntil([&] { return replayed.quiesceRingPreparationForExec(); }),
+                 "switchboard_inherited_replay_set_drains_before_teardown");
+    SwitchboardRingTestAccess::detachFakePrograms(replayed, router, ingress);
+  }
+
   // While adoption lasts, an inherited definition whose slot another desired
   // portal now owns is still withdrawn before that slot's ring is replaced.
   Switchboard collided(eth);

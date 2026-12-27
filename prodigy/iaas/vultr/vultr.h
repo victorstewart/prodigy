@@ -873,6 +873,7 @@ static inline bool vultrListFailureIsTransient(const MultiCurlClient::Result& re
 
 constexpr static inline uint32_t vultrBrainListTransientRetries = 5;
 constexpr static inline uint32_t vultrVPCLookupTransientRetries = 3;
+constexpr static inline uint32_t vultrSweepListTransientRetries = 5;
 constexpr static inline uint64_t vultrListRetryBaseMs = 1'000;
 
 // Only a successfully decoded, explicitly empty cursor ends a listing.
@@ -1063,9 +1064,15 @@ private:
   String bgpMD5;
   uint32_t customerASN {0};
 
-  void reportBGPUnhealthy(const char *reason)
+  enum class BGPAccount : uint8_t { unread, unreachable, unusable, ready };
+  BGPAccount bgpAccount = BGPAccount::unread;
+
+  // A failed read is repeated once a minute for as long as it fails.
+  bool bgpAccountChanged(BGPAccount now)
   {
-    std::fprintf(stderr, "%s\n", reason);
+    const bool changed = bgpAccount != now;
+    bgpAccount = now;
+    return changed;
   }
 
   VultrHttpTransport transport(void) const
@@ -1087,9 +1094,9 @@ private:
                              VultrHttpTransport::getTimeout));
     if (VultrHttpTransport::succeeded(response) == false)
     {
-      reportBGPUnhealthy("vultr: BGP account transport request failed");
-      std::fprintf(stderr, "vultr: BGP account transport status=%u httpStatus=%u\n",
-                   unsigned(response.status), unsigned(response.statusCode));
+      if (bgpAccountChanged(BGPAccount::unreachable))
+        std::fprintf(stderr, "vultr: BGP account request failed status=%u httpStatus=%u\n",
+                     unsigned(response.status), unsigned(response.statusCode));
       co_return false;
     }
 
@@ -1097,7 +1104,8 @@ private:
     simdjson::dom::element doc;
     if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
     {
-      reportBGPUnhealthy("vultr: BGP account response parse failed");
+      if (bgpAccountChanged(BGPAccount::unreachable))
+        std::fprintf(stderr, "vultr: BGP account response parse failed\n");
       co_return false;
     }
     // The docs example shows {"enabled":true, "asn":20473, "pasword":"..."}
@@ -1113,13 +1121,15 @@ private:
     }
     if (!enabled || pw.size() == 0 || asnVal == 0 || asnVal > UINT32_MAX)
     {
-      std::fprintf(stderr, "vultr: BGP account response unusable enabled=%d passwordPresent=%d asnPresent=%d\n",
-                   int(enabled), int(pw.size() > 0), int(asnVal > 0 && asnVal <= UINT32_MAX));
+      if (bgpAccountChanged(BGPAccount::unusable))
+        std::fprintf(stderr, "vultr: BGP account response unusable enabled=%d passwordPresent=%d asnPresent=%d\n",
+                     int(enabled), int(pw.size() > 0), int(asnVal > 0 && asnVal <= UINT32_MAX));
       co_return false;
     }
     bgpMD5.assign(pw);
     customerASN = (uint32_t)asnVal;
-    std::fprintf(stderr, "vultr: BGP account refresh ready customerASN=%u\n", unsigned(customerASN));
+    if (bgpAccountChanged(BGPAccount::ready))
+      std::fprintf(stderr, "vultr: BGP account refresh ready customerASN=%u\n", unsigned(customerASN));
     co_return true;
   }
 
@@ -1156,10 +1166,7 @@ public:
       metro = runtimeEnvironment.providerScope;
     }
     isBrain = false; // Neuron IaaS side does not assert brain role
-    if (co_await fetchBGPAccount(coro) == false)
-    {
-      reportBGPUnhealthy("vultr: /v2/account/bgp disabled or fetch failed");
-    }
+    (void)co_await fetchBGPAccount(coro);
   }
 
   NeuronBGPConfigurationRetry gatherBGPConfig(
@@ -3781,7 +3788,8 @@ private:
       return true;
     };
     co_return co_await visitListPages(coro, String(resourcePath(kind)), "vultr list machines failed"_ctv,
-                                      "vultr machine list json parse failed"_ctv, collect, error);
+                                      "vultr machine list json parse failed"_ctv, collect, error,
+                                      vultrSweepListTransientRetries);
   }
 
   ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro,
@@ -3934,7 +3942,8 @@ private:
         return true;
       };
       if (!co_await visitListPages(coro, "vpcs"_ctv, "vultr managed vpc cleanup list failed"_ctv,
-                                   "vultr managed vpc cleanup list parse failed"_ctv, collectVPC, error))
+                                   "vultr managed vpc cleanup list parse failed"_ctv, collectVPC, error,
+                                   vultrSweepListTransientRetries))
         co_return false;
       if (matches == 0) co_return true;
       String deleteURL = {};

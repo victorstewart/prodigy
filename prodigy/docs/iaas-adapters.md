@@ -38,6 +38,10 @@ A provider adapter generally requires:
 - bootstrap access sufficient for the initial Prodigy install;
 - enough provider metadata to tag, discover, and clean up resources from a run.
 
+## What offer prices include
+
+`mothership surveyProviderMachineOffers`, `recommendClusterForApplications` and `estimateClusterHourlyCost` price compute, storage and internet traffic. For every provider they leave out what it charges for a public IPv4 address. AWS bills each one by the hour, whether it is in use or idle: add its [current rate](https://aws.amazon.com/vpc/pricing/) for every machine and elastic address that has one.
+
 ## Responsibility boundary
 
 Adapters are responsible for translating Prodigy's desired machine state into provider-specific API calls.
@@ -103,7 +107,7 @@ Vultr uses the shared runtime boot path. Mothership uploads first-boot state wit
 
 Vultr auto-provisioning supports `vm` and `bareMetal`. Created machines use a managed private VPC per region with description `prodigy-managed-vpc-<region>` and explicit `/20` headroom. Mixed VM and bare-metal private deployments must attach both sides to that managed VPC.
 
-Vultr Cloud Compute BGP fetches the customer ASN and MD5 secret through `GET https://api.vultr.com/v2/account/bgp`, then establishes the IPv6 session to AS64515 at `2001:19f0:ffff::1` with TTL `2` and the instance's public IPv6 address as its source and next hop. The runtime currently fails closed unless the account ASN is AS35870 and a global public IPv6 address is present; it does not substitute the private VPC address or gateway for a public IPv4 BGP source or next hop. MD5 keys must not be logged and should be zeroized after socket option application.
+Vultr Cloud Compute BGP fetches the customer ASN and MD5 secret through `GET https://api.vultr.com/v2/account/bgp`, then establishes the IPv6 session to AS64515 at `2001:19f0:ffff::1` with TTL `2` and the instance's public IPv6 address as its source and next hop. If the account request fails or the account has no BGP yet, the Neuron asks again at least once a minute until it succeeds, and logs only when the answer changes. The runtime currently fails closed unless the account ASN is AS35870 and a global public IPv6 address is present; it does not substitute the private VPC address or gateway for a public IPv4 BGP source or next hop. MD5 keys must not be logged and should be zeroized after socket option application.
 
 ## Provider-specific docs
 

@@ -19,6 +19,41 @@ static inline void mothershipFillAdoptedClusterMachine(const MothershipProdigyCl
   target.rackUUID = source.rackUUID;
 }
 
+// Finds this machine's topology entry, or returns false and leaves the probe
+// in localMachine; failure is empty then unless the answer is unknown. Prodigy
+// runs here if its store is in use. The probe has no UUID then, and only its
+// addresses name the machine, so exactly one entry has to have one of them.
+static inline bool mothershipFindLocalMachineInTopology(
+    const ClusterTopology& topology,
+    const ClusterMachine& probe,
+    bool storeInUse,
+    ClusterMachine& localMachine,
+    String *failure = nullptr)
+{
+  if (failure) failure->clear();
+  localMachine = probe;
+  uint32_t matches = 0;
+  for (const ClusterMachine& machine : topology.machines)
+  {
+    if (machine.sameIdentityAs(probe) == false) continue;
+    if (++matches == 1) localMachine = machine;
+  }
+  if (storeInUse && matches != 1)
+  {
+    localMachine = probe;
+    if (failure && matches == 0)
+    {
+      failure->assign("Prodigy runs on this machine, but no machine of the cluster has one of its addresses; if this machine left the cluster, stop Prodigy here and repeat the command"_ctv);
+    }
+    else if (failure)
+    {
+      failure->assign("Prodigy runs on this machine, but its addresses match more than one machine of the cluster"_ctv);
+    }
+    return false;
+  }
+  return matches > 0;
+}
+
 static inline bool mothershipClusterWantsAdoptedMachine(
     const MothershipProdigyCluster& cluster,
     const ClusterMachine& existingMachine,

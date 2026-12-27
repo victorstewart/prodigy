@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -1430,6 +1431,32 @@ static void test_pairing_handover(void)
   expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "pairing handover cleanup failed");
 }
 
+/* A Neuron sends a ping and stop and closes the stream. The answer to the ping
+ * cannot be written, but stop is still there to read. */
+static void test_frames_before_a_closed_stream(void)
+{
+  callback_state state;
+  prodigy_neuron_hub_callbacks callbacks;
+  prodigy_neuron_hub *hub = NULL;
+  test_buffer frames = {{0}, 0};
+  int sockets[2] = {-1, -1};
+
+  memset(&state, 0, sizeof(state));
+  memset(&callbacks, 0, sizeof(callbacks));
+  callbacks.begin_shutdown = begin_shutdown;
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "closed stream socketpair failed");
+  hub = create_parameters_hub(&state, sockets[0], &callbacks);
+  expect_true(hub != NULL, "closed stream hub creation failed");
+  append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_PING);
+  append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_STOP);
+  write_all(sockets[1], frames.bytes, frames.size);
+  expect_true(close(sockets[1]) == 0, "closed stream close failed");
+  expect_true(prodigy_neuron_hub_run_forever(hub) == PRODIGY_RESULT_OK, "a failed answer lost the stop behind it");
+  expect_true(state.shutdown_count == 1, "stop on a closed stream missing");
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0, "closed stream cleanup failed");
+}
+
 /* A restarted Neuron connects to the listener named by
  * PRODIGY_NEURON_LISTENER_FD. run_forever must accept it, replay ready and
  * runtimeReady on it, and keep reading until `stop`, where it returns OK
@@ -2378,6 +2405,61 @@ static void test_utf8_reasons(void)
   }
 }
 
+/* The Neuron closes the stream on a frame of more than 1024 pairs. */
+static void test_statistics_split(void)
+{
+  enum
+  {
+    pair_count = 2 * 1024 + 1,
+    buffer_size = 1 << 18
+  };
+  static prodigy_metric_pair metrics[pair_count];
+  static uint8_t expected[1 << 16];
+  static uint8_t received[1 << 16];
+  const size_t starts[] = {0u, 1024u, 2048u, pair_count, pair_count};
+  size_t expected_size = 0;
+  size_t index = 0;
+  const int bytes = buffer_size;
+  const struct timeval timeout = {5, 0};
+  int sockets[2];
+  callback_state state;
+  prodigy_neuron_hub *hub = NULL;
+
+  for (index = 0; index < pair_count; index += 1u)
+  {
+    metrics[index].key = index;
+    metrics[index].value = index * 3u;
+  }
+  /* The last frame is an empty publish. */
+  for (index = 0; index < 4u; index += 1u)
+  {
+    prodigy_bytes frame;
+    memset(&frame, 0, sizeof(frame));
+    expect_true(
+        prodigy_build_statistics_frame(starts[index] == pair_count ? NULL : metrics + starts[index], starts[index + 1u] - starts[index], &frame) == PRODIGY_RESULT_OK,
+        "statistics frame failed");
+    memcpy(expected + expected_size, frame.data, frame.size);
+    expected_size += frame.size;
+    prodigy_bytes_free(&frame);
+  }
+
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+  expect_true(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) == 0, "send buffer failed");
+  expect_true(setsockopt(sockets[1], SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)) == 0, "receive buffer failed");
+  expect_true(setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0, "receive timeout failed");
+  memset(&state, 0, sizeof(state));
+  hub = create_resize_hub(&state, sockets[0]);
+  expect_true(prodigy_neuron_hub_publish_statistics(hub, metrics, pair_count) == PRODIGY_RESULT_OK, "publish failed");
+  expect_true(prodigy_neuron_hub_publish_statistics(hub, NULL, 0u) == PRODIGY_RESULT_OK, "empty publish failed");
+  expect_true(prodigy_neuron_hub_publish_statistics(hub, NULL, 1u) == PRODIGY_RESULT_ARGUMENT, "missing metrics accepted");
+  read_all(sockets[1], received, expected_size);
+  expect_true(memcmp(received, expected, expected_size) == 0, "statistics not split into frames");
+  expect_true(recv(sockets[1], received, 1u, MSG_DONTWAIT) < 0, "more than the split frames written");
+  prodigy_neuron_hub_destroy(hub);
+  (void)close(sockets[0]);
+  (void)close(sockets[1]);
+}
+
 int main(void)
 {
   static const uint8_t private6[16] = {0xfdu};
@@ -2808,6 +2890,7 @@ int main(void)
   test_malformed_fixtures();
   test_credential_failing();
   test_pairing_handover();
+  test_frames_before_a_closed_stream();
   test_reattach();
   test_control_payload_tolerance();
   test_utf8_reasons();
@@ -3026,6 +3109,7 @@ int main(void)
 
   expect_true(prodigy_neuron_hub_publish_statistic(hub, 1, 2) == PRODIGY_RESULT_OK, "publish_statistic failed");
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, 1, 1);
+  test_statistics_split();
 
   expect_true(prodigy_neuron_hub_acknowledge_credentials_refresh(hub) == PRODIGY_RESULT_OK, "credentials refresh ack failed");
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH, 0, 0);

@@ -1163,8 +1163,8 @@ static void testReplacementDrainRestoreRacingStop(TestSuite& suite)
                "restore_racing_the_stop_completes_on_the_stop_path_with_nothing_draining");
 }
 
-// A restore that a router never confirms ends at the bound on the immediate
-// stop path, and names that router.
+// Another instance serves: a restore that a router never confirms ends at the
+// bound on the immediate stop path, and names that router.
 static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
 {
   ReplacementDrainFixture fixture(IPPROTO_UDP);
@@ -1173,6 +1173,9 @@ static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
   fixture.brain.driveReplacementTCPRetirement(&fixture.source);
   fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
   fixture.clearQueues();
+  // The member is back, routed by every router that routes the source.
+  fixture.member.state = ContainerState::healthy;
+  fixture.member.wormholeRuntimePendingMachines.insert(fixture.router.fragment);
   fixture.source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
   fixture.brain.spinApplicationProgressMessages.clear();
   fixture.brain.driveReplacementTCPRetirement(&fixture.source);
@@ -1184,6 +1187,92 @@ static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
                    drainReportHas(fixture.brain.spinApplicationProgressMessages[0], std::string_view("restore unconfirmed")) &&
                    drainReportHasText(fixture.brain.spinApplicationProgressMessages[0], routerName),
                "unconfirmed_restore_stops_immediately_at_the_bound_and_names_the_router");
+}
+
+// The restored source is the last instance that serves: a router that never
+// confirms it does not end it. It leaves once another instance serves, with
+// its own process, or when its deployment is removed or replaced.
+static void testReplacementDrainKeepsTheLastServingSource(TestSuite& suite)
+{
+  enum class End { anotherServes, processGone, removed, confirmed, newerPlan };
+  for (End end : {End::anotherServes, End::processGone, End::removed, End::confirmed, End::newerPlan})
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    ContainerView& source = fixture.source;
+    auto& brain = fixture.brain;
+    fixture.drainConfirmed();
+    fixture.member.state = ContainerState::crashedRestarting;
+    brain.driveReplacementTCPRetirement(&source);
+    fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
+    fixture.clearQueues();
+    const int64_t bound = Brain::replacementDrainHardEndMs + 1;
+    source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - bound;
+    source.replacementTCPRouterRenewals.insert_or_assign(fixture.router.fragment,
+        ContainerView::ReplacementTCPRouterRenewal{fixture.router.neuron.ioGeneration, Time::msSinceBoot() - 1});
+    brain.spinApplicationProgressMessages.clear();
+    brain.renewedNeuronControlFragments.clear();
+    for (int pass = 0; pass < 3; ++pass) brain.driveReplacementTCPRetirement(&source);
+    suite.expect(!fixture.queued(NeuronTopic::killContainer) && !fixture.queued(NeuronTopic::stopDrainedReplacement) &&
+                     source.replacementRestoring && brain.spinApplicationProgressMessages.size() == 1 &&
+                     drainReportHas(brain.spinApplicationProgressMessages[0], std::string_view("serves on until another instance")),
+                 "unconfirmed_restore_keeps_the_last_serving_source_and_says_so_once");
+
+    // The router comes back on a new stream: the restore is published again.
+    fixture.router.neuron.ioGeneration += 1;
+    source.wormholeRuntimePendingMachines.clear();
+    source.wormholeRuntimeFailedMachines.clear();
+    brain.driveReplacementTCPRetirement(&source);
+    SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+    suite.expect(fixture.lastPublication(fixture.router, action) && action == SwitchboardWormholeRetirement::restore,
+                 "held_restore_is_published_again_on_a_new_stream");
+    // It refuses still: its stream is renewed, at a slower pace.
+    const size_t before = brain.renewedNeuronControlFragments.size();
+    source.replacementTCPRouterRenewals[fixture.router.fragment].atMs = Time::msSinceBoot() - Brain::replacementTCPRouterWithdrawalTimeoutMs - 1;
+    brain.driveReplacementTCPRetirement(&source);
+    const size_t early = brain.renewedNeuronControlFragments.size();
+    source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementRestoreHeldRenewalMs - 1;
+    source.replacementTCPRouterRenewals[fixture.router.fragment].atMs = Time::msSinceBoot() - Brain::replacementRestoreHeldRenewalMs - 1;
+    brain.driveReplacementTCPRetirement(&source);
+    suite.expect(early == before && brain.renewedNeuronControlFragments.size() == before + 1,
+                 "held_restore_renews_the_stream_of_a_refusing_router");
+    fixture.clearQueues();
+
+    switch (end)
+    {
+      case End::anotherServes:
+        fixture.member.state = ContainerState::healthy;
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(fixture.queued(NeuronTopic::killContainer) && source.replacementTCPDrain == 0,
+                     "held_source_stops_once_another_instance_serves");
+        break;
+      case End::processGone:
+        brain.containerRetirementInventoryByMachine[fixture.owner.uuid].authorityEpoch = brain.masterAuthorityEpoch;
+        brain.containerRetirementInventoryByMachine[fixture.owner.uuid].ioGeneration = fixture.owner.neuron.ioGeneration;
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(fixture.queued(NeuronTopic::killContainer) && source.replacementTCPDrain == 0,
+                     "held_source_ends_when_its_machine_no_longer_has_it");
+        break;
+      case End::removed:
+        fixture.retiring.next = nullptr;
+        fixture.successor.previous = nullptr;
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(fixture.queued(NeuronTopic::killContainer) && source.replacementTCPDrain == 0,
+                     "held_source_stops_when_its_deployment_is_removed");
+        break;
+      case End::confirmed:
+        fixture.receipt(fixture.router, SwitchboardWormholeOperationStatus::applied);
+        brain.driveReplacementTCPRetirement(&source);
+        suite.expect(source.replacementTCPDrain == 0 && !source.replacementRestoring && !source.replacementRestoreHeld &&
+                         source.replacementAwaitingSuccessor == fixture.member.deploymentID,
+                     "held_restore_completes_when_the_last_router_confirms");
+        break;
+      case End::newerPlan:
+        fixture.member.state = ContainerState::healthy;
+        suite.expect(ApplicationDeployment::choosePlannedStopDrain(&fixture.retiring, &source) && !source.replacementRestoring,
+                     "held_source_drains_behind_a_newer_plan");
+        break;
+    }
+  }
 }
 
 // A Brain takeover mid-drain: the new master rebuilds the drain, or the

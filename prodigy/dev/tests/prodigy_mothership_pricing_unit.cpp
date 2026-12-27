@@ -436,6 +436,78 @@ static void testPricingArchitecture(TestSuite& suite)
   suite.expect((mothershipEstimateClusterHourlyCost(estimated, offers, estimate) && estimate.fits) == false, "pricing_estimate_refuses_other_architecture");
 }
 
+static void testAwsAttributeTexts(TestSuite& suite)
+{
+  suite.expect(mothershipParseNetworkPerformanceMbps("4x 100 Gigabit"_ctv) == 400'000 &&
+                   mothershipParseNetworkPerformanceMbps("8x100 Gigabit"_ctv) == 800'000 &&
+                   mothershipParseNetworkPerformanceMbps("100 Gigabit"_ctv) == 100'000 &&
+                   mothershipParseNetworkPerformanceMbps("12.5 Gigabit"_ctv) == 12'500 &&
+                   mothershipParseNetworkPerformanceMbps("4x Gigabit"_ctv) == 0 &&
+                   mothershipParseNetworkPerformanceMbps("High"_ctv) == 0,
+               "pricing_aws_network_text_counts_every_card");
+
+  uint32_t memoryMB = 0;
+  suite.expect(mothershipParseMemoryTextMB("1,952 GiB"_ctv, memoryMB) && memoryMB == 1952u * 1024u &&
+                   mothershipParseMemoryTextMB("30.5 GiB"_ctv, memoryMB) && memoryMB == 31'232u,
+               "pricing_aws_memory_text_groups_thousands");
+  suite.expect(mothershipParseMemoryTextMB("1,95 GiB"_ctv, memoryMB) == false && mothershipParseMemoryTextMB("1,9520 GiB"_ctv, memoryMB) == false,
+               "pricing_aws_memory_text_refuses_other_commas");
+}
+
+// The regions and geographies that AWS documents for an ordinary account.
+static void testAwsRegionCountries(TestSuite& suite)
+{
+  constexpr static struct {
+    const char *region;
+    const char *country;
+  } regions[] = {
+      {"us-east-1",      "United States"       },
+      {"us-east-2",      "United States"       },
+      {"us-west-1",      "United States"       },
+      {"us-west-2",      "United States"       },
+      {"af-south-1",     "South Africa"        },
+      {"ap-east-1",      "Hong Kong"           },
+      {"ap-south-2",     "India"               },
+      {"ap-southeast-3", "Indonesia"           },
+      {"ap-southeast-5", "Malaysia"            },
+      {"ap-southeast-4", "Australia"           },
+      {"ap-south-1",     "India"               },
+      {"ap-southeast-6", "New Zealand"         },
+      {"ap-northeast-3", "Japan"               },
+      {"ap-northeast-2", "South Korea"         },
+      {"ap-southeast-1", "Singapore"           },
+      {"ap-southeast-2", "Australia"           },
+      {"ap-east-2",      "Taiwan"              },
+      {"ap-southeast-7", "Thailand"            },
+      {"ap-northeast-1", "Japan"               },
+      {"ca-central-1",   "Canada"              },
+      {"ca-west-1",      "Canada"              },
+      {"eu-central-1",   "Germany"             },
+      {"eu-west-1",      "Ireland"             },
+      {"eu-west-2",      "United Kingdom"      },
+      {"eu-south-1",     "Italy"               },
+      {"eu-west-3",      "France"              },
+      {"eu-south-2",     "Spain"               },
+      {"eu-north-1",     "Sweden"              },
+      {"eu-central-2",   "Switzerland"         },
+      {"il-central-1",   "Israel"              },
+      {"mx-central-1",   "Mexico"              },
+      {"me-south-1",     "Bahrain"             },
+      {"me-central-1",   "United Arab Emirates"},
+      {"sa-east-1",      "Brazil"              }
+  };
+  for (const auto& [region, country] : regions)
+  {
+    String key = {};
+    String display = {};
+    const bool known = mothershipResolveAwsRegionCountry(String(region), key);
+    mothershipCountryDisplayFromKey(key, display);
+    String name = {};
+    name.snprintf<"pricing_aws_region_country_{}"_ctv>(String(region));
+    suite.expect(known && mothershipTextEqualsCString(display, country) && mothershipCountryMatchesRequested(String(country), key.c_str()), name.c_str());
+  }
+}
+
 // Azure's public price list for eastus.
 static void testAzureDiskTierPrices(TestSuite& suite)
 {
@@ -1191,6 +1263,8 @@ int main(void)
 
   testGcpPricingHttp(suite);
   testPricingArchitecture(suite);
+  testAwsAttributeTexts(suite);
+  testAwsRegionCountries(suite);
   testAzureDiskTierPrices(suite);
   testGcpOffers(suite);
   testGcpTrafficPrices(suite);

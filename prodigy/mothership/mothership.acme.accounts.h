@@ -84,7 +84,9 @@ public:
           String resolved;
           resolveDefaultDBPath(resolved);
           return resolved;
-        }(), TidesDB::Durability::inherit, {MothershipInlineTidesDBStore::text(accountsColumnFamily)})
+        }(),
+           // Cluster records name accounts, so an answered account is on disk.
+           TidesDB::Durability::full, {MothershipInlineTidesDBStore::text(accountsColumnFamily)})
   {
   }
 
