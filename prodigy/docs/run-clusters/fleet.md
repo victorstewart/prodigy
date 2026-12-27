@@ -53,6 +53,12 @@ The tag of a removed cluster is never given to another. The cluster itself goes 
 
 Every change to the fleet is stored first and then sent to each cluster. `clustersNotTold` counts those that have not confirmed it. Later Mothership commands try them again, and a cluster that comes back also gets the change from the others, so you do not have to do anything.
 
+## Update the clusters
+
+Each cluster is [updated](inspect-and-update.md) on its own, one after another. Meanwhile they run different versions, and that works between a release and the one before it. A release that changes what clusters send each other comes in two steps: the first only learns to read the new form, and the next one writes it. So don't skip a release, and install the next one only when every cluster runs this one. Update a cluster that was away in the same order when it returns.
+
+Use a new setting in the plan of a fleet application only when every cluster runs a Prodigy that knows it. A cluster with an older one can't read the release and stays on the one before. The clusters whose turn comes after it wait for it, up to 30 minutes for each such release. Mothership's check before the deployment doesn't notice this.
+
 ## Try a fleet on one host
 
 Test clusters can form a fleet too. Create each with `"bgp": {"enabled": true}` and without the fake IPv4 boundary, connect them, then use the fleet commands as above:
