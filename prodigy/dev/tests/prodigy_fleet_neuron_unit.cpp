@@ -75,8 +75,14 @@ bool lookup(BPFProgram& program, StringType auto&& map, const Key& key, Value& v
 template <typename Key, typename Value>
 void update(BPFProgram& program, StringType auto&& map, const Key& key, const Value& value)
 {
+  // A map that allocates as it grows answers ENOMEM until the kernel has refilled its small reserve.
   bool written = false;
-  program.openMap(map, [&](int fd) { written = fd >= 0 && bpf_map_update_elem(fd, &key, &value, BPF_ANY) == 0; });
+  for (int attempt = 0; !written && attempt < 50; ++attempt)
+  {
+    if (attempt > 0) ::usleep(2'000);
+    program.openMap(map, [&](int fd) { written = fd >= 0 && bpf_map_update_elem(fd, &key, &value, BPF_ANY) == 0; });
+    if (!written && errno != ENOMEM) break;
+  }
   if (!written) expect(false, "write_a_map");
 }
 
