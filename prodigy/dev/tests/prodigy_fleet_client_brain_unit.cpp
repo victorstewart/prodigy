@@ -458,6 +458,201 @@ static void certificates(void)
          "clusters_renew_the_same_names_at_different_times");
 }
 
+// A cluster whose application also speaks QUIC, at a shared address of each
+// family and one container port. `tag` is its own.
+struct QuicCluster {
+  Fixture f;
+  uint8_t tag;
+
+  explicit QuicCluster(uint8_t tag, uint8_t clusters = 2) : tag(tag)
+  {
+    f.links.tag = tag;
+    f.links.setRoster(clusters);
+    f.deployment.plan.wormholes.clear();
+    for (const bool is6 : {true, false}) f.deployment.plan.wormholes.push_back(quic(is6));
+    f.run(1000);
+  }
+
+  static Wormhole quic(bool is6)
+  {
+    Wormhole wormhole = {};
+    wormhole.name.assign(is6 ? "quic6" : "quic4");
+    wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+    wormhole.routablePrefixUUID = is6 ? prodigyFleetSharedIPv6UUID : prodigyFleetSharedIPv4UUID;
+    wormhole.externalAddress = is6 ? IPAddress("2600:100::5", true) : IPAddress("203.0.113.5", false);
+    wormhole.externalPort = 443;
+    wormhole.containerPort = 8443;
+    wormhole.layer4 = IPPROTO_UDP;
+    wormhole.isQuic = true;
+    return wormhole;
+  }
+
+  // As a Brain admits and starts it.
+  void deploy(int64_t wallMs)
+  {
+    thisBrain = &f.brain;
+    (void)f.brain.prepareDeploymentPlanWormholeQuicCidState(f.deployment.plan, wallMs);
+    f.brain.deployments.insert_or_assign(f.deployment.plan.config.deploymentID(), &f.deployment);
+    f.deploy();
+  }
+
+  ~QuicCluster()
+  {
+    f.brain.deployments.clear();
+  }
+
+  const Wormhole::QuicCidKeyState& keys(uint32_t index = 0) const { return f.deployment.plan.wormholes[index].quicCidKeyState; }
+
+  void second(void)
+  {
+    thisBrain = &f.brain;
+    f.run(1000);
+  }
+
+  void rotate(int64_t wallMs)
+  {
+    thisBrain = &f.brain;
+    (void)f.brain.refreshDeploymentWormholeQuicCidState(&f.deployment, wallMs, true);
+  }
+};
+
+static void linkUp(QuicCluster& a, QuicCluster& b)
+{
+  for (auto *pair : {&a, &b})
+  {
+    QuicCluster& peer = pair == &a ? b : a;
+    thisBrain = &pair->f.brain;
+    pair->f.links.connected[peer.tag] = true;
+    pair->f.links.last = {};
+    pair->f.links.user->fleetPeerUp(peer.tag);
+  }
+}
+
+static void linkDown(QuicCluster& a, QuicCluster& b)
+{
+  for (auto *pair : {&a, &b})
+  {
+    pair->f.links.connected.clear();
+    pair->f.links.user->fleetPeerDown(pair == &a ? b.tag : a.tag);
+  }
+}
+
+// Both run for a while and hear each other's reports.
+static void talk(QuicCluster& a, QuicCluster& b, uint32_t seconds = 12)
+{
+  for (; seconds > 0; --seconds)
+  {
+    a.second();
+    b.second();
+    (void)b.f.links.receive(a.tag, a.f.links.last);
+    (void)a.f.links.receive(b.tag, b.f.links.last);
+  }
+}
+
+static void quicKeys(void)
+{
+  constexpr int64_t hourMs = 3'600'000;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  auto same = [](const QuicCluster& a, const QuicCluster& b) { return prodigyQuicKeysEqual(a.keys(), b.keys()); };
+  // The clocks of the clusters may differ.
+  auto sameKeys = [](const QuicCluster& a, const QuicCluster& b) {
+    return a.keys().chain.same(b.keys().chain) && a.keys().keyMaterialByIndex[0] == b.keys().keyMaterialByIndex[0] &&
+           a.keys().keyMaterialByIndex[1] == b.keys().keyMaterialByIndex[1];
+  };
+  {
+    QuicCluster one(1), two(2);
+    one.deploy(nowMs - 3000);
+    two.deploy(nowMs - 2000);
+    const Wormhole::QuicCidKeyState first = one.keys();
+    expect(!first.chain.absent() && prodigyQuicKeysEqual(one.keys(0), one.keys(1)) && !same(one, two), "clusters_out_of_reach_start_with_keys_of_their_own");
+    one.second();
+    two.second();
+    linkUp(one, two);
+    talk(one, two);
+    expect(same(one, two) && prodigyQuicKeysEqual(one.keys(), first) && prodigyQuicKeysEqual(two.keys(0), two.keys(1)),
+           "clusters_that_meet_keep_the_chain_that_started_first");
+    expect(two.f.container.wormholes.size() == 2 && prodigyQuicKeysEqual(two.f.container.wormholes[0].quicCidKeyState, first), "and_give_it_to_the_containers");
+
+    // Cut off from each other, each rotates alone, one of them late.
+    linkDown(one, two);
+    for (int64_t hour = 1; hour <= 73; ++hour) one.rotate(nowMs + hour * hourMs);
+    two.rotate(nowMs + 73 * hourMs);
+    expect(same(one, two) && one.keys().chain.counter == first.chain.counter + 3 && !prodigyQuicKeysEqual(one.keys(), first),
+           "clusters_that_are_cut_off_rotate_to_the_same_keys");
+
+    // One rotates before the other, which follows at once.
+    one.rotate(nowMs + 97 * hourMs);
+    expect(!same(one, two), "one_is_ahead");
+    linkUp(one, two);
+    talk(one, two);
+    expect(sameKeys(two, one), "the_newest_keys_of_a_chain_win");
+  }
+  {
+    // A cluster that ran alone before there was a fleet.
+    QuicCluster old(1);
+    for (Wormhole& wormhole : old.f.deployment.plan.wormholes)
+      (void)old.f.brain.ensureWormholeQuicCidKeyState(wormhole, nowMs - 5 * hourMs, false);
+    const Wormhole::QuicCidKeyState before = old.keys();
+    old.deploy(nowMs);
+    expect(!old.keys().chain.absent() && old.keys().keyMaterialByIndex[0] == before.keyMaterialByIndex[0] &&
+               old.keys().keyMaterialByIndex[1] == before.keyMaterialByIndex[1],
+           "keys_in_use_become_the_chain");
+    // The joining cluster hears of it before it has the application, and its
+    // clock is so far behind that keys of its own would look older.
+    QuicCluster joining(2);
+    linkUp(old, joining);
+    talk(old, joining);
+    expect(joining.f.links.last.quicKeys.empty() && old.f.links.last.quicKeys.size() == 2, "a_cluster_reports_the_keys_it_has");
+    joining.deploy(nowMs - 6 * hourMs);
+    expect(joining.keys().chain.same(old.keys().chain) && joining.keys().keyMaterialByIndex[0] == before.keyMaterialByIndex[0],
+           "a_cluster_that_joins_starts_with_the_keys_of_the_others");
+    talk(old, joining);
+    expect(sameKeys(old, joining) && old.keys().keyMaterialByIndex[1] == before.keyMaterialByIndex[1], "and_replaces_nothing");
+
+    // The next master has only what was stored.
+    String stored = {};
+    BitseryEngine::serialize(stored, joining.f.deployment.plan);
+    QuicCluster next(2);
+    DeploymentPlan plan = {};
+    expect(BitseryEngine::deserializeSafe(stored, plan), "the_plan_is_stored");
+    next.f.deployment.plan = plan;
+    next.deploy(nowMs + 1000);
+    next.second();
+    expect(same(next, joining), "a_new_master_goes_on_with_the_chain");
+    linkUp(old, next);
+    talk(old, next);
+    expect(sameKeys(next, old), "and_agrees_with_the_other_cluster");
+  }
+  {
+    // A cluster that may not hold the secrets of the application.
+    QuicCluster one(1, 3);
+    one.deploy(nowMs);
+    one.f.links.connected[2] = true;
+    one.f.links.user->fleetPeerUp(2);
+    one.second();
+    const bool told = one.f.links.last.quicKeys.size() == 2;
+    one.f.deployment.plan.fleet.scope = DeploymentFleetScope::named;
+    one.f.deployment.plan.fleet.tags.push_back(1);
+    one.f.deployment.plan.fleet.tags.push_back(3);
+    for (uint32_t second = 0; second < 6; ++second) one.second();
+    expect(told && one.f.links.last.applications.size() == 1 && one.f.links.last.quicKeys.empty(), "only_clusters_that_share_the_application_get_its_keys");
+  }
+  {
+    // A wormhole at an address of this cluster alone.
+    QuicCluster one(1);
+    one.f.deployment.plan.wormholes.resize(1);
+    Wormhole& own = one.f.deployment.plan.wormholes[0];
+    own.source = ExternalAddressSource::hostPublicAddress;
+    own.routablePrefixUUID = 0;
+    own.externalAddress = IPAddress("198.18.0.1", false);
+    one.deploy(nowMs - 25 * hourMs);
+    const Wormhole::QuicCidKeyState before = one.keys();
+    one.rotate(nowMs);
+    expect(before.chain.absent() && one.keys().chain.absent() && one.keys().rotatedAtMs == nowMs && one.keys().activeKeyIndex == 1,
+           "an_address_of_one_cluster_keeps_random_keys");
+  }
+}
+
 // What the Brain is to the real fleet state, with one machine.
 class Host final : public ProdigyFleetHost {
 public:
@@ -599,6 +794,7 @@ int main(void)
   records();
   leaving();
   certificates();
+  quicKeys();
   realLinks();
   std::printf("prodigy_fleet_client_brain_unit: %s\n", failed == 0 ? "all passed" : "FAILED");
   std::fflush(stdout);

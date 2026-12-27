@@ -94,6 +94,17 @@ through DNS-01, and clusters renew at different times. Certificate authorities
 limit how many certificates they issue for one set of names in a week, so a
 fleet of many clusters may have to wait for its last ones.
 
+**QUIC.** A phone that changes networks may reach another cluster at the same
+address. That cluster forwards the connection to the one that holds it, so the
+phone stays connected. For this, all clusters use the same connection ID keys
+for a shared address. They exchange them over the fleet link, only with clusters
+that run the application, and each derives the next key by itself on the same
+schedule. So they still rotate to the same key while they cannot reach each
+other. A cluster that joins takes the keys in use. If an application was first
+deployed while two clusters could not reach each other, the keys of the cluster
+that started first win when they meet, and the clients of the other one
+reconnect once.
+
 ## When a cluster serves
 
 A cluster decides alone. It announces the shared prefixes when all of this

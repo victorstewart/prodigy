@@ -27,6 +27,7 @@
 #include <prodigy/sha256.digest.h>
 #include <prodigy/pairing.wire.h>
 #include <prodigy/fleet.shared.uuid.h>
+#include <prodigy/quic.key.chain.h>
 #include <macros/datacenter.h>
 #include <switchboard/common/constants.h>
 
@@ -9057,6 +9058,8 @@ struct Wormhole {
     uint8_t activeKeyIndex = 0;
     int64_t rotatedAtMs = 0;
     uint128_t keyMaterialByIndex[2] = {};
+    // Travels only in the fleet section of a deployment plan.
+    ProdigyQuicKeyChain chain;
   } quicCidKeyState;
 };
 
@@ -15674,6 +15677,12 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
     serializer.object(plan.fleet);
     if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
       if (plan.fleet.absent() || !plan.fleet.valid()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+    // The key chain of each wormhole, if any has one.
+    bool chains = std::any_of(plan.wormholes.begin(), plan.wormholes.end(), [](const Wormhole& wormhole) { return !wormhole.quicCidKeyState.chain.absent(); });
+    serializer.value1b(chains);
+    for (Wormhole& wormhole : plan.wormholes)
+      if (chains) serializer.object(wormhole.quicCidKeyState.chain);
+      else wormhole.quicCidKeyState.chain = {};
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.fleet = {};
 }

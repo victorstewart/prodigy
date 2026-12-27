@@ -11,6 +11,7 @@
 class Brain;
 class DeploymentPlan;
 class RoutableResourceLease;
+struct Wormhole;
 
 class BrainFleetClients final : public ProdigyFleetLinkUser {
 public:
@@ -40,6 +41,13 @@ public:
 
   bool admits(const DeploymentPlan& plan, String& failure) const;
   bool usesSharedAddress(const DeploymentPlan& plan) const;
+  // Gives a QUIC wormhole at a shared address the connection ID keys that the
+  // clusters of the fleet share. `live` and `proposed` are the wormholes that
+  // must have the same keys (Brain::quicKeyGroup). False when the keys are this
+  // cluster's own; it then did nothing.
+  bool shareQuicKeys(const DeploymentPlan& plan, Wormhole& wormhole, const Vector<const Wormhole *>& live,
+                     const Vector<const Wormhole *>& proposed, int64_t wallMs, bool allowRotation, bool& changed);
+
   ProdigyFleetSharedDNS retirement(const RoutableResourceLease& lease, int64_t nowMs) const;
 
 private:
@@ -71,6 +79,8 @@ private:
   void reconcilePrefixes(void);
   bool leftovers(void) const;
   const DistributableExternalSubnet *sharedPrefix(uint128_t uuid) const;
+  bool sharedAddress(const Wormhole& wormhole) const;
+  void refreshQuicKeys(void);
   void collectApplications(void);
   void collectProgress(void);
   template <typename Announces> bool anyMachine(Announces&& announces) const;

@@ -21038,6 +21038,8 @@ public:
     {
       if (wormholeUsesQuicCidEncryption(wormhole) == false) continue;
       const QuicKeyGroup group = quicKeyGroup(plan, wormhole);
+      if (fleetClients.shareQuicKeys(plan, wormhole, group.live, group.proposed, nowMs, allowRotation, changed)) continue;
+      wormhole.quicCidKeyState.chain = {};
       const Wormhole::QuicCidKeyState *latest = nullptr;
       bool due = allowRotation;
       for (const auto *members : {&group.live, &group.proposed})
@@ -21059,6 +21061,7 @@ public:
         const uint32_t rotationHours = state.rotationHours;
         state = *latest;
         state.rotationHours = rotationHours;
+        state.chain = {};
         wormhole.hasQuicCidKeyState = true;
         changed = true;
       }

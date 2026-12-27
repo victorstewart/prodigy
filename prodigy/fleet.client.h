@@ -32,6 +32,7 @@
 
 #include <prodigy/fleet.container.wire.h>
 #include <prodigy/fleet.h>
+#include <prodigy/fleet.quic.keys.h>
 #include <prodigy/fleet.shared.uuid.h>
 
 static inline DistributableExternalSubnet prodigyFleetSharedSubnet(const IPPrefix& prefix)
@@ -198,6 +199,8 @@ struct ProdigyFleetClientReport {
   uint64_t oldestWaitingMs = 0;
   // Everything deployed there at a shared address, ascending.
   Vector<ProdigyFleetClientApplication> applications;
+  // The connection ID keys of those that the receiver runs too.
+  Vector<ProdigyFleetQuicKeys> quicKeys;
 
   const ProdigyFleetClientApplication *find(uint16_t applicationID) const
   {
@@ -208,7 +211,8 @@ struct ProdigyFleetClientReport {
 
   bool valid(void) const
   {
-    return handover >= ProdigyCousinStreamState::waiting && handover <= ProdigyCousinStreamState::behind;
+    return handover >= ProdigyCousinStreamState::waiting && handover <= ProdigyCousinStreamState::behind &&
+           std::all_of(quicKeys.begin(), quicKeys.end(), [](const ProdigyFleetQuicKeys& keys) { return keys.valid(); });
   }
 };
 
@@ -221,6 +225,8 @@ static void serialize(S&& serializer, ProdigyFleetClientReport& report)
   serializer.value8b(report.oldestWaitingMs);
   serializer.container(report.applications, ProdigyFleetClientReport::applicationLimit,
                        [](auto& nested, ProdigyFleetClientApplication& application) { nested.object(application); });
+  serializer.container(report.quicKeys, ProdigyFleetClientReport::applicationLimit,
+                       [](auto& nested, ProdigyFleetQuicKeys& keys) { nested.object(keys); });
 }
 
 // An application of this cluster as the Brain sees it now.
@@ -230,6 +236,7 @@ struct ProdigyFleetClientLocalApplication {
   bool healthy = false;      // an instance of it can take a client
   uint32_t shardGroups = 0;  // of a stateful application whose plan replicates, otherwise 0
   DeploymentFleet fleet;
+  Vector<ProdigyFleetQuicKeys> quicKeys; // one for each shared address and port
 };
 
 enum class ProdigyFleetClientReason : uint8_t {
@@ -487,6 +494,17 @@ public:
     }
   }
 
+  // The keys that every cluster keeps for a shared address, of those that peers
+  // have told since their links came up. Null when none has any.
+  const ProdigyFleetQuicKeys *quicKeys(uint16_t applicationID, const IPAddress& address, uint16_t port) const
+  {
+    const ProdigyFleetQuicKeys *best = nullptr;
+    for (const Peer& peer : peers)
+      for (const ProdigyFleetQuicKeys& keys : peer.received.quicKeys)
+        if (keys.serves(applicationID, address, port) && (best == nullptr || keys.chain.precedes(best->chain))) best = &keys;
+    return best;
+  }
+
   // The applications whose shared DNS records this cluster writes again. A peer
   // that retired one may have removed the record before it learned that this
   // cluster has the application too.
@@ -730,6 +748,10 @@ private:
     for (const Application& application : applications)
     {
       if (application.value.shared) report.applications.push_back({application.value.applicationID, application.value.healthy});
+      // Only a cluster that shares the application may hold its secrets.
+      if (application.value.fleet.includes(tag))
+        for (const ProdigyFleetQuicKeys& keys : application.value.quicKeys)
+          if (report.quicKeys.size() < ProdigyFleetClientReport::applicationLimit) report.quicKeys.push_back(keys);
       if (!application.value.fleet.replicatesWith(tag)) continue;
       for (uint32_t group = 0; group < application.value.shardGroups; ++group)
       {
@@ -753,6 +775,10 @@ private:
            !std::equal(before.applications.begin(), before.applications.end(), after.applications.begin(), after.applications.end(),
                        [](const ProdigyFleetClientApplication& a, const ProdigyFleetClientApplication& b) {
                          return a.applicationID == b.applicationID && a.healthy == b.healthy;
+                       }) ||
+           !std::equal(before.quicKeys.begin(), before.quicKeys.end(), after.quicKeys.begin(), after.quicKeys.end(),
+                       [](const ProdigyFleetQuicKeys& a, const ProdigyFleetQuicKeys& b) {
+                         return a.serves(b.applicationID, b.externalAddress, b.externalPort) && a.chain.same(b.chain);
                        });
   }
 };

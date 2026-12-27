@@ -753,6 +753,103 @@ static void storms(void)
   expect(calm, "the_clusters_settle_instead_of_trading_places");
 }
 
+// The connection ID keys of a shared address (prodigy/fleet.quic.keys.h).
+static void quicKeys(void)
+{
+  constexpr int64_t startMs = 1'700'000'000'000, hourMs = 3'600'000;
+  using State = Wormhole::QuicCidKeyState;
+  auto keysOf = [](uint64_t seed, int64_t rotatedAtMs) {
+    State state = {};
+    state.rotatedAtMs = rotatedAtMs;
+    for (uint8_t index = 0; index < 2; ++index)
+    {
+      state.keyMaterialByIndex[index] = (uint128_t(seed) << 64) | (index + 1);
+      (void)wormholeQuicCidForceKeyMaterialPhase(state.keyMaterialByIndex[index], index);
+    }
+    return state;
+  };
+  State a = keysOf(7, startMs);
+  const State before = a;
+  expect(!prodigyAdvanceQuicKeyChain(a, startMs + 100 * hourMs, hourMs), "keys_without_a_chain_are_left_alone");
+  prodigyStartQuicKeyChain(a, 5);
+  expect(a.keyMaterialByIndex[0] == before.keyMaterialByIndex[0] && a.keyMaterialByIndex[1] == before.keyMaterialByIndex[1] && a.chain.startedAtMs == startMs,
+         "a_chain_starts_from_the_keys_in_use");
+
+  // One cluster rotates on time, the other was busy or down for a while.
+  State b = a, c = a;
+  bool phases = true;
+  uint32_t kept = 0;
+  for (int64_t nowMs = startMs; nowMs < startMs + 10 * hourMs + 5000; nowMs += 1000)
+  {
+    const State previous = b;
+    if (!prodigyAdvanceQuicKeyChain(b, nowMs, hourMs)) continue;
+    phases = phases && b.activeKeyIndex != previous.activeKeyIndex && wormholeQuicCidKeyMaterialPhase(b.keyMaterialByIndex[b.activeKeyIndex]) == b.activeKeyIndex;
+    kept += b.keyMaterialByIndex[previous.activeKeyIndex] == previous.keyMaterialByIndex[previous.activeKeyIndex];
+  }
+  (void)prodigyAdvanceQuicKeyChain(c, startMs + 10 * hourMs + 5000, hourMs);
+  expect(prodigyQuicKeysEqual(b, c) && b.chain.counter == 10 && !prodigyQuicKeysEqual(a, b), "clusters_that_rotate_alone_get_the_same_keys");
+  expect(phases && kept == 10, "each_rotation_keeps_the_key_before");
+  State other = a;
+  other.chain.id = 6;
+  (void)prodigyAdvanceQuicKeyChain(other, startMs + 10 * hourMs + 5000, hourMs);
+  expect(other.keyMaterialByIndex[0] != b.keyMaterialByIndex[0], "another_chain_gets_other_keys");
+  State away = a;
+  (void)prodigyAdvanceQuicKeyChain(away, startMs + 100'000 * hourMs, hourMs);
+  expect(away.chain.counter == 4096 && !prodigyAdvanceQuicKeyChain(away, startMs + 100'000 * hourMs, hourMs), "a_long_absence_takes_bounded_work");
+  expect(!prodigyAdvanceQuicKeyChain(b, startMs - hourMs, hourMs), "a_clock_that_went_back_rotates_nothing");
+
+  // Whatever is heard first, all keep the same chain.
+  const ProdigyQuicKeyChain none = {}, first = {9, 100, 1}, same = {3, 200, 0}, late = {4, 200, 50}, ahead = {9, 100, 2};
+  const ProdigyQuicKeyChain sorted[] = {ahead, first, same, late, none};
+  bool ordered = true;
+  for (uint32_t left = 0; left < std::size(sorted); ++left)
+    for (uint32_t right = 0; right < std::size(sorted); ++right) ordered = ordered && sorted[left].precedes(sorted[right]) == (left < right);
+  expect(ordered, "the_chain_that_started_first_wins_then_its_newest_keys");
+
+  ProdigyFleetClientReport report = {}, read = {};
+  ProdigyFleetQuicKeys& keys = report.quicKeys.emplace_back();
+  keys.applicationID = 5;
+  keys.externalPort = 443;
+  keys.externalAddress = IPAddress("2600:100::5", true);
+  keys.chain = b.chain;
+  keys.rotatedAtMs = b.rotatedAtMs;
+  keys.keyMaterialByIndex[0] = b.keyMaterialByIndex[0];
+  keys.keyMaterialByIndex[1] = b.keyMaterialByIndex[1];
+  String bytes = {};
+  BitseryEngine::serialize(bytes, report);
+  State taken = {};
+  const bool decoded = BitseryEngine::deserializeSafe(bytes, read) && read.valid() && read.quicKeys.size() == 1 &&
+      read.quicKeys[0].serves(5, IPAddress("2600:100::5", true), 443);
+  if (decoded) prodigyTakeFleetQuicKeys(taken, read.quicKeys[0], b.rotatedAtMs + 1);
+  expect(decoded && prodigyQuicKeysEqual(taken, b), "a_report_carries_the_keys");
+  prodigyTakeFleetQuicKeys(taken, keys, startMs);
+  expect(taken.rotatedAtMs == startMs, "a_clock_that_is_far_ahead_does_not_hold_rotation_up");
+  prodigyTakeFleetQuicKeys(taken, keys, b.rotatedAtMs - 2000);
+  expect(taken.rotatedAtMs == b.rotatedAtMs, "a_small_difference_of_the_clocks_moves_no_schedule");
+  std::swap(report.quicKeys[0].keyMaterialByIndex[0], report.quicKeys[0].keyMaterialByIndex[1]);
+  expect(!report.valid(), "keys_in_the_wrong_place_are_refused");
+
+  DeploymentPlan plan = {}, copy = {};
+  plan.fleet.scope = DeploymentFleetScope::every;
+  plan.wormholes.emplace_back();
+  Wormhole& wormhole = plan.wormholes.emplace_back();
+  wormhole.isQuic = wormhole.hasQuicCidKeyState = true;
+  wormhole.quicCidKeyState = b;
+  BitseryEngine::serialize(bytes, plan);
+  expect(BitseryEngine::deserializeSafe(bytes, copy) && copy.wormholes.size() == 2 && copy.wormholes[0].quicCidKeyState.chain.absent() &&
+             prodigyQuicKeysEqual(copy.wormholes[1].quicCidKeyState, b),
+         "a_plan_keeps_its_chain");
+  plan.wormholes[1].quicCidKeyState.chain = {};
+  BitseryEngine::serialize(bytes, plan);
+  expect(BitseryEngine::deserializeSafe(bytes, copy) && copy.wormholes[1].quicCidKeyState.chain.absent(), "and_none_when_it_has_none");
+  plan.fleet = {};
+  String without = {};
+  BitseryEngine::serialize(without, plan);
+  plan.wormholes[1].quicCidKeyState.chain = b.chain;
+  BitseryEngine::serialize(bytes, plan);
+  expect(bytes.equals(without), "a_plan_without_a_fleet_section_keeps_its_bytes");
+}
+
 // The "fleetAddress" of a wormhole in a deployment plan.
 static void plans(void)
 {
@@ -811,6 +908,7 @@ int main(void)
   reports();
   dns();
   entries();
+  quicKeys();
   plans();
   storms();
   std::printf("%s\n", failures == 0 ? "prodigy_fleet_client_unit: all passed" : "prodigy_fleet_client_unit: FAILED");

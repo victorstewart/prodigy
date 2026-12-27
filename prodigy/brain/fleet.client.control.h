@@ -92,6 +92,7 @@ inline void BrainFleetClients::fleetTick(int64_t nowMs)
   control.setPeersTried(links->fleetPeersTried());
   control.setAnnounceable(prefixesUsable && brain.environmentBGPEnabled());
   control.setAnnounced(announcesShared());
+  refreshQuicKeys();
   if (!brain.recoveringPersistedNeuronInventory)
   {
     collectApplications();
@@ -175,17 +176,86 @@ inline const DistributableExternalSubnet *BrainFleetClients::sharedPrefix(uint12
 
 inline bool BrainFleetClients::usesSharedAddress(const DeploymentPlan& plan) const
 {
-  for (const Wormhole& wormhole : plan.wormholes)
-  {
-    if (wormhole.source == ExternalAddressSource::registeredRoutablePrefix)
-    {
-      if (sharedPrefix(wormhole.routablePrefixUUID)) return true;
-      continue;
-    }
-    for (const DistributableExternalSubnet& subnet : brain.brainConfig.distributableExternalSubnets)
-      if (subnet.usage == ExternalSubnetUsage::fleetShared && distributableExternalSubnetContainsAddress(subnet, wormhole.externalAddress)) return true;
-  }
+  return std::any_of(plan.wormholes.begin(), plan.wormholes.end(), [this](const Wormhole& wormhole) { return sharedAddress(wormhole); });
+}
+
+inline bool BrainFleetClients::sharedAddress(const Wormhole& wormhole) const
+{
+  if (wormhole.source == ExternalAddressSource::registeredRoutablePrefix) return sharedPrefix(wormhole.routablePrefixUUID) != nullptr;
+  for (const DistributableExternalSubnet& subnet : brain.brainConfig.distributableExternalSubnets)
+    if (subnet.usage == ExternalSubnetUsage::fleetShared && distributableExternalSubnetContainsAddress(subnet, wormhole.externalAddress)) return true;
   return false;
+}
+
+inline bool BrainFleetClients::shareQuicKeys(const DeploymentPlan& plan, Wormhole& wormhole, const Vector<const Wormhole *>& live,
+                                             const Vector<const Wormhole *>& proposed, int64_t wallMs, bool allowRotation, bool& changed)
+{
+  // A version from before the application went to every cluster joins in once a
+  // newer one has the chain.
+  auto shares = [&](const Wormhole *member) {
+    return (plan.fleet.scope == DeploymentFleetScope::every || !member->quicCidKeyState.chain.absent()) && sharedAddress(*member);
+  };
+  if (std::none_of(live.begin(), live.end(), shares) && std::none_of(proposed.begin(), proposed.end(), shares)) return false;
+
+  // Keys in use here come before those of a plan that is not live yet.
+  const Wormhole::QuicCidKeyState *held = nullptr;
+  uint64_t intervalMs = Brain::wormholeQuicCidRotationIntervalMs(wormhole);
+  const ProdigyFleetQuicKeys *theirs = nullptr;
+  for (const auto *members : {&live, &proposed})
+  {
+    const bool counts = held == nullptr;
+    for (const Wormhole *member : *members)
+    {
+      if (sharedAddress(*member))
+        if (const ProdigyFleetQuicKeys *keys = control.quicKeys(plan.config.applicationID, member->externalAddress, member->externalPort);
+            keys != nullptr && (theirs == nullptr || keys->chain.precedes(theirs->chain))) theirs = keys;
+      if (!counts || !member->hasQuicCidKeyState) continue;
+      const Wormhole::QuicCidKeyState& state = member->quicCidKeyState;
+      intervalMs = std::max(intervalMs, Brain::wormholeQuicCidRotationIntervalMs(*member));
+      if (held == nullptr || state.chain.precedes(held->chain) ||
+          (state.chain.absent() && held->chain.absent() && state.rotatedAtMs > held->rotatedAtMs)) held = &state;
+    }
+  }
+
+  Wormhole next = wormhole;
+  if (held != nullptr)
+  {
+    const uint32_t rotationHours = next.quicCidKeyState.rotationHours;
+    next.quicCidKeyState = *held;
+    next.quicCidKeyState.rotationHours = rotationHours;
+    next.hasQuicCidKeyState = true;
+  }
+  else
+  {
+    // No new keys where another cluster has some in use.
+    next.hasQuicCidKeyState = theirs != nullptr;
+    next.quicCidKeyState.chain = {};
+    if (theirs != nullptr) prodigyTakeFleetQuicKeys(next.quicCidKeyState, *theirs, wallMs);
+  }
+  (void)brain.ensureWormholeQuicCidKeyState(next, wallMs, false);
+  Wormhole::QuicCidKeyState& state = next.quicCidKeyState;
+  if (state.chain.absent()) prodigyStartQuicKeyChain(state, Random::generateNumberWithNBits<128, uint128_t>());
+  if (theirs != nullptr && theirs->chain.precedes(state.chain)) prodigyTakeFleetQuicKeys(state, *theirs, wallMs);
+  if (allowRotation) (void)prodigyAdvanceQuicKeyChain(state, wallMs, intervalMs);
+
+  if (wormhole.hasQuicCidKeyState && prodigyQuicKeysEqual(wormhole.quicCidKeyState, state) &&
+      wormhole.quicCidKeyState.rotationHours == state.rotationHours) return true;
+  wormhole.quicCidKeyState = state;
+  wormhole.hasQuicCidKeyState = true;
+  changed = true;
+  return true;
+}
+
+// Every second, so that the clusters rotate together and a chain that a peer
+// told is in use here before this cluster decides to take clients.
+inline void BrainFleetClients::refreshQuicKeys(void)
+{
+  const int64_t wallMs = Time::now<TimeResolution::ms>();
+  for (const auto& [deploymentID, deployment] : brain.deployments)
+  {
+    (void)deploymentID;
+    if (deployment != nullptr && usesSharedAddress(deployment->plan)) (void)brain.refreshDeploymentWormholeQuicCidState(deployment, wallMs, true);
+  }
 }
 
 // A shared address leads each client to any of the clusters, so the application
@@ -212,6 +282,22 @@ inline void BrainFleetClients::collectApplications(void)
     {
       if (!usesSharedAddress(deployment->plan)) continue;
       application.shared = true;
+      for (const Wormhole& wormhole : deployment->plan.wormholes)
+      {
+        const Wormhole::QuicCidKeyState& state = wormhole.quicCidKeyState;
+        if (!wormholeUsesQuicCidEncryption(wormhole) || !wormhole.hasQuicCidKeyState || state.chain.absent() || !sharedAddress(wormhole) ||
+            std::any_of(application.quicKeys.begin(), application.quicKeys.end(), [&](const ProdigyFleetQuicKeys& other) {
+              return other.serves(applicationID, wormhole.externalAddress, wormhole.externalPort);
+            })) continue;
+        ProdigyFleetQuicKeys& keys = application.quicKeys.emplace_back();
+        keys.applicationID = applicationID;
+        keys.externalAddress = wormhole.externalAddress;
+        keys.externalPort = wormhole.externalPort;
+        keys.chain = state.chain;
+        keys.rotatedAtMs = state.rotatedAtMs;
+        keys.keyMaterialByIndex[0] = state.keyMaterialByIndex[0];
+        keys.keyMaterialByIndex[1] = state.keyMaterialByIndex[1];
+      }
       for (const ContainerView *container : deployment->containers)
         application.healthy = application.healthy ||
             (container != nullptr && container->state == ContainerState::healthy && container->runtimeReady && !container->processLost);
