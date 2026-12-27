@@ -4138,6 +4138,62 @@ static inline bool prodigyConfirmMachineGoneResponseValid(const ConfirmMachineGo
          response.success == response.failure.empty();
 }
 
+// One topic and one payload: Mothership states how many machines of one managed
+// type the cluster should own, and the master returns the same payload with
+// success or failure once any later master would hold the order. The count is
+// absolute, so a repeated command never buys twice, and it never removes a
+// machine. owned counts the machines of that type before the order, whether
+// they run or are still being delivered.
+struct GrowMachines {
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t failureLimit = 1024;
+  static constexpr uint32_t schemaLimit = ListMachinePurchases::textLimit;
+  static constexpr uint32_t maximumRequestBytes = schemaLimit + 64;
+  uint32_t version = currentVersion;
+  uint128_t clusterUUID = 0;
+  String schema;
+  uint32_t count = 0;
+  uint32_t owned = 0;
+  uint32_t ordered = 0;
+  uint32_t budget = 0;
+  uint64_t operationID = 0; // of the order; 0 when nothing was missing
+  bool success = false;
+  String failure;
+};
+
+template <typename S>
+static void serialize(S&& serializer, GrowMachines& payload)
+{
+  serializer.value4b(payload.version);
+  serializer.value16b(payload.clusterUUID);
+  serializer.text1b(payload.schema, GrowMachines::schemaLimit);
+  serializer.value4b(payload.count);
+  serializer.value4b(payload.owned);
+  serializer.value4b(payload.ordered);
+  serializer.value4b(payload.budget);
+  serializer.value8b(payload.operationID);
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, GrowMachines::failureLimit);
+}
+
+static inline bool prodigyGrowMachinesRequestValid(const GrowMachines& request)
+{
+  return request.version == GrowMachines::currentVersion && request.clusterUUID && request.schema.size() > 0 &&
+         request.count > 0 && !request.owned && !request.ordered && !request.budget && !request.operationID &&
+         !request.success && request.failure.empty();
+}
+
+static inline bool prodigyGrowMachinesResponseValid(const GrowMachines& request, const GrowMachines& response)
+{
+  if (response.version != request.version || response.clusterUUID != request.clusterUUID ||
+      !response.schema.equals(request.schema) || response.count != request.count ||
+      response.success != response.failure.empty()) return false;
+  // A failed reply can still name an order that not enough Brains confirmed.
+  return !response.success ||
+         ((response.ordered > 0) == (response.operationID > 0) &&
+          uint64_t(response.owned) + response.ordered >= request.count);
+}
+
 // One topic and one payload for a cluster removal's provisioning freeze.
 // Mothership sends freeze (or unfreeze) with its removal ID and the master
 // returns the same payload once every current Brain holds the freeze, or any
@@ -9054,6 +9110,12 @@ struct Wormhole {
   class QuicCidKeyState {
   public:
 
+    // For a QUIC wormhole whose plan names no interval. Switchboard keeps the
+    // last two keys, so a connection that keeps its IDs is cut one to two
+    // rotations after it began.
+    constexpr static uint32_t defaultRotationHours = 720;
+    // Every wormhole carries this field. Plans without QUIC were always
+    // written with 24 and are another release at any other value.
     uint32_t rotationHours = 24;
     uint8_t activeKeyIndex = 0;
     int64_t rotatedAtMs = 0;

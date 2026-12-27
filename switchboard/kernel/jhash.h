@@ -164,7 +164,7 @@ static inline __u32 jhash2(const __u32 *k, __u32 length, __u32 initval)
 }
 
 /* jhash_3words - hash exactly 3, 2 or 1 word(s) */
-static inline __u32 jhash_3words(__u32 a, __u32 b, __u32 c, __u32 initval)
+__attribute__((__always_inline__)) static inline __u32 jhash_3words(__u32 a, __u32 b, __u32 c, __u32 initval)
 {
   a += JHASH_INITVAL;
   b += JHASH_INITVAL;
@@ -175,7 +175,7 @@ static inline __u32 jhash_3words(__u32 a, __u32 b, __u32 c, __u32 initval)
   return c;
 }
 
-static inline __u32 jhash_2words(__u32 a, __u32 b, __u32 initval)
+__attribute__((__always_inline__)) static inline __u32 jhash_2words(__u32 a, __u32 b, __u32 initval)
 {
   return jhash_3words(a, b, 0, initval);
 }

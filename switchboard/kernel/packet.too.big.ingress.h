@@ -68,7 +68,14 @@ __attribute__((__always_inline__)) static inline bool switchboardPTBWormholeLive
     const struct flow_key *sent, const struct switchboard_wormhole_egress_binding *binding, const __u8 container[5])
 {
   struct switchboard_wormhole_flow_key owner = switchboardWormholeFlowMapKey(sent, binding->owner_generation);
-  struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_flows, &owner);
+  struct switchboard_wormhole_flow *state = NULL;
+  if (sent->proto == IPPROTO_UDP)
+  {
+    struct switchboard_quic_flow *phone = switchboardLiveQuicFlow(&owner, bpf_ktime_get_ns());
+    if (phone && switchboardQuicFlowMatches(phone, binding, container)) return true;
+  }
+  else
+    state = bpf_map_lookup_elem(&wh_flows, &owner);
   if (!state)
   {
     state = bpf_map_lookup_elem(&wh_pending, &owner);

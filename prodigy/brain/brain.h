@@ -3043,6 +3043,7 @@ public:
   // so no promoted master can act on the hold the operator just resolved.
   Vector<PendingAuthorityReply<ResolveMachinePurchase>> pendingMachinePurchaseResolutionReplies;
   Vector<PendingAuthorityReply<ConfirmMachineGone>> pendingMachineGoneReplies;
+  Vector<PendingAuthorityReply<GrowMachines>> pendingMachineGrowthReplies;
   // The last machine outside the topology that tried to connect as a Brain.
   String unlistedBrainAddress;
   int64_t unlistedBrainSeenMs = 0;
@@ -9670,13 +9671,25 @@ public:
 
   // Release a reservation this epoch proves unsent: its own admission never
   // began the dispatch, or the dispatch consumed no permit. Later demand may
-  // buy again; only the operation's other work remains.
-  ProdigyHostTask<bool> releaseUnsentProvisioningIntent(uint64_t operationID)
+  // buy again; only the operation's other work remains. Nothing asks again for
+  // what an operator ordered, so that stays in the journal with the reason,
+  // until the operator retries or releases it.
+  ProdigyHostTask<bool> releaseUnsentProvisioningIntent(uint64_t operationID, bool ordered, String reason)
   {
     const auto *operation = findPendingAddMachinesOperation(operationID);
-    if (!operation || !findPendingAddMachinesProvisioningIntent(operationID)) co_return true;
+    auto *intent = findPendingAddMachinesProvisioningIntent(operationID);
+    if (!operation || !intent) co_return true;
     const uint64_t epoch = masterAuthorityEpoch;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    if (ordered)
+    {
+      intent->purchaseAttempts.clear();
+      updatePendingAddMachinesOperationFailure(operationID, reason, false, false);
+      (void)co_await ProdigyHostCompletion<bool>([this](auto receipt) {
+        commitMasterAuthorityStateChangeAsync(std::move(receipt));
+      });
+      co_return false;
+    }
     (void)erasePendingAddMachinesProvisioningIntent(operationID);
     if (pendingAddMachinesOperationOnlyPurchases(*operation))
       (void)erasePendingAddMachinesOperation(operationID, false, false);
@@ -10593,6 +10606,7 @@ public:
       // This epoch's own admission still waits, so this master never began
       // the dispatch; with no recorded request nothing was sent.
       const bool unsent = admitted && pendingIntent->purchaseAttempts.empty();
+      const bool ordered = admitted && !waiting->second.origin;
       if (admitted)
       {
         if (!provisioningReservationReady(operationID, waiting->second.generation))
@@ -10616,7 +10630,8 @@ public:
       {
         if (unsent)
         {
-          const bool released = co_await releaseUnsentProvisioningIntent(operationID);
+          const bool released = co_await releaseUnsentProvisioningIntent(
+              operationID, ordered, "the provider changed before the order was sent"_ctv);
           if (!released || !findPendingAddMachinesOperation(operationID) ||
               activeAddMachinesOperations.contains(operationID))
           {
@@ -10750,7 +10765,8 @@ public:
       {
         // Nothing was staged or sent for this instruction.
         coro->retire();
-        const bool released = co_await releaseUnsentProvisioningIntent(operationID);
+        const bool released = co_await releaseUnsentProvisioningIntent(
+            operationID, !admission.origin, "the machine type or the provider changed before the order was sent"_ctv);
         if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
         persistedOperation = findPendingAddMachinesOperation(operationID);
         if (!released || !persistedOperation || findPendingAddMachinesProvisioningIntent(operationID))
@@ -10801,7 +10817,7 @@ public:
         // attempt and release the reservation so later demand can buy again.
         std::fprintf(stderr, "prodigy addMachines purchase not sent operation=%llu reason=%.*s\n",
             (unsigned long long)operationID, int(providerFailure.size()), providerFailure.data());
-        const bool released = co_await releaseUnsentProvisioningIntent(operationID);
+        const bool released = co_await releaseUnsentProvisioningIntent(operationID, !admission.origin, providerFailure);
         if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
         persistedOperation = findPendingAddMachinesOperation(operationID);
         if (!released || !persistedOperation || findPendingAddMachinesProvisioningIntent(operationID))
@@ -20909,7 +20925,7 @@ public:
     uint32_t rotationHours = wormhole.quicCidKeyState.rotationHours;
     if (rotationHours == 0)
     {
-      rotationHours = 24;
+      rotationHours = Wormhole::QuicCidKeyState::defaultRotationHours;
     }
 
     return uint64_t(rotationHours) * 60ULL * 60ULL * 1000ULL;
@@ -20933,7 +20949,7 @@ public:
     bool changed = false;
     if (wormhole.quicCidKeyState.rotationHours == 0)
     {
-      wormhole.quicCidKeyState.rotationHours = 24;
+      wormhole.quicCidKeyState.rotationHours = Wormhole::QuicCidKeyState::defaultRotationHours;
       changed = true;
     }
 
@@ -23490,7 +23506,7 @@ public:
   }
 
   // Who has to hold a change before its reply. Only a master uses a version
-  // number, a settled purchase or the end of a freeze, so it is enough that
+  // number, a purchase or the end of a freeze, so it is enough that
   // every later master holds them. A freeze must also stop a former master
   // that has not heard of a newer one; a device and the credentials of a
   // machine that is gone are judged by every Brain that they connect to.
@@ -23498,7 +23514,8 @@ public:
   static bool onlySuccessorsNeed(const Response& response)
   {
     if constexpr (std::is_same_v<Response, FreezeProvisioning>) return response.action == FreezeProvisioning::unfreeze;
-    return std::is_same_v<Response, DeploymentVersionReserveResponse> || std::is_same_v<Response, ResolveMachinePurchase>;
+    return std::is_same_v<Response, DeploymentVersionReserveResponse> || std::is_same_v<Response, ResolveMachinePurchase> ||
+           std::is_same_v<Response, GrowMachines>;
   }
 
   template <typename Response>
@@ -23536,6 +23553,8 @@ public:
             failure.assign("statement indeterminate, awaiting Brain receipts; repeat the command"_ctv);
           else if constexpr (std::is_same_v<Response, ResolveMachinePurchase>)
             failure.assign("purchase resolution indeterminate, awaiting Brain receipts; check it with listMachinePurchases"_ctv);
+          else if constexpr (std::is_same_v<Response, GrowMachines>)
+            failure.assign("order indeterminate, awaiting Brain receipts; repeat the command, which never orders twice"_ctv);
           appendBrainsWithoutReceipt(failure, pending.requiredGeneration);
           refuseAuthorityReply(pending.response, failure);
         }
@@ -23553,6 +23572,8 @@ public:
                           MothershipTopic::resolveMachinePurchase, "machine-purchase-resolved", true);
     flushAuthorityReplies(pendingMachineGoneReplies,
                           MothershipTopic::confirmMachineGone, "machine-gone-recorded", true);
+    flushAuthorityReplies(pendingMachineGrowthReplies,
+                          MothershipTopic::growMachines, "machine-growth-recorded", true);
     flushAuthorityReplies(pendingProvisioningFreezeReplies,
                           MothershipTopic::freezeProvisioning, "provisioning-freeze-committed", true);
     flushAuthorityReplies(pendingOperatorDeviceReplies,
@@ -42730,16 +42751,7 @@ public:
     if (!schema || !count || count > available[slug]) return MachineSupply::unknown;
     const auto admissionBinding = purchaseBinding();
     if (!admissionBinding.cloud || !admissionBinding.generation) return MachineSupply::unknown;
-    auto& instruction = work.createdMachines.emplace_back();
-    instruction.kind = schema->kind;
-    instruction.lifetime = schema->lifetime;
-    instruction.backing = ClusterMachineBacking::cloud;
-    instruction.cloud.schema = slug;
-    instruction.cloud.providerMachineType = schema->providerMachineType;
-    instruction.count = count;
-    instruction.isBrain = false;
-    instruction.region = schema->region;
-    instruction.zone = schema->zone;
+    work.createdMachines.push_back(managedMachineInstruction(*schema, count, false));
     Vector<ClusterMachine> bootstrap;
     const auto operationID = journalAddMachinesOperation(request, topology, bootstrap, &work.createdMachines, false);
     if (!operationID) return MachineSupply::unknown;
@@ -42753,6 +42765,115 @@ public:
     wake.origin = std::make_shared<ManagedSupplyOrigin>(ManagedSupplyOrigin{live, lifetime, purpose, members});
     commitMasterAuthorityStateChangeAsync({});
     return MachineSupply::journaled;
+  }
+
+  // The machines of such an order come only after the operator resolves it:
+  // it failed, or this master neither sends it nor will.
+  bool machineOrderNeedsOperator(const ProdigyPendingAddMachinesProvisioningIntent& intent)
+  {
+    const auto *operation = findPendingAddMachinesOperation(intent.operationID);
+    if (!operation || pendingProvisioningRequiresOperator(*operation, intent)) return true;
+    if (activeAddMachinesOperations.contains(intent.operationID)) return false;
+    const auto wake = pendingProvisioningAcknowledgements.find(intent.operationID);
+    return wake == pendingProvisioningAcknowledgements.end() || wake->second.admissionEpoch != masterAuthorityEpoch;
+  }
+
+  // The operator's own order for machines of one managed type, for capacity
+  // that has to be there before any deployment asks for it. The count is what
+  // the cluster should own, so a repeated command orders nothing. commit is
+  // set when an order was recorded; the provider is asked only once any later
+  // master would hold that record.
+  bool applyMachineGrowth(GrowMachines& growth, bool& commit, String& failure)
+  {
+    commit = false;
+    failure.clear();
+    auto& state = masterAuthorityRuntimeState;
+    const auto refuse = [&](const auto& reason) { failure.assign(reason); return false; };
+    if (!isActiveMaster() || !masterAuthorityEpoch || !budgetAuthorityDurable() || !brainConfig.clusterUUID ||
+        growth.clusterUUID != brainConfig.clusterUUID || state.generation >= UINT64_MAX - 1 ||
+        !state.nextPendingAddMachinesOperationID || state.nextPendingAddMachinesOperationID == UINT64_MAX)
+      return refuse("cluster authority unavailable"_ctv);
+    const auto *schema = prodigyFindManagedMachineSchema(state.machineSchemas, growth.schema);
+    if (!schema)
+    {
+      failure.snprintf<"this cluster has no machine type named {}; add it with upsertMachineSchemas"_ctv>(growth.schema);
+      return false;
+    }
+    if (!iaas || !iaas->supportsAutoProvision() || !iaas->supportsDurableProvisioningRetryIdentity() ||
+        !iaas->supports(schema->kind))
+      return refuse("this cluster has no provider that rents such machines"_ctv);
+    ClusterTopology topology = {};
+    if (!loadAuthoritativeClusterTopologyForMutation(topology) || !topology.version)
+      return refuse("authoritative cluster topology is unavailable"_ctv);
+    uint64_t used = 0, brains = 0;
+    if (!managedMachineSchemaUsage(topology, *schema, used, brains))
+      return refuse("the machines and orders of this type do not match its budget and provider machine type"_ctv);
+    // A retired machine is still paid for until the provider deletes it, so it
+    // holds budget, but the cluster no longer owns it.
+    uint64_t leaving = 0;
+    for (const auto& [id, retired] : retiredMachineIdentities)
+      leaving += !retired.authoritySettled && retired.destroyRequired && !retired.destroySucceeded &&
+                 retired.machine.cloud.schema.equals(schema->schema);
+    // An adopted machine is the cluster's too, but not bought from the budget.
+    uint64_t adopted = 0;
+    for (const auto& machine : topology.machines)
+      adopted += machine.source == ClusterMachineSource::adopted && machine.backing == ClusterMachineBacking::cloud &&
+                 machine.cloud.schema.equals(schema->schema);
+    uint64_t held = 0, heldOrder = 0;
+    for (const auto& pending : state.pendingAddMachinesProvisioningIntents)
+    {
+      if (!machineOrderNeedsOperator(pending)) continue;
+      for (const auto& instruction : pending.instructions)
+        if (instruction.cloud.schema.equals(schema->schema)) held += instruction.count, heldOrder = pending.operationID;
+    }
+    const uint64_t ordered = used - std::min(used, leaving) + adopted;
+    growth.owned = uint32_t(ordered - std::min(ordered, held));
+    growth.budget = schema->budget;
+    if (growth.owned >= growth.count) return true;
+    if (held)
+    {
+      failure.snprintf<"order {itoa} for this type waits for your decision; see listMachinePurchases and resolveMachinePurchase, then repeat the command"_ctv>(heldOrder);
+      return false;
+    }
+
+    const uint32_t missing = growth.count - growth.owned;
+    if (missing > schema->budget - used)
+    {
+      failure.snprintf<"{itoa} more machines are needed, but the budget of {itoa} leaves room for {itoa}; raise it with deltaMachineBudget"_ctv>(
+          missing, schema->budget, uint32_t(schema->budget - used));
+      if (leaving) failure.snprintf_add<". Retired machines that the provider has not deleted yet use {itoa} of it"_ctv>(leaving);
+      return false;
+    }
+    if (provisioningFrozen())
+      return refuse("a removal of this cluster stopped all orders; see unfreezeProvisioning"_ctv);
+    if (bundleUpdateOwnsMachineSet())
+      return refuse("a Prodigy update is running; repeat the command when it is done"_ctv);
+    // A second order beside an open one could follow a purchase whose outcome
+    // is still unknown.
+    for (const auto& pending : state.pendingAddMachinesProvisioningIntents)
+      for (const auto& instruction : pending.instructions)
+        if (instruction.cloud.schema.equals(schema->schema))
+        {
+          failure.snprintf<"order {itoa} for this type is still open; see listMachinePurchases, then repeat the command"_ctv>(pending.operationID);
+          return false;
+        }
+    AddMachines request = {};
+    ManagedAddMachinesWork work = {};
+    if (!nBrains || clusterTopologyBrainCount(topology) != nBrains ||
+        !buildManagedMachineSchemaRequest(topology, request, work) || !work.createdMachines.empty())
+      return refuse("the cluster still has to replace a Brain; repeat the command when it has"_ctv);
+    const auto admission = purchaseBinding();
+    if (!admission.cloud || !admission.generation)
+      return refuse("the provider is not ready yet; repeat the command later"_ctv);
+
+    work.createdMachines.push_back(managedMachineInstruction(*schema, missing, false));
+    Vector<ClusterMachine> bootstrap;
+    growth.operationID = journalAddMachinesOperation(request, topology, bootstrap, &work.createdMachines, false);
+    if (!growth.operationID) return refuse("cluster authority unavailable"_ctv);
+    growth.ordered = missing;
+    pendingProvisioningAcknowledgements[growth.operationID] = {state.generation + 1, masterAuthorityEpoch, admission};
+    commit = true;
+    return true;
   }
 
   bool statefulScaleTargetSettled(const ApplicationConfig& live) const override
@@ -49225,8 +49346,6 @@ public:
 
                                 deployment->countPerMachine[donor] -= 1;
                                 deployment->countPerMachine[machine] += 1;
-                                container->state = ContainerState::aboutToDestroy;
-                                deployment->handleContainerStateChange(container, true);
 
                                 Vector<uint32_t> assignedGPUMemoryMBs = {};
                                 Vector<AssignedGPUDevice> assignedGPUDevices = {};
@@ -61287,6 +61406,22 @@ public:
     return true;
   }
 
+  static CreateMachinesInstruction managedMachineInstruction(const ProdigyManagedMachineSchema& schema, uint32_t count,
+                                                             bool isBrain)
+  {
+    CreateMachinesInstruction instruction = {};
+    instruction.kind = schema.kind;
+    instruction.lifetime = schema.lifetime;
+    instruction.backing = ClusterMachineBacking::cloud;
+    instruction.cloud.schema = schema.schema;
+    instruction.cloud.providerMachineType = schema.providerMachineType;
+    instruction.count = count;
+    instruction.isBrain = isBrain;
+    instruction.region = schema.region;
+    instruction.zone = schema.zone;
+    return instruction;
+  }
+
   bool buildManagedMachineSchemaRequest(const ClusterTopology& topology, AddMachines& request, ManagedAddMachinesWork& work,
                                         String *failure = nullptr,
                                         const Vector<ProdigyManagedMachineSchema> *previousSchemas = nullptr)
@@ -61382,17 +61517,7 @@ public:
       const uint32_t count = std::min(available[index], remaining);
       if (!count) continue;
 
-      CreateMachinesInstruction instruction = {};
-      instruction.kind = schema.kind;
-      instruction.lifetime = schema.lifetime;
-      instruction.backing = ClusterMachineBacking::cloud;
-      instruction.cloud.schema = schema.schema;
-      instruction.cloud.providerMachineType = schema.providerMachineType;
-      instruction.count = count;
-      instruction.isBrain = true;
-      instruction.region = schema.region;
-      instruction.zone = schema.zone;
-      work.createdMachines.push_back(std::move(instruction));
+      work.createdMachines.push_back(managedMachineInstruction(schema, count, true));
       remaining -= count;
     }
     if (remaining) return reject("cluster machineSchemas cannot satisfy nBrains");
@@ -68007,6 +68132,49 @@ public:
           String bytes = {};
           BitseryEngine::serialize(bytes, reply);
           Message::construct(mothership->wBuffer, MothershipTopic::drainMachines, bytes);
+            break;
+          }
+      case MothershipTopic::growMachines:
+        {
+          PendingAuthorityReply<GrowMachines> pending = {};
+          pending.stream = mothership;
+          pending.streamIncarnation = mothership->connectionIncarnation;
+          pending.authorityEpoch = masterAuthorityEpoch;
+          auto& response = pending.response;
+          if (!ProdigyIngressValidation::extractGrowMachinesRequest(args, message->terminal(), response))
+          {
+            queueCloseIfActive(mothership, "invalid-machine-growth");
+            return;
+          }
+          String failure = {};
+          bool commit = false;
+          response.success = applyMachineGrowth(response, commit, failure);
+          if (!response.success) refuseAuthorityReply(response, failure);
+          // A repeated command also waits, for the order that it found.
+          pending.requiredGeneration = masterAuthorityRuntimeState.generation + (commit ? 1 : 0);
+          if (response.success && boundedAuthorityEffects())
+          {
+            if (commit) commitMasterAuthorityStateChangeAsync({});
+            awaitAuthorityReply(std::move(pending), MothershipTopic::growMachines, "machine-growth-recorded");
+            break;
+          }
+          if (!response.success)
+          {
+            String bytes = {};
+            BitseryEngine::serialize(bytes, response);
+            Message::construct(mothership->wBuffer, MothershipTopic::growMachines, bytes);
+            break;
+          }
+          pending.deadlineMs = Time::msSinceBoot() + 30000;
+          pendingMachineGrowthReplies.push_back(std::move(pending));
+          if (commit)
+          {
+            const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+            commitMasterAuthorityStateChangeAsync([this, lifetime](bool) {
+              if (!lifetime.expired()) flushCommittedAuthorityReplies();
+            });
+          }
+          flushCommittedAuthorityReplies();
           break;
         }
       case MothershipTopic::freezeProvisioning:

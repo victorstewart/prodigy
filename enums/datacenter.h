@@ -216,7 +216,12 @@ enum class MothershipTopic : uint16_t {
   // Machines are about to leave the cluster: move what they run elsewhere, or
   // keep them after all (ProdigyMachinesLeave). One shared payload for request
   // and reply. Appended so an older Brain rejects the request.
-  drainMachines
+  drainMachines,
+  // The operator states how many machines of one managed type the cluster
+  // should own, and the master orders the missing ones within that type's
+  // budget. Master only; one shared payload for request and reply. Appended so
+  // an older Brain rejects the request.
+  growMachines = 97
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -323,6 +328,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "pullFleetReleases";
     case MothershipTopic::drainMachines:
       return "drainMachines";
+    case MothershipTopic::growMachines:
+      return "growMachines";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:

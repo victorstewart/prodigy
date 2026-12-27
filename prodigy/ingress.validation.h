@@ -279,6 +279,14 @@ static bool extractMachinesLeaveRequest(uint8_t *cursor, uint8_t *terminal, Prod
          BitseryEngine::deserializeSafe(bytes, request) && prodigyMachinesLeaveRequestValid(request);
 }
 
+static bool extractGrowMachinesRequest(uint8_t *cursor, uint8_t *terminal, GrowMachines& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= GrowMachines::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyGrowMachinesRequestValid(request);
+}
+
 // A request carries only its identity and an empty report. Read the identity
 // and compare the rest with the one valid encoding: decoding the report first
 // would let a few bytes name a container size that exhausts memory.
@@ -344,6 +352,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       {
         ProdigyMachinesLeave request = {};
         return extractMachinesLeaveRequest(cursor, terminal, request);
+      }
+    case MothershipTopic::growMachines:
+      {
+        GrowMachines request = {};
+        return extractGrowMachinesRequest(cursor, terminal, request);
       }
     case MothershipTopic::freezeProvisioning:
       {
