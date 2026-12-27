@@ -48817,8 +48817,6 @@ public:
 
                                 deployment->countPerMachine[donor] -= 1;
                                 deployment->countPerMachine[machine] += 1;
-                                container->state = ContainerState::aboutToDestroy;
-                                deployment->handleContainerStateChange(container, true);
 
                                 Vector<uint32_t> assignedGPUMemoryMBs = {};
                                 Vector<AssignedGPUDevice> assignedGPUDevices = {};

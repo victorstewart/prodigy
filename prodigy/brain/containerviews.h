@@ -41,6 +41,9 @@ public:
   // retires nothing; a known successor orders the notice after its pairings.
   bool statefulRetirementNeverLaunched = false;
   uint128_t statefulRetirementReplacementUUID = 0;
+  // Brain-local: this member moves to another machine and stops only once this
+  // replacement, a member of the same version, serves in its place.
+  uint128_t moveReplacementUUID = 0;
   // From adoption for a same-container update until the member is healthy
   // and runtime ready again (or the update is refused): the update owns the
   // member's identity, so no destruction in that window is a retirement.
