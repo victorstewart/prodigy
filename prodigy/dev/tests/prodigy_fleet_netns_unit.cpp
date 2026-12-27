@@ -302,10 +302,10 @@ struct Pod {
 
     // The two programs of a container share its open connections, and all of a
     // machine share those of its clients.
-    const Shared clients = {{&machine.ingress, "wh_flows"}, {&machine.ingress, "wh_pending"}};
+    const Shared clients = {{&machine.ingress, "wh_flows"}, {&machine.ingress, "wh_pending"}, {&machine.ingress, "wh_quic"}};
     load(peer, declared ? "container.egress.router.declared.ebpf.o" : "container.egress.router.ebpf.o", "ct_egress", clients);
     load(primary, declared ? "container.ingress.router.declared.ebpf.o" : "container.ingress.router.ebpf.o", "ct_ingress",
-         {clients[0], clients[1], {&peer, "ct_tcp_flows"}});
+         {clients[0], clients[1], clients[2], {&peer, "ct_tcp_flows"}});
     container_network_policy policy = {};
     policy.mode = declared ? CONTAINER_NETWORK_DECLARED_ONLY : CONTAINER_NETWORK_UNRESTRICTED;
     policy.interContainerMTU = containerMTU;
@@ -894,10 +894,10 @@ void phonesMoveBetweenClusters(Machine& a, Machine& b)
   Issuer other = one.issuer();
   expect(ask(other, nearCluster1) == 1 && ask(other, nearCluster2) == 1, "and so it goes the other way");
 
-  const int64_t dayMs = int64_t(Brain::wormholeQuicCidRotationIntervalMs(two.f.deployment.plan.wormholes[0])), startedMs = two.keys().rotatedAtMs;
+  const int64_t intervalMs = int64_t(Brain::wormholeQuicCidRotationIntervalMs(two.f.deployment.plan.wormholes[0])), startedMs = two.keys().rotatedAtMs;
   const uint64_t counter = two.keys().chain.counter;
-  two.rotate(startedMs + dayMs);
-  one.rotate(startedMs + dayMs);
+  two.rotate(startedMs + intervalMs);
+  one.rotate(startedMs + intervalMs);
   publish();
   Issuer second = two.issuer();
   expect(same() && two.keys().chain.counter == counter + 1, "both rotate their keys");
@@ -907,9 +907,9 @@ void phonesMoveBetweenClusters(Machine& a, Machine& b)
   linksReach(false);
   expect(until([&] { return !one.linked() && !two.linked(); }, 60'000), "the clusters lose each other");
   // One gets to it an hour late.
-  two.rotate(startedMs + 2 * dayMs);
+  two.rotate(startedMs + 2 * intervalMs);
   const bool alone = !same();
-  one.rotate(startedMs + 2 * dayMs + 3'600'000);
+  one.rotate(startedMs + 2 * intervalMs + 3'600'000);
   publish();
   Issuer third = two.issuer();
   expect(alone && same() && two.keys().chain.counter == counter + 2 && !one.linked() && !two.linked(), "and rotate alone, to the same keys");
