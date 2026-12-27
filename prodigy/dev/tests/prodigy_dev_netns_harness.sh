@@ -50,7 +50,7 @@ test_storage_device_count=0
 test_storage_device_mb=0
 duration=10
 brain_bootstrap_family="${PRODIGY_DEV_BRAIN_BOOTSTRAP_FAMILY:-ipv4}"
-internal_transport_profile=tls
+internal_transport_profile="${PRODIGY_DEV_INTERNAL_TRANSPORT_PROFILE:-tls}"
 inter_container_mtu=9000
 enable_fake_ipv4_boundary="${PRODIGY_DEV_ENABLE_FAKE_IPV4_BOUNDARY:-0}"
 mothership_bin=
@@ -94,6 +94,8 @@ expect_master_available=-1
 expect_master_change=-1
 expect_master_change_during_fault=-1
 expect_peer_recovery=-1
+expect_loss_noticed_within=0
+expect_same_containers=0
 expect_full_brain_registration=0
 deploy_plan_json=
 deploy_container_zstd=
@@ -156,6 +158,20 @@ after_fault_stateful_plan_json=
 after_fault_stateful_container_zstd=
 after_fault_stateful_update_plan_json=
 after_fault_stateful_update_container_zstd=
+# Remove the machine the master runs on while the primary serves clients; see
+# run_master_machine_removal for the modes. The application may stop answering
+# for at most the outage budget. The plan is deployed after the removal.
+remove_master_machine=
+remove_master_max_outage_ms=2000
+after_removal_plan_json=
+after_removal_container_zstd=
+# A fault while clients use the primary on the public endpoint; see
+# run_public_traffic_fault. The successor is for drain-router-restart.
+public_traffic_fault=
+# What becomes of the data that lost members leave; see run_stateful_copies.
+stateful_copies=
+traffic_successor_plan_json=
+traffic_successor_container_zstd=
 deploy_skip_probe=0
 # Serve the primary deployment on a Mothership-registered wormhole address and
 # probe only that address. Container network namespaces are not reachable at
@@ -259,13 +275,13 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-second-wrong-port=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*|--deploy-single-holder=*|--after-fault-task-plan-json=*|--after-fault-task-container-zstd=*|--after-fault-stateful-plan-json=*|--after-fault-stateful-container-zstd=*|--after-fault-stateful-update-plan-json=*|--after-fault-stateful-update-container-zstd=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-second-wrong-port=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*|--deploy-single-holder=*|--after-fault-task-plan-json=*|--after-fault-task-container-zstd=*|--after-fault-stateful-plan-json=*|--after-fault-stateful-container-zstd=*|--after-fault-stateful-update-plan-json=*|--after-fault-stateful-update-container-zstd=*|--remove-master-machine=*|--remove-master-max-outage-ms=*|--after-removal-plan-json=*|--after-removal-container-zstd=*|--public-traffic-fault=*|--stateful-copies=*|--traffic-successor-plan-json=*|--traffic-successor-container-zstd=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
          printf -v "${key}" '%s' "${1#*=}"
          ;;
-      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--test-storage-device-count=*|--test-storage-device-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-container-log-receipt=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-report-after-permanent-fault=*|--deploy-skip-probe=*|--deploy-public-endpoint=*|--deploy-report-application=*|--deploy-report-state=*|--deploy-report-deployment=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
+      --runner-mode=*|--manifest-path=*|--machines=*|--brains=*|--test-machine-logical-cores=*|--test-machine-memory-mb=*|--test-machine-storage-mb=*|--test-storage-device-count=*|--test-storage-device-mb=*|--duration=*|--brain-bootstrap-family=*|--inter-container-mtu=*|--enable-fake-ipv4-boundary=*|--mothership-bin=*|--mothership-autoscale-interval-seconds=*|--mothership-update-prodigy-input=*|--mothership-update-start=*|--expect-os-update-recovery=*|--expect-os-update-reboots=*|--test-os-release-id=*|--test-os-release-version-id=*|--test-os-update-cadence-ms=*|--test-os-update-command-reboot-deadline-ms=*|--master-index=*|--fault-mode=*|--fault-targets=*|--fault-start=*|--fault-start-on-ready=*|--fault-duration=*|--fault-cycles=*|--fault-down=*|--fault-up=*|--post-fault-window=*|--fault-master-change-budget-ms=*|--update-master-change-budget-ms=*|--update-order-budget-ms=*|--expect-master-available=*|--expect-master-change=*|--expect-master-change-during-fault=*|--expect-peer-recovery=*|--expect-loss-noticed-within=*|--expect-same-containers=*|--expect-full-brain-registration=*|--deploy-plan-json=*|--deploy-container-zstd=*|--deploy-expect-accept=*|--deploy-expect-text=*|--deploy-container-log-receipt=*|--deploy-second-plan-json=*|--deploy-second-container-zstd=*|--deploy-second-start=*|--deploy-second-expect-accept=*|--deploy-second-expect-text=*|--deploy-second-container-log-receipt=*|--deploy-third-plan-json=*|--deploy-third-container-zstd=*|--deploy-third-start=*|--deploy-third-expect-accept=*|--deploy-third-expect-text=*|--deploy-fourth-plan-json=*|--deploy-fourth-container-zstd=*|--deploy-fourth-start=*|--deploy-fourth-expect-accept=*|--deploy-fourth-expect-text=*|--deploy-fourth-container-log-receipt=*|--deploy-ping-port=*|--deploy-ping-payload=*|--deploy-ping-expect=*|--deploy-ping-all=*|--deploy-ping-after-fault=*|--deploy-report-after-permanent-fault=*|--deploy-skip-probe=*|--deploy-public-endpoint=*|--deploy-report-application=*|--deploy-report-state=*|--deploy-report-deployment=*|--deploy-report-version-id=*|--deploy-report-version-min=*|--deploy-report-attempts=*|--deploy-report-min-healthy=*|--deploy-report-max-healthy-min=*|--deploy-report-final-healthy-min=*|--deploy-report-final-healthy-max=*|--deploy-report-min-target=*|--deploy-report-max-target-min=*|--deploy-report-final-target-max=*|--deploy-report-min-deployed=*|--deploy-report-max-deployed-min=*|--deploy-report-final-deployed-max=*|--deploy-report-min-shard-groups=*|--deploy-report-max-shard-groups-min=*|--deploy-report-final-shard-groups-max=*|--deploy-report-max-crashes-max=*|--deploy-report-runtime-cores-min=*|--deploy-report-runtime-memory-min-mb=*|--deploy-report-runtime-storage-min-mb=*|--deploy-report-runtime-cores-max-min=*|--deploy-report-runtime-memory-max-min-mb=*|--deploy-report-runtime-storage-max-min-mb=*|--deploy-report-require-scaler=*|--deploy-report-require-scaler-value-min=*|--deploy-report-traffic-burst=*|--deploy-report-success-hold-ms=*|--deploy-report-floor-min-runtime-ms=*|--deploy-report-poll-interval-ms=*|--deploy-mesh-mode=*|--deploy-mesh-require-all=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -393,6 +409,32 @@ then
    [[ -n "${fault_targets}" && "${fault_duration}" == 0 && "${expect_master_available}" == 1 ]] ||
       fail "workloads after a fault require a permanent fault that leaves a master"
 fi
+if [[ -n "${remove_master_machine}" ]]
+then
+   [[ "${remove_master_machine}" =~ ^(hands-over|refused|master-killed)$ ]] || fail "--remove-master-machine must be hands-over, refused or master-killed"
+   [[ "${remove_master_max_outage_ms}" =~ ^[1-9][0-9]*$ ]] || fail "--remove-master-max-outage-ms must be positive"
+   [[ "${deploy_public_endpoint}" == 1 && "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 ]] ||
+      fail "removing the master's machine needs an application probed on the public endpoint"
+   [[ "${brains}" -ge 3 && "${machines}" -gt "${brains}" ]] || fail "removing the master's machine needs three Brains and a worker"
+   [[ "${remove_master_machine}" == refused || ( -n "${after_removal_plan_json}" && -n "${after_removal_container_zstd}" ) ]] ||
+      fail "removing the master's machine needs a plan and container to deploy afterwards"
+fi
+if [[ -n "${public_traffic_fault}" ]]
+then
+   [[ "${public_traffic_fault}" =~ ^(master-crash|worker-link|drain-router-restart|kill-during-master-change)$ ]] ||
+      fail "--public-traffic-fault must be master-crash, worker-link, drain-router-restart or kill-during-master-change"
+   [[ "${deploy_public_endpoint}" == 1 && "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 ]] ||
+      fail "a fault under public traffic needs an application probed on the public endpoint"
+   [[ "${brains}" -ge 3 && "${machines}" -gt "${brains}" ]] || fail "a fault under public traffic needs three Brains and a worker"
+   [[ "${public_traffic_fault}" != drain-router-restart || ( -n "${traffic_successor_plan_json}" && -n "${traffic_successor_container_zstd}" ) ]] ||
+      fail "a drain under public traffic needs a successor's plan and container"
+fi
+if [[ -n "${stateful_copies}" ]]
+then
+   [[ "${stateful_copies}" =~ ^(one-lost|majority-lost)$ ]] || fail "--stateful-copies must be one-lost or majority-lost"
+   [[ -n "${deploy_report_application}" && "${brains}" -ge 3 && "${machines}" -ge $((brains + 3)) ]] ||
+      fail "the data of lost members needs a reported application, three Brains and three workers"
+fi
 [[ "${expect_os_update_reboots}" =~ ^(-1|0|[1-9][0-9]*)$ ]] || fail "--expect-os-update-reboots must be -1, 0, or a machine count"
 [[ -z "${deploy_report_state}" || "${deploy_report_state}" =~ ^DeploymentState::(waitingToDeploy|canaries|deploying|running|decommissioning)$ ]] ||
    fail "--deploy-report-state must name a live DeploymentState"
@@ -401,7 +443,7 @@ fi
    fail "--deploy-report-deployment must be primary, second, third or fourth"
 [[ -z "${deploy_report_deployment}" || ( -n "${deploy_report_application}" && "${deploy_report_version_id}" == 0 ) ]] ||
    fail "--deploy-report-deployment requires --deploy-report-application and excludes --deploy-report-version-id"
-for value in "${test_os_update_cadence_ms}" "${test_os_update_command_reboot_deadline_ms}" "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${test_storage_device_count}" "${test_storage_device_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_wait_timeout}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
+for value in "${test_os_update_cadence_ms}" "${test_os_update_command_reboot_deadline_ms}" "${machines}" "${brains}" "${test_machine_logical_cores}" "${test_machine_memory_mb}" "${test_machine_storage_mb}" "${test_storage_device_count}" "${test_storage_device_mb}" "${duration}" "${inter_container_mtu}" "${mothership_autoscale_interval_seconds}" "${update_command_timeout}" "${update_continuity_probe_interval_ms}" "${update_continuity_max_failures}" "${fault_start}" "${fault_wait_timeout}" "${fault_duration}" "${fault_cycles}" "${fault_down}" "${fault_up}" "${post_fault_window}" "${expect_loss_noticed_within}" "${deploy_fourth_start}" "${deploy_ping_port}" "${deploy_report_attempts}" "${deploy_report_poll_interval_ms}"
 do
    unsigned "${value}" || fail "numeric option is invalid: ${value}"
 done
@@ -414,7 +456,12 @@ then
 fi
 [[ "${runner_mode}" == oneshot || "${runner_mode}" == persistent ]] || fail "runner mode must be oneshot or persistent"
 [[ "${brain_bootstrap_family}" =~ ^(ipv4|private6|public6|multihome6)$ ]] || fail "brain bootstrap family is invalid"
-[[ "${fault_mode}" =~ ^(link|crash|flap)$ ]] || fail "fault mode is invalid"
+[[ "${fault_mode}" =~ ^(link|crash|flap|renumber)$ ]] || fail "fault mode is invalid"
+[[ "${expect_loss_noticed_within}" == 0 || ( -n "${fault_targets}" && "${fault_mode}" == link && "${fault_duration}" == 0 ) ]] ||
+   fail "--expect-loss-noticed-within requires a permanent link fault"
+[[ "${expect_same_containers}" == 0 || ( "${expect_same_containers}" == 1 && -n "${fault_targets}" && "${fault_duration}" -gt 0 ) ]] ||
+   fail "--expect-same-containers requires a fault that ends"
+[[ "${fault_mode}" != renumber || "${fault_duration}" == 0 ]] || fail "new addresses stay, so --fault-mode=renumber has no duration"
 for value in "${two_cluster_coexistence}" "${enable_fake_ipv4_boundary}" "${update_continuity_probe}" "${fault_start_on_ready}" "${expect_full_brain_registration}" "${deploy_expect_accept}" "${deploy_second_expect_accept}" "${deploy_third_expect_accept}" "${deploy_fourth_expect_accept}" "${deploy_ping_all}" "${deploy_ping_after_fault}" "${deploy_report_after_permanent_fault}" "${deploy_skip_probe}" "${deploy_public_endpoint}" "${deploy_report_version_min}" "${deploy_mesh_require_all}" "${expect_os_update_recovery}"
 do
    boolean "${value}" || fail "boolean option is invalid: ${value}"
@@ -479,7 +526,7 @@ fi
 harness_public_prefix_placeholder=__HARNESS_PUBLIC_ROUTABLE_PREFIX_UUID__
 deploy_plan_files=()
 for plan in "${deploy_plan_json}" "${deploy_relay_plan_json}" "${deploy_second_plan_json}" "${deploy_third_plan_json}" "${deploy_fourth_plan_json}" \
-   "${after_fault_task_plan_json}" "${after_fault_stateful_plan_json}" "${after_fault_stateful_update_plan_json}"
+   "${after_fault_task_plan_json}" "${after_fault_stateful_plan_json}" "${after_fault_stateful_update_plan_json}" "${after_removal_plan_json}" "${traffic_successor_plan_json}"
 do
    [[ -z "${plan}" ]] || deploy_plan_files+=("${plan}")
 done
@@ -1018,7 +1065,7 @@ master_index_from_report()
    awk '
       /^[[:space:]]*Machine:/ {
          machine = 0
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value))
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value))
             machine = value[1] - 9
       }
       /^[[:space:]]*lifecycle / && /currentMaster=1/ {
@@ -1034,10 +1081,28 @@ brain_indices_from_report()
 {
    awk '
       /^[[:space:]]*Machine:/ && /role=brain/ {
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value))
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value))
             print value[1] - 9
       }
    ' "$1" | sort -n
+}
+
+# One line per machine: index, role, uuid, master, ready, containers or "-".
+traffic_machines()
+{
+   awk '
+      function flush() { if (index_ > 0) print index_, role, uuid, master, ready, containers }
+      /^[[:space:]]*Machine: / {
+         flush(); index_ = 0; role = "worker"; uuid = "-"; master = 0; ready = 0; containers = "-"
+         if ($0 ~ / role=brain /) role = "brain"
+         if (match($0, /10[.][01][.]0[.][0-9]+/)) index_ = substr($0, RSTART + 7, RLENGTH - 7) - 9
+         next
+      }
+      /^[[:space:]]*identity uuid=/ { uuid = $2; sub(/^uuid=/, "", uuid); next }
+      /^[[:space:]]*lifecycle / { if (/ currentMaster=1 /) master = 1; if (/ runtimeReady=1 /) ready = 1; next }
+      /^[[:space:]]*placement containers=[^ ]/ { containers = $2; sub(/^containers=/, "", containers) }
+      END { flush() }
+   ' "$1"
 }
 
 deployed_indices_from_report()
@@ -1045,7 +1110,7 @@ deployed_indices_from_report()
    awk '
       /^[[:space:]]*Machine:/ {
          machine = 0
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value))
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value))
             machine = value[1] - 9
       }
       /^[[:space:]]*placement / && /containers=[^ ]/ {
@@ -1333,7 +1398,7 @@ machine_index_for_uuid()
    awk -v want="$2" '
       /^[[:space:]]*Machine:/ {
          machine = 0
-         if (match($0, /10[.]0[.]0[.]([0-9]+)/, value)) machine = value[1] - 9
+         if (match($0, /10[.][01][.]0[.]([0-9]+)/, value)) machine = value[1] - 9
       }
       /^[[:space:]]*identity uuid=/ && match($0, /uuid=(0x[0-9a-fA-F]+)/, id) && id[1] == want && machine > 0 {
          print machine; found = 1; exit
@@ -1381,7 +1446,7 @@ then
       deploy_plan_json="${tmpdir}/upgrade-qualification-plan.json"
       echo "UPGRADE_QUALIFICATION endpoint=${upgrade_public_address} routablePrefix=${upgrade_routable_uuid}"
    else
-      for plan_variable in deploy_plan_json deploy_relay_plan_json deploy_second_plan_json deploy_third_plan_json deploy_fourth_plan_json
+      for plan_variable in deploy_plan_json deploy_relay_plan_json deploy_second_plan_json deploy_third_plan_json deploy_fourth_plan_json traffic_successor_plan_json
       do
          plan="${!plan_variable}"
          [[ -n "${plan}" ]] && rg -qF "${harness_public_prefix_placeholder}" "${plan}" || continue
@@ -2326,8 +2391,9 @@ upgrade_probe_round()
       mothership_locked_retry "${output}" timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" \
          "${upgrade_public_address}" "${deploy_ping_port}" "${deploy_ping_payload}" "${deploy_ping_expect}" 700 0 || status=$?
       # Keep each failed probe's own report for diagnosis: a failed connect or
-      # reply, and also a probe that never ran (registry lock exhaustion, or
-      # the 3s command timeout), which Mothership cannot journal. Mothership's
+      # reply, and also a probe that never ran (registry lock exhaustion).
+      # Mothership journals each probe's start, so one that the 3s command
+      # timeout ends without a result fails the qualification. Mothership's
       # journal remains the only evidence the seal reads.
       if (( status != 0 )) || grep -q "success=0" "${output}" 2>/dev/null
       then
@@ -2562,6 +2628,9 @@ resolve_fault_targets()
          [[ "${probe_indices}" != *",${selected},"* ]] || return 1
          echo "${selected}"
          ;;
+      all)
+         seq -s, 1 "${machines}"
+         ;;
       master)
          [[ -n "${master}" ]] || return 1
          echo "${master}"
@@ -2594,6 +2663,14 @@ resolve_fault_targets()
          [[ -n "${one}" ]] || return 1
          echo "${one}"
          ;;
+      deployed-worker)
+         # The same without a Brain, whose heartbeats would tell on it.
+         local worker
+         worker="$(comm -23 <(deployed_indices_from_report "${report}" | sort) <(brain_indices_from_report "${report}" | sort) |
+            awk -v ingress="${public_ingress_index}" '$1 != ingress { print; exit }')"
+         [[ -n "${worker}" ]] || return 1
+         echo "${worker}"
+         ;;
       *)
          [[ "${specification}" =~ ^[0-9]+(,[0-9]+)*$ ]] || return 1
          local index
@@ -2605,6 +2682,73 @@ resolve_fault_targets()
          echo "${specification}"
          ;;
    esac
+}
+
+# After --fault-mode=renumber: every machine is healthy again, and the cluster
+# records each renumbered one at its new address and no longer at the old one.
+wait_machines_renumbered()
+{
+   local targets="$1" started="$2" report="${tmpdir}/renumbered.log" index attempt
+   for attempt in $(seq 1 900)
+   do
+      sleep 0.2
+      if cluster_report "${report}" &&
+         [[ "$(report_healthy_count "${report}")" -ge "${machines}" && "$(report_ready_count "${report}")" -ge "${machines}" ]]
+      then
+         for index in ${targets//,/ }
+         do
+            grep -Eq "^[[:space:]]*Machine: .*[^0-9.]10[.]1[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+            ! grep -Eq "[^0-9.]10[.]0[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+         done
+         echo "FAULT_RENUMBERED machines=${targets} recoveredMs=$(( $(date +%s%3N) - started ))"
+         return 0
+      fi
+   done
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
+}
+
+# After a permanent --fault-mode=link: the machine closed no connection and only
+# went silent. The master must stop calling it healthy.
+wait_machines_noticed()
+{
+   local targets="$1" started="$2" report="${tmpdir}/noticed.log" index
+   while [[ $(( $(date +%s%3N) - started )) -lt $((expect_loss_noticed_within * 1000)) ]]
+   do
+      sleep 0.2
+      cluster_report "${report}" || continue
+      for index in ${targets//,/ }
+      do
+         grep -Eq "^[[:space:]]*Machine: state=[a-zA-Z]+ .*[^0-9.]10[.]0[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+         ! grep -Eq "^[[:space:]]*Machine: state=healthy .*[^0-9.]10[.]0[.]0[.]$((9 + index))([^0-9]|$)" "${report}" || continue 2
+      done
+      echo "FAULT_NOTICED machines=${targets} noticedMs=$(( $(date +%s%3N) - started ))"
+      return 0
+   done
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
+}
+
+# After a fault that nothing may be moved for: every machine is still a member,
+# and holds the containers that it held before.
+wait_same_containers()
+{
+   local report="${tmpdir}/same-containers.log" before attempt
+   before="$(traffic_machines "$1" | awk '{ print $1, $3, $6 }' | sort -n)"
+   [[ "$(grep -c . <<< "${before}")" -eq "${machines}" ]] || return 1
+   for attempt in $(seq 1 150)
+   do
+      if cluster_report "${report}" && [[ "$(traffic_machines "${report}" | awk '{ print $1, $3, $6 }' | sort -n)" == "${before}" ]]
+      then
+         echo "FAULT_SAME_CONTAINERS machines=${machines}"
+         return 0
+      fi
+      sleep 0.2
+   done
+   echo "before the fault:" >&2
+   echo "${before}" >&2
+   sed -n '1,240p' "${report}" >&2 || true
+   return 1
 }
 
 # Work for the new master while the faulted machine stays down. Mothership is
@@ -2668,6 +2812,8 @@ then
    duration_ms=$((fault_duration * 1000))
    down_ms=$((fault_down * 1000))
    up_ms=$((fault_up * 1000))
+   # A renumber happens once and takes no times.
+   [[ "${fault_mode}" != renumber ]] || down_ms=0 up_ms=0
    fault_log="${tmpdir}/fault.log"
    fault_started="$(date +%s%3N)"
    mothership_locked_retry "${fault_log}" "${mothership_bin}" faultTestCluster "${cluster_name}" "${fault_mode}" "${resolved_fault_targets}" "${duration_ms}" "${fault_cycles}" "${down_ms}" "${up_ms}" &
@@ -2702,10 +2848,23 @@ then
       fail "Mothership fault operation failed"
    }
    sed -n '1,80p' "${fault_log}"
+   if [[ "${fault_mode}" == renumber ]]
+   then
+      wait_machines_renumbered "${resolved_fault_targets}" "${fault_started}" || fail "the cluster did not follow the machines to their new addresses"
+   fi
+   if [[ "${expect_loss_noticed_within}" -gt 0 ]]
+   then
+      wait_machines_noticed "${resolved_fault_targets}" "${fault_started}" ||
+         fail "the master did not notice the silent machine within ${expect_loss_noticed_within} seconds"
+   fi
 
    if [[ "${fault_duration}" -gt 0 ]]
    then
       wait_cluster_healthy || fail "cluster did not recover after transient fault"
+      if [[ "${expect_same_containers}" == 1 ]]
+      then
+         wait_same_containers "${fault_report}" || fail "the cluster did not keep every machine and container through the fault"
+      fi
    elif [[ "${post_fault_window}" -gt 0 ]]
    then
       sleep 0.2
@@ -2776,6 +2935,692 @@ then
    then
       emit_placement_snapshot final "${post_fault_report}"
    fi
+fi
+
+# Removes the machine the current master runs on, with the application serving
+# (--remove-master-machine). Mothership does the removal and is asked for
+# nothing else; this only watches it through reports and client traffic.
+#
+#   hands-over     the role moves to a Brain that stays and the removal succeeds
+#   refused        too few Brains that stay are healthy: nothing changes
+#   master-killed  the client is stopped during the hand-over and the outgoing
+#                  master crashes; repeating the command finishes the removal
+report_members()
+{
+   awk '
+      /^[[:space:]]*Machine: / { role = "worker"; if ($0 ~ / role=brain /) role = "brain"; next }
+      /^[[:space:]]*identity uuid=/ { uuid = $2; sub(/^uuid=/, "", uuid); print uuid, role }
+   ' "$1" | sort
+}
+
+master_uuid_from_report()
+{
+   awk '
+      /^[[:space:]]*Machine: / { uuid = ""; next }
+      /^[[:space:]]*identity uuid=/ { uuid = $2; sub(/^uuid=/, "", uuid); next }
+      /^[[:space:]]*lifecycle / && / currentMaster=1 / && uuid != "" { print uuid; exit }
+   ' "$1"
+}
+
+# Reports until exactly `count` machines are listed without `uuid`, under a
+# master other than it.
+wait_removed_from_report()
+{
+   local uuid="$1" count="$2" report="$3" attempt master
+   for attempt in $(seq 1 300)
+   do
+      if cluster_report "${report}"
+      then
+         master="$(master_uuid_from_report "${report}")"
+         if [[ -n "${master}" && "${master}" != "${uuid}" && "$(report_members "${report}" | wc -l)" -eq "${count}" ]] &&
+            ! report_members "${report}" | grep -q "^${uuid} "
+         then
+            return 0
+         fi
+      fi
+      sleep 0.2
+   done
+   return 1
+}
+
+remove_test_machine()
+{
+   local uuid="$1" output="$2"
+   timeout --preserve-status 240s "${mothership_bin}" removeTestClusterMachine "${cluster_name}" "${uuid}" >"${output}" 2>&1
+}
+
+# Four clients keep one connection each and ask five times a second.
+removal_traffic_requests=900
+removal_traffic_pid=
+start_removal_traffic()
+{
+   "${mothership_bin}" probeTestClusterTraffic "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+      "${deploy_ping_payload}" "${deploy_ping_expect}" 1000 0 4 "${removal_traffic_requests}" 200 >"${tmpdir}/removal-traffic.log" 2>&1 &
+   removal_traffic_pid=$!
+   sleep 2
+}
+
+# Every failed request is counted. A client whose container leaves with the
+# machine loses its connection, so what must hold is that the application
+# never stops answering for longer than the budget, and that the last ten
+# seconds are clean.
+assert_removal_traffic()
+{
+   prodigy_test_signal 0 "${removal_traffic_pid}" >/dev/null 2>&1 ||
+      fail "the client traffic ended before the removal, so it did not cover the whole change"
+   wait "${removal_traffic_pid}" || true
+   python3 - "${tmpdir}/removal-traffic.log" "$((4 * removal_traffic_requests))" "${remove_master_max_outage_ms}" <<'REMOVAL_TRAFFIC' ||
+import json, sys
+log, expected, budget_ms = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+requests = []
+for line in open(log, errors='replace'):
+    line = line.strip()
+    if line.startswith('{'):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get('type') == 'request':
+            requests.append(item)
+failed = [r for r in requests if not r['success']]
+outcomes = {}
+for r in failed:
+    outcomes[r['outcome']] = outcomes.get(r['outcome'], 0) + 1
+outage = None
+late = []
+if requests:
+    end = max(r['endNs'] for r in requests)
+    moments = [min(r['startNs'] for r in requests)] + sorted(r['endNs'] for r in requests if r['success']) + [end]
+    outage = max(b - a for a, b in zip(moments, moments[1:])) // 1_000_000
+    late = [r for r in failed if r['scheduledNs'] > end - 10_000_000_000]
+print(f"MACHINE_REMOVAL_TRAFFIC requests={len(requests)} failed={len(failed)} longestOutageMs={outage} "
+      f"failedInLast10s={len(late)} outcomes={json.dumps(outcomes, sort_keys=True, separators=(',', ':'))}")
+sys.exit(0 if len(requests) == expected and outage <= budget_ms and not late else 1)
+REMOVAL_TRAFFIC
+      { tail -n 3 "${tmpdir}/removal-traffic.log" >&2; fail "the application did not answer through the machine removal"; }
+}
+
+# The client is gone and the role is on the move when its master crashes.
+kill_master_during_removal()
+{
+   local uuid="$1" index="$2" output="${tmpdir}/remove-machine-interrupted.log" attempt handed_over=0 removal_pid master=
+   timeout --preserve-status 240s "${mothership_bin}" removeTestClusterMachine "${cluster_name}" "${uuid}" >"${output}" 2>&1 &
+   removal_pid=$!
+   for attempt in $(seq 1 600)
+   do
+      if grep -Fq "${removal_repeat_line}" "${output}"; then handed_over=1; break; fi
+      prodigy_test_signal 0 "${removal_pid}" >/dev/null 2>&1 || break
+      sleep 0.1
+   done
+   prodigy_test_signal TERM "${removal_pid}" >/dev/null 2>&1 || true
+   wait "${removal_pid}" >/dev/null 2>&1 || true
+   [[ "${handed_over}" == 1 ]] || { sed -n '1,120p' "${output}" >&2; fail "the removal never waited for a hand-over"; }
+   ! grep -q '^removeTestClusterMachine success=' "${output}" || fail "the removal ended before the master could be killed"
+   "${mothership_bin}" faultTestCluster "${cluster_name}" crash "${index}" 0 0 0 0 >"${tmpdir}/removal-fault.log" 2>&1 ||
+      { sed -n '1,80p' "${tmpdir}/removal-fault.log" >&2; fail "Mothership could not crash the outgoing master"; }
+   for attempt in $(seq 1 300)
+   do
+      if cluster_report "${tmpdir}/removal-after-crash.log"
+      then
+         master="$(master_uuid_from_report "${tmpdir}/removal-after-crash.log")"
+         [[ -z "${master}" || "${master}" == "${uuid}" ]] || break
+      fi
+      sleep 0.2
+   done
+   [[ -n "${master}" && "${master}" != "${uuid}" ]] || fail "no other Brain leads after the outgoing master crashed"
+   echo "MACHINE_REMOVAL_MASTER_KILLED machine=${index} newMaster=${master} stillMember=$(report_members "${tmpdir}/removal-after-crash.log" | grep -c "^${uuid} " || true)"
+}
+
+removal_repeat_line="mothership control request-addMachines waits for the next master"
+run_master_machine_removal()
+{
+   local before="${tmpdir}/removal-before.log" after="${tmpdir}/removal-after.log" output="${tmpdir}/remove-machine.log"
+   local master index members_before nodes_before attempt status=0
+   cluster_report "${before}" || fail "could not report the cluster before the removal"
+   master="$(master_uuid_from_report "${before}")"
+   [[ "${master}" =~ ^0x[0-9a-f]+$ ]] || fail "no master to remove"
+   index="$(machine_index_for_uuid "${before}" "${master}")" || fail "the master's machine has no index"
+   [[ "${index}" != "${public_ingress_index}" ]] || fail "the public endpoint enters through the master's machine; give the cluster a worker"
+   members_before="$(report_members "${before}")"
+   nodes_before="$(jq -c '[.machineCount, .brainCount, (.nodes[] | [.index, .role, .pid])]' "${provider_manifest}")"
+   echo "MACHINE_REMOVAL_BASELINE mode=${remove_master_machine} machine=${index} uuid=${master} machines=$(wc -l <<< "${members_before}")"
+
+   if [[ "${remove_master_machine}" == refused ]]
+   then
+      # A machine that nobody knows is refused before anything is sent.
+      if remove_test_machine 0xdead "${output}"; then fail "an unknown machine was removed"; fi
+      rg -q '^removeTestClusterMachine success=0 .*no machine of this test cluster has that UUID' "${output}" ||
+         { sed -n '1,80p' "${output}" >&2; fail "an unknown machine was not refused by name"; }
+      if remove_test_machine "${master}" "${output}"; then fail "the removal succeeded with too few healthy Brains"; fi
+      rg -q "^removeTestClusterMachine success=0 .*the request removes the current master's machine, but only [0-9]+ of the [0-9]+ Brains that stay can take over" "${output}" ||
+         { sed -n '1,120p' "${output}" >&2; fail "the removal was not refused for its missing majority"; }
+      # Longer than the delay after which an accepted hand-over would move the role.
+      sleep 3
+      cluster_report "${after}" || fail "could not report the cluster after the refusal"
+      [[ "$(master_uuid_from_report "${after}")" == "${master}" ]] || fail "the refused removal moved the master role"
+      [[ "$(report_members "${after}")" == "${members_before}" ]] || fail "the refused removal changed the members"
+      [[ "$(jq -c '[.machineCount, .brainCount, (.nodes[] | [.index, .role, .pid])]' "${provider_manifest}")" == "${nodes_before}" ]] ||
+         fail "the refused removal changed the fake machines"
+      probe_until_ready 1 || fail "the application stopped answering after the refused removal"
+      echo "MACHINE_REMOVAL_ASSERT success mode=refused master=${master} members=$(wc -l <<< "${members_before}")"
+      return 0
+   fi
+
+   probe_until_ready 1 || fail "the application did not answer before the removal"
+   start_removal_traffic
+   if [[ "${remove_master_machine}" == master-killed ]]
+   then
+      kill_master_during_removal "${master}" "${index}"
+   fi
+   remove_test_machine "${master}" "${output}" || status=$?
+   if [[ "${status}" -ne 0 ]] || ! rg -q "^removeTestClusterMachine success=1 .* machineUUID=${master} machineIndex=${index} " "${output}"
+   then
+      sed -n '1,200p' "${output}" >&2
+      cluster_report "${tmpdir}/removal-failed-cluster.log" || true
+      fail "Mothership could not remove the master's machine"
+   fi
+   rg '^removeTestClusterMachine ' "${output}"
+   if [[ "${remove_master_machine}" == hands-over ]]
+   then
+      grep -Fq "${removal_repeat_line}" "${output}" || fail "Mothership did not repeat the removal after the hand-over"
+   fi
+   wait_removed_from_report "${master}" "$((machines - 1))" "${after}" ||
+      { sed -n '1,240p' "${after}" >&2; fail "the removed machine is still part of the cluster"; }
+   [[ "$(report_members "${after}")" == "$(grep -v "^${master} " <<< "${members_before}")" ]] ||
+      fail "the removal changed a machine other than the one it names"
+   grep -q "^$(master_uuid_from_report "${after}") brain$" <<< "${members_before}" || fail "the new master was no Brain of the cluster"
+   jq -e --argjson index "${index}" --argjson machines "$((machines - 1))" --argjson brains "$((brains - 1))" \
+      '.machineCount == $machines and .brainCount == $brains and (.nodes | length) == $machines and all(.nodes[]; .index != $index)' \
+      "${provider_manifest}" >/dev/null || fail "the provider still runs the removed machine"
+   # Repeating a finished removal succeeds and changes nothing.
+   remove_test_machine "${master}" "${tmpdir}/remove-machine-again.log" ||
+      { sed -n '1,120p' "${tmpdir}/remove-machine-again.log" >&2; fail "repeating the finished removal failed"; }
+   machines=$((machines - 1))
+   brains=$((brains - 1))
+   assert_removal_traffic
+   wait_cluster_healthy || fail "the machines that stay are not healthy after the removal"
+
+   deploy_one after_removal "${after_removal_plan_json}" "${after_removal_container_zstd}" 1 ""
+   local deploy_report_application="${resolved_application}" deploy_report_version_id="${deploy_assigned_version}"
+   local deploy_report_version_min=0 deploy_report_deployment= deploy_report_state=DeploymentState::running
+   local deploy_report_min_healthy=2 deploy_report_final_healthy_min=2 deploy_report_min_target=2
+   local deploy_report_max_healthy_min=0 deploy_report_max_target_min=0
+   if ! wait_application_report after-removal
+   then
+      cluster_report "${tmpdir}/after-removal-cluster.log" || true
+      fail "a deployment after the removal did not run"
+   fi
+   echo "MACHINE_REMOVAL_ASSERT success mode=${remove_master_machine} removed=${master} master=$(master_uuid_from_report "${after}") machines=${machines} brains=${brains}"
+}
+
+if [[ -n "${remove_master_machine}" ]]
+then
+   run_master_machine_removal
+fi
+
+# Clients of the public endpoint while a fault is on (--public-traffic-fault).
+# Mothership deploys and injects the fault; this only reads reports, the
+# machines' logs and the provider's record of its faults.
+#
+#   master-crash               the master's machine is lost for good
+#   worker-link                a worker's link is down for so long that its
+#                              control stream ends, and comes back
+#   drain-router-restart       a rolling update plans its drain while another
+#                              machine is down, which then comes back empty
+#   kill-during-master-change  a container's process is killed, and the master
+#                              crashes before the next process is ready
+#
+# "Lasting" clients keep their connection to one named container: each asks
+# `member` and drops a connection that another container answers. "Fresh"
+# clients never get the reply they ask for, so every request opens a new
+# connection, and any container's reply counts as served.
+#
+# The design promises that a master change, a reconnecting Neuron and a router
+# that comes back take nothing out of forwarding. So the allowed outage is
+# none: no lasting connection may break and no new one may fail. The request
+# timeout of 1000 ms is the resolution of that statement.
+traffic_request_ms=1000
+traffic_interval_ms=200
+traffic_never_answered=no-container-answers-this
+# The matrix starts another cluster when a run never reached the situation
+# that its case is about.
+traffic_not_reached="public traffic case not reached:"
+
+traffic_clock_ms()
+{
+   python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+}
+
+# A container's hexadecimal UUID as the test container names itself.
+traffic_member()
+{
+   python3 -c 'import sys; print(f"member {int(sys.argv[1], 16)}@{sys.argv[2]}")' "$1" "$2"
+}
+
+traffic_names=""
+start_traffic()
+{
+   local name="$1" expect="$2" requests="$3"
+   mothership_locked_retry "${tmpdir}/traffic-${name}.log" "${mothership_bin}" probeTestClusterTraffic "${cluster_name}" \
+      "${upgrade_public_address}" "${deploy_ping_port}" member "${expect}" "${traffic_request_ms}" 0 4 "${requests}" "${traffic_interval_ms}" &
+   printf -v "traffic_pid_${name}" '%s' "$!"
+   printf -v "traffic_requests_${name}" '%s' "${requests}"
+   traffic_names="${traffic_names} ${name}"
+}
+
+# The probe reports once it is over, so it should cover all that is judged.
+# Clients that ended first are judged for as long as they ran.
+traffic_ended_first=""
+finish_traffic()
+{
+   local name pid
+   for name in ${traffic_names}
+   do
+      pid="traffic_pid_${name}"
+      prodigy_test_signal 0 "${!pid}" >/dev/null 2>&1 || traffic_ended_first="${traffic_ended_first} ${name}"
+   done
+   for name in ${traffic_names}
+   do
+      pid="traffic_pid_${name}"
+      wait "${!pid}" || true
+   done
+}
+
+# After every judgement: what the clients saw was served, but the cluster took
+# longer than they did, so the rest of the situation went unobserved.
+require_traffic_to_the_end()
+{
+   [[ -z "${traffic_ended_first}" ]] ||
+      fail "${traffic_not_reached} the client traffic ended before the observation did:${traffic_ended_first}"
+}
+
+# judge_traffic NAME lasting|fresh|returned FROM_MS TO_MS CLIENTS
+#   lasting   that many clients had a connection at FROM and kept it to TO
+#   fresh     every new connection between FROM and TO was served
+#   returned  every client got a connection after FROM and kept it to TO
+judge_traffic()
+{
+   local name="$1" kind="$2" from="$3" to="$4" clients="$5" requests="traffic_requests_$1" status=0
+   python3 - "${tmpdir}/traffic-${name}.log" "${name}" "${kind}" "${from}" "${to}" "${clients}" "$((4 * ${!requests}))" <<'JUDGE_TRAFFIC' || status=$?
+import json, sys
+log, name, kind = sys.argv[1:4]
+start, end, needed, expected = int(sys.argv[4]) * 1_000_000, int(sys.argv[5]) * 1_000_000, int(sys.argv[6]), int(sys.argv[7])
+requests = []
+for line in open(log, errors='replace'):
+    line = line.strip()
+    if line.startswith('{'):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get('type') == 'request':
+            requests.append(item)
+requests.sort(key=lambda r: (r['client'], r['sequence']))
+failed, judged, reached, first_ms = [], [], 0, None
+if kind == 'fresh':
+    judged = [r for r in requests if r['startNs'] >= start and r['scheduledNs'] <= end]
+    failed = [r for r in judged if r['outcome'] != 'unexpected']
+    reached = len({r['client'] for r in judged})
+else:
+    for client in sorted({r['client'] for r in requests}):
+        mine = [r for r in requests if r['client'] == client]
+        before = [r for r in mine if r['endNs'] <= start]
+        after = [r for r in mine if r['endNs'] > start and r['scheduledNs'] <= end]
+        if kind == 'returned':
+            back = next((i for i, r in enumerate(after) if r['success'] and r['startNs'] > start), None)
+            if back is None: continue
+            first = (after[back]['endNs'] - start) // 1_000_000
+            first_ms = first if first_ms is None else min(first_ms, first)
+            after, connection = after[back:], after[back]['connection']
+        else:
+            if not before or not before[-1]['success'] or not after: continue
+            connection = before[-1]['connection']
+        reached += 1
+        judged += after
+        failed += [r for r in after if not r['success'] or r['connection'] != connection]
+outcomes = {}
+for r in failed:
+    outcomes[r['outcome']] = outcomes.get(r['outcome'], 0) + 1
+longest = max((r['endNs'] - r['startNs'] for r in judged), default=0) // 1_000_000
+print(f"PUBLIC_TRAFFIC name={name} kind={kind} clients={reached} requests={len(judged)} failed={len(failed)} "
+      f"firstFailureMs={(min(r['startNs'] for r in failed) - start) // 1_000_000 if failed else None} longestAnswerMs={longest} "
+      f"firstReturnMs={first_ms} outcomes={json.dumps(outcomes, sort_keys=True, separators=(',', ':'))}")
+if len(requests) != expected: sys.exit(4)
+if reached < needed: sys.exit(3)
+sys.exit(1 if failed else 0)
+JUDGE_TRAFFIC
+   case "${status}" in
+      0) return 0 ;;
+      3) [[ "${kind}" != returned ]] || fail "the ${name} clients: a new connection never reached the restarted container"
+         fail "${traffic_not_reached} fewer than ${clients} ${name} clients had a connection at the fault" ;;
+      1) case "${kind}" in
+            fresh) fail "the ${name} clients: a new connection was not served" ;;
+            lasting) fail "the ${name} clients: an established connection broke" ;;
+            returned) fail "the ${name} clients: a new connection to the restarted container broke" ;;
+         esac ;;
+   esac
+   tail -n 3 "${tmpdir}/traffic-${name}.log" >&2
+   fail "the ${name} client traffic has no complete result"
+}
+
+# When the provider last recorded a fault, on the clients' clock.
+fault_event_ms()
+{
+   local recorded
+   recorded="$(sed -n -E "s/^fault-$1( .*)? monotonicMs=([0-9]+)\$/\\2/p" "${workspace_root}/fault-events.log" | tail -n 1)"
+   [[ "${recorded}" =~ ^[0-9]+$ ]] || return 1
+   python3 -c 'import sys, time
+boot = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
+print(int(sys.argv[1]) - (time.clock_gettime_ns(boot) - time.monotonic_ns()) // 1_000_000)' "${recorded}"
+}
+
+inject_fault()
+{
+   "${mothership_bin}" faultTestCluster "${cluster_name}" "$@" >"${tmpdir}/traffic-fault.log" 2>&1
+}
+
+# Until another Brain leads and every machine but `lost` (0: none) is ready.
+wait_ready_without()
+{
+   local lost="$1" old_master="$2" report="${tmpdir}/traffic-after.log" attempt
+   for attempt in $(seq 1 300)
+   do
+      if cluster_report "${report}" &&
+         traffic_machines "${report}" | awk -v lost="${lost}" -v old="${old_master}" -v machines="${machines}" '
+            $1 == lost { next }
+            $4 == 1 { master = $1 }
+            $5 == 1 { ready++ }
+            END { exit(master && master != old && ready == machines - (lost > 0) ? 0 : 1) }'
+      then
+         return 0
+      fi
+      sleep 0.2
+   done
+   sed -n '1,240p' "${report}" >&2
+   return 1
+}
+
+# How often the Brains said that this machine's control stream was reset.
+neuron_stream_resets()
+{
+   rogue_machine_logs 2>/dev/null | grep -c "brain neuron stream reset .* machine=$1 " || true
+}
+
+run_traffic_master_crash()
+{
+   local layout="$1" deployment="$2" master="$3" container crashed ended
+   ! awk -v master="${master}" '$1 == master && $6 != "-" { found = 1 } END { exit(found ? 0 : 1) }' <<< "${layout}" ||
+      fail "${traffic_not_reached} the master's machine hosts an instance"
+   # Away from the ingress machine, so the connection crosses two routers.
+   container="$(awk -v ingress="${public_ingress_index}" '$6 != "-" { split($6, c, ","); print ($1 == ingress), c[1] }' <<< "${layout}" | sort | awk 'NR == 1 { print $2 }')"
+   [[ -n "${container}" ]] || fail "no container to connect to"
+   start_traffic lasting "$(traffic_member "${container}" "${deployment}")" 600
+   start_traffic fresh "${traffic_never_answered}" 600
+   sleep 10
+   inject_fault crash "${master}" 0 0 0 0 || { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not crash the master"; }
+   crashed="$(fault_event_ms "crash .*machine=${master}")" || fail "the provider recorded no crash of the master"
+   wait_ready_without "${master}" "${master}" || fail "no other Brain leads all the machines that stay after the crash"
+   # Beyond the 30 s after which the new master gives up the lost machine.
+   sleep 35
+   ended="$(traffic_clock_ms)"
+   finish_traffic
+   judge_traffic lasting lasting "${crashed}" "${ended}" 4
+   judge_traffic fresh fresh "${crashed}" "${ended}" 4
+   require_traffic_to_the_end
+   echo "PUBLIC_TRAFFIC_ASSERT success fault=master-crash machine=${master} newMaster=$(traffic_machines "${tmpdir}/traffic-after.log" | awk '$4 == 1 { print $1 }')"
+}
+
+run_traffic_worker_link()
+{
+   local layout="$1" deployment="$2" master="$3" worker uuid container elsewhere stream resets down up polled renewed= attempt ended
+   read -r worker uuid container < <(awk -v ingress="${public_ingress_index}" \
+      '$2 == "worker" && $1 != ingress && $6 != "-" { split($6, c, ","); print $1, $3, c[1]; exit }' <<< "${layout}") ||
+      fail "${traffic_not_reached} no worker but the ingress machine hosts an instance"
+   elsewhere="$(awk -v worker="${worker}" '$1 != worker && $6 != "-" { split($6, c, ","); print c[1]; exit }' <<< "${layout}")"
+   [[ -n "${elsewhere}" ]] || fail "only the faulted worker hosts an instance"
+   stream="$(python3 -c 'import sys; print(int(sys.argv[1], 16) & (2 ** 64 - 1))' "${uuid}")"
+   start_traffic elsewhere "$(traffic_member "${elsewhere}" "${deployment}")" 750
+   start_traffic worker "$(traffic_member "${container}" "${deployment}")" 750
+   start_traffic fresh "${traffic_never_answered}" 750
+   sleep 12
+   resets="$(neuron_stream_resets "${stream}")"
+   # A Neuron ends a silent control stream after 30 s. A shorter fault leaves
+   # the stream as it was, and nothing reconnects. After 40 s of silence the
+   # master may take the machine for lost and move its container.
+   inject_fault link "${worker}" 36000 0 0 0 || { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not take the worker's link down"; }
+   down="$(fault_event_ms "link .*link=vp${worker} state=down .*")" && up="$(fault_event_ms "link .*link=vp${worker} state=up .*")" ||
+      fail "the provider recorded no link fault of the worker"
+   # The master finds the dead stream when it next writes or probes. Clients of the
+   # worker's own container come back first; then a log request, which goes to
+   # every Neuron, makes it write.
+   polled="$(traffic_clock_ms)"
+   for attempt in $(seq 1 200)
+   do
+      if [[ "$(neuron_stream_resets "${stream}")" -gt "${resets}" ]]; then renewed="${polled}"; break; fi
+      polled="$(traffic_clock_ms)"
+      if [[ "${attempt}" == 50 ]]; then container_logs "${resolved_application}" "${tmpdir}/traffic-container-logs.log" & fi
+      sleep 0.2
+   done
+   [[ -n "${renewed}" ]] || fail "${traffic_not_reached} the worker's control stream outlived the link fault"
+   wait_ready_without 0 0 || fail "the worker did not come back after its link did"
+   sleep 15
+   ended="$(traffic_clock_ms)"
+   finish_traffic
+   judge_traffic elsewhere lasting "${down}" "${ended}" 4
+   judge_traffic worker lasting "${renewed}" "${ended}" 1
+   # New connections may need the worker until its link is up and its address
+   # and neighbour checks are over.
+   judge_traffic fresh fresh "$((up + 5000))" "${ended}" 4
+   require_traffic_to_the_end
+   echo "PUBLIC_TRAFFIC_ASSERT success fault=worker-link machine=${worker} streamRenewedAfterMs=$((renewed - up))"
+}
+
+run_traffic_drain_router_restart()
+{
+   local deployment="$2" master="$3" old="${deploy_assigned_version_primary}" application="${resolved_application}"
+   local report="${tmpdir}/traffic-application.log" block="${tmpdir}/traffic-deployment.log" logs="${tmpdir}/traffic-machines.log"
+   local began canary router fault_pid drained=0 attempt returned ended retired=0 state=
+   local deploy_report_version_id=0 deploy_report_version_min=0
+   start_traffic fresh "${traffic_never_answered}" 1000
+   sleep 2
+   began="$(traffic_clock_ms)"
+   deploy_one traffic_successor "${traffic_successor_plan_json}" "${traffic_successor_container_zstd}" 1 ""
+   [[ "${deploy_assigned_version}" != "${old}" ]] || fail "the successor has the version it replaces"
+   deploy_report_version_id="${deploy_assigned_version}"
+   for attempt in $(seq 1 120)
+   do
+      if application_report "${application}" "${report}" && select_deployment_block "${report}" "${block}" &&
+         [[ "$(block_scalar nHealthyCanary "${block}")" -ge 1 ]]; then break; fi
+      [[ "${attempt}" != 120 ]] || fail "the successor's canary never became healthy"
+      sleep 0.5
+   done
+   canary="$(traffic_clock_ms)"
+   cluster_report "${tmpdir}/traffic-canary.log" || fail "could not report the cluster while the canary runs"
+   router="$(traffic_machines "${tmpdir}/traffic-canary.log" | awk -v ingress="${public_ingress_index}" '$2 == "worker" && $1 != ingress && $6 == "-" { print $1; exit }')"
+   [[ -n "${router}" ]] || fail "${traffic_not_reached} every worker hosts an instance"
+   # The canary must live for a minute, then the old instance is drained. The
+   # router is down from 50 s to 68 s, and back before the 30 s after which the
+   # master would stop waiting for it.
+   while [[ "$(traffic_clock_ms)" -lt $((canary + 50000)) ]]; do sleep 0.2; done
+   inject_fault crash "${router}" 18000 0 0 0 &
+   fault_pid=$!
+   while prodigy_test_signal 0 "${fault_pid}" >/dev/null 2>&1
+   do
+      rogue_machine_logs >"${logs}" 2>/dev/null || true
+      if grep -q "brain planned stop drains deploymentID=${deployment} " "${logs}"; then drained=1; fi
+      sleep 0.2
+   done
+   wait "${fault_pid}" || { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not crash and return the router"; }
+   returned="$(traffic_clock_ms)"
+   # A router that refuses the drain holds it for 60 s, until its stream is
+   # renewed, and at worst to the hard end at 120 s. One that confirms it does
+   # so as soon as its Neuron is back; the old process then has 15 s to stop.
+   while [[ "$(traffic_clock_ms)" -lt $((returned + 45000)) ]]
+   do
+      if application_report "${application}" "${report}" && ! grep -q "^[[:space:]]*versionID: ${old}\$" "${report}" &&
+         select_deployment_block "${report}" "${block}"
+      then
+         state="$(sed -n -E 's/^[[:space:]]*state: (DeploymentState::[a-zA-Z]+).*/\1/p' "${block}" | head -n 1)"
+         if [[ "${state}" == DeploymentState::running && "$(block_scalar nHealthy "${block}")" -ge 1 ]]; then retired=1; break; fi
+      fi
+      sleep 0.5
+   done
+   ended="$(traffic_clock_ms)"
+   rogue_machine_logs >"${logs}" 2>/dev/null || true
+   grep -E "brain (planned stop|replacement)[^:]* deploymentID=${deployment}[ :]" "${logs}" | sed 's/^/PUBLIC_TRAFFIC_DRAIN /' || true
+   ! grep -q "brain planned stop without drain deploymentID=${deployment} " "${logs}" || fail "the old instance was stopped without a drain"
+   [[ "${drained}" == 1 ]] || fail "${traffic_not_reached} no drain began while the router was down"
+   ! grep -Eq "brain replacement TCP drain router withdrawal timed out containerUUID=[0-9]+ deploymentID=${deployment} " "${logs}" ||
+      fail "a router left the drain unconfirmed until its stream was renewed"
+   ! grep -Eq "brain replacement drain containerUUID=[0-9]+ deploymentID=${deployment}: .*(at the bound|stopped immediately)" "${logs}" ||
+      fail "the old instance ran into the drain's hard end"
+   [[ "${retired}" == 1 ]] || { sed -n '1,200p' "${report}" >&2; fail "the old instance was not retired within 45 s of the router's return"; }
+   wait_ready_without 0 0 || fail "the router did not come back"
+   finish_traffic
+   judge_traffic fresh fresh "${began}" "${ended}" 4
+   require_traffic_to_the_end
+   echo "PUBLIC_TRAFFIC_ASSERT success fault=drain-router-restart machine=${router} retiredAfterReturnMs=$((ended - returned))"
+}
+
+run_traffic_kill_during_master_change()
+{
+   local layout="$1" deployment="$2" master="$3" container killed connected ended
+   # On the ingress machine: its own Switchboard selects the process.
+   container="$(awk -v ingress="${public_ingress_index}" '$1 == ingress && $6 != "-" { split($6, c, ","); print c[1] }' <<< "${layout}")"
+   [[ -n "${container}" ]] || fail "the ingress machine hosts no instance"
+   start_traffic restarted "$(traffic_member "${container}" "${deployment}")" 600
+   sleep 10
+   # Mothership needs the master to name the container, so the kill comes
+   # first. The next process needs 30 s to be ready, longer than the change.
+   inject_fault kill "${public_ingress_index}" "0x${container#0x}" KILL && grep -q "^faultKill success=1 .* exited=1 " "${tmpdir}/traffic-fault.log" ||
+      { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not kill the container's process"; }
+   killed="$(traffic_clock_ms)"
+   inject_fault crash "${master}" 0 0 0 0 || { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not crash the master"; }
+   wait_ready_without "${master}" "${master}" || fail "no other Brain leads all the machines that stay after the crash"
+   connected="$(traffic_clock_ms)"
+   while [[ "$(traffic_clock_ms)" -lt $((killed + 80000)) ]]; do sleep 0.5; done
+   ended="$(traffic_clock_ms)"
+   finish_traffic
+   judge_traffic restarted returned "${killed}" "${ended}" 4 | tee "${tmpdir}/traffic-returned.log" || exit 1
+   [[ "$(sed -n -E 's/.* firstReturnMs=([0-9]+) .*/\1/p' "${tmpdir}/traffic-returned.log")" -gt $((connected - killed)) ]] ||
+      fail "${traffic_not_reached} the new process served before the new master had connected"
+   require_traffic_to_the_end
+   echo "PUBLIC_TRAFFIC_ASSERT success fault=kill-during-master-change container=${container} masterReadyMs=$((connected - killed))"
+}
+
+run_public_traffic_fault()
+{
+   local report="${tmpdir}/traffic-before.log" layout master deployment
+   cluster_report "${report}" || fail "could not report the cluster before the fault"
+   layout="$(traffic_machines "${report}")"
+   master="$(awk '$4 == 1 { print $1; exit }' <<< "${layout}")"
+   [[ -n "${master}" ]] || fail "no master before the fault"
+   [[ "${master}" != "${public_ingress_index}" ]] || fail "the public endpoint enters through the master's machine; give the cluster a worker"
+   [[ "${resolved_application_id}" =~ ^[0-9]+$ && "${deploy_assigned_version_primary}" =~ ^[0-9]+$ ]] || fail "the application has no assigned identity"
+   deployment="$(((resolved_application_id << 48) | deploy_assigned_version_primary))"
+   sed 's/^/PUBLIC_TRAFFIC_LAYOUT /' <<< "${layout}"
+   echo "PUBLIC_TRAFFIC_BASELINE fault=${public_traffic_fault} master=${master} ingress=${public_ingress_index} deployment=${deployment}"
+   "run_traffic_${public_traffic_fault//-/_}" "${layout}" "${deployment}" "${master}"
+}
+
+if [[ -n "${public_traffic_fault}" ]]
+then
+   run_public_traffic_fault
+fi
+
+# What becomes of the data of stateful members that served, ended and cannot
+# start again on their machines (--stateful-copies). The master replaces them.
+#   one-lost       the group is whole again, so the master deletes the data
+#   majority-lost  two of three are lost together, so the data stays, and only
+#                  the explicit word lets an operator delete it
+# The line about the data of this container, or nothing.
+stateful_copy()
+{
+   grep -E "(^|[[:space:]])statefulCopy container=$2 " "$1" | tail -n 1 || true
+}
+
+# wait_stateful_copy CONTAINER gone|PATTERN SECONDS
+wait_stateful_copy()
+{
+   local container="$1" wanted="$2" seconds="$3" report="${tmpdir}/stateful-copies.log" attempt line
+   for ((attempt = 0; attempt < seconds; ++attempt))
+   do
+      if cluster_report "${report}" && ! grep -q '^statefulCopies unavailable' "${report}"
+      then
+         line="$(stateful_copy "${report}" "${container}")"
+         if [[ "${wanted}" == gone ]]
+         then
+            [[ -n "${line}" ]] || return 0
+         elif [[ -n "${line}" ]] && grep -Eq "${wanted}" <<< "${line}"
+         then
+            echo "STATEFUL_COPY ${line#"${line%%[![:space:]]*}"}"
+            return 0
+         fi
+      fi
+      sleep 1
+   done
+   sed -n '1,240p' "${report}" >&2
+   return 1
+}
+
+run_stateful_copies()
+{
+   local report="${tmpdir}/stateful-copies-before.log" lost=1 members containers container index decimal
+   [[ "${stateful_copies}" == one-lost ]] || lost=2
+   cluster_report "${report}" || fail "could not report the cluster before the fault"
+   members="$(traffic_machines "${report}" | awk '$6 != "-" { split($6, c, ","); print $1, c[1] }' | sort -n | awk -v lost="${lost}" 'NR <= lost')"
+   [[ "$(grep -c . <<< "${members}")" -eq "${lost}" ]] || fail "the cluster does not run enough members"
+   containers="$(awk '{ print $2 }' <<< "${members}" | paste -sd, -)"
+   echo "STATEFUL_COPIES_BASELINE mode=${stateful_copies} machines=$(awk '{ print $1 }' <<< "${members}" | paste -sd, -) containers=${containers}"
+   # The test program does not start twice on the same storage, and needs 20 s
+   # to be ready, so no replacement serves before every kill is done.
+   while read -r index container
+   do
+      inject_fault kill "${index}" "0x${container#0x}" KILL </dev/null && grep -q "^faultKill success=1 .* exited=1 " "${tmpdir}/traffic-fault.log" ||
+         { cat "${tmpdir}/traffic-fault.log" >&2; fail "Mothership could not kill the member's process"; }
+   done <<< "${members}"
+   for container in ${containers//,/ }
+   do
+      wait_stateful_copy "${container}" ' state=kept ' 60 || fail "the data of ${container} is not listed after its member ended"
+   done
+   if [[ "${stateful_copies}" == one-lost ]]
+   then
+      wait_stateful_copy "${containers}" gone 180 || fail "the data stays although its shard group is whole"
+      decimal="$(python3 -c 'import sys; print(int(sys.argv[1], 16))' "${containers}")"
+      grep -q "neuron deletes the stateful copy uuid=${decimal} " <(rogue_machine_logs) || fail "no machine deleted the data that the master named"
+      wait_application_report stateful-copies || fail "the application is not whole again"
+   else
+      for container in ${containers//,/ }
+      do
+         wait_stateful_copy "${container}" ' state=kept .*lost a majority' 180 || fail "the data of ${container} is not kept after a majority was lost"
+      done
+      # Longer than the master waits before it asks a machine again.
+      sleep 90
+      for container in ${containers//,/ }
+      do
+         wait_stateful_copy "${container}" ' state=kept .*lost a majority' 30 || fail "the data of ${container} did not stay"
+      done
+      container="${containers%%,*}"
+      delete_stateful_copy "${report}" "${container}" && fail "the last copy was deleted without the explicit word"
+      grep -q 'may be the last copy' "${tmpdir}/delete-copy.log" || { cat "${tmpdir}/delete-copy.log" >&2; fail "the refusal does not say that this may be the last copy"; }
+      delete_stateful_copy "${report}" "${container}" acceptLastCopy || { cat "${tmpdir}/delete-copy.log" >&2; fail "the operator could not delete the copy"; }
+      wait_stateful_copy "${container}" gone 60 || fail "the deleted copy is still listed"
+      wait_stateful_copy "${containers##*,}" ' state=kept ' 30 || fail "deleting one copy took the other too"
+   fi
+   echo "STATEFUL_COPIES_ASSERT success mode=${stateful_copies} containers=${containers}"
+}
+
+# delete_stateful_copy REPORT CONTAINER [WORD], on the machine that had it.
+delete_stateful_copy()
+{
+   local machine
+   machine="$(traffic_machines "$1" | awk -v container="$2" '{ n = split($6, c, ","); for (i = 1; i <= n; i++) if (c[i] == container) print $3 }')"
+   timeout 60s "${mothership_bin}" deleteStatefulCopy "${cluster_name}" "${machine}" "$2" ${3:+"$3"} >"${tmpdir}/delete-copy.log" 2>&1
+}
+
+if [[ -n "${stateful_copies}" ]]
+then
+   run_stateful_copies
 fi
 
 if [[ -n "${deploy_mesh_mode}" ]]

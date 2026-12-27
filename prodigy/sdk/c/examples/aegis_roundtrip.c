@@ -43,6 +43,9 @@ int main(void)
       0x00,
       0x01,
   };
+  /* Fixed only to make this example repeatable. A nonce must never be used
+   * twice with one secret: real code calls prodigy_aegis_encrypt, which draws
+   * a random one for each frame. */
   static const uint8_t nonce_bytes[16] = {
       0x80,
       0x81,

@@ -271,6 +271,14 @@ static bool extractConfirmMachineGoneRequest(uint8_t *cursor, uint8_t *terminal,
          BitseryEngine::deserializeSafe(bytes, request) && prodigyConfirmMachineGoneRequestValid(request);
 }
 
+static bool extractStatefulCopiesRequest(uint8_t *cursor, uint8_t *terminal, StatefulCopies& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= StatefulCopies::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyStatefulCopiesRequestValid(request);
+}
+
 static bool extractMachinesLeaveRequest(uint8_t *cursor, uint8_t *terminal, ProdigyMachinesLeave& request)
 {
   String bytes = {};
@@ -347,6 +355,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       {
         ConfirmMachineGone request = {};
         return extractConfirmMachineGoneRequest(cursor, terminal, request);
+      }
+    case MothershipTopic::statefulCopies:
+      {
+        StatefulCopies request = {};
+        return extractStatefulCopiesRequest(cursor, terminal, request);
       }
     case MothershipTopic::drainMachines:
       {
@@ -1151,6 +1164,10 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         }
         return (cursor == terminal);
       }
+    case NeuronTopic::statefulCopies:
+      {
+        return consumeVariable(cursor, terminal) && cursor == terminal;
+      }
     case NeuronTopic::containerHealthy:
     case NeuronTopic::containerRuntimeReady:
     case NeuronTopic::killContainer:
@@ -1681,12 +1698,11 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::killContainer:
       {
+        // containerUUID(16), then optionally keepStorage(1)
         uint128_t containerUUID = 0;
-        if (extractFixed(cursor, terminal, containerUUID) == false)
-        {
-          return false;
-        }
-        return (cursor == terminal);
+        uint8_t keepStorage = 0;
+        return extractFixed(cursor, terminal, containerUUID) &&
+               (cursor == terminal || (extractFixed(cursor, terminal, keepStorage) && keepStorage == 1 && cursor == terminal));
       }
     case NeuronTopic::containerLaunched:
       {
@@ -1821,7 +1837,20 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::openSwitchboardWormholes:
       {
+        // operation{4}, then optionally containerUUID(16)
+        uint128_t containerUUID = 0;
+        return consumeVariable(cursor, terminal) &&
+               (cursor == terminal || (extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && cursor == terminal));
+      }
+    case NeuronTopic::statefulCopies:
+      {
         return consumeVariable(cursor, terminal) && cursor == terminal;
+      }
+    case NeuronTopic::switchboardReplay:
+      {
+        uint8_t step = 0;
+        return extractFixed(cursor, terminal, step) && step <= uint8_t(SwitchboardReplayStep::end) &&
+               consumeVariable(cursor, terminal) && cursor == terminal;
       }
     case NeuronTopic::refreshContainerWormholes:
     case NeuronTopic::refreshContainerCredentials:

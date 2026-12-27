@@ -42,6 +42,7 @@ static inline bool prodigyFleetEntryKindValid(ProdigyFleetEntryKind kind)
 
 // The signed bytes of an entry.
 struct ProdigyFleetEntry {
+  // To raise it: "Formats that clusters of a fleet share" in AGENTS.md.
   static constexpr uint32_t currentVersion = 1;
   static constexpr uint32_t maximumPayloadBytes = 2u << 20;
 

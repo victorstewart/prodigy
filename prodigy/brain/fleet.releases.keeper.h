@@ -92,6 +92,9 @@ public:
   // Where a deployment of this cluster stores the image on this Brain, if one
   // does.
   virtual bool deployedImage(const String& sha256, uint64_t bytes, String& path) = 0;
+  // Whether that deployment would still have the image if the master were lost
+  // now. Until then the kept copy, which every Brain has, must stay.
+  virtual bool deployedImageOutlivesMaster(const String& sha256, uint64_t bytes) = 0;
 };
 
 class ProdigyFleetReleaseKeeper {
@@ -652,7 +655,7 @@ public:
   }
 
   // The master drops the images that no release of the catalogue needs, and
-  // those that a deployment stores by now. The followers do as it does.
+  // those that a deployment stores for good by now. The followers do as it does.
   void keepOnlyImages(const Vector<String>& needed)
   {
     Vector<String> dropped;
@@ -660,8 +663,7 @@ public:
     {
       bool keep = false;
       for (const String& sha256 : needed) keep = keep || sha256.equals(images[index].sha256);
-      String path = {};
-      if (keep && !host.deployedImage(images[index].sha256, images[index].bytes, path))
+      if (keep && !host.deployedImageOutlivesMaster(images[index].sha256, images[index].bytes))
       {
         ++index;
         continue;

@@ -11,6 +11,14 @@ Choose the provider-specific runbook:
 
 Runbooks cover prerequisite permissions, create operations, health checks, cleanup, and residual-resource verification. See [IaaS adapters](../iaas-adapters.md) for responsibility boundaries and [Security](../security.md) for credentials and bootstrap identity.
 
+## Before you create a cluster
+
+Link a vault with `mothership configureSecretStore <vault>`. Mothership's cluster
+keys and credentials otherwise exist only on the machine that runs it. If you
+lose that machine, you may lose control of your clusters and their data.
+Mothership warns until a vault is linked. See
+[Security](../security.md#keep-keys-and-credentials-in-1password).
+
 ## Geographic fleets
 
 Use the same durable Mothership registry for every site. At fleet bootstrap,

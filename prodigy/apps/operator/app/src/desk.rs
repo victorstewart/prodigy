@@ -410,9 +410,11 @@ fn rows(text: &str) -> Vec<Row> {
 }
 
 /// Why an operation failed, in its own words.
+/// A warning is never why something failed, wherever it stands.
 fn failure_in(text: &str) -> String {
-    let marked = text.lines().rev().find_map(|line| line.split_once("failure=").map(|(_, why)| why.trim()));
-    let last = || text.lines().rev().map(str::trim).find(|line| !line.is_empty());
+    let lines = || text.lines().rev().map(str::trim).filter(|line| !line.starts_with("warning:"));
+    let marked = lines().find_map(|line| line.split_once("failure=").map(|(_, why)| why.trim()));
+    let last = || lines().find(|line| !line.is_empty());
     marked.filter(|why| !why.is_empty()).or_else(last).unwrap_or("Mothership did not say why.").to_owned()
 }
 
@@ -882,6 +884,9 @@ mod tests {
         assert_eq!(plain_hex("0x00AB"), plain_hex("ab"));
         assert_eq!(failure_in("starting\nx success=0 failure=no such cluster\n"), "no such cluster");
         assert_eq!(failure_in("usage: x\n"), "usage: x");
+        // Whatever Mothership warns about, the real reason is shown.
+        assert_eq!(failure_in("no such command\nwarning: No vault is linked.\n"), "no such command");
+        assert_eq!(failure_in("x success=0 failure=refused\nwarning: copy failure=locked\n"), "refused");
     }
 
     /// A desk whose Mothership is this shell script.

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Kernel regression for the retained-VDC public ingress source policy.
 
-Run only in the verified Linux KVM test guest.  The test creates all network
+Run only in the verified Linux KVM test guest or, on a Mac, in the selected
+Apple Container.  The test creates all network
 namespaces, veth pairs, NAT rules, bpffs pins, and sockets inside private
 network and mount namespaces.
 """
@@ -34,8 +35,8 @@ script = r'''#!/usr/bin/env bash
 set -Eeuo pipefail
 provider="$1"; boundary_elf="$2"; root="$3"
 [[ "${EUID}" -eq 0 ]]
-[[ "$(systemd-detect-virt --vm)" == kvm ]]
-[[ "$(< /run/prodigy-disposable-linux)" == prodigy-disposable-linux-v1 ]]
+[[ "${PRODIGY_DEV_TEST_BOUNDARY:-}" == apple-container ]] ||
+  [[ "$(systemd-detect-virt --vm)" == kvm && "$(< /run/prodigy-disposable-linux)" == prodigy-disposable-linux-v1 ]]
 runtime=42424242
 suffix=42424242
 edge="vdh${suffix}"
@@ -380,6 +381,47 @@ configure_public_ingress_source "${workspace}" '' 198.18.0.2
 crash_after_first_route
 configure_public_ingress_source "${workspace}" '' '' '' '' cleanup
 assert_no_explicit_routes
+assert_policy ''
+
+# The first machine is gone, and the fallback goes to another one. Selecting
+# listeners and the cleanup must still work. A gateway that can be no machine
+# of this datacenter is refused.
+configure_public_ingress_source "${workspace}" '' 198.18.0.2 '' "${pair}"
+ip -n "${parent}" route replace 198.18.0.0/16 via 10.0.0.11 dev vdcbr0 src 10.0.0.1 mtu 1500
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.1,198.18.0.2 "${pair}" "${pair}"
+assert_policy 198.18.0.1,198.18.0.2
+ip -n "${parent}" route replace 198.18.0.0/16 via 10.0.0.9 dev vdcbr0 src 10.0.0.1 mtu 1500
+if configure_public_ingress_source "${workspace}" '' '' '' '' cleanup >"${root}/foreign-fallback" 2>&1; then exit 1; fi
+grep -q 'ingress fallback subnet differs' "${root}/foreign-fallback"
+ip -n "${parent}" route replace 198.18.0.0/16 via 10.0.0.11 dev vdcbr0 src 10.0.0.1 mtu 1500
+configure_public_ingress_source "${workspace}" '' '' '' '' cleanup
+for address in 198.18.0.1 198.18.0.2; do
+  [[ -z "$(ip -n "${parent}" route show exact "${address}/32")" ]]
+done
+assert_policy ''
+
+# faultTestCluster renumber gives the bound machine the counterpart of its
+# address and leads its routes there. The receipt still names the first one.
+configure_public_ingress_source "${workspace}" '' 198.18.0.2 '' "${pair}"
+ip -n "${parent}" addr add 10.1.0.1/24 dev vdcbr0
+ip -n "${worker}" addr del 10.0.0.11/24 dev bond0
+ip -n "${worker}" addr add 10.1.0.11/24 dev bond0
+ip -n "${worker}" route replace default via 10.1.0.1
+for address in 198.18.0.1 198.18.0.2; do
+  ip -n "${parent}" route replace "${address}/32" via 10.1.0.11 dev vdcbr0 src 10.1.0.1 mtu 1500 proto 242
+done
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.1,198.18.0.2 "${pair}" "${pair}"
+assert_policy 198.18.0.1,198.18.0.2
+start_servers 198.18.0.2 443 renumbered "${worker}"
+run_client 198.18.0.2 443 renumbered
+assert_eq "${root}/observed/renumbered.tcp.peer" 203.0.113.2
+configure_public_ingress_source "${workspace}" 198.18.0.1,198.18.0.2 198.18.0.2 "${pair}" ''
+assert_no_routes() { for address in 198.18.0.1 198.18.0.2; do [[ -z "$(ip -n "${parent}" route show exact "${address}/32")" ]]; done; }
+assert_no_routes
+configure_public_ingress_source "${workspace}" 198.18.0.2 198.18.0.2 '' "${pair}"
+ip -n "${parent}" route get 198.18.0.1 | grep -q 'via 10.1.0.11 dev vdcbr0'
+configure_public_ingress_source "${workspace}" '' '' '' '' cleanup
+assert_no_routes
 assert_policy ''
 echo 'public ingress source kernel regression passed'
 '''

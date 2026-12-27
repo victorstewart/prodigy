@@ -663,6 +663,54 @@ then
    exit 0
 fi
 
+# Members that served and cannot start again are replaced on other machines,
+# and their data is still where it was.
+#   stateful_copy_deleted_once_whole         one of three members was lost
+#   stateful_copy_kept_after_majority_loss   two of three were lost together
+run_stateful_copies_case()
+{
+   local case_name="$1" mode="$2"
+   matrix_case_selected "${case_name}" || return 0
+   local prefix="${tmpdir}/${case_name}" log="${tmpdir}/${case_name}.harness.log"
+   write_stateful_plan "${prefix}.plan.json" "${stateful_app_id}" 1 256 64 0 1 false true
+   sed -i 's/"msTilHealthy": 2000,/"msTilHealthy": 45000,/' "${prefix}.plan.json"
+   grep -q '"msTilHealthy": 45000,' "${prefix}.plan.json"
+   build_blob_with_binary "${prefix}.container.zst" "${stateful_app_id}" "$(next_version_id)" "${PINGPONG_BIN}" \
+      $'ENV PINGPONG_START_ONCE=1\nENV PINGPONG_START_DELAY_MS=20000'
+   run_harness_case "${case_name}" 900 \
+      --machines=7 \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      --deploy-skip-probe=1 \
+      --deploy-report-application="${stateful_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-min-healthy=3 \
+      --deploy-report-final-healthy-min=3 \
+      --deploy-report-min-target=3 \
+      --deploy-report-max-target-min=3 \
+      --stateful-copies="${mode}"
+   rg '^(STATEFUL_COP|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${log}" || true
+}
+
+if [[ "${ONLY_CASE}" == stateful_copy_* ]]
+then
+   case "${ONLY_CASE}" in
+      stateful_copy_deleted_once_whole) run_stateful_copies_case "${ONLY_CASE}" one-lost ;;
+      stateful_copy_kept_after_majority_loss) run_stateful_copies_case "${ONLY_CASE}" majority-lost ;;
+      *)
+         echo "FAIL: unknown --only-case ${ONLY_CASE}"
+         exit 2
+         ;;
+   esac
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
 # The Brain master is lost for good. While it stays down, the new master must
 # complete a task, bring up a stateful application, and replace its members
 # with those of the next version. A fault on one Brain of three may hold none
@@ -777,6 +825,351 @@ run_single_holder_case()
 if [[ "${ONLY_CASE}" == stateful_single_holder_kill_and_in_place ]]
 then
    run_single_holder_case
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# The machine the Brain master runs on leaves a live cluster through
+# Mothership's removeTestClusterMachine while clients use an application on the
+# public endpoint. Each case runs only by name (--only-case). The application
+# keeps one instance per machine, so others serve while one machine leaves.
+#
+#   ..._hands_over               the master hands its role to a Brain that
+#                                stays and Mothership repeats the request
+#   ..._refused_without_majority one of the two Brains that would stay is
+#                                down: the request fails and changes nothing
+#   ..._master_killed            the client is stopped during the hand-over
+#                                and the outgoing master crashes; repeating
+#                                the command finishes the removal
+run_master_machine_removal_case()
+{
+   local case_name="$1"
+   matrix_case_selected "${case_name}" || return 0
+   local prefix="${tmpdir}/${case_name}" mode duration=600
+   local -a shape=() removal=()
+   case "${case_name}" in
+      master_machine_removal_hands_over)
+         mode=hands-over
+         shape=(--brains=5 --machines=6)
+         ;;
+      master_machine_removal_refused_without_majority)
+         mode=refused
+         shape=(--brains=3 --machines=4 --fault-mode=crash --fault-targets=follower1 --fault-start=2 --fault-duration=0
+            --post-fault-window=14 --expect-master-available=1 --expect-master-change=0)
+         ;;
+      master_machine_removal_master_killed)
+         mode=master-killed
+         # An unannounced crash is found by its missing heartbeats.
+         shape=(--brains=5 --machines=6 --remove-master-max-outage-ms=15000)
+         ;;
+   esac
+   local instances=4 ratio=0.25
+   if [[ "${mode}" == refused ]]
+   then
+      instances=2
+      ratio=0.5
+   else
+      write_stateless_plan "${prefix}.after.plan.json" "${secondary_app_id}" 2 1 256 64 "1.0" "0.5" 0 1 false true
+      build_blob_with_binary "${prefix}.after.container.zst" "${secondary_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+      removal=(--after-removal-plan-json="${prefix}.after.plan.json" --after-removal-container-zstd="${prefix}.after.container.zst")
+   fi
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" "${instances}" 1 256 64 "1.0" "${ratio}" 0 1 true true
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   run_harness_case "${case_name}" "${duration}" \
+      "${shape[@]}" \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-report-application="${stateless_app}" \
+      --deploy-report-min-healthy="${instances}" \
+      --deploy-report-final-healthy-min="${instances}" \
+      --deploy-report-min-target="${instances}" \
+      --remove-master-machine="${mode}" \
+      ${removal[@]+"${removal[@]}"}
+   rg '^(FAULT_|MACHINE_REMOVAL_|removeTestClusterMachine |MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|CASE_)' "${tmpdir}/${case_name}.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == master_machine_removal_* ]]
+then
+   case "${ONLY_CASE}" in
+      master_machine_removal_hands_over|master_machine_removal_refused_without_majority|master_machine_removal_master_killed) ;;
+      *)
+         echo "FAIL: unknown --only-case ${ONLY_CASE}"
+         exit 2
+         ;;
+   esac
+   run_master_machine_removal_case "${ONLY_CASE}"
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# A machine without a Brain loses its power or its network for good. It closes
+# no connection, so only its silence tells. Its container must move.
+#   worker_goes_silent         the cluster has three Brains
+#   lone_brain_loses_a_worker  it has one, which hears the other machines and so
+#                              knows that it is not cut off itself
+run_worker_goes_silent_case()
+{
+   local case_name="$1" brains=3 prefix="${tmpdir}/$1"
+   matrix_case_selected "${case_name}" || return 0
+   [[ "${case_name}" == worker_goes_silent ]] || brains=1
+   # One copy at most for each machine: with two, the workers beside the one
+   # that serves the public endpoint could all stay empty.
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" 5 1 256 64 "1.0" "0.19" 0 1 true true
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   run_harness_case "${case_name}" 600 \
+      --brains="${brains}" \
+      --machines=6 \
+      --fault-mode=link \
+      --fault-targets=deployed-worker \
+      --fault-start=2 \
+      --fault-duration=0 \
+      --post-fault-window=2 \
+      --expect-loss-noticed-within=100 \
+      --expect-master-available=1 \
+      --expect-master-change=0 \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-ping-after-fault=1 \
+      --deploy-report-application="${stateless_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-after-permanent-fault=1 \
+      --deploy-report-min-healthy=5 \
+      --deploy-report-final-healthy-min=5 \
+      --deploy-report-min-target=5
+   rg '^(FAULT_|POST_FAULT_|DEPLOY_PLACEMENT|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${tmpdir}/${case_name}.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == worker_goes_silent || "${ONLY_CASE}" == lone_brain_loses_a_worker ]]
+then
+   run_worker_goes_silent_case "${ONLY_CASE}"
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# A cluster with one Brain, whose machine loses its network for longer than it
+# takes to give up a silent machine and to retire it. It must take itself for
+# the one that is cut off: every machine and container is still there after.
+run_lone_brain_loses_its_network_case()
+{
+   local prefix="${tmpdir}/lone_brain_loses_its_network"
+   matrix_case_selected lone_brain_loses_its_network || return 0
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" 4 1 256 64 "1.0" "0.25" 0 1 true true
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   run_harness_case lone_brain_loses_its_network 900 \
+      --brains=1 \
+      --machines=4 \
+      --fault-mode=link \
+      --fault-targets=master \
+      --fault-start=2 \
+      --fault-duration=160 \
+      --expect-same-containers=1 \
+      --expect-master-available=1 \
+      --expect-master-change=0 \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-ping-after-fault=1 \
+      --deploy-report-application="${stateless_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-min-healthy=4 \
+      --deploy-report-final-healthy-min=4 \
+      --deploy-report-min-target=4 \
+      --deploy-report-max-crashes-max=0
+   rg '^(FAULT_|POST_FAULT_|DEPLOY_PLACEMENT|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${tmpdir}/lone_brain_loses_its_network.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == lone_brain_loses_its_network ]]
+then
+   run_lone_brain_loses_its_network_case
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# Machines get other addresses while an application serves on the public
+# endpoint. The cluster must record them, and no container may restart. Only a
+# Brain with an AEGIS credential can prove itself from an unrecorded address.
+#   machine_addresses_change_together   a new router renumbers every machine,
+#                                       so no recorded address is left
+#   machine_addresses_change_on_master  only the master's machine moves
+#   machine_addresses_change_on_worker  only a machine without a Brain moves
+run_machine_addresses_case()
+{
+   local case_name="$1" targets="" prefix="${tmpdir}/$1"
+   matrix_case_selected "${case_name}" || return 0
+   case "${case_name#machine_addresses_change_}" in
+      together) targets=all ;;
+      on_master) targets=master ;;
+      on_worker) targets=4 ;;
+   esac
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" 4 1 256 64 "1.0" "0.25" 0 1 true true
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
+   run_harness_case "${case_name}" 600 \
+      --machines=4 \
+      --internal-transport-profile=aegis-x25519-v1 \
+      --fault-mode=renumber \
+      --fault-targets="${targets}" \
+      --fault-start=2 \
+      --fault-duration=0 \
+      --expect-master-available=1 \
+      --deploy-plan-json="${prefix}.plan.json" \
+      --deploy-container-zstd="${prefix}.container.zst" \
+      "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+      --deploy-ping-port=19090 \
+      --deploy-ping-payload=ping \
+      --deploy-ping-expect=pong \
+      --deploy-ping-after-fault=1 \
+      --deploy-report-application="${stateless_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-after-permanent-fault=1 \
+      --deploy-report-min-healthy=4 \
+      --deploy-report-final-healthy-min=4 \
+      --deploy-report-min-target=4 \
+      --deploy-report-max-crashes-max=0
+   rg '^(FAULT_|POST_FAULT_|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${tmpdir}/${case_name}.harness.log" || true
+}
+
+if [[ "${ONLY_CASE}" == machine_addresses_change_* ]]
+then
+   case "${ONLY_CASE}" in
+      machine_addresses_change_together|machine_addresses_change_on_master|machine_addresses_change_on_worker) ;;
+      *)
+         echo "FAIL: unknown --only-case ${ONLY_CASE}"
+         exit 2
+         ;;
+   esac
+   run_machine_addresses_case "${ONLY_CASE}"
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# Clients of the public endpoint while a fault is on: four that keep their
+# connection to one container and four that open a new one five times a second.
+#   public_traffic_master_crash          the master's machine is lost for good
+#   public_traffic_worker_link           a worker's control stream ends with its
+#                                        link and is replaced
+#   public_traffic_drain_router_restart  another machine is down when a rolling
+#                                        update drains the old instance
+#   public_traffic_kill_during_master_change
+#                                        a container's next process starts under
+#                                        the old master and is ready under the
+#                                        new one
+run_public_traffic_case()
+{
+   local case_name="$1"
+   matrix_case_selected "${case_name}" || return 0
+   local prefix="${tmpdir}/${case_name}" fault="${case_name#public_traffic_}" machines=6 instances=2 ratio=0.5
+   local start_delay="" log="${tmpdir}/${case_name}.harness.log" attempt failed_before total_before
+   local -a successor=()
+   fault="${fault//_/-}"
+   case "${fault}" in
+      worker-link)
+         # Five instances on six machines: one of the two workers that are not
+         # the ingress machine always has one.
+         instances=5
+         ratio=0.2
+         ;;
+      drain-router-restart)
+         instances=1
+         ratio=1.0
+         write_stateless_plan "${prefix}.v2.plan.json" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 1 1 true true
+         # The other program, but on the port that the plan declares.
+         build_blob_with_binary "${prefix}.v2.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_ALT_BIN}" "ENV PINGPONG_PORT=19090"
+         successor=(--traffic-successor-plan-json="${prefix}.v2.plan.json" --traffic-successor-container-zstd="${prefix}.v2.container.zst")
+         ;;
+      kill-during-master-change)
+         # One instance on every machine, so the ingress machine has one.
+         machines=4
+         instances=4
+         ratio=0.25
+         start_delay="ENV PINGPONG_START_DELAY_MS=30000"
+         ;;
+   esac
+   write_stateless_plan "${prefix}.plan.json" "${stateless_app_id}" "${instances}" 1 256 64 "1.0" "${ratio}" 0 1 true true
+   if [[ -n "${start_delay}" ]]
+   then
+      sed -i 's/"msTilHealthy": 2000,/"msTilHealthy": 45000,/' "${prefix}.plan.json"
+      grep -q '"msTilHealthy": 45000,' "${prefix}.plan.json"
+   fi
+   build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}" "${start_delay}"
+   # Placement and timing decide whether a cluster reaches the situation. One
+   # that does not is no verdict, so start another; any other failure stands.
+   for attempt in 1 2 3 4 5 6
+   do
+      failed_before="${failed_cases}"
+      total_before="${total_cases}"
+      run_harness_case "${case_name}" 600 \
+         --machines="${machines}" \
+         --deploy-plan-json="${prefix}.plan.json" \
+         --deploy-container-zstd="${prefix}.container.zst" \
+         "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+         --deploy-ping-port=19090 \
+         --deploy-ping-payload=ping \
+         --deploy-ping-expect=pong \
+         --deploy-report-application="${stateless_app}" \
+         --deploy-report-attempts=900 \
+         --deploy-report-min-healthy="${instances}" \
+         --deploy-report-final-healthy-min="${instances}" \
+         --deploy-report-min-target="${instances}" \
+         --public-traffic-fault="${fault}" \
+         ${successor[@]+"${successor[@]}"}
+      if [[ "${failed_cases}" -eq "${failed_before}" || "${attempt}" -eq 6 ]] ||
+         ! grep -q '^FAIL: public traffic case not reached: ' "${log}"
+      then
+         break
+      fi
+      echo "CASE_RETRY ${case_name} attempt=${attempt}: $(grep -m1 '^FAIL: public traffic case not reached: ' "${log}")"
+      failed_cases="${failed_before}"
+      total_cases="${total_before}"
+   done
+   rg '^(PUBLIC_TRAFFIC|MOTHERSHIP_DEPLOY|APPLICATION_REPORT_ASSERT|FAIL|CASE_)' "${log}" || true
+}
+
+if [[ "${ONLY_CASE}" == public_traffic_* ]]
+then
+   case "${ONLY_CASE}" in
+      public_traffic_master_crash|public_traffic_worker_link|public_traffic_drain_router_restart|public_traffic_kill_during_master_change) ;;
+      *)
+         echo "FAIL: unknown --only-case ${ONLY_CASE}"
+         exit 2
+         ;;
+   esac
+   run_public_traffic_case "${ONLY_CASE}"
    if [[ "${failed_cases}" -ne 0 ]]
    then
       echo "FAIL: deployments matrix case ${ONLY_CASE} failed"

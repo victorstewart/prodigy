@@ -165,6 +165,30 @@ static uint8_t clientRoundTrip(uint16_t port, const ProdigyManagementBinding& bi
   return tag;
 }
 
+// The runtime's own sockets that are connected to a local port.
+static std::vector<int> socketsConnectedTo(uint16_t port)
+{
+  std::vector<int> found;
+  for (int fd = 0; fd < 1024; ++fd)
+  {
+    sockaddr_storage peer = {};
+    socklen_t length = sizeof(peer);
+    if (::getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &length) != 0) continue;
+    if ((peer.ss_family == AF_INET && ntohs(reinterpret_cast<sockaddr_in *>(&peer)->sin_port) == port) ||
+        (peer.ss_family == AF_INET6 && ntohs(reinterpret_cast<sockaddr_in6 *>(&peer)->sin6_port) == port)) found.push_back(fd);
+  }
+  return found;
+}
+
+static bool noticesDeadPeer(int fd)
+{
+  int enabled = 0, idle = 0;
+  socklen_t length = sizeof(enabled);
+  if (::getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, &length) != 0 || enabled == 0) return false;
+  length = sizeof(idle);
+  return ::getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, &length) == 0 && idle > 0 && idle <= 120;
+}
+
 // True if the server closes the connection (EOF/reset) before `waitMs`.
 static bool serverClosesWithin(int fd, int64_t waitMs)
 {
@@ -201,7 +225,7 @@ public:
     sockaddr_un address = {};
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, path.data(), path.size());
-    if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || ::listen(fd, acceptConnections ? 16 : 0) != 0) return false;
+    if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || ::listen(fd, acceptConnections ? 16 : 1) != 0) return false;
     if (acceptConnections)
     {
       thread = std::thread([this] {
@@ -221,8 +245,9 @@ public:
       if (filler < 0) return false;
       if (::connect(filler, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
       {
+        const bool full = errno == EAGAIN || errno == ECONNREFUSED; // Linux, macOS
         ::close(filler);
-        return errno == EAGAIN;
+        return full;
       }
       held.push_back(filler);
     }
@@ -589,6 +614,19 @@ int main(void)
     if (fd >= 0) ::close(fd);
   }
   {
+    // A client that vanishes while it is idle must not hold its place forever.
+    const int client = connectLoopback(master.boundPort());
+    ProdigyAegisSession session;
+    sockaddr_in local = {};
+    socklen_t length = sizeof(local);
+    const bool connected = client >= 0 &&
+        prodigyManagementClientHandshake(client, session, pins.client(), prodigyManagementSteadyMs() + 3000, nullptr) &&
+        ::getsockname(client, reinterpret_cast<sockaddr *>(&local), &length) == 0;
+    const std::vector<int> served = socketsConnectedTo(ntohs(local.sin_port));
+    expect(connected && served.size() == 1 && noticesDeadPeer(served[0]), "runtime notices that an idle client vanished");
+    if (client >= 0) ::close(client);
+  }
+  {
     // Silent client and a client that stops after its hello.
     const uint64_t before = master.counters.rejectedTimeout.load();
     const int silent = connectLoopback(master.boundPort());
@@ -624,6 +662,15 @@ int main(void)
     (void)inet_pton(AF_INET6, "::ffff:127.0.0.1", &loopbackMapped);
     master.setRelayPeers({loopbackMapped});
     expect(clientRoundTrip(follower.boundPort(), pins.client()) == 'M', "non-master relays the stream to the master");
+    {
+      const int client = connectLoopback(follower.boundPort());
+      ProdigyAegisSession session;
+      const bool relayed = client >= 0 &&
+          prodigyManagementClientHandshake(client, session, pins.client(), prodigyManagementSteadyMs() + 3000, nullptr);
+      const std::vector<int> upstream = socketsConnectedTo(master.boundPort());
+      expect(relayed && !upstream.empty() && std::all_of(upstream.begin(), upstream.end(), noticesDeadPeer), "relay notices that the master's machine vanished");
+      if (client >= 0) ::close(client);
+    }
     expect(follower.counters.relayed.load() >= 1 && follower.counters.authenticated.load() == 0,
            "the relaying Brain never terminates the session");
     // Master change: the old master steps down and relays to the new one.

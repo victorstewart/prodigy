@@ -1410,7 +1410,7 @@ int main(void)
     FakeClusterCreateHooks hooks;
     String failure;
     suite.expect(!mothershipStandUpCluster(cluster, nullptr, hooks, nullptr, &failure) &&
-                     failure == "local AEGIS creation requires the fresh local machine as seed"_ctv &&
+                     failure == "a local cluster cannot use internalTransportProfile aegis-x25519-v1; leave it out"_ctv &&
                      hooks.localBootstrapCalls == 0 && hooks.remoteBootstrapCalls == 0,
                  "create_local_adopted_aegis_rejected_without_private_seed_path");
   }

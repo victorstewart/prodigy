@@ -357,8 +357,23 @@ case "$(uname -s)" in
          (( (8#${mode} & 022) == 0 )) || fail "disposable Linux marker must not be group/other-writable"
       fi
 
-      kernel_major="$(uname -r | sed 's/[^0-9].*//')"
-      [[ "${kernel_major}" =~ ^[0-9]+$ && "${kernel_major}" -ge 7 ]] || fail "Prodigy test clusters require Linux 7.0 or newer"
+      # Same rule as prodigy/kernel.version.h.
+      kernel_release="$(uname -r)"
+      kernel_supported=false
+      if [[ "${kernel_release}" =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))? ]]
+      then
+         kernel_major="${BASH_REMATCH[1]}"
+         kernel_minor="${BASH_REMATCH[2]}"
+         kernel_patch="${BASH_REMATCH[4]:-0}"
+         if (( kernel_major > 7 )) || (( kernel_major == 7 && (
+            kernel_minor == 1 || kernel_minor >= 4 ||
+            (kernel_minor == 2 && kernel_patch >= 14) || (kernel_minor == 3 && kernel_patch >= 2) ) ))
+         then
+            kernel_supported=true
+         fi
+      fi
+      [[ "${kernel_supported}" == true ]] ||
+         fail "Prodigy test clusters require Linux 7.1, 7.2.14 or later in 7.2, 7.3.2 or later in 7.3, or 7.4 and newer; found ${kernel_release}"
       if [[ "${launcher_mode}" == check-boundary ]]; then
          [[ "${EUID}" -eq 0 ]] || fail "building app artifacts requires root inside the approved Linux guest"
          exit 0

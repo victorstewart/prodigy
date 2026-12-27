@@ -469,7 +469,10 @@ static void testFirstStatefulRolloutTakesFreedRoom(TestSuite& suite)
     for (ContainerView *member : rollout->containers) empty += member->initialEmptyStoreAuthorized;
     // Members that serve seed the last one; only a whole new group starts empty.
     expect(empty == (filled == 1 ? 0 : 3), "starts_no_empty_member_beside_a_serving_one");
+    const size_t launchedEmpty = filled == 1 ? 2 : 3;
+    expect(size_t(std::count(brain.emptyStarts.begin(), brain.emptyStarts.end(), BrainBase::everyShardGroup)) == launchedEmpty, "records_each_empty_start");
     serve();
     expect(rollout->state == DeploymentState::running, "completes_the_rollout");
+    expect(size_t(std::count(brain.emptyStarts.begin(), brain.emptyStarts.end(), 0u)) == launchedEmpty, "records_each_empty_store_that_begins_to_serve");
   }
 }

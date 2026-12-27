@@ -55,6 +55,9 @@ int main(void)
 
   const ProdigySDK::AegisSession writer = ProdigySDK::AegisSession::fromSubscription(pairing);
   const ProdigySDK::AegisSession reader = ProdigySDK::AegisSession::fromSubscription(pairing);
+  // Fixed only to make this example repeatable. A nonce must never be used
+  // twice with one secret: real code calls encryptInto, which draws a random
+  // one for each frame.
   const ProdigySDK::U128 nonce = {
       0x80,
       0x81,

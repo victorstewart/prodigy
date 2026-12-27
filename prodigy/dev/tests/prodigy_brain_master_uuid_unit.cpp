@@ -12209,7 +12209,8 @@ int main(void)
     suite.expect(brain.neurons.contains(&machine.neuron), "self_elect_as_master_rearms_unarmed_machine_neuron_registers_neuron");
     suite.expect(machine.neuron.reconnectAfterClose, "self_elect_as_master_rearms_unarmed_machine_neuron_sets_reconnect_flag");
     suite.expect(machine.neuron.nConnectionAttempts == 0, "self_elect_as_master_rearms_unarmed_machine_neuron_resets_attempts");
-    suite.expect(machine.neuron.nAttemptsBudget == 0, "self_elect_as_master_rearms_unarmed_machine_neuron_resets_budget");
+    // Its time counts from the election, also when no socket could be set up.
+    suite.expect(machine.neuron.nAttemptsBudget > 0 && machine.neuron.attemptDeadlineMs > 0, "self_elect_as_master_rearms_unarmed_machine_neuron_starts_its_time");
     suite.expect(machine.neuron.machine == &machine, "self_elect_as_master_rearms_unarmed_machine_neuron_preserves_machine_backpointer");
     suite.expect(Ring::socketIsClosing(&machine.neuron) == false, "self_elect_as_master_rearms_unarmed_machine_neuron_leaves_socket_open_for_reconnect");
 

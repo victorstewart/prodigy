@@ -174,13 +174,13 @@ private:
     }
   }
 
-  void cancelQueued(void)
+  void cancelQueued(const char *reason)
   {
     while (nextOperation < operations.size())
     {
-      Operation& operation = operations[nextOperation++];
+      Operation operation = std::move(operations[nextOperation++]);
       String failure = {};
-      failure.assign("DNS operation canceled during shutdown"_ctv);
+      failure.assign(reason);
       complete(operation, false, std::move(failure));
     }
   }
@@ -256,7 +256,7 @@ private:
       complete(operation, success, std::move(failure));
       if (stopping)
       {
-        cancelQueued();
+        cancelQueued("DNS operation canceled during shutdown");
         break;
       }
     }
@@ -317,12 +317,20 @@ public:
     return ticket;
   }
 
+  // Ends every operation that has not reached its provider yet. The next
+  // master works from the same durable intents, so by the time a waiting
+  // operation ran, it could undo what that master has done since.
+  void cancelWaiting(void)
+  {
+    cancelQueued("DNS operation canceled: this Brain is no longer the master");
+  }
+
   void shutdown(void)
   {
     stopping = true;
     if (active == false)
     {
-      cancelQueued();
+      cancelQueued("DNS operation canceled during shutdown");
       operations.clear();
       nextOperation = 0;
     }

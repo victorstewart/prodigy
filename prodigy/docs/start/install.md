@@ -10,7 +10,7 @@ using the steps below.
 | Platform | Required environment |
 |---|---|
 | Apple Silicon Mac | Apple Containers running; the pinned `apple-linux-dev` launcher and a compatible instance; Python 3.9+ and `jq` on the Mac |
-| Linux | Linux 7.0 or newer inside the approved disposable KVM guest, or an administrator-provisioned sacrificial runner; Bash, Python 3.9+, and `systemd-detect-virt` |
+| Linux | Linux 7.1, 7.2.14 or later in 7.2, 7.3.2 or later in 7.3, or 7.4 and newer, inside the approved disposable KVM guest, or an administrator-provisioned sacrificial runner; Bash, Python 3.9+, and `systemd-detect-virt` |
 
 The [test-cluster boundary guide](../../dev/tests/manual/test/README.md) owns the
 instance and Linux marker requirements. An arbitrary Linux workstation is not a

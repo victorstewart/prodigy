@@ -1873,6 +1873,7 @@ private:
     ContainerPlan launchPlan = {};
     bool waitingForServingAuthority = false;
     bool waitingForMachineIdentity = false;
+    bool waitingForForwarding = false; // see ContainerView::askLaunchForwarding
     bool persistenceInFlight = false;
     bool repersistAfterIdentityRebind = false;
     bool heldForRecord = false; // see holdUnrecordedLaunch
@@ -2095,6 +2096,7 @@ private:
         [](const auto& pending) {
           return !pending.waitingForServingAuthority &&
                  !pending.waitingForMachineIdentity &&
+                 !pending.waitingForForwarding &&
                  !pending.heldForRecord &&
                  !pending.persistenceInFlight;
         });
@@ -2168,12 +2170,14 @@ private:
         continue;
       }
       if (deferred.persistenceInFlight ||
-          (deferred.heldForRecord && Time::msSinceBoot() < launchRecordRetryAtMs))
+          (deferred.heldForRecord && Time::msSinceBoot() < launchRecordRetryAtMs) ||
+          (deferred.waitingForForwarding && container->launchAwaitsForwarding(Time::msSinceBoot())))
       {
         deferredDurableContainerSpins.push_back(std::move(deferred));
         continue;
       }
       deferred.heldForRecord = false;
+      deferred.waitingForForwarding = false;
       if (deferred.waitingForMachineIdentity &&
           hydrateDurableContainerSpinWhiteholes(deferred, container) == false)
       {
@@ -2321,8 +2325,21 @@ public:
     // The launches it waited for can also be gone, with their machine or with
     // this version's turn.
     else if (std::all_of(deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
-                         [](const auto& pending) { return pending.waitingForServingAuthority || pending.waitingForMachineIdentity; }))
+                         [](const auto& pending) {
+                           return pending.waitingForServingAuthority || pending.waitingForMachineIdentity || pending.waitingForForwarding;
+                         }))
       endLaunchRecordHold(false);
+  }
+
+  bool holdsLaunchesForForwarding(void) const
+  {
+    return std::any_of(deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
+                       [](const auto& pending) { return pending.waitingForForwarding; });
+  }
+
+  void retryLaunchesAwaitingForwarding(void)
+  {
+    if (holdsLaunchesForForwarding()) retryDeferredDurableContainerSpins();
   }
 
   bool ownsDeferredDurableContainerSpin(const Machine *machine, uint128_t containerUUID) const
@@ -2330,7 +2347,9 @@ public:
     return std::any_of(
         deferredDurableContainerSpins.begin(), deferredDurableContainerSpins.end(),
         [machine, containerUUID](const DeferredDurableContainerSpin& deferred) {
-          return deferred.machine == machine && deferred.containerUUID == containerUUID;
+          // One from an earlier term as master is only dropped, never sent.
+          return deferred.machine == machine && deferred.containerUUID == containerUUID && thisBrain != nullptr &&
+                 deferred.authorityEpoch == thisBrain->containerLaunchAuthorityEpoch();
         });
   }
 
@@ -4756,8 +4775,8 @@ private:
     if (!lost.empty() || !shardGrowthRestartTried) thisBrain->pushSpinApplicationProgressToMothership(this, message);
     shardGrowthRestartTried = true;
     shardGrowthCapacityChanged = false;
-    if (growthMayHaveServed) (void)thisBrain->openShardGrowth({deploymentID, group, true});
-    growthMayHaveServed = false;
+    const bool mayHaveServed = std::exchange(growthMayHaveServed, false);
+    if (mayHaveServed) (void)thisBrain->openShardGrowth({deploymentID, group, true});
     growthWatched = true;
     withdrawnShardGroups = 0;
 
@@ -4783,6 +4802,7 @@ private:
       destructContainer(container, true, /*deferWaitersUntilDestroyed=*/true);
       containerDestroyed(container);
     }
+    if (mayHaveServed) thisBrain->noteStatefulStoreStartsEmpty(plan.config.applicationID, group);
     heldGrowthReplacements.clear();
     // A member that failed for good can still be counted.
     nDeployedBase = std::min<uint32_t>(nDeployedBase, nTargetBase - std::min<uint32_t>(nTargetBase, slots.size()));
@@ -5312,6 +5332,7 @@ private:
       // The predecessor's members are all replaced: retire it as completion
       // would, then take over the failed version still holding members.
       ApplicationDeployment *remnant = failedRemnant;
+      thisBrain->noteStatefulVersionReplaced(previous->plan.config.deploymentID(), plan.config.deploymentID());
       retireReplacedVersion(std::exchange(previous, nullptr));
       beginFailedVersionTakeover(remnant);
       return false;
@@ -5332,7 +5353,11 @@ private:
     {
       ApplicationDeployment *replaced = std::exchange(previous, nullptr);
       if (replaced->plan.config.deploymentID() == plan.config.deploymentID()) delete replaced;
-      else retireReplacedVersion(replaced);
+      else
+      {
+        if (plan.isStateful) thisBrain->noteStatefulVersionReplaced(replaced->plan.config.deploymentID(), plan.config.deploymentID());
+        retireReplacedVersion(replaced);
+      }
     }
 
     dispatchDeferredStatefulScaleIntent();
@@ -7837,12 +7862,13 @@ public:
     return targets.empty();
   }
 
+  // The volume can be larger than the grant (see holdsGrant).
   void observeVerticalResize(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t totalStorageMB,
                              int64_t observedAtMs)
   {
     if (container == nullptr || !verticalResizeUnobservedMembers.contains(container->uuid) ||
         cores != applicationSharedCPUCoreHint(plan.config) || memoryMB != plan.config.totalMemoryMB() ||
-        totalStorageMB != plan.config.totalStorageMB())
+        totalStorageMB < plan.config.totalStorageMB())
       return;
     verticalResizeUnobservedMembers.erase(container->uuid);
     std::erase_if(statefulResizeRefusals, [&](const StatefulResizeRefusal& refusal) {
@@ -7909,7 +7935,7 @@ public:
   // Its machine is charged for the grant the member really holds.
   void recordHeldStorage(ContainerView *container, uint32_t storageMB)
   {
-    if (container == nullptr || container->isStateful == false) return;
+    if (container == nullptr) return;
     const uint32_t kept = storageMB > resourceConfigForContainer(container).storageMB ? storageMB : 0;
     if (kept == container->keptStorageMB) return;
     const ApplicationConfig before = reservedConfigForContainer(container);
@@ -8028,7 +8054,7 @@ public:
     String outcome, message;
     if (statefulRefusalMovesMember()) outcome.assign("it moves to a machine where the grant fits"_ctv);
     else outcome.assign("the plan does not move members, so it stays on that grant"_ctv);
-    message.snprintf<"a member's Neuron could not apply the grant ({itoa} cores, {itoa} MB memory, {itoa} MB storage); it keeps {itoa} cores, {itoa} MB, {itoa} MB; {}"_ctv>(
+    message.snprintf<"a member could not be given the grant ({itoa} cores, {itoa} MB memory, {itoa} MB storage); it keeps {itoa} cores, {itoa} MB, {itoa} MB; {}"_ctv>(
         uint64_t(applicationSharedCPUCoreHint(plan.config)), uint64_t(plan.config.memoryMB), uint64_t(plan.config.storageMB),
         uint64_t(cores), uint64_t(memoryMB), uint64_t(storageMB), outcome);
     if (thisBrain) thisBrain->pushSpinApplicationProgressToMothership(this, message);
@@ -8138,6 +8164,10 @@ public:
   // only grows: the largest of the plan and the members' reported grants is
   // the newest resize. Finish it forward: adopt it and send it only to the
   // members that lack it, so no member applies it twice.
+  // A volume can also be larger because an update in place that grew it was
+  // taken back. The record of the version's newest resize tells the two apart.
+  // Without one, the larger volume is a resize only if the others can follow:
+  // the former master sent none that did not fit.
   bool convergeRecoveredStatefulResize(int64_t observedAtMs)
   {
     if (!plan.isStateful || thisBrain == nullptr || thisBrain->statefulServingDecisionExists(plan.config.deploymentID()))
@@ -8159,6 +8189,31 @@ public:
           container->runtime_storageMB - plan.config.filesystemMB > prodigyContainerStorageBackingMB(plan.config.storageMB))
         storageMB = std::max(storageMB, container->runtime_storageMB - plan.config.filesystemMB);
     }
+    const ProdigyResizeAdoptionRecord *newest = nullptr;
+    for (const ContainerView *container : containers)
+    {
+      const auto *record = container ? thisBrain->resizeAdoptionRecordView(container->uuid) : nullptr;
+      if (record != nullptr && record->deploymentID == plan.config.deploymentID() &&
+          (newest == nullptr || record->deltaID > newest->deltaID)) newest = record;
+    }
+    // A member that lacks the step, on a machine without the room for it. One
+    // that was asked already is charged as if it had it.
+    auto lacksRoom = [&](const ContainerView *container, const ApplicationConfig& next) {
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed ||
+          container->machine->state != MachineState::healthy || container->holdsGrant(next) ||
+          thisBrain->resizeAdoptionOutstanding(container->uuid)) return false;
+      return !verticalStepFits(container->machine, next, containersPerMachine[container->machine]);
+    };
+    if (newest != nullptr) storageMB = std::min(storageMB, std::max(plan.config.storageMB, newest->storageMB));
+    else if (storageMB > plan.config.storageMB)
+    {
+      ApplicationConfig larger = plan.config;
+      larger.storageMB = storageMB;
+      if (std::any_of(containers.begin(), containers.end(), [&](const ContainerView *container) {
+            return container && container->runtime_storageMB < larger.totalStorageMB() && lacksRoom(container, larger);
+          })) storageMB = plan.config.storageMB;
+    }
+
     ApplicationConfig target = plan.config;
     applicationApplyCPUCoreTarget(target, cores);
     target.memoryMB = memoryMB;
@@ -8176,7 +8231,7 @@ public:
         missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
       if (container->runtime_memoryMB != target.totalMemoryMB())
         missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
-      if (container->runtime_storageMB != target.totalStorageMB())
+      if (container->runtime_storageMB < target.totalStorageMB())
         missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
       if (missing == 0) continue;
       verticalResizeUnobservedMembers.insert(container->uuid);
@@ -8189,8 +8244,21 @@ public:
                (unsigned long long)plan.config.deploymentID(), unsigned(plan.config.nLogicalCores), unsigned(target.nLogicalCores),
                unsigned(plan.config.memoryMB), unsigned(target.memoryMB), unsigned(plan.config.storageMB),
                unsigned(target.storageMB), unsigned(verticalResizeUnobservedMembers.size()));
+    // A member whose machine is full keeps the grant it has, as if its Neuron
+    // had refused the step.
+    Vector<ContainerView *> withoutRoom;
+    if (target.nLogicalCores != plan.config.nLogicalCores || target.memoryMB != plan.config.memoryMB || target.storageMB != plan.config.storageMB)
+      for (ContainerView *container : containers)
+        if (lacksRoom(container, target)) withoutRoom.push_back(container);
+    const ApplicationConfig before = plan.config;
     // A changed plan recomputes the same lagging set; an unchanged one keeps it.
-    commitVerticalInPlace(target, containersPerMachine, observedAtMs);
+    commitVerticalInPlace(target, containersPerMachine, observedAtMs, withoutRoom);
+    for (ContainerView *container : withoutRoom)
+    {
+      const uint32_t heldMB = container->runtime_storageMB > plan.config.filesystemMB ? container->runtime_storageMB - plan.config.filesystemMB : 0;
+      refuseVerticalResize(container, container->runtime_nLogicalCores, container->runtime_memoryMB,
+                           heldMB > prodigyContainerStorageBackingMB(before.storageMB) ? heldMB : before.storageMB, true, observedAtMs);
+    }
     return true;
   }
 
@@ -8214,6 +8282,22 @@ public:
                     false, plan.config.sTilKillable, true);
   }
 
+  // A member came back from an update in place with a resize still open. An
+  // answer that arrived while it was in the other version was not taken, and
+  // the Neuron gives none by itself once the update replaced the process. Ask
+  // for the same resize again: the answer says what the member holds now.
+  // A launch that was sent after the resize asks again too.
+  void resendOpenResize(ContainerView *container)
+  {
+    if (container == nullptr || thisBrain == nullptr ||
+        (!verticalResizeUnobservedMembers.contains(container->uuid) && !thisBrain->resizeAdoptionOutstanding(container->uuid))) return;
+    const ProdigyResizeAdoptionRecord *record = thisBrain->resizeAdoptionRecordView(container->uuid);
+    const bool isDownscale = record != nullptr && record->deploymentID == plan.config.deploymentID() && record->isDownscale;
+    expectVerticalResizeObservation(container);
+    sendResizeGrant(container, uint16_t(applicationSharedCPUCoreHint(plan.config)), plan.config.memoryMB, plan.config.storageMB,
+                    isDownscale, plan.config.sTilKillable, true);
+  }
+
   void confirmRecoveredScalerResources(int64_t observedAtMs)
   {
     if (plan.verticalScalers.empty()) return;
@@ -8221,7 +8305,7 @@ public:
     for (const ContainerView *container : containers)
     {
       if (container != nullptr && container->machine != nullptr && container->state != ContainerState::destroyed)
-        expectVerticalResizeObservation(container);
+        expectVerticalResizeObservation(container, false);
     }
     if (verticalResizeUnobservedMembers.empty())
     {
@@ -8264,13 +8348,10 @@ public:
       const uint16_t cores = uint16_t(applicationSharedCPUCoreHint(desired.plan.config));
       affected.push_back(container->machine);
       const uint32_t memoryMB = desired.plan.config.totalMemoryMB();
-      const uint32_t storageMB = desired.plan.config.totalStorageMB();
-      if (container->runtime_nLogicalCores == cores && container->runtime_memoryMB == memoryMB &&
-          container->runtime_storageMB == storageMB) continue;
+      if (container->holdsGrant(desired.plan.config)) continue;
       targets.push_back({container, cores,
           desired.plan.config.memoryMB, desired.plan.config.storageMB,
-          cores < container->runtime_nLogicalCores || memoryMB < container->runtime_memoryMB ||
-              storageMB < container->runtime_storageMB,
+          cores < container->runtime_nLogicalCores || memoryMB < container->runtime_memoryMB,
           desired.plan.config.sTilKillable});
     }
     // Rebuild even when the fresh inventory already matches the target: that
@@ -10124,6 +10205,8 @@ private:
         .authorityEpoch = authorityEpoch};
 
     ContainerView *launchContainer = currentDurableContainerSpin(brain, deferred);
+    // Ask before the record is written, so that it seldom costs any time.
+    if (launchContainer) launchContainer->askLaunchForwarding(Time::msSinceBoot());
     if (initialOperationID && (!launchContainer || replaceContainerUUID ||
         !brain->initialServingLaunchReady(this, initialOperationID, deferred.launchPlan, machine->uuid)))
     {
@@ -10259,6 +10342,12 @@ private:
             deferDurableContainerSpinForPersistence(std::move(deferred));
             return;
           }
+          if (container->launchAwaitsForwarding(Time::msSinceBoot()))
+          {
+            deferred.waitingForForwarding = true;
+            deferDurableContainerSpinForPersistence(std::move(deferred));
+            return;
+          }
           if (deferred.replaceContainerUUID != 0)
           {
             // Keep the predecessor in the durable record until this exact
@@ -10288,6 +10377,13 @@ private:
                       deferred.bootstrap, deferred.initialOperationID);
           else
             queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
+          // The launch names the size it was planned at. A resize that went out
+          // while it waited here reached a Neuron that did not know it yet.
+          // A serving decision resizes its members itself once they serve.
+          if (brain->statefulServingDecisionExists(deferred.deploymentID) == false) resendOpenResize(container);
+          // So did a change between base and surge.
+          if (container->lifetime != deferred.launchPlan.lifetime)
+            container->proxySend(NeuronTopic::changeContainerLifetime, container->uuid, container->lifetime);
           brain->sendSingleHolderStatus(container);
           brain->sendFleetClusters(container);
           brain->requestContainerLaunchConfirmation(container);
@@ -10315,7 +10411,8 @@ private:
     verticalResizeUnobservedResources = 0;
   }
 
-  void expectVerticalResizeObservation(const ContainerView *container)
+  // `asked`: the member is sent the grant, and its answer ends the wait.
+  void expectVerticalResizeObservation(const ContainerView *container, bool asked = true)
   {
     if (plan.verticalScalers.empty()) return;
     uint64_t missing = 0;
@@ -10328,7 +10425,8 @@ private:
       missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::cpu);
     if (container->runtime_memoryMB != plan.config.totalMemoryMB())
       missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory);
-    if (container->runtime_storageMB != plan.config.totalStorageMB())
+    if (asked ? container->runtime_storageMB != plan.config.totalStorageMB()
+              : container->runtime_storageMB < plan.config.totalStorageMB())
       missing |= ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage);
     if (missing == 0) return;
     verticalResizeUnobservedMembers.insert(container->uuid);
@@ -10359,7 +10457,7 @@ private:
     for (const ContainerView *container : containers)
     {
       if (container != nullptr && container->machine != nullptr && container->state != ContainerState::destroyed)
-        expectVerticalResizeObservation(container);
+        expectVerticalResizeObservation(container, plan.config.storageMB < previous.storageMB);
     }
     if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
   }
@@ -10598,6 +10696,25 @@ private:
     keep(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs);
     keep(plan.verticalScalers, lastVerticalScalerEvaluationsMs);
     lastScalerStates = std::move(kept);
+  }
+
+  // A stateful plan scales only through its vertical CPU, memory and storage
+  // rules. A stateful horizontal rule (Mothership refuses one; an older
+  // replicated plan may still carry it) and a rule without an evaluation
+  // interval never act.
+  template <typename T>
+  bool scalerActs(const T& scaler) const
+  {
+    if (scaler.minEvaluationIntervalSeconds == 0) return false;
+    if constexpr (std::is_same_v<T, HorizontalScaler>) return !plan.isStateful;
+    else return !statefulRuleWouldLowerMemoryOrStorage(scaler);
+  }
+
+  // Plan admission refuses such a rule; one carried by an older replicated
+  // plan never acts.
+  bool statefulRuleWouldLowerMemoryOrStorage(const VerticalScaler& scaler) const
+  {
+    return plan.isStateful && scaler.direction == Scaler::Direction::downscale && scaler.resource != ScalingDimension::cpu;
   }
 
   void loadStress(int64_t queryTimeMs)
@@ -11275,27 +11392,6 @@ private:
     }
   }
 
-  // A stateful plan scales only through its vertical CPU, memory and storage
-  // rules. A stateful horizontal rule (Mothership refuses one; an older
-  // replicated plan may still carry it) and a rule without an evaluation
-  // interval never act.
-  bool scalerActs(const HorizontalScaler& scaler) const
-  {
-    return scaler.minEvaluationIntervalSeconds != 0 && !plan.isStateful;
-  }
-
-  bool scalerActs(const VerticalScaler& scaler) const
-  {
-    return scaler.minEvaluationIntervalSeconds != 0 && !statefulRuleWouldLowerMemoryOrStorage(scaler);
-  }
-
-  // Plan admission refuses such a rule; one carried by an older replicated
-  // plan never acts.
-  bool statefulRuleWouldLowerMemoryOrStorage(const VerticalScaler& scaler) const
-  {
-    return plan.isStateful && scaler.direction == Scaler::Direction::downscale && scaler.resource != ScalingDimension::cpu;
-  }
-
   bool inertScalersReported = false;
 
   // Report once, at error level, every rule this plan carries that never acts.
@@ -11568,46 +11664,58 @@ private:
   // millicores, memory, and storage at the member's existing device width.
   bool verticalHeadroom(const ApplicationConfig& nextConfig, bytell_hash_map<Machine *, uint32_t>& containersPerMachine) const
   {
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
+      containersPerMachine[container->machine] += 1;
+    }
+    if (!std::all_of(containersPerMachine.begin(), containersPerMachine.end(), [&](const auto& entry) {
+          return verticalStepFits(entry.first, nextConfig, entry.second);
+        })) return false;
+    const Machine *successor = successorMachine();
+    if (successor == nullptr) return true;
+    uint32_t count = 0, growing = 0;
+    for (const ContainerView *container : containers)
+    {
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed ||
+          (container->machine != successor && container->machine->uuid != successor->keepsRoomForUUID)) continue;
+      ++count;
+      growing += container->keptStorageMB < nextConfig.storageMB;
+    }
+    return takeoverHolds(successor, nextConfig, count, growing);
+  }
+
+  // The machine has the room for this step of its `count` members.
+  bool verticalStepFits(const Machine *machine, const ApplicationConfig& nextConfig, uint32_t count) const
+  {
     const auto& live = plan.config;
     const bool sharedCPUs = applicationUsesSharedCPUs(live);
     const int64_t deltaCores = int64_t(nextConfig.nLogicalCores) - int64_t(live.nLogicalCores);
     const int64_t deltaSharedCPUMillis = int64_t(applicationRequestedCPUMillis(nextConfig)) - int64_t(applicationRequestedCPUMillis(live));
     const int64_t deltaMemoryMB = int64_t(nextConfig.totalMemoryMB()) - int64_t(live.totalMemoryMB());
     const int64_t deltaStorageMB = int64_t(nextConfig.totalStorageMB()) - int64_t(live.totalStorageMB());
-    for (ContainerView *container : containers)
-    {
-      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
-      containersPerMachine[container->machine] += 1;
-    }
-
-    bool hasHeadroom = true;
-    for (const auto& [machine, count] : containersPerMachine)
-    {
-      const int64_t requiredCores = (!sharedCPUs && deltaCores > 0) ? deltaCores * count : 0;
-      const int64_t requiredSharedCPUMillis = (sharedCPUs && deltaSharedCPUMillis > 0) ? deltaSharedCPUMillis * count : 0;
-      const int64_t requiredMemoryMB = deltaMemoryMB > 0 ? deltaMemoryMB * count : 0;
-      const int64_t requiredStorageMB = deltaStorageMB > 0 ? deltaStorageMB * count : 0;
-      // A shared step that does not fit its machine's shared pool is
-      // refused whole, as a dedicated step that does not fit is.
-      if (requiredCores > machine->nLogicalCores_available ||
-          requiredSharedCPUMillis > machine->sharedCPUMillis_available ||
-          requiredMemoryMB > machine->memoryMB_available ||
-          requiredStorageMB > machine->storageMB_available ||
-          !machine->storageGrowthFits(live, nextConfig, count))
-        hasHeadroom = false;
-    }
-    if (const Machine *successor = successorMachine(); hasHeadroom && successor != nullptr)
-    {
-      uint32_t both = 0;
-      for (const auto& [machine, count] : containersPerMachine)
-        if (machine == successor || machine->uuid == successor->keepsRoomForUUID) both += count;
-      hasHeadroom = takeoverHolds(successor, nextConfig, both);
-    }
-    return hasHeadroom;
+    // A member whose volume has the next size already needs no more storage.
+    const int64_t growing = std::count_if(containers.begin(), containers.end(), [&](const ContainerView *container) {
+      return container != nullptr && container->machine == machine && container->state != ContainerState::destroyed &&
+          container->keptStorageMB < nextConfig.storageMB;
+    });
+    const int64_t requiredCores = (!sharedCPUs && deltaCores > 0) ? deltaCores * count : 0;
+    const int64_t requiredSharedCPUMillis = (sharedCPUs && deltaSharedCPUMillis > 0) ? deltaSharedCPUMillis * count : 0;
+    const int64_t requiredMemoryMB = deltaMemoryMB > 0 ? deltaMemoryMB * count : 0;
+    const int64_t requiredStorageMB = deltaStorageMB > 0 ? deltaStorageMB * growing : 0;
+    // A shared step that does not fit its machine's shared pool is
+    // refused whole, as a dedicated step that does not fit is.
+    return requiredCores <= machine->nLogicalCores_available &&
+        requiredSharedCPUMillis <= machine->sharedCPUMillis_available &&
+        requiredMemoryMB <= machine->memoryMB_available &&
+        requiredStorageMB <= machine->storageMB_available &&
+        machine->storageGrowthFits(live, nextConfig, growing);
   }
 
+  // The members in `withoutRoom` are charged the step, but not sent it: the
+  // caller records that they stay on the grant they have.
   void commitVerticalInPlace(const ApplicationConfig& nextConfig, const bytell_hash_map<Machine *, uint32_t>& containersPerMachine,
-                             int64_t nowMs)
+                             int64_t nowMs, const Vector<ContainerView *>& withoutRoom = {})
   {
     const ApplicationConfig previous = plan.config;
     const int64_t deltaMemoryMB = int64_t(nextConfig.totalMemoryMB()) - int64_t(previous.totalMemoryMB());
@@ -11626,11 +11734,15 @@ private:
       machine->storageReserved.adjust(nextConfig, count);
     }
 
-    // The step was charged to every member as if it held the previous grant.
+    // The step was charged to every member as if it held the previous grant and
+    // took the next one. Neurons never shrink a volume, so a member that was
+    // launched keeps the one it has, and its machine stays charged for it.
     for (ContainerView *container : containers)
     {
-      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed ||
-          container->keptStorageMB <= previous.storageMB) continue;
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
+      if (nextConfig.storageMB < previous.storageMB && container->state != ContainerState::planned)
+        container->keptStorageMB = std::max(container->keptStorageMB, previous.storageMB);
+      if (container->keptStorageMB == 0 || container->keptStorageMB < previous.storageMB) continue;
       ApplicationConfig held = previous, holds = nextConfig;
       held.storageMB = container->keptStorageMB;
       holds.storageMB = std::max(holds.storageMB, container->keptStorageMB);
@@ -11661,12 +11773,13 @@ private:
     const uint32_t graceSeconds = plan.config.sTilKillable;
     for (ContainerView *container : containers)
     {
-      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed ||
+          std::find(withoutRoom.begin(), withoutRoom.end(), container) != withoutRoom.end()) continue;
       // A member that already holds the grant (a resize finished forward
-      // after failover) is not sent it again.
-      if (container->runtime_nLogicalCores == applicationSharedCPUCoreHint(nextConfig) &&
-          container->runtime_memoryMB == nextConfig.totalMemoryMB() &&
-          container->runtime_storageMB == nextConfig.totalStorageMB()) continue;
+      // after failover) is not sent it again. Every member hears of a storage
+      // step down, although its volume stays.
+      if (container->holdsGrant(nextConfig) &&
+          (nextConfig.storageMB >= previous.storageMB || container->runtime_storageMB == nextConfig.totalStorageMB())) continue;
 
       container->runtime_nLogicalCores = uint16_t(nextConfig.nLogicalCores);
       container->runtime_memoryMB = nextConfig.totalMemoryMB();
@@ -14629,8 +14742,9 @@ public:
 
   // The machine that takes over from another one has to hold what both of them
   // run, so neither can grow by more than that leaves. `count` members of this
-  // deployment on the two of them take `next`.
-  bool takeoverHolds(const Machine *successor, const ApplicationConfig& next, uint32_t count) const
+  // deployment on the two of them take `next`, and `growing` of them need more
+  // storage for it.
+  bool takeoverHolds(const Machine *successor, const ApplicationConfig& next, uint32_t count, uint32_t growing) const
   {
     Machine *leaving = nullptr;
     for (Machine *machine : thisBrain->machines)
@@ -14641,12 +14755,14 @@ public:
     (void)planAllOf(leaving, this, {}, free, slots);
     prodigyApplyPlannedMachineScalarDelta(free, plan.config, -int64_t(count));
     prodigyApplyPlannedMachineScalarDelta(free, next, count);
+    const int64_t storage = int64_t(successor->storageMB_available) + free.nStorageMB +
+        (int64_t(next.totalStorageMB()) - plan.config.totalStorageMB()) * int64_t(count - growing);
     // Whole cores and shared ones come out of one pool.
     const int64_t cores = int64_t(successor->ownedLogicalCores) - successor->isolatedLogicalCoresCommitted + free.nLogicalCores;
     const int64_t sharedMillis = cores * prodigyActiveSharedCPUOvercommitPermille() - successor->sharedCPUMillisCommitted + free.sharedCPUMillis;
     if (applicationRequestedCPUMillis(next) > applicationRequestedCPUMillis(plan.config) && (cores < 0 || sharedMillis < 0)) return false;
     if (next.totalMemoryMB() > plan.config.totalMemoryMB() && successor->memoryMB_available + int64_t(free.nMemoryMB) < 0) return false;
-    return next.totalStorageMB() <= plan.config.totalStorageMB() || successor->storageMB_available + int64_t(free.nStorageMB) >= 0;
+    return next.totalStorageMB() <= plan.config.totalStorageMB() || storage >= 0;
   }
 
   // The machine that takes over from another one, if there is one.
@@ -16957,7 +17073,8 @@ public:
     container->switchboardAdmissionWithheld = false;
     // From its first healthy report on, every launch of this member must
     // recover rather than start empty.
-    container->initialEmptyStoreAuthorized = false;
+    if (std::exchange(container->initialEmptyStoreAuthorized, false) && thisBrain != nullptr)
+      thisBrain->noteStatefulStoreStartsEmpty(container->applicationID, container->shardGroup);
     const bool resolvedGrace = eraseLateLaunchHealthGrace(container->uuid);
     if (resolvedGrace) thisBrain->noteLateLaunchHealthGraceChanged();
     const bool resolvedPromotionWait = promotionAwaitedLaunches.erase(container->uuid) > 0;
@@ -18104,10 +18221,8 @@ public:
       // Terminal failure retires the UUID at the Neuron before removing its
       // view. A health timeout can leave a process live, and an exit can leave
       // a restart pending for the same UUID.
-      if (container->machine != nullptr)
-      {
-        queueSend(container->machine, NeuronTopic::killContainer, container->uuid);
-      }
+      if (container->isStateful) thisBrain->stopFailedMember(container);
+      else queueSend(container->machine, NeuronTopic::killContainer, container->uuid);
 
       if (movingMember != nullptr) keepMovingMember(movingMember);
       else if (slotGivenUp) handMoveOn(container);
@@ -18629,6 +18744,10 @@ public:
                 work.data = DataStrategy::seeding;
               container->initialEmptyStoreAuthorized =
                   prodigyStatefulConstructionAuthorizesEmptyStore(work.lifecycle, work.data);
+              if (container->initialEmptyStoreAuthorized)
+                thisBrain->noteStatefulStoreStartsEmpty(plan.config.applicationID, BrainBase::everyShardGroup);
+              // One that takes over the storage of another has its data.
+              if (replacingContainer == nullptr) container->reportedHealthy = false;
             }
             setupContainerServices(container);
             // The serving record of a single writer names the one member that
@@ -20326,6 +20445,7 @@ public:
         owner->inPlaceRollbacks.erase(found);
         owner->clearPersistedInPlaceUpdate(container->uuid);
         if (thisBrain != nullptr) thisBrain->pushSpinApplicationProgressToMothership(owner, progress);
+        resendOpenResize(container);
       }
     }
   }
@@ -21017,7 +21137,9 @@ public:
     else
     {
       const bool stillServing = (result == ContainerInPlaceUpdateResult::refused);
-      if (restoreInPlaceAdoption(container, stillServing) == false)
+      const bool restored = restoreInPlaceAdoption(container, stillServing);
+      if (restored) previous->resendOpenResize(container);
+      if (restored == false)
       {
         reason.snprintf<"stateful in-place update of member {itoa} was not applied and the member could not be returned to its predecessor: {}"_ctv>(
             uint64_t(uuid), report);
@@ -21699,7 +21821,7 @@ public:
     auto creditRetiredPredecessor = [&](ContainerView *container) -> void {
       MachineResourcesDelta& deltas = deltasByMachine[container->machine];
       const ApplicationDeployment *owner = plan.isStateful ? previous : replacedVersionHolding(container);
-      prodigyApplyPlannedMachineScalarDelta(deltas, owner->plan.config, -1);
+      prodigyApplyPlannedMachineScalarDelta(deltas, owner->reservedConfigForContainer(container), -1);
       prodigyCreditLeavingContainerGPUs(deltas, container);
       if (container->machine != nullptr) plannedRetirements.push_back(container);
     };
@@ -22477,6 +22599,42 @@ public:
     return !plan.isStateful || (thisBrain != nullptr && thisBrain->statefulScaleTargetSettled(plan.config));
   }
 
+  // Why data that a lost or retired member of this group left behind is still
+  // needed as far as this deployment can tell. Empty once each member of the
+  // group has its data and nothing here is changing.
+  String statefulCopyHold(uint32_t shardGroup, uint32_t recordedShardGroups) const
+  {
+    if (state != DeploymentState::running || previous != nullptr || next != nullptr || failedVersionsHoldMembers())
+      return "a version change of the application is open"_ctv;
+    if (operatorCancellationOwnsTransition || !unlaunchedPlannerReservationsQuiescent() || !inPlaceAdoptions.empty() ||
+        !inPlaceRollbacks.empty() || statefulWorkerTopologyUpgradePending || deployingNewShardGroup ||
+        thisBrain->shardGrowth(plan.config.deploymentID()) != nullptr ||
+        waitingForManagedSupply || !pendingReplacementGroups.empty() || thisBrain->memberRelocation(plan.config.deploymentID()) != nullptr ||
+        std::any_of(thisBrain->deferredStatefulScaleIntentRuntimeState.begin(), thisBrain->deferredStatefulScaleIntentRuntimeState.end(),
+                    [&](const auto& intent) { return intent.deploymentID == plan.config.deploymentID(); }) ||
+        thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) || !thisBrain->statefulScaleTargetSettled(plan.config))
+      return "the application's members are being changed"_ctv;
+    if (shardGroup >= nShardGroups) return "the application has fewer shard groups now"_ctv;
+    String reason;
+    // With another number of groups, its data can be in any of them.
+    for (uint32_t group = 0; group < nShardGroups; ++group)
+    {
+      if (group != shardGroup && nShardGroups == recordedShardGroups) continue;
+      const uint32_t desired = desiredReplicaCountForShardGroup(group);
+      uint32_t members = 0, holding = 0;
+      for (const ContainerView *member : containers)
+      {
+        if (member == nullptr || member->shardGroup != group) continue;
+        members += 1;
+        holding += thisBrain->statefulMemberHoldsData(member) ? 1 : 0;
+      }
+      if (desired >= statefulShardGroupReplicaCount && members >= desired && holding == members) continue;
+      reason.snprintf<"shard group {itoa} has {itoa} healthy members with its data, and needs {itoa}"_ctv>(group, holding, std::max(desired, members));
+      return reason;
+    }
+    return reason;
+  }
+
   bool schedulingExecutionQuiescent(void) const
   {
     return !currentlyExecutingWork && !schedulingStack.execution && !retiredSchedulingExecution &&
@@ -22654,7 +22812,7 @@ public:
   bool memberGrowthFits(Machine *machine, const ApplicationConfig& target, uint32_t count)
   {
     if (const Machine *successor = successorMachine();
-        successor != nullptr && (machine == successor || machine->uuid == successor->keepsRoomForUUID) && !takeoverHolds(successor, target, count)) return false;
+        successor != nullptr && (machine == successor || machine->uuid == successor->keepsRoomForUUID) && !takeoverHolds(successor, target, count, count)) return false;
     return (int64_t(target.totalMemoryMB()) - plan.config.totalMemoryMB()) * count <= machine->memoryMB_available &&
            (int64_t(target.totalStorageMB()) - plan.config.totalStorageMB()) * count <= machine->storageMB_available &&
            machine->storageGrowthFits(plan.config, target, count);

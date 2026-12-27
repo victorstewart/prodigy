@@ -61,6 +61,11 @@ state, and cluster removal. The launcher does not provision a second cluster
 implementation. Generated inputs and bounded operation logs are kept in the
 printed `.run/evaluation/hello-…` evidence directory.
 
+A test cluster is disposable, so Mothership keeps no copy of its keys. Before you
+create a cluster that matters, link a vault with
+`mothership configureSecretStore <vault>`: without one, losing the machine that
+runs Mothership can lose the cluster and its data.
+
 Startup waits are bounded, and the foreground session ends after 30 minutes.
 Failure and interruption call `removeCluster`. On macOS the host launcher also
 removes its temporary route and stops its Apple Container. On Linux the external

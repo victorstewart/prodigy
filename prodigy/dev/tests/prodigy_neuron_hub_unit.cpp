@@ -14,6 +14,7 @@
 #include <prodigy/sdk/cpp/opinionated/aegis_stream.h>
 #include <prodigy/neuron.hub.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 #include <sys/un.h>
 #include <unistd.h>
@@ -851,6 +853,59 @@ static void testNeuronResizeWaitsForPendingLaunch(TestSuite& suite)
   runtime.finishPendingContainerLaunch(retired.plan.uuid, admission);
   suite.expect(!retired.resize.active, "neuron_retired_launch_drops_its_held_resize");
   runtime.containers.erase(retired.plan.uuid);
+  thisNeuron = previousNeuron;
+}
+
+// The Brain relabels a container once. One that is still starting takes the
+// last label, which the inventory names meanwhile.
+static void testNeuronLifetimeWaitsForPendingLaunch(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &runtime;
+  auto relabel = [&](uint128_t uuid, ApplicationLifetime lifetime) -> void {
+    String command = {};
+    Message::construct(command, NeuronTopic::changeContainerLifetime, uuid, lifetime);
+    runtime.neuronHandler(reinterpret_cast<Message *>(command.data()));
+  };
+
+  Container started = {};
+  started.plan.uuid = 0x7a590015;
+  started.plan.lifetime = ApplicationLifetime::canary;
+  started.plan.restartOnFailure = false;
+  uint64_t admission = runtime.beginPendingContainerLaunch(started.plan);
+  relabel(started.plan.uuid, ApplicationLifetime::surge);
+  relabel(started.plan.uuid, ApplicationLifetime::base);
+  auto pending = runtime.pendingContainerLaunchPlans.find(started.plan.uuid);
+  suite.expect(admission != 0 && pending != runtime.pendingContainerLaunchPlans.end() &&
+                   pending->second.lifetime == ApplicationLifetime::base,
+               "neuron_inventory_names_the_last_lifetime_of_a_pending_launch");
+  runtime.containers.insert_or_assign(started.plan.uuid, &started);
+  runtime.finishPendingContainerLaunch(started.plan.uuid, admission);
+  suite.expect(started.plan.lifetime == ApplicationLifetime::base, "neuron_started_container_takes_the_last_lifetime");
+  suite.expect(started.plan.restartOnFailure, "neuron_kept_canary_is_restarted_when_it_fails");
+  relabel(started.plan.uuid, ApplicationLifetime::surge);
+  suite.expect(started.plan.lifetime == ApplicationLifetime::surge, "neuron_live_container_is_relabeled_at_once");
+  started.plan.lifetime = ApplicationLifetime::canary;
+  started.plan.restartOnFailure = false;
+  relabel(started.plan.uuid, ApplicationLifetime::base);
+  suite.expect(started.plan.restartOnFailure, "neuron_live_canary_that_is_kept_is_restarted_when_it_fails");
+  runtime.containers.erase(started.plan.uuid);
+
+  // Neither an unknown container nor a launch that failed leaves anything.
+  relabel(0x7a590016, ApplicationLifetime::surge);
+  Container failed = {};
+  failed.plan.uuid = 0x7a590017;
+  failed.plan.lifetime = ApplicationLifetime::base;
+  admission = runtime.beginPendingContainerLaunch(failed.plan);
+  relabel(failed.plan.uuid, ApplicationLifetime::surge);
+  runtime.finishPendingContainerLaunch(failed.plan.uuid, admission);
+  suite.expect(runtime.pendingContainerLaunchPlans.empty(), "neuron_ended_launch_leaves_no_lifetime_behind");
+  admission = runtime.beginPendingContainerLaunch(failed.plan);
+  runtime.containers.insert_or_assign(failed.plan.uuid, &failed);
+  runtime.finishPendingContainerLaunch(failed.plan.uuid, admission);
+  suite.expect(failed.plan.lifetime == ApplicationLifetime::base, "neuron_later_launch_keeps_its_own_lifetime");
+  runtime.containers.erase(failed.plan.uuid);
   thisNeuron = previousNeuron;
 }
 
@@ -2957,6 +3012,158 @@ static void testStatisticsSampledIntervals(TestSuite& suite)
   suite.expect(consume() == Measurements {{1, 0}, {2, 0}, {3, UINT64_MAX}}, "statistics_sample_accepts_full_range_after_idle");
 }
 
+// A live hub on a ring of its own, and its listener.
+class LiveNeuronHub final {
+private:
+
+  RingDispatcher *savedDispatcher = RingDispatcher::dispatcher;
+  RingInterface *savedInterfacer = Ring::interfacer;
+  RingLifecycle *savedLifecycler = Ring::lifecycler;
+  bool savedExit = Ring::exit;
+  RingDispatcher dispatcher {false};
+  std::string path = prodigyTestScratchTemplate("prodigy-neuron-hub-live-XXXXXX");
+  int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+  static NeuronHubDispatch *listening(LiveNeuronHub& live, NeuronHubDispatch& target)
+  {
+    if (const int pathFD = ::mkstemp(live.path.data()); pathFD >= 0) ::close(pathFD);
+    ::unlink(live.path.c_str());
+    struct sockaddr_un address = {};
+    address.sun_family = AF_UNIX;
+    strncpy(address.sun_path, live.path.c_str(), sizeof(address.sun_path) - 1);
+    (void)::bind(live.listener, reinterpret_cast<struct sockaddr *>(&address), sizeof(address));
+    (void)::listen(live.listener, 4);
+    String listenerText = {};
+    listenerText.assignItoa(live.listener);
+    ::setenv("PRODIGY_NEURON_LISTENER_FD", listenerText.c_str(), 1);
+    RingDispatcher::dispatcher = &live.dispatcher;
+    Ring::interfacer = &live.dispatcher;
+    Ring::lifecycler = &live.dispatcher;
+    Ring::createRing(64, 64, 8, 4, -1, -1, 8);
+    return &target;
+  }
+
+public:
+
+  NeuronHub hub;
+
+  explicit LiveNeuronHub(NeuronHubDispatch& target)
+      : hub(listening(*this, target))
+  {
+    hub.afterRing();
+  }
+
+  ~LiveNeuronHub()
+  {
+    Ring::shutdownForExec();
+    ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
+    ::unlink(path.c_str());
+    RingDispatcher::dispatcher = savedDispatcher;
+    Ring::interfacer = savedInterfacer;
+    Ring::lifecycler = savedLifecycler;
+    Ring::exit = savedExit;
+  }
+
+  static void runFor(uint32_t milliseconds)
+  {
+    NeuronHubReconnectTimeout timeout;
+    TimeoutPacket deadline = {};
+    deadline.dispatcher = &timeout;
+    deadline.setTimeoutMs(milliseconds);
+    Ring::exit = false;
+    Ring::queueTimeout(&deadline);
+    Ring::start();
+  }
+};
+
+static void testNeuronHubSplitsLargeStatistics(TestSuite& suite)
+{
+  TestNeuronHubDispatch dispatch = {};
+  LiveNeuronHub live(dispatch);
+  NeuronHub& hub = live.hub;
+  using Pairs = std::vector<std::pair<uint64_t, uint64_t>>;
+
+  // The frames that wait for a Neuron, as it would read them.
+  std::vector<uint32_t> frames;
+  auto take = [&] {
+    Pairs pairs;
+    frames.clear();
+    String waiting = {};
+    waiting.assign(hub.neuron.wBuffer.data(), hub.neuron.wBuffer.size());
+    hub.neuron.wBuffer.clear();
+    uint8_t *cursor = waiting.data();
+    uint8_t *terminal = cursor + waiting.size();
+    while (cursor < terminal)
+    {
+      Message *frame = reinterpret_cast<Message *>(cursor);
+      if (ContainerTopic(frame->topic) != ContainerTopic::statistics ||
+          ProdigyIngressValidation::validateContainerPayloadForNeuron(frame->topic, frame->args, frame->terminal()) == false) return Pairs {};
+      ProdigyWire::Reader reader(frame->args, uint64_t(frame->terminal() - frame->args));
+      frames.push_back(uint32_t((frame->terminal() - frame->args) / 16));
+      for (uint32_t index = 0; index < frames.back(); ++index)
+      {
+        uint64_t key = 0, value = 0;
+        if (reader.u64(key) == false || reader.u64(value) == false) return Pairs {};
+        pairs.emplace_back(key, value);
+      }
+      cursor += frame->size;
+    }
+    return pairs;
+  };
+
+  Pairs published;
+  for (uint64_t key = 0; key < 2049; ++key) published.emplace_back(key + 1, key * 3);
+  hub.publishStatistics(published);
+  suite.expect(take() == published && frames == std::vector<uint32_t> {1024, 1024, 1}, "neuron_hub_splits_a_large_publish_in_order");
+  hub.publishStatistics(Pairs(published.begin(), published.begin() + 1024));
+  suite.expect(take().size() == 1024 && frames.size() == 1, "neuron_hub_sends_a_full_frame_alone");
+  hub.publishStatistics(Pairs {});
+  suite.expect(take().empty() && frames == std::vector<uint32_t> {0}, "neuron_hub_sends_an_empty_publish");
+
+  for (const auto& [key, value] : published)
+  {
+    hub.statistics.installMetric<StatisticType::single>(key);
+    hub.statistics.collectMeasurement(key, value);
+  }
+  hub.pushStatisticsToNeuron();
+  Pairs pushed = take();
+  std::sort(pushed.begin(), pushed.end());
+  suite.expect(pushed == published && frames == std::vector<uint32_t> {1024, 1024, 1}, "neuron_hub_splits_its_own_statistics");
+}
+
+// A Neuron can send frames and close the stream right after them. A write that
+// fails meanwhile must not cost the hub what it has not read yet.
+static void testNeuronHubReadsALostStreamToItsEnd(TestSuite& suite)
+{
+  PairingHubDispatch dispatch = {};
+  LiveNeuronHub live(dispatch);
+  NeuronHub& hub = live.hub;
+  ProdigyPairingFrame pairing = {};
+  String payload = {}, frame = {};
+  int sockets[2] = {-1, -1};
+  const uint64_t clients = (uint64_t(0x2BCD) << 48) | (uint64_t(1) << 40) | 3;
+  suite.expect(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0 &&
+                   ProdigyWire::containerPairingFrameFor(SubscriptionPairing(7, 8, clients, 3210, 2, "Inventory"_ctv), true, pairing) &&
+                   prodigyEncodePairingFrame(pairing, payload) &&
+                   ProdigyWire::constructPackedFrame(frame, ContainerTopic::subscriptionPairing, payload) &&
+                   ::send(sockets[1], frame.data(), frame.size(), MSG_NOSIGNAL) == ssize_t(frame.size()),
+               "neuron_hub_lost_stream_fixture");
+  ::close(sockets[1]);
+
+  hub.neuron.setUnixPairHalf(sockets[0]);
+  Ring::installFDIntoFixedFileSlot(&hub.neuron);
+  RingDispatcher::installMultiplexee(&hub.neuron, &hub);
+  ProdigyWire::constructPackedFrame(hub.neuron.wBuffer, ContainerTopic::ping, String {});
+  Ring::queueSend(&hub.neuron);
+  Ring::queueRecv(&hub.neuron);
+  LiveNeuronHub::runFor(200);
+  suite.expect(dispatch.subscriptions.size() == 1 && dispatch.subscriptions[0] == pairing, "neuron_hub_reads_the_frames_a_lost_stream_still_holds");
+  suite.expect(hub.neuron.isFixedFile == false && hub.neuron.fslot < 0 && Ring::socketIsClosing(&hub.neuron) == false,
+               "neuron_hub_gives_a_lost_stream_up_at_its_end");
+  hub.publishStatistic(1, 2);
+  suite.expect(hub.neuron.wBuffer.size() == 32, "neuron_hub_holds_frames_again_after_a_lost_stream");
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -2987,6 +3194,7 @@ int main(void)
     testNeuronHubRetainsBuffersUntilCloseRetirement(suite);
     testNeuronResourceObservationReply(suite);
   testNeuronResizeWaitsForPendingLaunch(suite);
+  testNeuronLifetimeWaitsForPendingLaunch(suite);
     testNeuronResizeIsHeldWhileAnUpdateStopsTheProcess(suite);
     testNeuronRetiredBrainCloseDoesNotDeleteReplacement(suite);
     testNeuronActiveBrainCloseRetainsPendingStreamUntilRecvDrain(suite);
@@ -2998,6 +3206,8 @@ int main(void)
     testNeuronFramesPairingsByName(suite);
   }
   testNeuronHubAcceptedReconnectReplaysLatchedReadiness(suite);
+  testNeuronHubSplitsLargeStatistics(suite);
+  testNeuronHubReadsALostStreamToItsEnd(suite);
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

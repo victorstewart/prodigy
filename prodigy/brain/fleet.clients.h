@@ -9,6 +9,7 @@
 #include <prodigy/fleet.client.h>
 
 class Brain;
+class ContainerView;
 class DeploymentPlan;
 class RoutableResourceLease;
 struct Wormhole;
@@ -53,6 +54,11 @@ public:
 private:
 
   static constexpr int64_t dnsReviewMs = 5'000;
+  // How long a new master waits for its machines to say what they run before it
+  // judges by those that have: for one that does not connect, and for one that
+  // is connected. A crashed one may stay away for much longer.
+  static constexpr int64_t absencePatienceMs = 5'000;
+  static constexpr int64_t inventoryPatienceMs = 30'000;
 
   Brain& brain;
   ProdigyFleetLinks *links = nullptr;
@@ -61,6 +67,8 @@ private:
   bool master = false;
   uint64_t masterEpoch = 0;
   bool peersMissed = true;
+  int64_t recoveringSinceMs = -1;
+  bool knewAll = false; // this term, once
   bool rosterGiven = false;
   uint8_t rosterTag = 0;
   uint64_t rosterGeneration = 0;
@@ -81,7 +89,11 @@ private:
   const DistributableExternalSubnet *sharedPrefix(uint128_t uuid) const;
   bool sharedAddress(const Wormhole& wormhole) const;
   void refreshQuicKeys(void);
+  bool routed(const ContainerView *container) const;
+  bool toldHealthy(const ContainerView *container) const;
+  bool answersHere(const ContainerView *container) const;
   void collectApplications(void);
+  bool knowsEnough(int64_t nowMs);
   void collectProgress(void);
   template <typename Announces> bool anyMachine(Announces&& announces) const;
   bool announcesShared(void) const;
