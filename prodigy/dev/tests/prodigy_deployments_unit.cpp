@@ -18072,10 +18072,12 @@ static void testRecoveredStatefulDrainSurplus(TestSuite& suite)
                "recovered_store_without_a_leaving_machine_keeps_every_member");
 
   Machine *source = f.earlier[1]->machine;
-  source->compactionDonorRetiring = true;
+  // After promotion only an identified drain may select the old member.
+  // The former master's compaction flag has not survived.
+  source->state = MachineState::updatingOS;
   replacement->runtimeReady = false;
   deployment.recoverAfterReboot();
-  suite.expect(f.killsQueued() == 0, "recovered_store_waits_for_the_group_to_serve");
+  suite.expect(f.killsQueued() == 0 && f.brain.recoveryRechecks > 0, "recovered_store_waits_for_the_group_to_serve");
   replacement->runtimeReady = true;
   deployment.recoverAfterReboot();
   suite.expect(f.killsQueued() == 1 && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&

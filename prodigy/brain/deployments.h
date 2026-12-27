@@ -12855,7 +12855,11 @@ public:
         }
       }
     }
-    if (serving < nTargetBase) return;
+    if (serving < nTargetBase)
+    {
+      if (!leaving.empty()) thisBrain->armDeploymentRecoveryRecheck();
+      return;
+    }
     for (ContainerView *source : leaving)
     {
       if (plan.isStateful && byGroup[source->shardGroup] < desiredReplicaCountForShardGroup(source->shardGroup)) continue;
@@ -12868,10 +12872,12 @@ public:
         if (!recoveredStatelessContainerHostIsLive(source)) ++nHealthyBase;
         scheduleStatelessDestruction(source);
       }
+      if (leaving.size() > 1) thisBrain->armDeploymentRecoveryRecheck();
       schedule(nullptr);
       return;
     }
-    if (leaving.empty() && serving > nTargetBase)
+    if (!leaving.empty()) thisBrain->armDeploymentRecoveryRecheck();
+    else if (serving > nTargetBase)
       thisBrain->pushSpinApplicationProgressToMothership(this, "surplus healthy members retained: no machine is leaving"_ctv);
   }
 
@@ -15918,6 +15924,14 @@ public:
       // Keep the member indexed for the next drain check. Scheduling a
       // replacement now would use counters that recovery has yet to build.
       thisBrain->armDeploymentRecoveryRecheck();
+      return;
+    }
+    if (recoveredCountersRebuilt && state == DeploymentState::running && nTargetBase &&
+        nDeployedBase > nTargetBase && machine->state == MachineState::updatingOS)
+    {
+      // A reasserted OS drain identifies the source even after a cold restart.
+      // Reconcile the surplus before requesting another replacement.
+      retireRecoveredDrainSurplus();
       return;
     }
     drainMachine(machine, false);
