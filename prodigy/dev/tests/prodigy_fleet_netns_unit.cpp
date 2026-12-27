@@ -147,19 +147,28 @@ uint64_t counted(BPFProgram& program, uint32_t counter)
   return total;
 }
 
+void lend(bpf_object *object, Vector<int>& borrowed, BPFProgram& from, const char *map)
+{
+  String name(map);
+  from.openMap(name, [&](int fd) {
+    borrowed.push_back(::dup(fd));
+    if (bpf_map__reuse_fd(bpf_object__find_map_by_name(object, map), borrowed.back()) != 0) broken(std::string("share ") + map);
+  });
+}
+
 // `flows` lends the program its map of open connections, as the two programs of
-// one container share it.
-void load(BPFProgram& program, const char *file, const char *name, BPFProgram *flows = nullptr)
+// one container share it. `host` lends the owners of public flows, which every
+// program of a machine shares.
+void load(BPFProgram& program, const char *file, const char *name, BPFProgram *flows = nullptr, BPFProgram *host = nullptr)
 {
   String path(PRODIGY_TEST_BINARY_DIR);
   path.append("/"_ctv);
   path.append(file);
   String entry(name);
   const bool loaded = program.load(path, entry, [&](bpf_object *object, Vector<int>& borrowed) {
-    if (flows) flows->openMap("ct_tcp_flows"_ctv, [&](int fd) {
-      borrowed.push_back(::dup(fd));
-      if (bpf_map__reuse_fd(bpf_object__find_map_by_name(object, "ct_tcp_flows"), borrowed.back()) != 0) broken("share the flows");
-    });
+    if (flows) lend(object, borrowed, *flows, "ct_tcp_flows");
+    if (host)
+      for (const char *map : {"wh_targets", "wh_flows", "wh_pending", "wh_quic"}) lend(object, borrowed, *host, map);
   });
   if (!loaded) broken(std::string("load ") + file);
 }
@@ -292,14 +301,9 @@ struct Pod {
     ip(space.c_str(), "-6 route add default dev " + inner);
     ip(machine.space, "-6 route add " + self + "/128 dev " + host);
 
-    load(peer, "container.egress.router.declared.ebpf.o", "ct_egress");
-    load(primary, "container.ingress.router.declared.ebpf.o", "ct_ingress", &peer);
-    container_network_policy policy = {};
-    policy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
-    policy.interContainerMTU = containerMTU;
-    policy.containerFragment = fragment;
-    set(primary, "ct_net_policy", uint32_t(0), policy);
-    set(peer, "ct_net_policy", uint32_t(0), policy);
+    load(peer, "container.egress.router.declared.ebpf.o", "ct_egress", nullptr, &machine.ingress);
+    load(primary, "container.ingress.router.declared.ebpf.o", "ct_ingress", &peer, &machine.ingress);
+    limitTo(CONTAINER_NETWORK_DECLARED_ONLY);
     set(primary, "lc_subnet", uint32_t(0), machine.subnet());
     joinCluster(peer, machine);
     knowLink(peer, machine);
@@ -309,6 +313,16 @@ struct Pod {
       (void)attach(peer, device, prodigyContainerEgressNetkitAttachType());
     });
     for (BPFProgram *program : {&machine.ingress, &machine.balancer}) set(*program, "ct_dev_map", uint32_t(fragment), device);
+  }
+
+  void limitTo(uint8_t mode)
+  {
+    container_network_policy policy = {};
+    policy.mode = mode;
+    policy.interContainerMTU = containerMTU;
+    policy.containerFragment = fragment;
+    set(primary, "ct_net_policy", uint32_t(0), policy);
+    set(peer, "ct_net_policy", uint32_t(0), policy);
   }
 
   flow_key grant(const Pod& other, bool advertisement) const
@@ -621,6 +635,8 @@ void joinFleet(Machine& machine, std::initializer_list<Pod *> pods, uint32_t mtu
 // at an address both clusters serve with one connection-ID key.
 struct SharedAddress {
   static constexpr const char *text = "2602:fac0:0:1::443";
+  static constexpr uint16_t targetPort = 8443;
+  static constexpr uint32_t slot = 7;
   uint8_t key[16] = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01};
 
   void open(BPFProgram& program) const
@@ -631,8 +647,14 @@ struct SharedAddress {
     portal.proto = IPPROTO_UDP;
     portal_meta meta = {};
     meta.flags = F_QUIC_PORTAL;
-    meta.slot = 7;
+    meta.slot = slot;
     set(program, "ext_portals", portal, meta);
+    bool balancer = false; // it looks only at packets for prefixes the cluster owns
+    program.openMap("owned_pfx6"_ctv, [&](int fd) { balancer = fd >= 0; });
+    switchboard_owned_routable_prefix6_key prefix = {};
+    prefix.prefixlen = 64;
+    std::memcpy(prefix.addr, address6(text).data(), 8);
+    if (balancer) set(program, "owned_pfx6", prefix, uint8_t(SWITCHBOARD_OWNED_SHARED));
     struct
     {
       uint32_t words[44];
@@ -641,19 +663,119 @@ struct SharedAddress {
     for (uint8_t index = 0; index < 2; ++index) set(program, "quic_cid_dec", uint32_t(quicCidPortalDecryptMapIndex(meta.slot, index)), schedule);
   }
 
+  static std::array<uint8_t, 5> containerOf(const Machine& machine, uint8_t fragment)
+  {
+    return {machine.tag, 0x0b, 0x0b, machine.number, fragment};
+  }
+
+  // What the Neurons of the pod's cluster do when the pod serves the address.
+  void serve(Pod& pod, std::initializer_list<BPFProgram *> gateway) const
+  {
+    const auto container = containerOf(pod.machine, pod.fragment);
+    switchboard_wormhole_target_key target = {};
+    target.slot = slot;
+    std::memcpy(target.container, container.data(), container.size());
+    for (BPFProgram *program : gateway) set(*program, "wh_targets", target, __be16(htons(targetPort)));
+    switchboard_wormhole_egress_key exposed = {};
+    std::memcpy(exposed.container, container.data(), container.size());
+    exposed.port = htons(targetPort);
+    exposed.proto = IPPROTO_UDP;
+    switchboard_wormhole_egress_binding binding = {};
+    std::memcpy(binding.addr6, address6(text).data(), 16);
+    binding.port = htons(443);
+    binding.proto = IPPROTO_UDP;
+    binding.is_ipv6 = 1;
+    binding.owner_generation = slot + 1;
+    for (BPFProgram *program : {&pod.machine.ingress, &pod.primary, &pod.peer}) set(*program, "wh_egress", exposed, binding);
+    // Only an unrestricted container may serve the public.
+    pod.limitTo(CONTAINER_NETWORK_UNRESTRICTED);
+  }
+
+  // A phone with a connection to the pod sends `count` packets, each after the
+  // answer to the one before. The number of answers, and the phone's port.
+  std::pair<uint32_t, uint16_t> talk(Pod& pod, uint32_t count) const
+  {
+    std::atomic<bool> listening {false}, over {false};
+    std::thread server([&] {
+      enter(pod.space.c_str());
+      const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      const sockaddr_in6 at = endpoint(pod.self, targetPort);
+      const timeval wait = {0, 50'000};
+      (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+      if (::bind(fd, reinterpret_cast<const sockaddr *>(&at), sizeof(at)) != 0) broken("serve the shared address");
+      listening = true;
+      while (!over)
+      {
+        uint8_t packet[1500];
+        sockaddr_in6 from = {};
+        socklen_t length = sizeof(from);
+        const ssize_t bytes = ::recvfrom(fd, packet, sizeof(packet), 0, reinterpret_cast<sockaddr *>(&from), &length);
+        if (bytes > 0) (void)::sendto(fd, packet, size_t(bytes), 0, reinterpret_cast<const sockaddr *>(&from), length);
+      }
+      ::close(fd);
+    });
+    while (!listening) usleep(1000);
+    ProdigyQuicCidEncryptor encryptor = {};
+    if (!encryptor.setKey(key)) broken("connection-ID key");
+    const sockaddr_in6 to = endpoint(text, 443);
+    uint32_t nonce = 77, answers = 0;
+    uint16_t port = 0;
+    in("net", [&] {
+      const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      limitWait(fd, 2);
+      // A connected socket takes answers from the shared address only.
+      if (::connect(fd, reinterpret_cast<const sockaddr *>(&to), sizeof(to)) != 0) broken("reach the shared address");
+      sockaddr_in6 self = {};
+      socklen_t length = sizeof(self);
+      (void)::getsockname(fd, reinterpret_cast<sockaddr *>(&self), &length);
+      port = ntohs(self.sin6_port);
+      const ProdigyQuicCID cid = prodigyGenerateQuicCID(encryptor, containerOf(pod.machine, pod.fragment).data(), &nonce, reinterpret_cast<const sockaddr *>(&to));
+      for (uint32_t index = 0; index < count; ++index)
+      {
+        uint8_t packet[1200] = {0x40}, answer[1500];
+        std::memcpy(packet + 1, cid.id, cid.id_len);
+        packet[sizeof(packet) - 1] = uint8_t(index);
+        if (::send(fd, packet, sizeof(packet), 0) != ssize_t(sizeof(packet)) || ::recv(fd, answer, sizeof(answer), 0) != ssize_t(sizeof(packet)) ||
+            std::memcmp(packet, answer, sizeof(packet)) != 0) break;
+        answers += 1;
+      }
+      ::close(fd);
+    });
+    over = true;
+    server.join();
+    return {answers, port};
+  }
+
+  // Whether `machine` holds a row for that phone and that pod in `map`.
+  template <typename Row>
+  static bool holds(Machine& machine, const char *map, const Pod& pod, uint16_t port, Row& row)
+  {
+    flow_key reply = {};
+    std::memcpy(reply.srcv6, address6(pod.self).data(), 16);
+    std::memcpy(reply.dstv6, address6("2001:db8:a::ff").data(), 16);
+    reply.port16[0] = htons(targetPort);
+    reply.port16[1] = htons(port);
+    reply.proto = IPPROTO_UDP;
+    const switchboard_wormhole_flow_key key = switchboardWormholeFlowMapKey(&reply, slot + 1);
+    bool held = false;
+    String name(map);
+    machine.ingress.openMap(name, [&](int fd) { held = fd >= 0 && bpf_map_lookup_elem(fd, &key, &row) == 0; });
+    return held;
+  }
+
   bool send(const Machine& machine, uint8_t fragment, uint32_t count) const
   {
     ProdigyQuicCidEncryptor encryptor = {};
     if (!encryptor.setKey(key)) broken("connection-ID key");
     const sockaddr_in6 to = endpoint(text, 443);
-    const uint8_t container[5] = {machine.tag, 0x0b, 0x0b, machine.number, fragment};
+    const auto container = containerOf(machine, fragment);
     uint32_t nonce = 11;
     bool sent = true;
     in("net", [&] {
       const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
       for (uint32_t index = 0; index < count; ++index)
       {
-        const ProdigyQuicCID cid = prodigyGenerateQuicCID(encryptor, container, &nonce, reinterpret_cast<const sockaddr *>(&to));
+        const ProdigyQuicCID cid = prodigyGenerateQuicCID(encryptor, container.data(), &nonce, reinterpret_cast<const sockaddr *>(&to));
         uint8_t packet[1200] = {0x40}; // a short header, then the connection ID
         std::memcpy(packet + 1, cid.id, cid.id_len);
         sent = ::sendto(fd, packet, sizeof(packet), 0, reinterpret_cast<const sockaddr *>(&to), sizeof(to)) == ssize_t(sizeof(packet)) && sent;
@@ -728,6 +850,35 @@ void run(void)
     wire.finish();
     expect(sent && wire.client == 20 && wire.wrongChecksum == 0, "a client's packets go on to the cluster their connection ID names");
     expect(counted(b->balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED) == unwrapped + 20, "and that cluster takes them");
+
+    // There the packets have to find the connection's owner, as if the phone
+    // had reached that cluster itself.
+    // The phone fills in its checksums itself: a virtual device would leave them
+    // to the next one, which cannot once XDP has sent the packet on.
+    for (const char *port : {"wa", "wb", "wc", "br0"}) offload("net", port, false);
+    for (BPFProgram *program : {&b->ingress, &c->ingress}) shared.open(*program);
+    shared.serve(podB, {&b->balancer, &b->ingress});
+    shared.serve(podC, {&b->balancer, &b->ingress, &c->ingress});
+    for (Pod *pod : {&podB, &podC})
+    {
+      const std::string name = pod == &podB ? "a phone of the gateway machine's container: " : "a phone of a container behind the gateway: ";
+      ip("net", "-6 route replace 2602:fac0:0:1::/64 via 2001:db8:b::1");
+      expect(shared.talk(*pod, 8).first == 8, name + "it talks to its own cluster directly");
+      ip("net", "-6 route replace 2602:fac0:0:1::/64 via 2001:db8:a::10");
+      const uint64_t forwarded = counted(b->balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED);
+      const auto [answers, port] = shared.talk(*pod, 8);
+      expect(answers == 8 && counted(b->balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED) == forwarded + 8,
+             name + "every packet is forwarded, delivered and answered");
+      switchboard_quic_flow phone = {};
+      switchboard_wormhole_flow pending = {};
+      const auto container = SharedAddress::containerOf(pod->machine, pod->fragment);
+      expect(SharedAddress::holds(pod->machine, "wh_quic", *pod, port, phone) && std::memcmp(phone.container, container.data(), container.size()) == 0 &&
+                 phone.programs == SWITCHBOARD_QUIC_FLOW_CONTAINER_PROGRAMS,
+             name + "it has its lasting row there");
+      expect(!SharedAddress::holds(*a, "wh_quic", *pod, port, phone) && !SharedAddress::holds(*a, "wh_pending", *pod, port, pending),
+             name + "and none in the cluster that forwarded it");
+      pod->limitTo(CONTAINER_NETWORK_DECLARED_ONLY);
+    }
   }
 
   // The balancer can be absent: host ingress then relays.
