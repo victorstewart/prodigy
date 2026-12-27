@@ -990,7 +990,7 @@ static void testFleetSection(TestSuite& suite, Mothership& mothership, FakeBrain
   // An address of each family for one port, under one DNS name.
   auto families = [&](const char *second) {
     const std::string common = "\"externalPort\": 443, \"containerPort\": 8443, \"layer4\": \"UDP\", \"isQuic\": true, "
-                               "\"dns\": {\"zone\": \"example.com\", \"name\": \"app.example.com\"}, \"fleetAddress\": ";
+                               "\"dns\": {\"zone\": \"example.com\", \"name\": \"app.example.com\", \"ttl\": 60}, \"fleetAddress\": ";
     return prepare(("\"fleet\": {\"clusters\": \"every\"}, \"wormholes\": [{\"name\": \"app\", " + common + "\"ipv6\"}, " +
                     "{\"name\": \"app-second\", " + common + second + "}]").c_str(),
                    &scope, plan, failure);
