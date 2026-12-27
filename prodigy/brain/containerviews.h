@@ -905,11 +905,12 @@ public:
 
   // True if the metric is this copy's load on one of its own public ports.
   // The caller has matched the shares.
-  bool applyIngressLoadMetric(uint64_t metricKey, uint64_t metricValue, int64_t nowMs)
+  bool applyIngressLoadMetric(uint64_t metricKey, uint64_t metricValue, int64_t nowMs, bool master)
   {
     for (IngressShare& share : ingressShares)
     {
       if (share.metricKey != metricKey) continue;
+      if (!master) return true; // Consume a late report without seeding the next term.
       share.permille = uint32_t(std::min<uint64_t>(metricValue, 1000));
       share.reportedAtMs = nowMs;
       return true;

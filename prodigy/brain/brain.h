@@ -73235,7 +73235,7 @@ public:
 
             // Only the latest load counts, for the ring weights: no history,
             // and no copy at the followers.
-            if (containerIt->second->applyIngressLoadMetric(metricKey, metricValue, arrivedAtMs)) continue;
+            if (containerIt->second->applyIngressLoadMetric(metricKey, metricValue, arrivedAtMs, weAreMaster)) continue;
 
             recordContainerMetric(deploymentID, containerUUID, metricKey, sampleTimeMs, static_cast<double>(metricValue));
             forwardMetricSampleToMaster(deploymentID, containerUUID, sampleTimeMs, metricKey, metricValue);

@@ -69827,7 +69827,8 @@ struct IngressWeightsFixture : NewFlowRingFixture
         buffer, NeuronTopic::containerStatistics, container.deploymentID, container.uuid, Time::now<TimeResolution::ms>(),
         ProdigyMetrics::runtimeIngressLoadKey(true, port.containerPort), permille,
         ProdigyMetrics::runtimeUsersConnectedKey(), permille * 65));
-    for (ContainerView::IngressShare& share : container.ingressShares) share.reportedAtMs = startMs + atMs;
+    for (ContainerView::IngressShare& share : container.ingressShares)
+      if (share.reportedAtMs != 0) share.reportedAtMs = startMs + atMs;
   }
 
   void drive(int64_t atMs) { brain.driveIngressWeights(startMs + atMs); }
@@ -70013,6 +70014,9 @@ static void testIngressWeightsWaitForANewMastersReports(TestSuite& suite)
   // It loses the role and gets it back: nothing it knew counts any more.
   f.brain.weAreMaster = false;
   f.drive(2'000);
+  f.report(f.sibling, 100, 2'500);
+  suite.expect(f.sibling.ingressShares.size() == 1 && !f.sibling.ingressShares[0].reportedAtMs,
+               "ingress_follower_does_not_seed_a_new_master_with_late_loads");
   f.brain.weAreMaster = true;
   // Both previous reports would still be fresh on a fast re-election.
   int64_t now = 3'000;
