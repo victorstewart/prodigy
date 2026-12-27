@@ -1291,6 +1291,7 @@ target_compile_options(prodigy_async_persistence_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_async_authority_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_retirement_authority_ack_unit PUBLIC -O2)
 target_compile_options(prodigy_fleet_client_brain_unit PUBLIC -O2)
+target_compile_options(prodigy_fleet_netns_unit PUBLIC -O2)
 target_compile_options(prodigy_runtime_environment_bgp_unit PUBLIC -O2)
 target_compile_options(prodigy_bgp_session_unit PUBLIC -O2)
 target_compile_options(prodigy_runtime_persistence_unit PUBLIC -O2)
@@ -1585,7 +1586,9 @@ add_dependencies(prodigy_fleet_neuron_unit
 add_dependencies(prodigy_fleet_netns_unit
    balancer_router
    container_egress_declared_router
+   container_egress_router
    container_ingress_declared_router
+   container_ingress_router
    host_egress_router
    host_ingress_router)
 

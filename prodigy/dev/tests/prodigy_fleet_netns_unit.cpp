@@ -3,7 +3,8 @@
 // programs a Neuron attaches, so this covers what BPF_PROG_TEST_RUN cannot:
 // checksums left to the device, forwarding, delivery of Packet Too Big, and the
 // source address the machine's own routes give. It enters namespaces of its own before
-// it touches the network. It is not a test cluster: no Neuron and no Brain run.
+// it touches the network. It is not a test cluster: no Neuron runs, and of a
+// Brain only what the clusters of a fleet settle between them.
 //
 //   machine a (cluster 1) -- net (router) -- bridge -- machine b (cluster 2, the gateway)
 //                                                  \-- machine c (cluster 2, behind it)
@@ -12,6 +13,7 @@
 #include <services/debug.h>
 #include <prodigy/dev/tests/test_selector.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
+#include <prodigy/dev/tests/prodigy_fleet_brain_fixture.h>
 
 #include <bpf/libbpf.h>
 #include <ebpf/common/structs.h>
@@ -147,19 +149,24 @@ uint64_t counted(BPFProgram& program, uint32_t counter)
   return total;
 }
 
-// `flows` lends the program its map of open connections, as the two programs of
-// one container share it.
-void load(BPFProgram& program, const char *file, const char *name, BPFProgram *flows = nullptr)
+// Maps that a program shares with one that is loaded.
+using Shared = std::vector<std::pair<BPFProgram *, const char *>>;
+
+void load(BPFProgram& program, const char *file, const char *name, const Shared& shared = {})
 {
   String path(PRODIGY_TEST_BINARY_DIR);
   path.append("/"_ctv);
   path.append(file);
   String entry(name);
   const bool loaded = program.load(path, entry, [&](bpf_object *object, Vector<int>& borrowed) {
-    if (flows) flows->openMap("ct_tcp_flows"_ctv, [&](int fd) {
-      borrowed.push_back(::dup(fd));
-      if (bpf_map__reuse_fd(bpf_object__find_map_by_name(object, "ct_tcp_flows"), borrowed.back()) != 0) broken("share the flows");
-    });
+    for (const auto& [owner, map] : shared)
+    {
+      String wanted(map);
+      owner->openMap(wanted, [&](int fd) {
+        borrowed.push_back(::dup(fd));
+        if (bpf_map__reuse_fd(bpf_object__find_map_by_name(object, map), borrowed.back()) != 0) broken(std::string("share ") + map);
+      });
+    }
   });
   if (!loaded) broken(std::string("load ") + file);
 }
@@ -265,7 +272,8 @@ struct Pod {
   std::string self;
   BPFProgram primary = {}, peer = {};
 
-  Pod(Machine& onMachine, uint8_t withFragment)
+  // A container that has clients of its own on the internet is not `declared`.
+  Pod(Machine& onMachine, uint8_t withFragment, bool declared = true)
       : machine(onMachine), space(std::string("c") + onMachine.space + char('0' + withFragment)), fragment(withFragment), self(onMachine.container(withFragment))
   {
     shell("ip netns add " + space);
@@ -292,10 +300,14 @@ struct Pod {
     ip(space.c_str(), "-6 route add default dev " + inner);
     ip(machine.space, "-6 route add " + self + "/128 dev " + host);
 
-    load(peer, "container.egress.router.declared.ebpf.o", "ct_egress");
-    load(primary, "container.ingress.router.declared.ebpf.o", "ct_ingress", &peer);
+    // The two programs of a container share its open connections, and all of a
+    // machine share those of its clients.
+    const Shared clients = {{&machine.ingress, "wh_flows"}, {&machine.ingress, "wh_pending"}};
+    load(peer, declared ? "container.egress.router.declared.ebpf.o" : "container.egress.router.ebpf.o", "ct_egress", clients);
+    load(primary, declared ? "container.ingress.router.declared.ebpf.o" : "container.ingress.router.ebpf.o", "ct_ingress",
+         {clients[0], clients[1], {&peer, "ct_tcp_flows"}});
     container_network_policy policy = {};
-    policy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
+    policy.mode = declared ? CONTAINER_NETWORK_DECLARED_ONLY : CONTAINER_NETWORK_UNRESTRICTED;
     policy.interContainerMTU = containerMTU;
     policy.containerFragment = fragment;
     set(primary, "ct_net_policy", uint32_t(0), policy);
@@ -601,13 +613,13 @@ ProdigyFleetRouting routingOf(uint8_t tag, uint32_t mtu = innerMTU)
   return routing;
 }
 
-void joinFleet(Machine& machine, std::initializer_list<Pod *> pods, uint32_t mtu = innerMTU)
+void joinFleet(Machine& machine, std::initializer_list<Pod *> pods, const ProdigyFleetRouting& routing)
 {
   bool synced = false;
   uint32_t unreachable = 0;
   std::array<uint8_t, 16> source = {};
   in(machine.space, [&] {
-    synced = machine.fleet.adopt(routingOf(machine.tag, mtu), machine.tag);
+    synced = machine.fleet.adopt(routing, machine.tag);
     machine.fleet.refresh(Time::now<TimeResolution::ms>());
     unreachable = machine.fleet.unreachable();
     if (unreachable == 0) std::memcpy(source.data(), machine.fleet.sendRows()[0].second.source6, 16);
@@ -617,52 +629,304 @@ void joinFleet(Machine& machine, std::initializer_list<Pod *> pods, uint32_t mtu
   expect(synced && unreachable == 0 && source == address6(machine.site), std::string("machine ") + machine.space + " wraps from the address its site routes");
 }
 
-// A client's packet of a QUIC connection to container `fragment` of `machine`,
-// at an address both clusters serve with one connection-ID key.
-struct SharedAddress {
-  static constexpr const char *text = "2602:fac0:0:1::443";
-  uint8_t key[16] = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01};
+void joinFleet(Machine& machine, std::initializer_list<Pod *> pods, uint32_t mtu = innerMTU)
+{
+  joinFleet(machine, pods, routingOf(machine.tag, mtu));
+}
 
-  void open(BPFProgram& program) const
+// The address that every cluster of the fleet has, and where the network of a
+// phone brings its packets: each network has a cluster that is nearest to it.
+constexpr const char *sharedAddress = "2602:fac0:0:1::443";
+constexpr uint16_t sharedPort = 443;
+
+struct PhoneNetwork {
+  const char *phone; // its address there
+  const char *table;
+  const char *nearest;
+};
+
+constexpr PhoneNetwork nearCluster1 = {"2001:db8:1::5", "101", "2001:db8:a::10"}, nearCluster2 = {"2001:db8:2::5", "102", "2001:db8:b::1"};
+
+// Connection IDs that the container of a cluster gives out with one key.
+struct Issuer {
+  std::array<uint8_t, 5> container;
+  ProdigyQuicCidEncryptor encryptor = {};
+  uint32_t nonce = 11;
+
+  Issuer(const std::array<uint8_t, 5>& container, const Wormhole::QuicCidKeyState& keys) : container(container)
+  {
+    uint8_t key[16];
+    wormholeQuicCidExtractKeyBytes(keys.keyMaterialByIndex[keys.activeKeyIndex], key);
+    if (!encryptor.setKey(key)) broken("connection-ID key");
+  }
+};
+
+// One cluster as its phones see it: its own Brain with the real fleet links, and
+// the QUIC application at the shared address, whose container answers each
+// packet with the tag of its cluster.
+class ServingCluster {
+  static constexpr uint32_t slot = 7;
+  static constexpr uint16_t port = 8443;
+  std::atomic<bool> stop {false};
+  std::thread application;
+
+  void answer(void)
+  {
+    enter(pod.space.c_str());
+    const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    const timeval wait = {0, 50'000};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+    const sockaddr_in6 at = endpoint(pod.self, port);
+    if (::bind(fd, reinterpret_cast<const sockaddr *>(&at), sizeof(at)) != 0) broken("listen for phones");
+    while (!stop)
+    {
+      uint8_t packet[1500];
+      sockaddr_in6 from = {};
+      socklen_t length = sizeof(from);
+      const ssize_t bytes = ::recvfrom(fd, packet, sizeof(packet), 0, reinterpret_cast<sockaddr *>(&from), &length);
+      if (bytes <= 0) continue;
+      packet[0] = machine.tag;
+      (void)::sendto(fd, packet, size_t(bytes), 0, reinterpret_cast<const sockaddr *>(&from), length);
+    }
+    ::close(fd);
+  }
+
+  // What Switchboard and the Neuron write for a wormhole.
+  void open(void)
   {
     portal_definition portal = {};
-    std::memcpy(portal.addr6, address6(text).data(), 16);
-    portal.port = htons(443);
+    std::memcpy(portal.addr6, address6(sharedAddress).data(), 16);
+    portal.port = htons(sharedPort);
     portal.proto = IPPROTO_UDP;
     portal_meta meta = {};
     meta.flags = F_QUIC_PORTAL;
-    meta.slot = 7;
-    set(program, "ext_portals", portal, meta);
-    struct
+    meta.slot = slot;
+    switchboard_wormhole_target_key target = {};
+    target.slot = slot;
+    std::memcpy(target.container, container.data(), container.size());
+    for (BPFProgram *program : {&machine.ingress, &machine.balancer})
     {
-      uint32_t words[44];
-    } schedule = {};
-    if (!prodigyBuildQuicCidDecryptRoundKeys(key, schedule.words)) broken("connection-ID key");
-    for (uint8_t index = 0; index < 2; ++index) set(program, "quic_cid_dec", uint32_t(quicCidPortalDecryptMapIndex(meta.slot, index)), schedule);
+      set(*program, "ext_portals", portal, meta);
+      set(*program, "wh_targets", target, uint16_t(htons(port)));
+    }
+    switchboard_owned_routable_prefix6_key owned = {};
+    owned.prefixlen = 128;
+    std::memcpy(owned.addr, address6(sharedAddress).data(), 16);
+    set(machine.balancer, "owned_pfx6", owned, uint8_t(SWITCHBOARD_OWNED_WORMHOLE_ONLY));
+    switchboard_wormhole_egress_key exposed = {};
+    std::memcpy(exposed.container, container.data(), container.size());
+    exposed.port = htons(port);
+    exposed.proto = IPPROTO_UDP;
+    switchboard_wormhole_egress_binding binding = {};
+    if (!switchboardBuildWormholeEgressBinding(IPAddress(sharedAddress, true), sharedPort, IPPROTO_UDP, 1, binding)) broken("wormhole binding");
+    for (BPFProgram *program : {&machine.ingress, &pod.primary, &pod.peer}) set(*program, "wh_egress", exposed, binding);
   }
 
-  bool send(const Machine& machine, uint8_t fragment, uint32_t count) const
+public:
+
+  Machine& machine;
+  Pod& pod;
+  const std::array<uint8_t, 5> container;
+  Fixture f;
+  Host host;
+
+  ServingCluster(Machine& onMachine, Pod& withPod)
+      : machine(onMachine), pod(withPod), container {onMachine.tag, 0x0b, 0x0b, onMachine.number, withPod.fragment}, host(f.brain, onMachine.tag)
   {
-    ProdigyQuicCidEncryptor encryptor = {};
-    if (!encryptor.setKey(key)) broken("connection-ID key");
-    const sockaddr_in6 to = endpoint(text, 443);
-    const uint8_t container[5] = {machine.tag, 0x0b, 0x0b, machine.number, fragment};
-    uint32_t nonce = 11;
-    bool sent = true;
-    in("net", [&] {
-      const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-      for (uint32_t index = 0; index < count; ++index)
-      {
-        const ProdigyQuicCID cid = prodigyGenerateQuicCID(encryptor, container, &nonce, reinterpret_cast<const sockaddr *>(&to));
-        uint8_t packet[1200] = {0x40}; // a short header, then the connection ID
-        std::memcpy(packet + 1, cid.id, cid.id_len);
-        sent = ::sendto(fd, packet, sizeof(packet), 0, reinterpret_cast<const sockaddr *>(&to), sizeof(to)) == ssize_t(sizeof(packet)) && sent;
-      }
-      ::close(fd);
+    f.brain.fleetClients.attach(host.control, [this] { host.control.reconcile(); });
+    f.deployment.plan.wormholes.clear();
+    f.deployment.plan.wormholes.push_back(sharedQuicWormhole(IPAddress(sharedAddress, true)));
+    open();
+    application = std::thread([this] { answer(); });
+  }
+
+  ~ServingCluster()
+  {
+    stop = true;
+    application.join();
+    f.brain.fleetClients.attach(f.links, {});
+    f.brain.deployments.clear();
+  }
+
+  // Joins with the other clusters and makes the links to them from its machine.
+  bool join(const SignedFleet& fleet)
+  {
+    IPAddress link = {};
+    if (!prodigyFleetLinkAddress(fleet.roster.aggregate, machine.tag, link)) return false;
+    char text[INET6_ADDRSTRLEN] = {};
+    (void)inet_ntop(AF_INET6, link.v6, text, sizeof(text));
+    ip(machine.space, std::string("-6 addr add ") + text + "/128 dev lo nodad preferred_lft 0");
+    bool joined = false;
+    in(machine.space, [&] {
+      thisBrain = &f.brain;
+      joined = fleet.configure(host);
     });
-    return sent;
+    return joined;
+  }
+
+  // As a Brain admits and starts the application.
+  void deploy(int64_t wallMs)
+  {
+    thisBrain = &f.brain;
+    DeploymentPlan& plan = f.deployment.plan;
+    (void)f.brain.prepareDeploymentPlanWormholeQuicCidState(plan, wallMs);
+    f.brain.deployments.insert_or_assign(plan.config.deploymentID(), &f.deployment);
+    f.container.wormholes = plan.wormholes;
+    f.deploy();
+  }
+
+  void rotate(int64_t wallMs)
+  {
+    thisBrain = &f.brain;
+    (void)f.brain.refreshDeploymentWormholeQuicCidState(&f.deployment, wallMs, true);
+  }
+
+  bool linked(void) const { return host.control.fleetPeerConnected(machine.tag == 1 ? 2 : 1); }
+
+  const Wormhole::QuicCidKeyState& keys(void) const { return f.deployment.plan.wormholes[0].quicCidKeyState; }
+
+  Issuer issuer(void) const { return Issuer(container, f.container.wormholes[0].quicCidKeyState); }
+
+  // Gives the programs the keys that the Brain has now, as Switchboard does.
+  void publishKeys(void)
+  {
+    for (const uint128_t material : keys().keyMaterialByIndex)
+    {
+      uint8_t key[16];
+      wormholeQuicCidExtractKeyBytes(material, key);
+      struct
+      {
+        uint32_t words[44];
+      } schedule = {};
+      if (!prodigyBuildQuicCidDecryptRoundKeys(key, schedule.words)) broken("connection-ID key");
+      for (BPFProgram *program : {&machine.ingress, &machine.balancer})
+        set(*program, "quic_cid_dec", uint32_t(quicCidPortalDecryptMapIndex(slot, wormholeQuicCidKeyMaterialPhase(material))), schedule);
+    }
   }
 };
+
+// Sends one packet of a connection from a phone in that network. The tag of the
+// cluster whose container answered, 0 without an answer.
+uint8_t ask(Issuer& issuer, const PhoneNetwork& network)
+{
+  uint8_t answered = 0;
+  in("net", [&] {
+    const sockaddr_in6 to = endpoint(sharedAddress, sharedPort), self = endpoint(network.phone, 0);
+    const ProdigyQuicCID cid = prodigyGenerateQuicCID(issuer.encryptor, issuer.container.data(), &issuer.nonce, reinterpret_cast<const sockaddr *>(&to));
+    uint8_t packet[1200] = {0x40}, answer[1500] = {}; // a short header, then the connection ID
+    std::memcpy(packet + 1, cid.id, cid.id_len);
+    const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    limitWait(fd, 2);
+    // Connected, so that only an answer from the shared address counts.
+    if (::bind(fd, reinterpret_cast<const sockaddr *>(&self), sizeof(self)) != 0 || ::connect(fd, reinterpret_cast<const sockaddr *>(&to), sizeof(to)) != 0 ||
+        ::send(fd, packet, sizeof(packet), 0) != ssize_t(sizeof(packet))) broken("a phone's packet");
+    if (::recv(fd, answer, sizeof(answer), 0) == ssize_t(sizeof(packet)) && std::memcmp(answer + 1, packet + 1, sizeof(packet) - 1) == 0) answered = answer[0];
+    ::close(fd);
+  });
+  return answered;
+}
+
+// Anycast brings the packets of a phone that changed networks to the cluster
+// that does not have its connection. That cluster has to open the connection ID
+// with the keys that its own Brain has.
+void phonesMoveBetweenClusters(Machine& a, Machine& b)
+{
+  Pod podA(a, 4, false), podB(b, 5, false);
+  offload(a.space, "eth0", false); // so that Wire sees finished checksums
+  for (const PhoneNetwork& network : {nearCluster1, nearCluster2})
+  {
+    ip("net", std::string("-6 addr add ") + network.phone + "/128 dev lo nodad");
+    ip("net", std::string("-6 rule add from ") + network.phone + " lookup " + network.table);
+    ip("net", std::string("-6 route add 2602:fac0::/48 via ") + network.nearest + " table " + network.table);
+  }
+  // Every public machine runs the balancer.
+  const uint32_t device = indexOf(a.space, "eth0");
+  int balancer = -1;
+  in(a.space, [&] { balancer = attach(a.balancer, device, BPF_XDP); });
+
+  // The internet between the Brains, apart from that between the gateways.
+  auto linksReach = [](bool reach) {
+    for (const char *link : {"2602:fac0:1:ffff::2", "2602:fac0:2:ffff::2"})
+      ip("net", std::string("-6 route ") + (reach ? "del" : "add") + " blackhole " + link + "/128");
+  };
+  linksReach(false);
+
+  const SignedFleet fleet(IPPrefix("2602:fac0::", true, 40), 2);
+  ServingCluster one(a, podA), two(b, podB);
+  auto until = [&](const std::function<bool()>& done, int64_t limitMs) {
+    for (const int64_t endMs = Time::msSinceBoot() + limitMs; Time::msSinceBoot() < endMs; usleep(20'000))
+    {
+      one.host.turn();
+      two.host.turn();
+      if (done()) return true;
+    }
+    return false;
+  };
+  auto same = [&] { return prodigyQuicKeysEqual(one.keys(), two.keys()); };
+  auto publish = [&] { one.publishKeys(); two.publishKeys(); };
+
+  expect(one.join(fleet) && two.join(fleet), "two clusters join a fleet before they reach each other");
+  joinFleet(a, {&podA}, one.host.routing);
+  joinFleet(b, {&podB}, two.host.routing);
+  expect(until([&] { return one.f.shared() != nullptr && two.f.shared() != nullptr; }, 5'000), "and each has the shared addresses");
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  two.deploy(nowMs - 2000);
+  one.deploy(nowMs - 1000);
+  publish();
+  Issuer first = two.issuer();
+  expect(!same() && ask(first, nearCluster2) == 2, "a phone has a connection to the cluster that is nearest to it");
+  expect(ask(first, nearCluster1) == 0, "a cluster with keys of its own cannot tell whose that connection is");
+
+  linksReach(true);
+  expect(until([&] { return one.linked() && two.linked() && same(); }, 90'000), "clusters that reach each other settle on the keys that started first");
+  publish();
+  {
+    const uint64_t unwrapped = counted(b.balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED);
+    Wire wire;
+    uint32_t answers = 0;
+    for (uint32_t packet = 0; packet < 20; ++packet) answers += ask(first, nearCluster1) == 2;
+    wire.finish();
+    std::fprintf(stderr, "wire: client=%lu wrongChecksum=%lu\n", wire.client, wire.wrongChecksum);
+    expect(answers == 20, "then a phone that changes networks keeps its connection through the wrong cluster");
+    expect(wire.client == 20 && wire.wrongChecksum == 0 && counted(b.balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED) == unwrapped + 20,
+           "which sends each packet on once, to the cluster that its connection ID names");
+  }
+  Issuer other = one.issuer();
+  expect(ask(other, nearCluster1) == 1 && ask(other, nearCluster2) == 1, "and so it goes the other way");
+
+  const int64_t dayMs = int64_t(Brain::wormholeQuicCidRotationIntervalMs(two.f.deployment.plan.wormholes[0])), startedMs = two.keys().rotatedAtMs;
+  const uint64_t counter = two.keys().chain.counter;
+  two.rotate(startedMs + dayMs);
+  one.rotate(startedMs + dayMs);
+  publish();
+  Issuer second = two.issuer();
+  expect(same() && two.keys().chain.counter == counter + 1, "both rotate their keys");
+  expect(ask(first, nearCluster1) == 2, "a connection ID from before the rotation still leads to its cluster");
+  expect(ask(second, nearCluster1) == 2, "and so does one from after it");
+
+  linksReach(false);
+  expect(until([&] { return !one.linked() && !two.linked(); }, 60'000), "the clusters lose each other");
+  // One gets to it an hour late.
+  two.rotate(startedMs + 2 * dayMs);
+  const bool alone = !same();
+  one.rotate(startedMs + 2 * dayMs + 3'600'000);
+  publish();
+  Issuer third = two.issuer();
+  expect(alone && same() && two.keys().chain.counter == counter + 2 && !one.linked() && !two.linked(), "and rotate alone, to the same keys");
+  expect(ask(second, nearCluster1) == 2, "a phone that moves then keeps a connection from before that rotation");
+  expect(ask(third, nearCluster1) == 2, "and one from after it");
+  expect(ask(first, nearCluster1) == 0 && ask(first, nearCluster2) == 0, "a connection ID of a key that is two rotations old leads nowhere");
+
+  linksReach(true);
+  const Wormhole::QuicCidKeyState held = two.keys();
+  expect(until([&] { return one.linked() && two.linked(); }, 90'000), "the clusters find each other again");
+  (void)until([] { return false; }, 5'000);
+  expect(same() && prodigyQuicKeysEqual(two.keys(), held), "with nothing to settle");
+  publish();
+  expect(ask(third, nearCluster1) == 2, "and the phone goes on");
+
+  ::close(balancer);
+}
 
 void run(void)
 {
@@ -674,6 +938,7 @@ void run(void)
   startMachine(*b, true);
   startMachine(*c, false);
   becomeSiblings(*b, *c);
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "phones") == 0) return phonesMoveBetweenClusters(*a, *b);
   Pod podA(*a, 1), podB(*b, 2), podC(*c, 3);
   for (auto [pod, from, to] : {std::tuple(&podB, b.get(), c.get()), std::tuple(&podC, c.get(), b.get())}) reachSibling(pod->peer, *from, *to);
   joinFleet(*a, {&podA});
@@ -716,19 +981,9 @@ void run(void)
   expect(transfer(podA, podB, bulk, true).complete, "packets with unfinished checksums cross too");
   offload("a", "eth0", false);
 
-  // Anycast brings a client's packets to the cluster that does not have its
-  // connection. This router prefers cluster 1 for the shared address.
-  {
-    const SharedAddress shared;
-    ip("net", "-6 route add 2602:fac0:0:1::/64 via 2001:db8:a::10");
-    for (BPFProgram *program : {&a->ingress, &b->balancer}) shared.open(*program);
-    const uint64_t unwrapped = counted(b->balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED);
-    Wire wire;
-    const bool sent = shared.send(*b, 2, 20);
-    wire.finish();
-    expect(sent && wire.client == 20 && wire.wrongChecksum == 0, "a client's packets go on to the cluster their connection ID names");
-    expect(counted(b->balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED) == unwrapped + 20, "and that cluster takes them");
-  }
+  phonesMoveBetweenClusters(*a, *b);
+  joinFleet(*a, {&podA});
+  joinFleet(*b, {&podB});
 
   // The balancer can be absent: host ingress then relays.
   ::close(b->balancerLink);
@@ -769,7 +1024,7 @@ void run(void)
 
 int main(void)
 {
-  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {}) == false) return 2;
+  if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"phones"}) == false) return 2;
   if (const char *allow = std::getenv("PRODIGY_DEV_ALLOW_BPF_ATTACH"); allow == nullptr || std::strcmp(allow, "1") != 0)
   {
     std::fprintf(stderr, "SKIP: this unit attaches BPF programs in namespaces of its own; set PRODIGY_DEV_ALLOW_BPF_ATTACH=1 to allow it\n");
@@ -790,6 +1045,8 @@ int main(void)
   }
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   std::fprintf(stderr, "network namespace %s, apart from %s\n", after, before);
+  Ring::createRing(64, 128, 64, 16, -1, -1, 0);
   run();
+  Ring::shutdownForExec();
   return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
