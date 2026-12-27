@@ -39899,7 +39899,8 @@ public:
       conditions.push_back({kind, applicationID, subject, detail, holdMs});
     };
     // A new master knows nothing of a machine's drives until their Neuron
-    // reads them. Until then an open issue about them stays as it is.
+    // reads them. Until then an open issue about them stays, with the text of
+    // the last time that the cluster's issues were kept.
     const auto open = [&](const String& subject) {
       for (const OperatorIssue& issue : operatorIssueTracker.issues)
         if (issue.resolvedAtMs == 0 && issue.kind == Kind::machineHardware && issue.subject.equals(subject)) return issue.detail;

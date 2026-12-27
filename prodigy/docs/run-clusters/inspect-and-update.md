@@ -52,7 +52,7 @@ Some drives can't be read, and Prodigy then says so instead of guessing: `wear: 
 
 If you swap a drive while Prodigy runs, restart Prodigy on that machine. Until then the old drive's wear shows as unknown, and a new drive under another name is not listed.
 
-The master Brain keeps these readings in memory only. After a change of master they return as the machines reconnect. Each machine keeps the two earlier readings that the daily rate needs in `/var/lib/prodigy/disk-wear`.
+The master Brain keeps these readings in memory only. After a change of master they return as the machines reconnect. Until a machine does, an open issue about its drives can show older figures. Each machine keeps the two earlier readings that the daily rate needs in `/var/lib/prodigy/disk-wear`.
 
 Runtime update safeguards, OS-update policies, and majority requirements are documented in [Runtime and operations](../runtime.md). Bundle approval is covered by [Security](../security.md).
 

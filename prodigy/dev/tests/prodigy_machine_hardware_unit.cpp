@@ -673,6 +673,7 @@ public:
     }
     put(block, 168, logs ? 0x4063 : 0x4043, 2);
     put(block, 170, smart ? 0x7469 : 0x7468, 2);
+    if (smart) attributes({});
     if (logs) put(blocks[0x2F << 16], 8, statistics.size() == 0 ? 0 : 8, 2);
     if (statistics.size() == 0) return;
     Block& list = blocks[0x2F << 16 | 0x0400];
@@ -845,10 +846,10 @@ static void testDiskWearReading(TestSuite& suite)
     drive.statistic(7, 8, 12);
     drive.attributes({{9, 99}});
     suite.expect(tellsNothing(), "disk_wear_sata_micron_statistic_alone_is_unknown");
-    drive.identify("CT240BX500SSD1", true, {1, 7});
-    drive.statistic(7, 8, 96);
-    drive.attributes({{202, 66}});
-    suite.expect(used() == 96, "disk_wear_sata_the_higher_figure_counts");
+    drive.identify("ADATA SP920SS", true, {1, 7}, true, "MU02");
+    drive.statistic(7, 8, 3);
+    drive.attributes({{202, 61}});
+    suite.expect(used() == 39, "disk_wear_sata_micron_under_another_name");
     // Micron's drives for Dell: 202 counts spare blocks.
     drive.identify("MTFDDAK960TDS", true, {1, 7});
     drive.statistic(7, 8, 4);
@@ -873,6 +874,35 @@ static void testDiskWearReading(TestSuite& suite)
       drive.statistic(7, 8, 99);
       suite.expect(tellsNothing(), "disk_wear_sata_unsound_statistic_is_unknown");
     }
+    // The wear of the most used block alone. The attribute has the drive's.
+    drive.identify("P4-960", true, {7}, true, "SN3060");
+    drive.statistic(7, 8, 163);
+    drive.attributes({{206, 200, 11}, {207, 200, 1226}, {208, 200, 79}, {231, 91, 2309}});
+    suite.expect(used() == 9, "disk_wear_sata_statistic_of_one_block_is_none");
+    drive.attributes({{206, 200, 11}, {207, 200, 1226}, {208, 200, 79}});
+    suite.expect(used() == 163, "disk_wear_sata_statistic_of_one_block_alone_is_kept");
+    drive.attributes({{206, 1, 11}, {207, 1, 1226}, {208, 1, 79}, {231, 91, 2309}});
+    suite.expect(used() == 163, "disk_wear_sata_other_makers_use_those_attributes_too");
+    drive.blocks.erase(0xB0 << 16);
+    suite.expect(silent(), "disk_wear_sata_refused_table_of_any_maker_is_unknown");
+    drive.identify("KINGSTON SA400S37480G", true, {7}, true, "S3401103");
+    drive.statistic(7, 8, 105);
+    drive.attributes({{231, 54, 54}});
+    suite.expect(used() == 46, "disk_wear_sata_kingston_statistic_of_one_block_is_none");
+    // The same model with another controller: 0 again after the end.
+    drive.identify("KINGSTON SA400S37120G", true, {7}, true, "SBFK61K1");
+    drive.statistic(7, 8, 92);
+    drive.attributes({{231, 100, 7}}, 1);
+    suite.expect(used() == 92, "disk_wear_sata_kingston_near_its_end");
+    drive.statistic(7, 8, 0);
+    drive.attributes({{231, 100, 0}});
+    suite.expect(used() == 100, "disk_wear_sata_kingston_past_its_end");
+    drive.attributes({{231, 100, 99}});
+    suite.expect(used() == 0, "disk_wear_sata_kingston_that_is_new");
+    drive.identify("KINGSTON SUV500120G", true, {7}, true, "003056RI");
+    drive.statistic(7, 8, 0);
+    drive.attributes({{231, 100, 0}});
+    suite.expect(used() == 0, "disk_wear_sata_other_kingston_that_is_new");
     drive.identify("LITEON CV1-8B128-HP", true, {7}, true, "4835T04");
     drive.statistic(7, 8, 11);
     suite.expect(used() == 11, "disk_wear_sata_sound_statistic_of_the_same_maker");
@@ -892,6 +922,15 @@ static void testDiskWearReading(TestSuite& suite)
     suite.expect(tellsNothing(), "disk_wear_sata_impossible_value_is_unknown");
     drive.identify("SAMSUNG MZ7LM960HCHP-00003", false, {}, false);
     suite.expect(tellsNothing(), "disk_wear_sata_smart_switched_off_is_unknown");
+    drive.identify("SAMSUNG MZ7LM960HCHP-00003", true, {7});
+    drive.statistic(7, 8, 0);
+    drive.attributes({{177, 86}});
+    suite.expect(used() == 14, "disk_wear_sata_the_higher_figure_counts");
+    // Samsung's drives for IBM and Lenovo have 177 for something else.
+    drive.identify("MZ7LM960HCHP-000M3   00LY411 00LY407IBM", true, {7});
+    drive.statistic(7, 8, 1);
+    drive.attributes({{173, 98}, {177, 50}, {231, 98}});
+    suite.expect(used() == 2, "disk_wear_sata_samsung_for_ibm");
     // Another maker's 177 is something else.
     drive.identify("TOSHIBA THNSN8960PCSE", false);
     drive.attributes({{177, 88}});
@@ -1107,6 +1146,40 @@ static void testDiskWearForecast(TestSuite& suite)
   suite.expect(changes(20, [](double day) { return 60 + day; }) == 1, "disk_wear_warning_stays");
   suite.expect(changes(20, [](double day) { return 55 + 1.2 * day; }) == 1, "disk_wear_warning_stays_at_another_rate");
   suite.expect(changes(29, [](double day) { return day < 1 ? 60 + 5 * day : 65; }) == 0, "disk_wear_one_busy_day_is_no_warning");
+
+  // One drive on two paths wears 2.5 points a day. Both paths tell the same.
+  std::vector<ProdigyDiskWearReading> disks(2);
+  for (ProdigyDiskWearReading& disk : disks) disk.model = "SAMSUNG MZILT960HBHQ", disk.serial = "S5G1NE0N";
+  const auto days = [&](uint32_t firstPercent, uint32_t secondPercent) {
+    history.drives.clear();
+    for (int day = 0; day <= 8; day += 2)
+    {
+      for (ProdigyDiskWearReading& disk : disks)
+      {
+        disk.wear = {};
+        disk.wear.readAtMs = startMs + day * dayMs;
+        disk.wear.writtenBytes = uint64_t(100 + day) * terabyte;
+      }
+      disks[0].wear.usedPercent = firstPercent + uint32_t(day * 5 / 2);
+      disks[1].wear.usedPercent = secondPercent + uint32_t(day * 5 / 2);
+      disks[1].wear.writtenBytes += 1'000'000'000; // read a little later
+      (void)prodigyForecastDiskWear(disks, history);
+    }
+  };
+  days(40, 40);
+  suite.expect(history.drives.size() == 1 && disks[0].wear.daysLeft == 16 && disks[0].wear.soon && disks[1].wear.daysLeft == 16 && disks[1].wear.soon && disks[1].wear.dailyBytes == terabyte,
+               "disk_wear_forecasts_a_drive_on_two_paths");
+  days(40, 41);
+  suite.expect(disks[0].wear.soon && disks[1].wear.soon, "disk_wear_forecasts_a_drive_that_moves_on_between_its_paths");
+  // One path that is gone takes nothing from the other.
+  disks[0].wear = {};
+  disks[0].wear.reason.assign(MachineDiskWear::silent);
+  disks[1].wear.soon = false;
+  (void)prodigyForecastDiskWear(disks, history);
+  suite.expect(disks[1].wear.soon && !disks[0].wear.measured() && !disks[0].wear.soon, "disk_wear_forecasts_a_drive_on_the_path_that_is_left");
+  // Two drives that share a serial number tell different figures.
+  days(40, 10);
+  suite.expect(history.drives.empty() && disks[0].wear.daysLeft == 0 && disks[1].wear.daysLeft == 0, "disk_wear_forecasts_no_drives_with_a_shared_serial");
 }
 
 static MachineHardwareProfile diskWearTestHardware(uint32_t disks = 2)

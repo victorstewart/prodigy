@@ -166,7 +166,7 @@ static constexpr ProdigyATALifeAttribute prodigyATALifeAttributes[] = {
     // Where Intel's drives have 245, their 233 counts something else.
     {"INTEL", 245, 233}, {"SOLIDIGM", 245, 233}, {"SSDSC2", 245},
     {"Micron", 202, 173, true}, {"MICRON", 202, 173, true}, {"MTFD", 202, 173, true}, {"Crucial", 202, 173, true}, {"CT", 202, 173, true},
-    {"M4-CT", 202, 173, true}, {"C300-", 202, 173, true}, {"C400-", 202, 173, true}, {"FCCT", 202, 173, true},
+    {"M4-CT", 202, 173, true}, {"C300-", 202, 173, true}, {"C400-", 202, 173, true}, {"FCCT", 202, 173, true}, {"ADATA SP920SS", 202, 173, true},
     {"XA", 231}, {"HFS", 231}};
 
 // The answer to SMART READ DATA: 30 entries of 12 bytes, ID, flags{2}, value,
@@ -184,8 +184,9 @@ static inline std::optional<uint32_t> prodigyATALifeUsed(std::span<const uint8_t
 {
   // Micron's drives for Dell: 202 counts spare blocks there.
   if (known.micron && model.starts_with("MTFD") && prodigyATAAttribute(table, 245) != nullptr) return {};
-  const uint8_t *entry = prodigyATAAttribute(table, known.attribute);
-  if (entry == nullptr) entry = prodigyATAAttribute(table, known.instead);
+  const uint8_t *entry = prodigyATAAttribute(table, known.attribute), *instead = prodigyATAAttribute(table, known.instead);
+  // Samsung's drives for IBM and Lenovo: 177 tells how evenly the blocks are used.
+  if (entry == nullptr || (known.attribute == 177 && instead != nullptr && prodigyATAAttribute(table, 231) != nullptr)) entry = instead;
   // Past the rated life, Micron goes on below 0, so from 255 down.
   if (entry == nullptr || (entry[3] > 100 && !known.micron)) return {};
   return uint8_t(100 - entry[3]);
@@ -200,6 +201,18 @@ static inline bool prodigyATAStatisticIsWear(std::string_view model, std::string
   // These count down, or tell how evenly the blocks are used.
   if (model.ends_with("-HP") && prodigyStartsWithAny(model, {"LITEON CV8-", "LITEON CVB-", "LITEON CVZ-", "SSSTC CV8-", "SSSTC CVB-", "SSSTC CVZ-"})) return false;
   return !firmware.starts_with("HDFE") && !(firmware.starts_with("A19") && model.find("3TG6-P") != std::string_view::npos);
+}
+
+// Whether that figure is the wear of the most used block alone, up to a
+// hundred times the drive's own. Attribute 231 has the drive's. Controllers
+// under many names, known by three attributes, and some of Kingston's.
+static inline bool prodigyATAStatisticIsOneBlock(std::span<const uint8_t, 512> table, std::string_view model, std::string_view firmware)
+{
+  if (model.starts_with("KINGSTON S") && prodigyStartsWithAny(firmware, {"S3", "R0105A"})) return true;
+  return std::ranges::all_of(std::initializer_list<uint8_t> {206, 207, 208}, [&](uint8_t attribute) {
+    const uint8_t *entry = prodigyATAAttribute(table, attribute);
+    return entry != nullptr && entry[3] == 200;
+  });
 }
 
 // Why a drive's wear is not known, or empty when wear has it.
@@ -242,19 +255,28 @@ static inline std::string_view prodigyReadATAWear(ProdigyDriveCommands& drive, u
     if (prodigyATAStatistic(data, 7, 8, value) && prodigyATAStatisticIsWear(model, firmware, uint8_t(value))) standard = uint8_t(value);
   }
   uint64_t hours = UINT32_MAX;
-  const auto life = std::ranges::find_if(prodigyATALifeAttributes, [&](const auto& known) { return model.starts_with(known.maker); });
-  if (smart && life != std::end(prodigyATALifeAttributes))
+  if (smart)
   {
+    const auto life = std::ranges::find_if(prodigyATALifeAttributes, [&](const auto& known) { return model.starts_with(known.maker); });
+    const bool listed = life != std::end(prodigyATALifeAttributes);
     uint8_t checksum = 0;
     const bool answered = prodigyATARead(drive, 0xB0, 0xD0, 0xC24F00, data); // SMART READ DATA
     for (uint8_t byte : data) checksum = uint8_t(checksum + byte);
-    if (!answered || checksum != 0) return MachineDiskWear::silent;
-    own = prodigyATALifeUsed(data, *life, model);
-    if (const uint8_t *entry = prodigyATAAttribute(data, 9); entry != nullptr) hours = prodigyDriveNumber({entry, 12}, 5, 4); // Power-on Hours
-    // Micron's older drives have the statistic, but it says nothing. On the
-    // BX500 the two differ too, and the statistic fits the erases better.
-    const auto is = [&](std::string_view name) { return model.find(name) != std::string::npos; };
-    if (life->micron && (own ? !is("BX500") : is("C300") || is("C400") || is("M500") || is("M510") || is("M550") || is("MX100"))) standard.reset();
+    // Some obscure drives never get the checksum right.
+    if (!answered || (listed && checksum != 0)) return MachineDiskWear::silent;
+    if (listed)
+    {
+      own = prodigyATALifeUsed(data, *life, model);
+      if (const uint8_t *entry = prodigyATAAttribute(data, 9); entry != nullptr) hours = prodigyDriveNumber({entry, 12}, 5, 4); // Power-on Hours
+      // Micron's older drives have the statistic, but it says nothing.
+      const auto is = [&](std::string_view name) { return model.find(name) != std::string::npos; };
+      if (life->micron && (own || is("C300") || is("C400") || is("M500") || is("M510") || is("M550") || is("MX100") || is("SP920"))) standard.reset();
+    }
+    // Without 231 that figure stays: at worst it warns early.
+    else if (prodigyATAStatisticIsOneBlock(data, model, firmware) && (own = prodigyATALifeUsed(data, {"", 231}, model))) standard.reset();
+    // Phison's, such as Kingston's A400: 0 again once no life is left, which
+    // the raw value of 231 tells.
+    if (const uint8_t *left = prodigyATAAttribute(data, 231); left != nullptr && firmware.starts_with("SBF") && standard == 0u && prodigyDriveNumber({left, 12}, 5, 6) == 0) standard = 100;
   }
   if (!standard && !own) return prodigyDriveTellsNoWear;
   // Where two figures differ, one of them stands still.
@@ -384,7 +406,7 @@ static inline bool prodigyDiskTellsWear(ProdigyDiskWearReading& disk, const Prod
   // A hypervisor or a cloud keeps these somewhere else. What they answer, if
   // anything, is made up.
   if ((attachment.present && !attachment.device) || prodigyStartsWithAny(disk.name, {"vd", "xvd"}) ||
-      prodigyStartsWithAny(attachment.vendor, {"QEMU", "VMware", "Msft", "Google", "VBOX", "Nutanix", "XEN"}) ||
+      prodigyStartsWithAny(attachment.vendor, {"QEMU", "VMware", "Msft", "Google", "VBOX", "NUTANIX", "Nutanix", "XEN"}) ||
       prodigyStartsWithAny(disk.model, {"Amazon E", "nvme_card", "MSFT NVMe", "Microsoft NVMe", "QEMU", "VMware", "VBOX", "Virtual HDD"}))
     return no(false, "a virtual disk has no write limit of its own");
   if (disk.bus == MachineDiskBus::usb) return no(true, "a USB adapter hides it");
@@ -630,17 +652,37 @@ private:
   }
 };
 
-// Reads every disk. Answers whether the history is out of date.
-static inline bool prodigyReadDiskWear(std::vector<ProdigyDiskWearReading>& disks, ProdigyDiskWearReader& reader, ProdigyDiskWearHistory& history, int64_t nowMs)
+// Works out the forecast of every disk that was read. Answers whether the
+// history is out of date.
+static inline bool prodigyForecastDiskWear(std::vector<ProdigyDiskWearReading>& disks, ProdigyDiskWearHistory& history)
 {
   bool changed = false;
   for (ProdigyDiskWearReading& disk : disks)
   {
-    reader.read(disk);
-    disk.wear.readAtMs = nowMs;
-    // Without a serial number of its own, a drive could be any other.
-    const auto alike = std::ranges::count_if(disks, [&](const auto& other) { return other.model == disk.model && other.serial == disk.serial; });
-    if (disk.wear.measured() && !disk.serial.empty() && alike == 1) changed = history.observe(disk.model + ' ' + disk.serial, disk.wear) || changed;
+    // Without a serial number of its own, a drive could be any other. One that
+    // is listed twice, on two paths or in two parts, tells the same twice, but
+    // for what is written in between.
+    const auto near = [](uint64_t left, uint64_t right, uint64_t by) { return std::max(left, right) - std::min(left, right) <= by; };
+    const auto twin = [&](const ProdigyDiskWearReading& other) { return other.wear.measured() && other.model == disk.model && other.serial == disk.serial; };
+    const auto agrees = [&](const ProdigyDiskWearReading& other) {
+      return !twin(other) || (near(other.wear.usedPercent, disk.wear.usedPercent, 1) && near(other.wear.writtenBytes, disk.wear.writtenBytes, 100'000'000'000));
+    };
+    if (!disk.wear.measured() || disk.serial.empty() || !std::ranges::all_of(disks, agrees)) continue;
+    const ProdigyDiskWearReading& first = *std::ranges::find_if(disks, twin);
+    if (&first == &disk) changed = history.observe(disk.model + ' ' + disk.serial, disk.wear) || changed;
+    disk.wear.dailyBytes = first.wear.dailyBytes;
+    disk.wear.daysLeft = first.wear.daysLeft;
+    disk.wear.soon = first.wear.soon;
   }
   return changed;
+}
+
+static inline bool prodigyReadDiskWear(std::vector<ProdigyDiskWearReading>& disks, ProdigyDiskWearReader& reader, ProdigyDiskWearHistory& history, int64_t nowMs)
+{
+  for (ProdigyDiskWearReading& disk : disks)
+  {
+    reader.read(disk);
+    disk.wear.readAtMs = nowMs;
+  }
+  return prodigyForecastDiskWear(disks, history);
 }
