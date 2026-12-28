@@ -18,6 +18,7 @@
 // the default cluster key path on every machine.
 
 #include <prodigy/iaas/bootstrap.ssh.h>
+#include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/mothership/mothership.ssh.h>
 #include <prodigy/remote.bootstrap.h>
@@ -204,6 +205,30 @@ static inline bool mothershipConnectWithClusterBootstrapKey(const MothershipFirs
   return mothershipConnectSSHSession(machine, session, fd, failure, &clusterKey, &installPath);
 }
 
+struct MothershipBootstrapIdentity {
+  String bootID = {};
+  String machineID = {};
+};
+
+static MothershipBootstrapIdentity mothershipLocalBootstrapIdentity();
+
+// Containers can share a boot ID and cloned images can share a machine ID.
+// Without a complete identity, keep the result of the earlier address check.
+static inline bool mothershipBootstrapSessionIsLocal(LIBSSH2_SESSION *& session, int& fd, const MothershipBootstrapIdentity& local)
+{
+  if (local.bootID.empty()) return false;
+  String expected = {}, command = {}, answer = {};
+#ifdef __APPLE__
+  expected.snprintf<"{}\n"_ctv>(local.bootID);
+  command.assign("/usr/sbin/sysctl -n kern.bootsessionuuid"_ctv);
+#else
+  if (local.machineID.empty()) return false;
+  expected.snprintf<"{}\n{}"_ctv>(local.bootID, local.machineID);
+  command.assign("boot=$(cat /proc/sys/kernel/random/boot_id) && machine=$(cat /etc/machine-id) && printf '%s\\n%s' \"$boot\" \"$machine\""_ctv);
+#endif
+  return prodigyRunBlockingSSHCommand(session, fd, command, &answer, nullptr, 10'000) && answer.equals(expected);
+}
+
 // Make the cluster key log in to one adopted machine. The operator key is
 // used only when the cluster key is not yet accepted, and only to append the
 // cluster's public key. authorizedKeysPath empty means the login user's
@@ -212,7 +237,8 @@ static inline bool mothershipInstallClusterBootstrapKey(const MothershipFirstCon
                                                         const Vault::SSHKeyPackage& clusterKey,
                                                         const String& authorizedKeysPath,
                                                         bool *usedOperatorKey,
-                                                        String *failure)
+                                                        String *failure,
+                                                        const MothershipBootstrapIdentity& local = mothershipLocalBootstrapIdentity())
 {
   if (usedOperatorKey) *usedOperatorKey = false;
   LIBSSH2_SESSION *session = nullptr;
@@ -220,7 +246,9 @@ static inline bool mothershipInstallClusterBootstrapKey(const MothershipFirstCon
   String clusterFailure = {};
   if (mothershipConnectWithClusterBootstrapKey(contact, clusterKey, session, fd, &clusterFailure))
   {
+    const bool own = mothershipBootstrapSessionIsLocal(session, fd, local);
     mothershipCloseSSHSession(session, fd);
+    if (own) return mothershipRejectOwnMachine(contact.ssh, failure);
     if (failure) failure->clear();
     return true;
   }
@@ -235,6 +263,11 @@ static inline bool mothershipInstallClusterBootstrapKey(const MothershipFirstCon
     return false;
   }
   if (usedOperatorKey) *usedOperatorKey = true;
+  if (mothershipBootstrapSessionIsLocal(session, fd, local))
+  {
+    mothershipCloseSSHSession(session, fd);
+    return mothershipRejectOwnMachine(contact.ssh, failure);
+  }
 
   String publicKey = {};
   publicKey.assign(clusterKey.publicKeyOpenSSH);

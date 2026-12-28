@@ -80,6 +80,9 @@
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
 #include <prodigy/mothership/mothership.ssh.h>
 #include <prodigy/mothership/mothership.stateful.copies.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <prodigy/mothership/mothership.cluster.bootstrap.key.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/mothership/mothership.fleet.deploy.h>
@@ -4666,6 +4669,21 @@ static bool mothershipReadLocalBootID(String& bootID)
     else if (!((bootID[index] >= '0' && bootID[index] <= '9') || (bootID[index] >= 'a' && bootID[index] <= 'f'))) return false;
   }
   return true;
+}
+
+static MothershipBootstrapIdentity mothershipLocalBootstrapIdentity()
+{
+  MothershipBootstrapIdentity local = {};
+#ifdef __linux__
+  if (!mothershipReadLocalBootID(local.bootID) || !mothershipVDCRead("/etc/machine-id"_ctv, local.machineID, 64)) return {};
+  if (!local.machineID.empty() && local.machineID[local.machineID.size() - 1] == '\n') local.machineID.trim(1);
+#elif defined(__APPLE__)
+  char uuid[64] = {};
+  size_t length = sizeof(uuid);
+  if (::sysctlbyname("kern.bootsessionuuid", uuid, &length, nullptr, 0) == 0 && length > 0)
+    local.bootID.assign(reinterpret_cast<const uint8_t *>(uuid), length - (uuid[length - 1] == 0));
+#endif
+  return local;
 }
 
 static void mothershipTCXImport(const MothershipVDCRetainedTCX& source, SwitchboardHostTCXRetentionIdentity& target)
