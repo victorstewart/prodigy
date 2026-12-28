@@ -183,13 +183,15 @@ static void test_mesh_first_pairing(void)
   close(neuron[1]);
 }
 
-static void test_mesh_dial_timeout(void)
+enum mesh_failure { MESH_DIAL_TIMEOUT, MESH_SILENT, MESH_CLOSED };
+
+static void test_mesh_retry(enum mesh_failure failure)
 {
   int neuron[2];
   int listeners[2];
   struct sockaddr_in6 address = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
   socklen_t size = sizeof(address);
-  int filler = socket(AF_INET6, SOCK_STREAM, 0);
+  int first = -1;
   pthread_t thread;
   int result = -1;
 
@@ -211,11 +213,12 @@ static void test_mesh_dial_timeout(void)
     expect_true(listeners[i] >= 0 && bind(listeners[i], (struct sockaddr *)&address, size) == 0 &&
                 getsockname(listeners[i], (struct sockaddr *)&address, &size) == 0 &&
                 listen(listeners[i], 0) == 0, "mesh listen failed");
-    if (i == 0)
+    if (i == 0 && failure == MESH_DIAL_TIMEOUT)
     {
       /* Linux queues one connection even with backlog zero. Leave it there
        * so the first dial gets no SYN-ACK. */
-      expect_true(connect(filler, (struct sockaddr *)&address, size) == 0, "fill first listener failed");
+      first = socket(AF_INET6, SOCK_STREAM, 0);
+      expect_true(connect(first, (struct sockaddr *)&address, size) == 0, "fill first listener failed");
     }
     prodigy_pairing *pair = &parameters->subscription_pairings[i];
     pair->activate = 1;
@@ -229,16 +232,41 @@ static void test_mesh_dial_timeout(void)
 
   struct pollfd second = {.fd = listeners[1], .events = POLLIN};
   expect_true(pthread_create(&thread, NULL, run_mesh_subscriber, &result) == 0, "mesh thread failed");
-  expect_true(poll(&second, 1, 1500) == 0, "skipped first dial or timed out early");
+  uint8_t ping[7];
+  if (failure != MESH_DIAL_TIMEOUT)
+  {
+    struct pollfd incoming = {.fd = listeners[0], .events = POLLIN};
+    expect_true(poll(&incoming, 1, 3000) == 1, "missing first dial");
+    first = accept(listeners[0], NULL, NULL);
+    read_all(first, ping, sizeof(ping));
+    expect_true(memcmp(ping, "ping 1\n", sizeof(ping)) == 0, "first ping missing");
+    if (failure == MESH_CLOSED)
+    {
+      shutdown(first, SHUT_WR);
+    }
+  }
+  if (failure == MESH_DIAL_TIMEOUT || failure == MESH_SILENT)
+  {
+    expect_true(poll(&second, 1, 1500) == 0, "skipped first dial or timed out early");
+  }
   expect_true(poll(&second, 1, 3000) == 1, "subscriber did not try second pairing");
   int peer = accept(listeners[1], NULL, NULL);
-  uint8_t ping[7];
-  read_all(peer, ping, sizeof(ping));
-  expect_true(memcmp(ping, "ping 1\n", sizeof(ping)) == 0, "mesh ping missing");
+  for (unsigned round = 1; round <= mesh_pingpong_rounds; ++round)
+  {
+    read_all(peer, ping, sizeof(ping));
+    expect_true(memcmp(ping, "ping ", 5) == 0 && ping[5] == '0' + round && ping[6] == '\n',
+                "replacement ping missing");
+    ping[1] = 'o';
+    write_all(peer, ping, sizeof(ping));
+  }
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, "mesh runtimeReady missing");
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, "first pairing statistic missing");
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, "second pairing statistic missing");
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, "replacement did not reach ready");
   write_fixture(neuron[1], "frame.stop.empty.bin");
   expect_true(pthread_join(thread, NULL) == 0 && result == 0, "mesh subscriber failed");
   close(peer);
-  close(filler);
+  close(first);
   close(listeners[0]);
   close(listeners[1]);
   close(neuron[0]);
@@ -1099,7 +1127,9 @@ int main(void)
 {
   test_watch_slots();
   test_mesh_first_pairing();
-  test_mesh_dial_timeout();
+  test_mesh_retry(MESH_SILENT);
+  test_mesh_retry(MESH_CLOSED);
+  test_mesh_retry(MESH_DIAL_TIMEOUT);
   test_neuron_stream();
   test_disconnected_frames_follow_replay();
   test_lost_stream_without_listener_is_an_error();

@@ -186,7 +186,7 @@ static prodigy_result mesh_pingpong_send_line(int fd, const char *text)
     ssize_t written = send(fd, text + offset, size - offset, MSG_NOSIGNAL);
     if (written < 0)
     {
-      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+      if (errno == EINTR)
       {
         continue;
       }
@@ -640,6 +640,8 @@ static prodigy_result mesh_pingpong_begin_dials(mesh_pingpong_state *state)
   return mesh_pingpong_watch_dial(state);
 }
 
+static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state);
+
 static prodigy_result mesh_pingpong_handle_dial(mesh_pingpong_state *state)
 {
   struct epoll_event event;
@@ -658,13 +660,29 @@ static prodigy_result mesh_pingpong_handle_dial(mesh_pingpong_state *state)
   {
     int error = 0;
     socklen_t size = sizeof(error);
-    if (now < state->attempt_end &&
-        getsockopt(state->stream_fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0 &&
-        mesh_pingpong_send_line(state->stream_fd, "ping 1\n") == PRODIGY_RESULT_OK)
+    if (now < state->attempt_end && event.data.u32 == EPOLLIN)
     {
-      mesh_pingpong_close_fd(&state->timer_fd);
-      mesh_pingpong_close_fd(&state->dial_fd);
-      return mesh_pingpong_arm_stream(state);
+      prodigy_result result = mesh_pingpong_handle_stream(state);
+      if (state->timer_fd < 0 || result == PRODIGY_RESULT_PROTOCOL)
+      {
+        return result;
+      }
+      if (result == PRODIGY_RESULT_OK)
+      {
+        return mesh_pingpong_watch_dial(state);
+      }
+    }
+    else if (now < state->attempt_end &&
+             getsockopt(state->stream_fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0 &&
+             mesh_pingpong_send_line(state->stream_fd, "ping 1\n") == PRODIGY_RESULT_OK)
+    {
+      /* Keep the original attempt timer running through the last pong. */
+      struct epoll_event readable = {.events = EPOLLIN, .data.u32 = EPOLLIN};
+      if (epoll_ctl(state->dial_fd, EPOLL_CTL_MOD, state->stream_fd, &readable) < 0)
+      {
+        return PRODIGY_RESULT_IO;
+      }
+      return mesh_pingpong_watch_dial(state);
     }
     mesh_pingpong_close_fd(&state->stream_fd);
   }
@@ -715,7 +733,7 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
   {
     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
     {
-      return mesh_pingpong_arm_stream(state);
+      return state->role == MESH_PINGPONG_ROLE_ADVERTISER ? mesh_pingpong_arm_stream(state) : PRODIGY_RESULT_OK;
     }
 
     return PRODIGY_RESULT_IO;
@@ -758,6 +776,9 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
 
   if (round >= mesh_pingpong_rounds)
   {
+    mesh_pingpong_close_fd(&state->stream_fd);
+    mesh_pingpong_close_fd(&state->timer_fd);
+    mesh_pingpong_close_fd(&state->dial_fd);
     return mesh_pingpong_signal_ready(state);
   }
 
@@ -770,7 +791,7 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
     }
   }
 
-  return mesh_pingpong_arm_stream(state);
+  return PRODIGY_RESULT_OK;
 }
 
 static prodigy_result mesh_pingpong_apply_initial_pairings(mesh_pingpong_state *state)
