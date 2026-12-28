@@ -8,7 +8,7 @@
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATH="${PATH}:/usr/sbin:/sbin"
-for command in chroot debugfs e2fsck dumpe2fs ldd mkfs.ext4 resize2fs sfdisk truncate unshare
+for command in chroot debugfs e2fsck ldd mkfs.ext4 resize2fs sfdisk truncate unshare
 do
    command -v "${command}" >/dev/null || { echo "SKIP: ${command} is missing"; exit 77; }
 done
@@ -74,7 +74,8 @@ shutdown()
 }
 sectors() { sfdisk --dump "${work}/dev/vdt" | sed -n 's/.*vdt2 .*size= *\([0-9]*\),.*/\1/p'; }
 whole() { e2fsck -fn "${work}/dev/vdt?offset=$((start * 512))" >/dev/null 2>&1 && debugfs -R 'cat /kept' "${work}/dev/vdt?offset=$((start * 512))" 2>/dev/null | cmp -s - "${work}/files/kept"; }
-blocks() { dumpe2fs -h "${work}/dev/vdt?offset=$((start * 512))" 2>/dev/null | sed -n 's/^Block count: *//p'; }
+# Read the superblock through the same offset-aware interface as the file check.
+blocks() { LC_ALL=C debugfs -R stats "${work}/dev/vdt?offset=$((start * 512))" 2>/dev/null | sed -n 's/^Block count: *//p'; }
 unchanged() { [[ "$(sectors)" == "${size}" ]] && whole; }
 kept() { grep -q "^The system keeps its whole disk: .*$1" "${work}/state" && [[ ! -e "${work}/restart" && ! -e "${pivot}/shutdown" ]] && unchanged; }
 
