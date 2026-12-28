@@ -121,7 +121,7 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
   request.action = ProdigyMachineLeaveAction::drain;
   String told = {}, open = {};
   int64_t openSinceMs = nowMs();
-  for (;;)
+  while (nowMs() < deadlineMs)
   {
     ProdigyMachinesLeave reply = {};
     String now = {}, askFailure = {};
@@ -142,6 +142,11 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
       now.assign("the cluster does not answer: "_ctv);
       now.append(askFailure.empty() ? String("invalid answer"_ctv) : askFailure);
     }
+    if (nowMs() >= deadlineMs)
+    {
+      if (open.empty()) open.assign("the cluster did not answer in time"_ctv);
+      break;
+    }
     if (!busy && !waitsForRoom) return true;
     if (!now.equals(open))
     {
@@ -158,8 +163,8 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
       told = open;
       say(told);
     }
-    if (nowMs() >= deadlineMs) break;
-    sleepMs(pollMs);
+    const int64_t leftMs = deadlineMs - nowMs();
+    if (leftMs > 0) sleepMs(std::min(pollMs, leftMs));
   }
 
   // Without this they would take work again a minute later.
