@@ -10577,6 +10577,106 @@ static void testRoutineStatefulInPlaceRollbackKeepsTheGrownVolumeCharged(TestSui
   }
 }
 
+static void testRefusedResizeAndRolledBackGrowth(TestSuite& suite)
+{
+  enum class Order { refusalFirst, reportAfterRollback, growthFirst };
+  for (Order order : {Order::refusalFirst, Order::reportAfterRollback, Order::growthFirst})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "resize_rollback_fixture_ready");
+    if (!fixture.ready) return;
+    ApplicationDeployment *source = fixture.source, *successor = fixture.successor;
+    ApplicationConfig base = source->plan.config;
+    base.storageMB = 512;
+    bytell_hash_map<Machine *, uint32_t> perMachine;
+    for (ContainerView *member : fixture.members)
+    {
+      perMachine[member->machine] = 1;
+      prodigyCreditMachineScalarResources(member->machine, source->plan.config, 1);
+      prodigyDebitMachineScalarResources(member->machine, base, 1);
+      member->runtime_storageMB = base.totalStorageMB();
+    }
+    source->plan.config = base;
+
+    // One isolated member per machine. Check its volume independently of
+    // the accounting: losing it from both records would balance the books.
+    auto check = [&](ContainerView *member, uint32_t expectedMB, const char *name) {
+      const Machine& machine = *member->machine;
+      const auto held = source->reservedConfigForContainer(member);
+      const int32_t freeCores = int32_t(machine.totalLogicalCores) - int32_t(held.nLogicalCores);
+      const auto ratio = prodigySharedCPUOvercommitPermille(fixture.brain.brainConfig.sharedCPUOvercommitPermille);
+      suite.expect(held.storageMB == expectedMB && machine.nLogicalCores_available == freeCores &&
+                       machine.sharedCPUMillis_available == freeCores * ratio &&
+                       machine.memoryMB_available == int32_t(machine.totalMemoryMB) - int32_t(held.totalMemoryMB()) &&
+                       machine.storageMB_available == int32_t(machine.totalStorageMB) - int32_t(held.totalStorageMB()),
+                   name);
+    };
+    const bool growthFirst = order == Order::growthFirst;
+    const uint32_t grownMB = growthFirst ? 1024 : 768;
+    if (!growthFirst)
+    {
+      ApplicationConfig step = base;
+      step.storageMB = grownMB;
+      ProdigyDeploymentTargetTestAccess::stepInPlace(*source, step, perMachine);
+      // Any of the three members can be chosen first for the update.
+      for (ContainerView *member : fixture.members)
+      {
+        check(member, grownMB, "resize_charges_the_planned_growth");
+        ProdigyDeploymentTargetTestAccess::expectResize(*source, member->uuid);
+        source->refuseVerticalResize(member, base.nLogicalCores, base.memoryMB, base.storageMB, true,
+                                     Time::now<TimeResolution::ms>());
+        check(member, base.storageMB, "resize_refusal_returns_the_growth");
+      }
+    }
+
+    successor->plan.config.storageMB = grownMB;
+    successor->deploy();
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    suite.expect(member != nullptr, "resize_rollback_adopts_a_member");
+    if (!member) return;
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::rolledBack, "rollback"_ctv);
+    suite.expect(source->containers.contains(member), "resize_rollback_returns_the_member");
+    check(member, grownMB, "resize_rollback_charges_the_grown_volume");
+    source->containerIsHealthy(member);
+    source->containerIsRuntimeReady(member);
+
+    if (order == Order::reportAfterRollback)
+    {
+      source->recordHeldStorage(member, grownMB);
+      check(member, grownMB, "resize_report_at_plan_keeps_the_growth");
+    }
+    if (growthFirst)
+    {
+      ApplicationConfig step = base;
+      step.memoryMB += 128;
+      ProdigyDeploymentTargetTestAccess::stepInPlace(*source, step, perMachine);
+      check(member, grownMB, "resize_memory_step_keeps_the_growth");
+      ProdigyDeploymentTargetTestAccess::expectResize(*source, member->uuid);
+      source->refuseVerticalResize(member, base.nLogicalCores, base.memoryMB, grownMB, true,
+                                   Time::now<TimeResolution::ms>());
+      check(member, grownMB, "resize_memory_refusal_keeps_the_growth");
+    }
+
+    const uint32_t kept = member->keptStorageMB;
+    const auto restored = source->restoreRefusedResizeReservations();
+    suite.expect(!restored.empty(), "resize_rollback_restores_a_refusal");
+    check(member, grownMB, growthFirst ? "resize_pricing_preserves_the_larger_volume" :
+                                       "resize_pricing_counts_the_growth_once");
+    source->releaseRestoredResizeReservations(restored);
+    suite.expect(member->keptStorageMB == kept, "resize_abandoned_step_restores_the_volume_record");
+    check(member, grownMB, "resize_abandoned_step_preserves_the_charge");
+
+    source->restoreRefusedResizeReservations();
+    ApplicationConfig next = source->plan.config;
+    next.memoryMB += 128;
+    ProdigyDeploymentTargetTestAccess::stepInPlace(*source, next, perMachine);
+    for (ContainerView *other : fixture.members)
+      check(other, other == member ? grownMB : next.storageMB, "resize_next_step_charges_each_volume_once");
+  }
+}
+
 // A same-container update keeps every service the member already advertised
 // on the same port, through the update and through a rollback.  A service
 // that is new in the successor draws a fresh port that collides with none of
@@ -22608,6 +22708,7 @@ int main(void)
   if (selector != nullptr && std::strcmp(selector, "stateful-inplace-capacity") == 0)
   {
     testStatefulInplaceCapacity(suite);
+    testRefusedResizeAndRolledBackGrowth(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite, true);
     dprintf(STDOUT_FILENO, "stateful_inplace_capacity passed=%d failed=%d\n",
             suite.passed, suite.failed);
@@ -34930,6 +35031,7 @@ int main(void)
   testSmallStorageGrantChargesBacking(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceRollbackKeepsTheGrownVolumeCharged(suite);
+  testRefusedResizeAndRolledBackGrowth(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
   testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(suite);

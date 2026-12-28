@@ -73985,11 +73985,7 @@ public:
             ApplicationDeployment *deployment = deploymentIt->second;
             deployment->observeVerticalResize(container, observedCores, observedMemoryMB, observedStorageMB,
                                               Time::now<TimeResolution::ms>());
-            const uint32_t keptStorageMB =
-                    validated.observedStorageGrantMB > deployment->resourceConfigForContainer(container).storageMB
-                ? validated.observedStorageGrantMB : 0;
-            keptStorageChanged |= container->keptStorageMB != keptStorageMB;
-            container->keptStorageMB = keptStorageMB;
+            keptStorageChanged |= deployment->updateHeldStorageRecords(container, validated.observedStorageGrantMB);
             container->resetSubscriberCapacity(deployment->plan.minimumSubscriberCapacity);
             deployment->traceStatefulClientDeclaration("neuron-upload-apply", container);
 
