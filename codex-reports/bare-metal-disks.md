@@ -268,6 +268,14 @@ b6 prodigy_vultr_http_unit exit=0
 b6 prodigy_brain_replication_credentials_unit exit=0
 ```
 
+### Replication test coverage
+
+The final replication program exited 0 with three Neuron wormhole checks skipped. The PID wrapper creates a private init inside the test's network namespace. The guard compares against that init and prints the message below. The outer runner separately verified that the test namespace differed from the guest parent. The dedicated XDP attachment fixture is outside this task's test list.
+
+```text
+SKIP: neuron wormhole checks refused (running in the host network namespace); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them
+```
+
 ## Second reading
 
 The independent branch review found that 93380355 (2026-12-27) compared a possibly anonymous Btrfs mount device number to its physical backing device. 94d22a90 compares canonical block sources and checks for exactly two NVMe disks before checking the data layout. Repeated the fixture syntax checks above with the same output. Documentation still passed 41 pages and `git diff --check c0ae978 HEAD` exited 0 with no output.
@@ -286,3 +294,5 @@ PASS bare_metal_layout_keeps_images_off_the_fastest_disks
 PASS bare_metal_layout_ignores_a_slow_disk_without_room
 status 0
 ```
+
+An independent follow-up review verified the disk test blob and found that the replication exit code omitted the three skipped XDP checks. Added the guard output and its namespace context above.
