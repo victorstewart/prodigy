@@ -1,12 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
-#include <memory>
-#include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
@@ -14,8 +14,9 @@
 
 // Notices container storage that has failed for good, which the machine
 // itself survives: a failed disk makes XFS shut down and Btrfs read-only.
-// Every few seconds a worker checks each filesystem that containers need.
+// Check each filesystem independently so a hung disk cannot stop the others.
 constexpr static uint32_t prodigyStorageCheckIntervalMs = 10'000;
+constexpr static uint32_t prodigyStorageCheckSilentMs = 20'000;
 // A failure stands once this many checks in a row met it.
 constexpr static uint32_t prodigyStorageCheckFailures = 3;
 constexpr static uint32_t prodigyStorageFailureRepeatMs = 60'000;
@@ -30,7 +31,7 @@ public:
 
 // 0, or the error of using the filesystem at `path`. A data mount that holds
 // container storage is also written and flushed, as its databases do.
-static inline int prodigyCheckStorage(const String& path)
+static inline int prodigyCheckStorage(const String& path, bool planned = false)
 {
   const std::string mount(reinterpret_cast<const char *>(path.data()), path.size());
   struct statvfs filesystem = {};
@@ -38,7 +39,13 @@ static inline int prodigyCheckStorage(const String& path)
   if (filesystem.f_flag & ST_RDONLY) return EROFS;
 
   const std::string directory = mount + "/.prodigy";
-  if (::access(directory.c_str(), F_OK) != 0) return errno == ENOENT ? 0 : errno;
+  if (::access(directory.c_str(), F_OK) != 0)
+  {
+    if (errno != ENOENT) return errno;
+    if (!planned) return 0;
+    // Check writes even if the first grant stalls before creating its files.
+    if (::mkdir(directory.c_str(), 0755) != 0 && errno != EEXIST) return errno;
+  }
   const int fd = ::open((directory + "/storage-check").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0) return errno;
   char block[4096] = {};
@@ -121,7 +128,8 @@ class ProdigyStorageCheckHandoff
 {
 public:
 
-  std::mutex mutex;
-  bool ready = false;
-  Vector<ProdigyStorageCheckResult> results;
+  int64_t startedMs = 0;
+  ProdigyStorageCheckResult result;
+  // The Ring can read the immutable path while the worker writes the error.
+  std::atomic<bool> ready = false;
 };

@@ -10123,7 +10123,7 @@ public:
     if (prodigyMachineHardwareDevModeEnabled() && getenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS") != nullptr)
     {
       Vector<MachineDiskHardwareProfile> configuredDisks;
-      prodigyAppendDevContainerStorageMountPaths(configuredDisks);
+      prodigyAppendDevContainerStorageMountPaths(configuredDisks, false);
       prodigyCollectUniqueContainerStorageMountPaths(configuredDisks, configuredMountPaths);
       return;
     }
@@ -15421,6 +15421,13 @@ public:
 
     if (plan.config.storageMB > 0)
     {
+      // Start write checks even if the first allocation never finishes.
+      if (thisNeuron && !retained)
+      {
+        Vector<String> mounts;
+        collectConfiguredContainerStorageMountPaths(mounts);
+        for (const String& mount : mounts) thisNeuron->planStorageMount(mount);
+      }
       // The full grant is fallocated and fsynced; that is disk-bound work.
       String storageFailure;
       if (co_await runStorageStepOnWorker(

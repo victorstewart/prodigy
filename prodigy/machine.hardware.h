@@ -2307,7 +2307,7 @@ static inline void prodigyBuildDisksFromLsblkRows(const Vector<ProdigyLsblkRow>&
   prodigyAssignDiskMountPathsFromLsblkRows(rows, disks);
 }
 
-static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks);
+static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks, bool measureSize = true);
 
 // Container storage filesystems: the /containers store and each separate
 // data mount the Neuron would place container storage on, one entry per
@@ -2488,7 +2488,7 @@ static inline bool prodigyDiskMountPathAlreadyTracked(const Vector<MachineDiskHa
   return false;
 }
 
-static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks)
+static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks, bool measureSize)
 {
   if (prodigyMachineHardwareDevModeEnabled() == false)
   {
@@ -2525,7 +2525,7 @@ static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDisk
 
         std::string nativePath(reinterpret_cast<const char *>(mountPath.data()), mountPath.size());
         struct statvfs statbuf = {};
-        if (statvfs(nativePath.c_str(), &statbuf) == 0)
+        if (measureSize && statvfs(nativePath.c_str(), &statbuf) == 0)
         {
           disk.sizeMB = (uint64_t(statbuf.f_blocks) * uint64_t(statbuf.f_frsize)) / (1024ULL * 1024ULL);
         }

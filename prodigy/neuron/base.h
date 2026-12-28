@@ -126,6 +126,17 @@ public:
   double perCoreUtil[256] = {0.0}; // rolling avg per-core utilization estimate
   double nodeLoad[16] = {0.0}; // rolling avg per-node load
   bytell_hash_map<uint128_t, Container *> containers;
+
+  // Only the Ring plans storage and publishes changes in mount availability.
+  Vector<String> silentStorageMounts;
+  bool storageMountSilent(const String& path) const
+  {
+    for (const String& mount : silentStorageMounts)
+      if (mount.equals(path)) return true;
+    return false;
+  }
+  virtual void planStorageMount(const String&) {}
+
   // A spin coroutine can await its artifact before pushContainer publishes a
   // live Container. Preserve the canonical UUID and plan across that gap.
   bytell_hash_map<uint128_t, ContainerPlan> pendingContainerLaunchPlans;

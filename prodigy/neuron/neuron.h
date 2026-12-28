@@ -1217,9 +1217,9 @@ protected:
   // Container storage is checked off the ring, because a failing disk can
   // block whoever touches it.
   NeuronWake *storageCheckWake = nullptr;
-  std::shared_ptr<ProdigyStorageCheckHandoff> storageCheckHandoff;
-  int64_t storageCheckStartedMs = 0;
-  bool storageCheckHangLogged = false;
+  Vector<std::shared_ptr<ProdigyStorageCheckHandoff>> storageChecks;
+  bytell_hash_set<String> plannedStorageMounts;
+  bool storageChecksPaused = false;
   ProdigyStorageHealth storageHealth;
   int64_t storageFailureReportedMs = 0;
   uint64_t storageFailureReportedOn = 0;
@@ -3532,34 +3532,33 @@ protected:
                                            uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
   }
 
-  // Take the last check's results, start the next one, and report a failure
-  // that stands. A check that hangs holds up only the next one.
   void driveStorageCheck(void)
   {
     const int64_t nowMs = internetBenchmarkClockMs();
-    bool running = storageCheckHandoff != nullptr;
-    if (running)
+    for (auto it = storageChecks.begin(); it != storageChecks.end();)
     {
-      const std::shared_ptr<ProdigyStorageCheckHandoff> handoff = storageCheckHandoff;
-      std::lock_guard<std::mutex> lock(handoff->mutex);
-      if (handoff->ready)
+      const auto& check = **it;
+      const String& path = check.result.path;
+      if (check.ready.load(std::memory_order_acquire))
       {
-        for (const ProdigyStorageCheckResult& result : handoff->results) storageHealth.note(result);
-        storageCheckHandoff.reset();
-        storageCheckHangLogged = false;
-        running = false;
+        storageHealth.note(check.result);
+        auto silent = std::find_if(silentStorageMounts.begin(), silentStorageMounts.end(), [&](const String& mount) { return mount.equals(path); });
+        if (silent != silentStorageMounts.end())
+        {
+          basics_log("neuron storage mount %.*s answers again (error=%d)\n", int(path.size()), reinterpret_cast<const char *>(path.data()), check.result.error);
+          silentStorageMounts.erase(silent);
+        }
+        it = storageChecks.erase(it);
+        continue;
       }
+      if (nowMs - check.startedMs >= prodigyStorageCheckSilentMs && !storageMountSilent(path))
+      {
+        silentStorageMounts.emplace_back().assign(path);
+        basics_log("neuron storage mount %.*s is silent\n", int(path.size()), reinterpret_cast<const char *>(path.data()));
+      }
+      ++it;
     }
-    if (running && !storageCheckHangLogged && nowMs - storageCheckStartedMs >= 60'000)
-    {
-      storageCheckHangLogged = true;
-      basics_log("neuron container storage check does not return: a disk may be hanging\n");
-    }
-    if (!running)
-    {
-      storageCheckStartedMs = nowMs;
-      startStorageCheckWorker();
-    }
+    if (!storageChecksPaused) startStorageCheckWorker();
     reportStorageFailure(nowMs);
     if (storageCheckWake == nullptr && Ring::getRingFD() > 0)
     {
@@ -3567,25 +3566,26 @@ protected:
     }
   }
 
+  void startStorageMountCheck(const String& path)
+  {
+    for (const auto& check : storageChecks)
+      if (check->result.path.equals(path)) return;
+    auto check = std::make_shared<ProdigyStorageCheckHandoff>();
+    check->result.path.assign(path);
+    check->startedMs = internetBenchmarkClockMs();
+    storageChecks.push_back(check);
+    std::thread([check, planned = plannedStorageMounts.contains(path)]() {
+      check->result.error = prodigyCheckStorage(check->result.path, planned);
+      check->ready.store(true, std::memory_order_release);
+    }).detach();
+  }
+
   virtual void startStorageCheckWorker(void)
   {
     Vector<String> paths = {};
     ContainerManager::collectConfiguredContainerStorageMountPaths(paths);
     paths.push_back(String(ContainerStoreRoot::containers()));
-    auto handoff = std::make_shared<ProdigyStorageCheckHandoff>();
-    storageCheckHandoff = handoff;
-    std::thread([handoff, paths = std::move(paths)]() {
-      Vector<ProdigyStorageCheckResult> results = {};
-      for (const String& path : paths)
-      {
-        ProdigyStorageCheckResult& result = results.emplace_back();
-        result.path.assign(path);
-        result.error = prodigyCheckStorage(path);
-      }
-      std::lock_guard<std::mutex> lock(handoff->mutex);
-      handoff->results = std::move(results);
-      handoff->ready = true;
-    }).detach();
+    for (const String& path : paths) startStorageMountCheck(path);
   }
 
   // Said again to every new master, and every minute, because the master may
@@ -7126,6 +7126,13 @@ protected:
   }
 
 public:
+
+  void planStorageMount(const String& path) override
+  {
+    plannedStorageMounts.insert(path);
+  }
+
+  bool storageChecksRunning(void) const { return !storageChecks.empty(); }
 
   // Guardian shutdown does not rely on C++ destruction. Release the exact
   // runtime-owned restart pins, then the optional ingress, while this Neuron
