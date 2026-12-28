@@ -12481,7 +12481,8 @@ private:
   // first, for the room, and then the cluster moves its work off those that
   // leave. The request is left with what is still to do.
   template <typename BuildRequest>
-  bool emptyLeavingMachines(uint128_t clusterUUID, const ClusterTopology& topology, AddMachines& request, BuildRequest&& buildRequest, String& failure)
+  bool emptyLeavingMachines(uint128_t clusterUUID, const ClusterTopology& topology, AddMachines& request, BuildRequest&& buildRequest, String& failure,
+                            bool requireDrainSupport = false)
   {
     auto ask = [&](const ProdigyMachinesLeave& question, ProdigyMachinesLeave& reply, String& askFailure) -> bool {
       return requestTopicRoundTrip(MothershipTopic::drainMachines, question, reply, askFailure);
@@ -12494,6 +12495,11 @@ private:
     if (!masterMovesWorkOffMachines(understood, failure)) return false;
     if (!understood)
     {
+      if (requireDrainSupport)
+      {
+        failure.assign("the master did not report support for emptying machines"_ctv);
+        return false;
+      }
       basics_log("this cluster runs an older Prodigy, which does not move work off a machine first: what runs on the machines that leave stops with them\n");
       return true;
     }
@@ -12523,7 +12529,7 @@ private:
         leaving, machineLeave.waitSeconds, !request.adoptedMachines.empty(), ask,
         [&](const String& line) { basics_log("%s\n", String(line).c_str()); },
         [](void) { return int64_t(Time::now<TimeResolution::ms>()); },
-        [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }, failure);
+        [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }, failure, !requireDrainSupport);
   }
 
   bool masterMovesWorkOffMachines(bool& understood, String& failure)
@@ -16495,6 +16501,18 @@ private:
       return owner->readLiveClusterTopology(cluster, topology, failure);
     }
 
+    bool emptyMember(const ClusterMachine& member, const ClusterTopology& topology, String& failure) override
+    {
+      AddMachines request = {};
+      request.removedMachines.push_back(member);
+      // Only a join requires rebuilding the request. No machine joins here.
+      auto noJoin = [](const ClusterTopology&, AddMachines&, bool&, String& reason) {
+        reason.assign("unexpected machine join during test machine removal"_ctv);
+        return false;
+      };
+      return owner->emptyLeavingMachines(cluster.clusterUUID, topology, request, noJoin, failure, true);
+    }
+
     bool removeMember(const ClusterMachine& member, ClusterTopology& topology, String& failure) override
     {
       AddMachines request = {}, response = {};
@@ -16546,16 +16564,17 @@ private:
     ClusterTopology topology = {};
     TestClusterLifecycleLock lifecycleLock;
     uint128_t machineUUID = 0;
-    if (argc != 2 || prodigyParseCanonicalHex128(String(argv[1]), machineUUID) == false)
+    if (argc < 2 || !mothershipParseTestMachineRemovalOptions(argc - 2, argv + 2, machineLeave) ||
+        !prodigyParseCanonicalHex128(String(argv[1]), machineUUID))
     {
-      failure.assign("usage: removeTestClusterMachine [name|clusterUUID] [machineUUID]"_ctv);
+      failure.assign("usage: removeTestClusterMachine [name|clusterUUID] [machineUUID] [--wait=seconds]"_ctv);
     }
     else if (loadClusterForScopedMutation("removeTestClusterMachine", identity, cluster, failure) &&
              mothershipTestMachineRemovalAllowed(cluster, machineUUID, failure) &&
              lockTestClusterLifecycle(lifecycleLock, failure))
     {
       TestMachineRemovalHooks hooks(this, cluster);
-      if (mothershipRemoveTestClusterMachine(machineUUID, hooks, slot, topology, failure))
+      if (mothershipRemoveTestClusterMachine(machineUUID, machineLeave.mode, hooks, slot, topology, failure))
       {
         basics_log("removeTestClusterMachine success=1 name=%s machineUUID=%s machineIndex=%u machineCount=%u nBrains=%u topologyVersion=%llu\n",
                    cluster.name.c_str(), argv[1], unsigned(slot.index), unsigned(cluster.test.machineCount), unsigned(cluster.nBrains),
@@ -36142,8 +36161,8 @@ int main(int argc, char *argv[])
     message.append("setTestClusterMachineCount [name|clusterUUID] [json]\n");
     message.append("\trequires deploymentMode=test and updates only test.machineCount through exact json field machineCount before restarting/reconciling and persisting on live success\n");
     message.append("adoptTestClusterSpare [name|clusterUUID]\n\tsubmits the configured SSH spare to ordinary Brain AddMachines and exits; observe native durable acceptance and cluster readiness separately\n");
-    message.append("removeTestClusterMachine [name|clusterUUID] [machineUUID]\n");
-    message.append("\trequires deploymentMode=test; removes one machine from the live cluster as an ordinary cluster would, then ends that fake machine and stores the new machine and Brain counts. Repeat an interrupted command to finish it\n");
+    message.append("removeTestClusterMachine [name|clusterUUID] [machineUUID] [--wait=seconds]\n");
+    message.append("\trequires deploymentMode=test. Removes the machine immediately by default. With --wait=seconds (1 to 86400), removes it only after it empties. Then ends the fake machine and stores the new machine and Brain counts. Repeat an interrupted command to finish it\n");
     message.append("migrateTidesDB9To10 [private versioned plan JSON path] [optional rollback before activation]\n");
     message.append("stop\n\tdrains the on-demand Mothership daemon that owns the control stores: it finishes its connected commands, admits no new one, and exits\n");
     message.append("repairRegistryStore [optional --rewrite]\n\tkeeps every Mothership cluster-registry, provider-credential, and ACME account column family inline and rewrites a store carrying value-log history, including one locked out at TidesDB's 4096-segment cap; the old store is kept as <store>.pre-inline-*\n");

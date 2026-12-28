@@ -634,6 +634,10 @@ then
       stateful-topology)
          exec bash "${script_dir}/prodigy_dev_stateful_topology_upgrade_matrix.sh" "${prodigy_bin}" "${mothership_bin}" "$(dirname "${prodigy_bin}")/prodigy_pingpong_container_noport"
          ;;
+      drain)
+         [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
+         exec python3 "${script_dir}/prodigy_dev_drain_qualification.py" "${prodigy_bin}" "${mothership_bin}"
+         ;;
       fleet)
          [[ "${two_cluster_coexistence}" == 0 ]] || fail "runtime qualification selects one scenario"
          fleet_args=("${prodigy_bin}" "${mothership_bin}")
