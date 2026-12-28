@@ -32,7 +32,7 @@ Mothership's registry holds each cluster's SSH keys, management keys and provide
 1. Install the 1Password CLI (`op`) and turn on **Settings > Developer > Integrate with 1Password CLI** in the 1Password app.
 2. Run `mothership configureSecretStore Prodigy`. It creates the vault if the account has none by that name and copies everything.
 
-Without a vault, Mothership still works. It warns on standard error when you create a cluster, change something or print a cluster report.
+Without a vault, Mothership still works. It warns on standard error when you create a cluster, change something, print a cluster report or ask for the fleet’s status.
 
 Later commands copy what they change. If 1Password is locked or unreachable, the command still succeeds and names the records that are not copied. `syncSecretStore` finishes the copy. `printClusters` and `clusterReport` end with a line for programs: `secretStore=missing`, `current`, `behind` or `notNeeded`, and the uncopied items. Removing a record also deletes its item. Test clusters are never copied.
 
@@ -45,6 +45,7 @@ The vault holds:
 | `cluster/<clusterUUID>` | The cluster record with its SSH and management keys, and a removal that was started |
 | `credential/<name>` | A provider credential |
 | `acme-account/<name>` | An ACME account's contact |
+| `fleet/<fleetUUID>` | The fleet’s clusters and the key that signs changes to the list |
 | `fleet/ipv6-pool` | The fleet's public IPv6 prefix |
 | `origin/<clusterUUID>` | A delegated public IPv6 origin |
 | `cleanup/<clusterUUID>`, `recovery/<clusterUUID>`, `reseed/<clusterUUID>` | Unfinished work on the cluster's machines, a runtime recovery, or stateful reseeds |
