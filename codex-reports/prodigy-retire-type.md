@@ -1,8 +1,8 @@
 # Retiring a machine type
 
-**Result** — Partly done. The command supports adopted workers. Brain replacement and rented removal are blocked on safety prerequisites. No runtime verification yet.
+**Result** — Partly done. Adopted worker retirement passed the Linux tests. Brain replacement and rented removal remain blocked by the membership and retirement journal requirements.
 
-**Branch** — prodigy `codex/prodigy-retire-type`, actual base main `32186daf73908244e2c9a49755b4af1f204c4cc8`, last implementation `4b92575a`. Used the main fallback. The requested merge was already in the ancestry so Git produced no merge commit. No other task branch merged. Version 83, Mothership topic 99.
+**Branch** — prodigy `codex/prodigy-retire-type`, actual base main `32186daf73908244e2c9a49755b4af1f204c4cc8`, last implementation `183c983f`. Used the main fallback. The requested merge was already in the ancestry so Git produced no merge commit. No other task branch merged. Version 83, Mothership topic 99.
 
 ## What changed
 
@@ -33,21 +33,104 @@ PASS: 41 documentation pages; local links, anchors, JSON and shell examples; REA
 $ git diff --check 32186daf HEAD
 ```
 
-Diff check exited 0. Another session holds the only Linux slot. Builds, pre-edit baseline, new retire-placement selector including 100 oracle comparisons, authority and CLI tests and full suites not run. No live provider or cluster used.
+Diff check exited 0. No live provider or cluster used.
 
 ## Not done and recommendations
 
 - `prodigy/types.h:2729` requires odd voting membership of at least three for additions. The requested intermediate four is illegal. Recommend explicit nonvoting catch-up and a reviewed atomic voting swap. No handoff, 3 to 4 to 3 test or majority relaxation here.
 - The base can lose a rental on master change between topology removal and retirement persistence. Before enabling that path, integrate and verify the drain branch's cases 1 and 3 for ownership, deletion and budget, 2 and 7 for Brain counts and majority, and 4 through 6 and 8 for resumed drains, capacity and diagnostics. The machine type command refuses a rented target today. It does not promise successful deletion. Its conservative projection holds while a removal is outstanding.
 - No automatic rollback of completed orders or removals. Stop the active invocation before cancellation. The revised command checks the mark at admission of each drain and removal. Cancellation cannot undo a removal already admitted.
-- Runtime inventory with missing provider capabilities can understate possible placements. The check does not invent GPU, NIC or ingress promises. No full test Brain interruption replay or member-failure simulation yet.
+- Runtime inventory with missing provider capabilities can understate possible placements. The check does not invent GPU, NIC or ingress promises. The Linux test below covers restored planning and a member failure using simulated inventory.
 
 ## Other bugs seen
 
 At prodigy/mothership/mothership.machine.leave.h:129–146 the ordinary drain helper accepts a structurally valid failure response without a positive empty confirmation. The retirement caller requires both success and an explicit empty state. The existing general path was left alone.
 
+## Linux verification
+
+On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. Each original revision used a separate source archive under `$B/src` and a separate build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
+
+```sh
+export CC=clang CXX=clang++ CMAKE_BUILD_PARALLEL_LEVEL=6 CARGO_BUILD_JOBS=6 MAKEFLAGS=-j6 DEPOS_LINUX_ISOLATION=host
+cmake -S "$B/src/prodigy/dev" -B "$B/build" -GNinja \
+  -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics \
+  -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$B/lb" -DDEPOS_ROOT="$B/depos-root" \
+  -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$B/release-depofiles" \
+  -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release -DPROJECT_ENABLE_TESTS=ON \
+  -DPRODIGY_DEV_BASICS_SOURCE_MODE=RELEASE
+# In each test namespace, from "$B/build", with the unit name in $unit.
+# A suffix after ".unit" or "_unit" gives PRODIGY_TEST_ONLY. Otherwise it was unset.
+bash "$B/src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$B/build/$unit"
+```
+
+```sh
+suite="prodigy_deployments_unit prodigy_brain_replication_credentials_unit prodigy_mothership_pricing_unit prodigy_brain_machine_lifecycle_unit prodigy_brain_master_uuid_unit prodigy_brain_retirement_authority_ack_unit"
+# b3base 32186daf and b3 32b89b1b
+ninja -C "$B/build" -j6 -k0 $suite prodigy_pingpong_container_artifact
+# After adding the adopted worker interruption case
+ninja -C "$B/build" -j6 -k0 prodigy_brain_replication_credentials_unit
+```
+
+All configurations and builds exited 0. The base and branch passed all six full programs and all selected cases, including 108 placement assertions with 100 small exhaustive comparisons on the branch. In each unit, `nm -C` showed malloc and mi_malloc at the same address. No speed measurements.
+
+183c983f adds a test of the plan on an interrupted adopted worker retirement. It serializes the marked authority state, restores it on a fresh test master, observes a lost member before the healthy count changes, verifies the second worker waits, then recovers and finishes at zero budget. It retries completion and checks that the provider received no purchase or deletion. Inventory acceptance and published departures are simulated. The separate Mothership tests use injected replies. These checks do not simulate an entire election, real network drain or provider operation.
+
+```text
+b3base prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=526 failed=0
+b3base prodigy_brain_replication_credentials_unit.credential-machine-schema-mutations exit=0
+b3base prodigy_brain_replication_credentials_unit.pending-addmachines-provisioning-intent exit=0
+b3base prodigy_mothership_pricing_unit.list-machine-purchases exit=0
+b3base prodigy_deployments_unit exit=0
+b3base prodigy_brain_replication_credentials_unit exit=0
+b3base prodigy_mothership_pricing_unit exit=0
+b3base prodigy_brain_machine_lifecycle_unit exit=0
+b3base prodigy_brain_master_uuid_unit exit=0
+b3base prodigy_brain_retirement_authority_ack_unit exit=0
+b3 prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=526 failed=0
+b3 prodigy_deployments_unit.retire-placement exit=0
+retire_placement passed=108 failed=0
+b3 prodigy_brain_replication_credentials_unit.credential-machine-schema-mutations exit=0
+b3 prodigy_brain_replication_credentials_unit.pending-addmachines-provisioning-intent exit=0
+b3 prodigy_mothership_pricing_unit.list-machine-purchases exit=0
+b3 prodigy_deployments_unit exit=0
+b3 prodigy_brain_replication_credentials_unit exit=0
+b3 prodigy_mothership_pricing_unit exit=0
+b3 prodigy_brain_machine_lifecycle_unit exit=0
+b3 prodigy_brain_master_uuid_unit exit=0
+b3 prodigy_brain_retirement_authority_ack_unit exit=0
+b3 resume-prodigy_brain_replication_credentials_unit.pending-addmachines-provisioning-intent exit=0
+b3 complete-prodigy_brain_replication_credentials_unit exit=0
+```
+
+Selected output from `list-machine-purchases` on the branch
+
+```text
+PASS: retirement_step_requires_a_worker
+PASS: retirement_step_names_one_worker
+PASS: retirement_begin_cannot_choose_a_worker
+PASS: retirement_step_requires_a_worker
+PASS: retirement_step_names_one_worker
+PASS: retirement_begin_cannot_choose_a_worker
+PASS: retire_parses_check_with_wait
+PASS: retire_forbids_unsafe_options
+PASS: retire_forbids_unsafe_options
+PASS: retire_forbids_unsafe_options
+PASS: retire_cancel_stands_alone
+PASS: retire_check_only_prints_plan
+PASS: retire_cancel_does_not_require_a_viable_plan
+PASS: retire_grows_waits_drains_rechecks_then_removes_only_named_worker
+PASS: retire_changed_plan_stops_removal
+PASS: retire_down_is_not_empty
+PASS: retire_refusal_is_not_empty
+PASS: retire_requires_confirmed_removal
+PASS: retire_wait_for_replacements_is_bounded
+```
+
 ## Second reading
 
 The independent review found a gap between checking and sending a drain or removal in 4b92575a (2026-12-27). a844d744 routes these through the master with a conditional check of the retiring worker, reusing the existing drain and membership owners. It also permits a rented worker capacity check. Execution remains blocked for rented targets and a type containing a Brain still fails the check for lack of a safe replacement sequence.
 
-The search in 23eb7c52 (2026-12-27) could spend its entire budget enumerating interchangeable free hosts. d377298b, the final code commit, proves a lower bound for one unavoidable rental and includes a twelve-member regression. More complex cases can still be inconclusive. Repeated the documentation and gate commands above with identical output. `git diff --check 32186daf HEAD` exited 0. No C++ execution.
+The search in 23eb7c52 (2026-12-27) could spend its entire budget enumerating interchangeable free hosts. d377298b proves a lower bound for one unavoidable rental and includes a twelve-member regression. More complex cases can still be inconclusive. Repeated the documentation and gate commands above with identical output. `git diff --check 32186daf HEAD` exited 0.
