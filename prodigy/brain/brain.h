@@ -16985,31 +16985,74 @@ public:
     return prepareMemberRelocations(deployment, source, destination, target, {});
   }
 
-  bool prepareMemberRelocations(ApplicationDeployment *deployment, ContainerView *source, Machine *destination,
-                                const ApplicationConfig& target,
-                                const Vector<ProdigyMemberRelocationReservation>& pending) override
+  bool roomMovesAllowed() const override { return relocationAuthorityReady(false); }
+
+  bool relocationAuthorityReady(bool severalMoves) const
   {
-    if (!weAreMaster || !deployment || !source || !source->machine || !destination ||
-        !deployment->plan.isStateful || deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+    return weAreMaster && statefulServingRecoveryReady() && statefulTopologyRetirementActivationEnabled() &&
+        statefulServingPeersCapable(false, true, severalMoves) && containerRetirementAuthorityAcknowledged() &&
+        masterAuthorityRuntimeState.generation < UINT64_MAX - 1;
+  }
+
+  bool memberMayRelocate(ApplicationDeployment *deployment, const ContainerView *source) const override
+  {
+    return deployment && source && source->machine && deployment->containers.contains(const_cast<ContainerView *>(source));
+  }
+
+  bool storeMayRelocate(ApplicationDeployment *deployment, const ContainerView *&requiredSource) const override
+  {
+    return storeMayRelocate(deployment, requiredSource, false);
+  }
+
+  bool storeMayRelocate(ApplicationDeployment *deployment, const ContainerView *&requiredSource, bool severalMoves) const
+  {
+    requiredSource = nullptr;
+    if (!deployment || !deployment->plan.isStateful || deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
         deployment->state != DeploymentState::running || deployment->previous || deployment->next ||
         deployment->statefulWorkerTopologyUpgradePending || deployment->deployingNewShardGroup ||
-        !deployment->unlaunchedPlannerReservationsQuiescent() || !deployment->containers.contains(source) ||
-        !(pending.empty() ? deployment->memberRelocationFits(source, destination, target)
-                          : deployment->memberRelocationsFit(source, destination, target, pending)) ||
-        !statefulServingRecoveryReady() ||
-        !statefulTopologyRetirementActivationEnabled() || !statefulServingPeersCapable(false, true, !pending.empty()) ||
-        !containerRetirementAuthorityAcknowledged() || masterAuthorityRuntimeState.generation >= UINT64_MAX - 1)
+        !deployment->unlaunchedPlannerReservationsQuiescent())
       return false;
     const auto& config = deployment->plan.config;
     auto owner = deployments.find(config.deploymentID());
     if (owner == deployments.end() || owner->second != deployment ||
-        deployment->containers.size() != 3u * deployment->nShardGroups ||
-        prodigyStatefulCPUStepRequiresTopologyUpgrade(config, target.nLogicalCores, deployment->plan.stateful.allowUpdateInPlace))
+        deployment->containers.size() != 3u * deployment->nShardGroups || !statefulScaleTargetSettled(config)) return false;
+    for (const ContainerView *container : deployment->containers)
+    {
+      if (!container || !container->machine || !machines.contains(container->machine) ||
+          !brainConfig.configBySlug.contains(container->machine->slug) || container->plannedWork ||
+          container->lifetime != ApplicationLifetime::base || container->state != ContainerState::healthy ||
+          !container->runtimeReady || !statefulServingResourceObservationSupported(container->machine) ||
+          statefulReseedRequired(container)) return false;
+
+      // Only the source may be draining or below its grant after a refused
+      // resize. Two distinct members needing an exception rule out any move.
+      const bool draining = !relocationMachineServes(container->machine, false);
+      const bool mismatched = !container->holdsGrant(config);
+      if (!draining && !mismatched) continue;
+      if (requiredSource || (draining && !relocationMachineServes(container->machine, true)) ||
+          (mismatched && (severalMoves || !deployment->currentStatefulResizeRefusal(container->uuid)))) return false;
+      requiredSource = container;
+    }
+    return true;
+  }
+
+  bool prepareMemberRelocations(ApplicationDeployment *deployment, ContainerView *source, Machine *destination,
+                                const ApplicationConfig& target,
+                                const Vector<ProdigyMemberRelocationReservation>& pending) override
+  {
+    const ContainerView *requiredSource = nullptr;
+    // Drains and refused resizes share the same relocation slot as scaling.
+    if (std::any_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+                    masterAuthorityRuntimeState.statefulServingAuthorities.end(),
+                    [](const auto& authority) { return prodigyMemberRelocationPhase(authority.phase); })) return false;
+    if (!destination || !memberMayRelocate(deployment, source) || !relocationAuthorityReady(!pending.empty()) ||
+        !storeMayRelocate(deployment, requiredSource, !pending.empty()) || (requiredSource && requiredSource != source) ||
+        !(pending.empty() ? deployment->memberRelocationFits(source, destination, target)
+                          : deployment->memberRelocationsFit(source, destination, target, pending)))
       return false;
-    for (const auto& previous : masterAuthorityRuntimeState.statefulServingAuthorities)
-      if (previous.deploymentID == config.deploymentID() &&
-          (previous.initialCohortV1 || previous.phase != StatefulWorkerTopologyUpgradePhase::none ||
-           !prodigyStatefulServingApplicationConfigEqual(previous.targetConfig, config))) return false;
+    const auto& config = deployment->plan.config;
+    if (prodigyStatefulCPUStepRequiresTopologyUpgrade(config, target.nLogicalCores, deployment->plan.stateful.allowUpdateInPlace))
+      return false;
 
     ProdigyStatefulServingAuthority move = {};
     move.deploymentID = config.deploymentID();
@@ -17035,17 +17078,6 @@ public:
     bytell_hash_map<Machine *, uint32_t> survivors;
     for (ContainerView *container : deployment->containers)
     {
-      if (!container || !container->machine || !machines.contains(container->machine) ||
-          !brainConfig.configBySlug.contains(container->machine->slug) || container->plannedWork ||
-          container->lifetime != ApplicationLifetime::base || container->state != ContainerState::healthy ||
-          !container->runtimeReady || !relocationMachineServes(container->machine, container == source) ||
-          !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container))
-        return false;
-      // Every member serves at the plan's grant, except a source whose
-      // in-place step its Neuron refused: the move gives it that grant.
-      if (!container->holdsGrant(config) &&
-          !(container == source && pending.empty() && deployment->currentStatefulResizeRefusal(source->uuid) != nullptr))
-        return false;
       BrainReplicatedContainerRuntimeState state;
       if (!captureReplicatedContainerRuntimeState(container, state)) return false;
       ProdigyStatefulServingAuthorityMember member;
@@ -17082,9 +17114,10 @@ public:
     }
     move.replacementContainerUUID = allocateContainerUUID(0);
     sortServingMembers(move);
+    const uint64_t deploymentID = config.deploymentID();
     (void)commitStatefulServingDecision(std::move(move), std::move(states));
     (void)refreshStatefulServingMachineCapacity(affected);
-    return memberRelocation(config.deploymentID()) != nullptr;
+    return memberRelocation(deploymentID) != nullptr;
   }
 
   bool servingResourceTargetsSealed(const ProdigyStatefulServingAuthority& authority) const
@@ -44207,7 +44240,7 @@ public:
     using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
     const auto& live = deployment.plan.config;
     const auto purpose = memberMove ? Purpose::move : !scaling ? Purpose::launch :
-        (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB ? Purpose::shard : Purpose::resize);
+        (deployment.statefulStepGrows(target) ? Purpose::resize : Purpose::shard);
     if (iaas && iaas->hasNoProvider())
     {
       // Nothing can be bought, now or later. Say what is missing and keep the
@@ -44236,6 +44269,7 @@ public:
     bytell_hash_map<String, MachineConfig> funded, exhausted;
     bytell_hash_map<String, uint32_t> counts, available;
     bool pending = false, conflict = false;
+    const bool mayMove = scaling && !memberMove && roomMovesAllowed();
     const bool known = deployment.visitApprovedMachineShapes(target, lifetime == ApplicationLifetime::surge,
         [&](const ProdigyManagedMachineSchema& schema) {
       if (!iaas->supports(schema.kind)) return;
@@ -44254,12 +44288,16 @@ public:
       if (scaling && !memberMove)
       {
         uint32_t high = members;
-        if (!deployment.statefulScaleCapacityFits(target, high, fit)) return;
+        auto enough = [&](uint32_t machineCount) {
+          return deployment.rentedMachinesMakeRoom(target, shape, machineCount, mayMove) ||
+              deployment.statefulScaleCapacityFits(target, machineCount, fit);
+        };
+        if (!enough(high)) return;
         count = minimum;
         while (count < high)
         {
           const uint32_t mid = count + (high - count) / 2;
-          if (deployment.statefulScaleCapacityFits(target, mid, fit)) high = mid;
+          if (enough(mid)) high = mid;
           else count = mid + 1;
         }
       }
@@ -44458,7 +44496,7 @@ public:
         deployment->nShardGroups > maxStatefulShardGroups || !statefulTopologyRetirementActivationEnabled() ||
         !containerRetirementAuthorityAcknowledged()) return false;
     const auto& live = deployment->plan.config;
-    const bool move = target.memoryMB != live.memoryMB || target.storageMB != live.storageMB;
+    const bool move = deployment->statefulStepGrows(target);
     if (move && (deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
                  !statefulServingPeersCapable(false, true, true))) return false;
     if (!statefulScaleTargetSettled(live)) return false;
