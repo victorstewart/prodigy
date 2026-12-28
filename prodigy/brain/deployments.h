@@ -16265,7 +16265,7 @@ public:
     if (!leaveByRelocation.empty())
     {
       relocateDrainedMembers(leaveByRelocation);
-      if (alive.expired()) return;
+      if (alive.expired()) co_return;
       std::erase_if(containersToRedeploy, [&](auto *member) { return !containers.contains(member); });
     }
 
