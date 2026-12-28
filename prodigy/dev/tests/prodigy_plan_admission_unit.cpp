@@ -474,11 +474,18 @@ static void testMachineTypes(TestSuite& suite, Mothership& mothership)
   suite.expect(parse("", plain) && parse(R"({"allowed":[],"preferred":[]})", empty) && empty.machineTypes.empty(),
                "machine_types_absent_and_empty_are_valid");
   LegacyPlanWithoutPanels legacy{plain};
-  String before, after, noLists, beforeDigest, afterDigest;
+  String before, after, noLists;
   suite.expect(BitseryEngine::serialize(before, legacy) && BitseryEngine::serialize(after, plain) &&
-                   BitseryEngine::serialize(noLists, empty) && before.equals(after) && before.equals(noLists) &&
-                   prodigyComputeSHA256Hex(before, beforeDigest) && mothershipDeploymentPlanReleaseSHA256(plain, afterDigest) &&
-                   beforeDigest.equals(afterDigest),
+                   BitseryEngine::serialize(noLists, empty) && before.equals(after) && before.equals(noLists),
+               "machine_types_absent_preserves_pre_82_wire_bytes");
+  // A release excludes the version and artifact identity even on a pre-82 writer.
+  legacy.plan.config.versionID = 0;
+  legacy.plan.config.containerBlobSHA256.clear();
+  legacy.plan.config.containerBlobBytes = 0;
+  String release, beforeDigest, afterDigest, emptyDigest;
+  suite.expect(BitseryEngine::serialize(release, legacy) && prodigyComputeSHA256Hex(release, beforeDigest) &&
+                   mothershipDeploymentPlanReleaseSHA256(plain, afterDigest) && beforeDigest.equals(afterDigest) &&
+                   mothershipDeploymentPlanReleaseSHA256(empty, emptyDigest) && beforeDigest.equals(emptyDigest),
                "machine_types_absent_preserves_pre_82_bytes_and_digest");
 
   const String a("type-a"_ctv), b("type-b"_ctv), missing = {};
