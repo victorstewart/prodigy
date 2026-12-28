@@ -10922,10 +10922,10 @@ public:
   }
 
   // Mounts at the storage root in this namespace, or -1 if they are unreadable.
-  static int storageRootMounts(const String& root)
+  static int storageRootMounts(const String& root, const char *mountTable = "/proc/thread-self/mounts")
   {
     String path = root;
-    FILE *mounts = setmntent("/proc/thread-self/mounts", "r");
+    FILE *mounts = setmntent(mountTable, "r");
     if (!mounts) return -1;
     struct mntent entry = {};
     char buffer[8192];
@@ -11096,8 +11096,11 @@ public:
     copy->plan = container->plan;
     const uint128_t uuid = container->plan.uuid;
     String failure;
-    const bool hydrated = co_await runContainerDataStep(container,
-        [copy](String *stepFailure) { return hydrateObservedContainerStorageBackend(copy.get(), stepFailure); }, &failure);
+    Vector<String> mounts;
+    const bool hydrated = co_await resolveStorageMounts(copy.get(), mounts, &failure) &&
+        co_await runDataStep({uuid}, mounts, [copy, mounts](String *stepFailure) {
+          return hydrateObservedContainerStorageBackend(copy.get(), stepFailure, &mounts);
+        }, &failure);
     if (!turn.alive()) co_return;
     if (!hydrated)
     {
@@ -11117,7 +11120,8 @@ public:
 
   // Proves the backend at the grant it holds and records that grant in the
   // plan, which may ask for the size of a resize the Neuron never finished.
-  static bool hydrateObservedContainerStorageBackend(Container *container, String *failureReport = nullptr)
+  static bool hydrateObservedContainerStorageBackend(Container *container, String *failureReport = nullptr,
+                                                       const Vector<String> *mounts = nullptr)
   {
     auto fail = [&](const char *message) {
       if (failureReport) failureReport->assign(message);
@@ -11135,7 +11139,7 @@ public:
     String root = {};
     prodigyContainerStorageRootPathForName(container->name, root);
     Vector<ProdigyContainerStorageDevicePlan> devicePlans = {};
-    if (collectEligibleStorageDevicePlans(container->name, container->plan.config.storageMB, devicePlans) == false)
+    if (collectEligibleStorageDevicePlans(container->name, container->plan.config.storageMB, devicePlans, mounts) == false)
       return fail("observed container storage devices cannot be resolved");
 
     struct stat rootIdentity = {};
@@ -11167,8 +11171,9 @@ public:
     const auto payloadPath = prodigyFilesystemPathFromString(payload);
     if (lstat(payloadPath.c_str(), &payloadIdentity) != 0 || S_ISDIR(payloadIdentity.st_mode) == false)
       return fail("observed container loop storage payload is unavailable");
-    Vector<String> configuredMountPaths = {};
-    collectConfiguredContainerStorageMountPaths(configuredMountPaths);
+    Vector<String> inventory;
+    if (!mounts) collectConfiguredContainerStorageMountPaths(inventory);
+    const auto& configuredMountPaths = mounts ? *mounts : inventory;
     for (const Container::StorageLoopDevice& device : loopDevices)
     {
       bool configured = false;
@@ -11310,29 +11315,51 @@ public:
     return verifyRetainedStorage(devices, retained, failureReport);
   }
 
+  // The artifact worker reads only the store's directory entries, records
+  // and kernel metadata. Ring filters fresh grants against the latest checks.
+  static ProdigyHostTask<bool> resolveStorageMounts(const Container *container, Vector<String>& mounts,
+                                                    String *failure)
+  {
+    mounts = knownStorageMounts(container);
+    if (!mounts.empty() || !container->plan.config.storageMB) co_return true;
+    Vector<String> configured;
+    collectConfiguredContainerStorageMountPaths(configured);
+    bool fresh = false;
+    if (!co_await runStorageStepOnWorker(
+            [name = container->name, configured, &mounts, &fresh](String *reason) {
+              return discoverStorageMounts(name, configured, mounts, fresh, reason);
+            }, failure)) co_return false;
+    co_return !fresh || answeringStorageMounts(mounts, failure);
+  }
+
   static ProdigyHostTask<bool> prepareGrantedContainerStorageAsync(Container *container, String *failure,
                                                                    bool requireExisting, const RetainedStorage *retained = nullptr)
   {
     if (!container || !container->plan.config.storageMB) co_return true;
-    if (thisNeuron && !requireExisting)
+    Vector<String> mounts;
+    Vector<uint128_t> ids = {container->plan.uuid};
+    if (retained)
     {
-      Vector<String> mounts;
-      collectConfiguredContainerStorageMountPaths(mounts);
-      for (const String& mount : mounts) thisNeuron->planStorageMount(mount);
+      mounts = retained->mounts;
+      ids.push_back(retained->sourceUUID);
     }
-    co_return co_await runContainerDataStep(container,
-        [container, requireExisting, retained](String *stepFailure) {
+    else if (!co_await resolveStorageMounts(container, mounts, failure)) co_return false;
+    if (thisNeuron && !requireExisting)
+      for (const String& mount : mounts) thisNeuron->planStorageMount(mount);
+    co_return co_await runDataStep(std::move(ids), mounts,
+        [container, requireExisting, retained, mounts](String *stepFailure) {
           // A predecessor's data is not this launch's to give up.
           if (!retained) noteStorageLaunch(container);
           if (!requireExisting || retained) noteStatefulStorage(container);
-          if (!prepareGrantedContainerStorage(container, stepFailure, requireExisting, retained)) return false;
+          if (!prepareGrantedContainerStorage(container, stepFailure, requireExisting, retained, &mounts)) return false;
           noteStatefulStorage(container);
           return true;
         }, failure);
   }
 
   static bool prepareGrantedContainerStorage(Container *container, String *failureReport = nullptr,
-                                             bool requireExistingBackend = false, const RetainedStorage *retained = nullptr)
+                                             bool requireExistingBackend = false, const RetainedStorage *retained = nullptr,
+                                             const Vector<String> *mounts = nullptr)
   {
     if (!container || !container->plan.config.storageMB) return true;
     if (devTestClusterSelectsDirectStorage())
@@ -11340,12 +11367,13 @@ public:
       container->deleteStorageOnCleanUp = false;
       return refuseUnquotedContainerStorage(failureReport);
     }
-    return prepareContainerStorage(container, failureReport, requireExistingBackend, retained) &&
+    return prepareContainerStorage(container, failureReport, requireExistingBackend, retained, mounts) &&
            (container->storageUsesLoopFilesystem || refuseUnquotedContainerStorage(failureReport));
   }
 
   static bool prepareContainerStorage(Container *container, String *failureReport = nullptr,
-                                      bool requireExistingBackend = false, const RetainedStorage *retained = nullptr)
+                                      bool requireExistingBackend = false, const RetainedStorage *retained = nullptr,
+                                      const Vector<String> *mounts = nullptr)
   {
     if (container == nullptr || container->plan.config.storageMB == 0)
     {
@@ -11377,7 +11405,7 @@ public:
     }
 
     Vector<ProdigyContainerStorageDevicePlan> devicePlans;
-    if (collectEligibleStorageDevicePlans(container->name, container->plan.config.storageMB, devicePlans) == false)
+    if (collectEligibleStorageDevicePlans(container->name, container->plan.config.storageMB, devicePlans, mounts) == false)
     {
       if (failureReport)
       {
@@ -11925,10 +11953,7 @@ public:
   // The grant is gone once nothing is left at its root.
   static void dropFinishedStorageTeardownRecord(const Container *container)
   {
-    String root;
-    prodigyContainerStorageRootPathForName(container->name, root);
-    struct stat metadata = {};
-    if (lstat(root.c_str(), &metadata) != 0 && errno == ENOENT)
+    if (storageRootNameMissing(container->plan.uuid))
       (void)::unlink(storageTeardownRecordPath(container->plan.uuid).c_str());
   }
 
@@ -12055,6 +12080,11 @@ public:
     struct stat identity = {};
     if (!uuid || lstat(statefulStoragePath(uuid).c_str(), &identity) == 0 || errno != ENOENT ||
         lstat(storageTeardownRecordPath(uuid).c_str(), &identity) == 0 || errno != ENOENT) return false;
+    return storageRootNameMissing(uuid);
+  }
+
+  static bool storageRootNameMissing(uint128_t uuid)
+  {
     DIR *entries = opendir(ContainerStoreRoot::containersPath("storage").c_str());
     if (!entries) return errno == ENOENT;
     String name;
@@ -12066,6 +12096,80 @@ public:
     const bool missing = !entry && errno == 0;
     closedir(entries);
     return missing;
+  }
+
+  // Read only the kernel's loop metadata. If the inventory is incomplete,
+  // use the conservative set of all configured mounts instead of a subset.
+  static bool mountedStorageImages(const char *blockRoot, const String& name, std::vector<std::string>& images)
+  {
+    DIR *entries = opendir(blockRoot);
+    if (!entries) return false;
+    const std::string suffix = "/" + std::string(reinterpret_cast<const char *>(name.data()), name.size()) + ".btrfs.loop";
+    bool complete = true;
+    for (errno = 0; struct dirent *entry = readdir(entries); errno = 0)
+    {
+      if (!std::string_view(entry->d_name).starts_with("loop")) continue;
+      const std::string path = std::string(blockRoot) + "/" + entry->d_name + "/loop/backing_file";
+      std::string backing = readStorageRecordFile(path.c_str());
+      if (backing.empty())
+      {
+        struct stat identity = {};
+        if (lstat(path.c_str(), &identity) != 0 && errno == ENOENT) continue; // Unattached loop.
+      }
+      if (backing.empty() || backing.back() != '\n')
+      {
+        complete = false;
+        break;
+      }
+      backing.pop_back();
+      if (backing.ends_with(suffix)) images.push_back(std::move(backing));
+    }
+    complete = complete && errno == 0;
+    closedir(entries);
+    return complete;
+  }
+
+  // Artifact worker only. Resolve image names lexically, without opening an
+  // image or probing a data mount. Only a new grant can omit silent mounts.
+  static bool discoverStorageMounts(const String& containerName, const Vector<String>& configured,
+                                    Vector<String>& mounts, bool& fresh, String *failure,
+                                    const char *blockRoot = "/sys/block", const char *mountTable = "/proc/thread-self/mounts")
+  {
+    mounts.clear();
+    fresh = false;
+    auto fail = [&](const char *reason) {
+      mounts.clear();
+      if (failure) failure->assign(reason);
+      return false;
+    };
+    const uint128_t uuid = containerUUIDFromEntryName({reinterpret_cast<const char *>(containerName.data()), containerName.size()});
+    if (!uuid) return fail("container storage name is not canonical");
+    StatefulStorage storage;
+    if (!readStatefulStorage(uuid, storage) || storage.images.empty())
+    {
+      storage.images.clear();
+      String root;
+      prodigyContainerStorageRootPathForName(containerName, root);
+      const int mounted = storageRootMounts(root, mountTable);
+      if (mounted > 0 && !mountedStorageImages(blockRoot, containerName, storage.images)) storage.images.clear();
+      if (storage.images.empty())
+      {
+        fresh = mounted == 0 && storageNamesMissing(uuid);
+        mounts = configured;
+        return true;
+      }
+    }
+
+    // Preserve the order used when splitting a grant across its devices.
+    for (const String& mount : configured)
+    {
+      String image;
+      prodigyContainerStorageBackingFilePathForMount(mount, containerName, image);
+      if (std::find(storage.images.begin(), storage.images.end(), image.c_str()) != storage.images.end())
+        mounts.push_back(mount);
+    }
+    if (mounts.size() != storage.images.size()) return fail("container storage image is not on a configured mount");
+    return true;
   }
 
   static bool writeStatefulStorage(const StatefulStorage& storage)
@@ -12147,11 +12251,12 @@ public:
   // hangs. The master decides again.
   static constexpr auto statefulCopyDecisionLifetime = std::chrono::seconds(10);
 
-  // One look at the stateful storage of this machine. Ring fills in what it
-  // knows, the storage worker reads the disks, and Ring decides at the end:
-  // a disk that hangs then holds up neither control nor any container.
+  // The two reads can be abandoned. They own their snapshots and only
+  // propose record changes for the Ring to check before a separate write.
   struct StatefulCopyScan {
     Vector<String> mountPaths;
+    std::string omitted;
+    std::map<uint128_t, std::optional<StatefulStorage>> changes;
     Vector<ProdigyStatefulCopyName> remove;
     std::chrono::steady_clock::time_point decidedAt;
 
@@ -12211,8 +12316,19 @@ public:
     }
   }
 
-  // On the worker. It writes only under UUIDs that nobody had when Ring
-  // looked: a launch that takes one later writes its record after this step.
+  // While a disk is silent, an unknown layout might have a stripe there.
+  // Check paths before even looking inside the possibly mounted root.
+  static bool statefulImagesIncluded(const StatefulCopyScan& scan, const String& name, const std::vector<std::string>& images)
+  {
+    return std::all_of(images.begin(), images.end(), [&](const std::string& image) {
+      return std::any_of(scan.mountPaths.begin(), scan.mountPaths.end(), [&](const String& mount) {
+        String expected;
+        prodigyContainerStorageBackingFilePathForMount(mount, name, expected);
+        return image == expected.c_str();
+      });
+    });
+  }
+
   static void readStatefulCopies(StatefulCopyScan& scan)
   {
     ProdigyStatefulCopyList& list = scan.list;
@@ -12241,13 +12357,26 @@ public:
       if (!recorded && !unreadable && teardown) continue; // The storage of a member that ended with it.
 
       prodigyContainerStorageRootPathForName(name, root);
+      if (!statefulImagesIncluded(scan, name, storage.images))
+      {
+        if (scan.omitted.empty()) scan.unlisted = "storage image outside the configured mounts for " + std::string(name.c_str());
+        continue;
+      }
+      if (!scan.omitted.empty())
+      {
+        if (!recorded || storage.images.empty()) continue;
+        const int mounted = storageRootMounts(root);
+        std::vector<std::string> attached;
+        if (mounted < 0 || (mounted && (!mountedStorageImages("/sys/block", name, attached) ||
+            attached.empty() || !statefulImagesIncluded(scan, name, attached)))) continue;
+      }
       std::error_code error;
       const auto rootStatus = std::filesystem::symlink_status(root.c_str(), error);
       const bool rootHoldsData = rootStatus.type() != std::filesystem::file_type::not_found &&
           (rootStatus.type() != std::filesystem::file_type::directory || !std::filesystem::is_empty(root.c_str(), error) || error);
       if (images.empty() && !rootHoldsData && !teardown && std::all_of(storage.images.begin(), storage.images.end(), storageImageGone))
       {
-        if (recorded) (void)::unlink(statefulStoragePath(uuid).c_str());
+        if (recorded) scan.changes.emplace(uuid, std::nullopt);
         continue;
       }
 
@@ -12269,7 +12398,7 @@ public:
       if (storage.sinceMs == 0)
       {
         storage.sinceMs = nowMs;
-        if (!unreadable) (void)writeStatefulStorage(storage);
+        if (!unreadable) scan.changes.emplace(uuid, storage);
       }
 
       ProdigyStatefulCopy copy = {};
@@ -12293,7 +12422,20 @@ public:
       if (teardown) scan.unfinished.push_back(*teardown);
       else if (storageRootMounts(root) > 0) scan.mounted.push_back({uuid, storage.deploymentID, storage.storageMB});
     }
+    if (!scan.omitted.empty()) scan.unlisted = scan.omitted + (scan.unlisted.empty() ? "" : "; " + scan.unlisted);
     list.complete = scan.unlisted.empty();
+  }
+
+  // Acquire the deletion locks only after replacing any undated records,
+  // so an extractor and a deletion always lock the same inode.
+  static void commitStatefulCopyScan(StatefulCopyScan& scan)
+  {
+    for (const auto& [uuid, storage] : scan.changes)
+    {
+      if (storage) (void)writeStatefulStorage(*storage);
+      else (void)::unlink(statefulStoragePath(uuid).c_str());
+    }
+    const auto& list = scan.list;
 
     // Only a copy that the request names exactly as the list shows it.
     for (const ProdigyStatefulCopyName& name : scan.remove)
@@ -12325,10 +12467,21 @@ public:
       co_return false;
     }
     auto scan = std::make_shared<StatefulCopyScan>();
-    collectConfiguredContainerStorageMountPaths(scan->mountPaths);
+    Vector<String> configured;
+    collectConfiguredContainerStorageMountPaths(configured);
+    for (String& mount : configured)
+    {
+      if (!thisNeuron->storageMountSilent(mount)) scan->mountPaths.push_back(mount);
+      else
+      {
+        scan->omitted += scan->omitted.empty() ? "silent storage mounts: " : ", ";
+        scan->omitted += mount.c_str();
+      }
+    }
     scan->remove = std::move(remove);
     scan->decidedAt = decidedAt;
-    if (!co_await runDataStep({}, scan->mountPaths, [scan](String *) { findStatefulStorage(*scan); return true; }, &unlisted)) co_return false;
+    if (!co_await runDataStep({}, scan->mountPaths, [scan](String *) { findStatefulStorage(*scan); return true; },
+                              &unlisted, true)) co_return false;
     for (const auto& [uuid, images] : scan->found)
     {
       StatefulCopyScan::Holder& holder = scan->holders[uuid];
@@ -12336,12 +12489,31 @@ public:
       if (const auto member = thisNeuron->containers.find(uuid);
           member != thisNeuron->containers.end() && member->second && !member->second->pendingDestroy) holder.member = storageSnapshot(member->second);
     }
-    if (!co_await runDataStep({}, scan->mountPaths, [scan](String *) { readStatefulCopies(*scan); return true; }, &unlisted)) co_return false;
+    if (!co_await runDataStep({}, scan->mountPaths, [scan](String *) { readStatefulCopies(*scan); return true; },
+                              &unlisted, true)) co_return false;
 
     // The disks took their time. A launch or a handoff may have begun.
     for (uint128_t uuid : scan->unrecorded)
       if (const auto member = thisNeuron->containers.find(uuid);
           member != thisNeuron->containers.end() && member->second && !member->second->pendingDestroy) noteStatefulStorage(member->second);
+    const auto free = [&](uint128_t uuid) { return !storageHasOwner(mayOwn, uuid) && !unprovenStorageTeardownUUIDs.contains(uuid); };
+    Vector<uint128_t> changes;
+    std::erase_if(scan->changes, [&](const auto& entry) { return !free(entry.first); });
+    for (const auto& entry : scan->changes) changes.push_back(entry.first);
+    auto requests = std::exchange(scan->remove, {});
+    for (const auto& request : requests)
+      if (free(request.containerUUID) && std::any_of(scan->list.copies.begin(), scan->list.copies.end(),
+          [&](const auto& copy) { return copy.containerUUID == request.containerUUID; }))
+      {
+        scan->remove.push_back(request);
+        if (std::find(changes.begin(), changes.end(), request.containerUUID) == changes.end())
+          changes.push_back(request.containerUUID);
+      }
+    if (!changes.empty() && !co_await runDataStep(std::move(changes), {}, [scan](String *) {
+          commitStatefulCopyScan(*scan);
+          return true;
+        }, &unlisted)) co_return false;
+
     list.complete = scan->list.complete;
     if (!list.complete) unlisted.assign(scan->unlisted.data(), scan->unlisted.size());
     list.inUse = std::move(scan->list.inUse);
@@ -12353,7 +12525,6 @@ public:
         list.complete = false;
         unlisted.assign("too many containers have storage"_ctv);
       }
-    const auto free = [&](uint128_t uuid) { return !storageHasOwner(mayOwn, uuid) && !unprovenStorageTeardownUUIDs.contains(uuid); };
     for (const AbsentStorageOwner& owner : scan->unfinished)
       if (free(owner.uuid)) queueUnprovenStorageTeardown(absentStorageOwner(owner), false);
     // Its process died while no Neuron ran. The data stays, the mount goes.
@@ -12474,7 +12645,7 @@ public:
   // A reboot leaves a loop-backed grant as its image files and an empty mount
   // point, with no mounted filesystem left to prove. Its teardown was decided
   // before, so it deletes exactly the files that carry this member's name.
-  static bool deleteUnmountedLoopStorage(const Container *container)
+  static bool deleteUnmountedLoopStorage(const Container *container, const Vector<String>& mountPaths)
   {
     String expectedName = {}, root = {};
     expectedName.assignItoa(container->plan.uuid);
@@ -12492,8 +12663,6 @@ public:
           return lstat(image.c_str(), &metadata) != 0 && !storageImageGone(image);
         })) return false;
 
-    Vector<String> mountPaths;
-    collectConfiguredContainerStorageMountPaths(mountPaths);
     uint32_t deleted = 0;
     for (const String& mountPath : mountPaths)
     {
@@ -12516,8 +12685,10 @@ public:
   static void teardownUnprovenStorage(std::shared_ptr<Container> snapshot, std::shared_ptr<StatefulCopyDeletion> deletion = {})
   {
     String failure;
-    if (!co_await runContainerDataStep(snapshot.get(),
-            [snapshot, deletion](String *stepFailure) {
+    Vector<String> mounts;
+    if (!co_await resolveStorageMounts(snapshot.get(), mounts, &failure) ||
+        !co_await runDataStep({snapshot->plan.uuid}, mounts,
+            [snapshot, deletion, mounts](String *stepFailure) {
               if (deletion)
               {
                 if (std::chrono::steady_clock::now() - deletion->decidedAt >= statefulCopyDecisionLifetime)
@@ -12532,7 +12703,8 @@ public:
                   return false;
                 }
               }
-              if (!hydrateObservedContainerStorageBackend(snapshot.get(), stepFailure)) return deleteUnmountedLoopStorage(snapshot.get());
+              if (!hydrateObservedContainerStorageBackend(snapshot.get(), stepFailure, &mounts))
+                return deleteUnmountedLoopStorage(snapshot.get(), mounts);
               teardownContainerStorageNow(snapshot.get());
               return true;
             }, &failure))
@@ -12589,19 +12761,17 @@ public:
       dropFinishedStorageTeardownRecord(snapshot.get());
       co_return;
     }
-    auto ran = std::make_shared<std::atomic<bool>>(false);
     if (!co_await runContainerDataStep(snapshot.get(),
-            [snapshot, ran](String *) {
-              ran->store(true);
+            [snapshot](String *) {
               teardownContainerStorageNow(snapshot.get());
               dropFinishedStorageTeardownRecord(snapshot.get());
               return true;
-            }, &failure) && !ran->load())
+            }, &failure))
     {
-      // The worker refused or stopped before running it: finish here
-      // rather than leave the grant mounted.
-      teardownContainerStorageNow(snapshot.get());
-      dropFinishedStorageTeardownRecord(snapshot.get());
+      // Leave the durable intent for recovery. Never fall back to a disk
+      // operation on Ring if the worker cannot start.
+      basics_log("storage teardown deferred uuid=%llu reason=%s\n",
+                 (unsigned long long)snapshot->plan.uuid, failure.c_str());
     }
   }
 
