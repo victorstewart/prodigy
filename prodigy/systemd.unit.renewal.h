@@ -239,6 +239,6 @@ private:
     String command = {};
     command.assign("unset LD_LIBRARY_PATH; exec timeout -k 5 30 systemctl "_ctv);
     command.append(arguments);
-    return prodigyRunBlockingLocalCommandCaptureStdout(command, output, nullptr, nullptr);
+    return prodigyRunBlockingLocalCommandCaptureStdout(command, output, nullptr, nullptr, 37000);
   }
 };
