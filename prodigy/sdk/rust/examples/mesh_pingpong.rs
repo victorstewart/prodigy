@@ -204,8 +204,7 @@ async fn main() -> io::Result<()>
       // A subscriber is ready for pairing delivery before its advertised
       // dependency becomes available. Health remains gated on the exchange.
       neuron.runtime_ready().await?;
-      if !timeout(PAIRING_TIMEOUT, run_subscriber(private6, &mut reactor)).await
-         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mesh pairing timeout"))??
+      if !run_subscriber(private6, &mut reactor).await?
       {
          return Ok(());
       }
@@ -276,6 +275,7 @@ async fn run_subscriber(source: Ipv6Addr, reactor: &mut TokioReactor<Event>) -> 
 {
    let mut book = PairingBook::default();
    let mut pending = VecDeque::new();
+   let mut deadline = None;
 
    loop
    {
@@ -295,6 +295,13 @@ async fn run_subscriber(source: Ipv6Addr, reactor: &mut TokioReactor<Event>) -> 
       {
          tokio::select! {
             biased;
+            _ = async {
+               match deadline
+               {
+                  Some(at) => tokio::time::sleep_until(at).await,
+                  None => std::future::pending().await,
+               }
+            } => return Err(io::Error::new(io::ErrorKind::TimedOut, "mesh pairing timeout")),
             event = reactor.next() => match event.transpose()?
             {
                None | Some(ReactorEvent::Neuron(NeuronEvent::Shutdown | NeuronEvent::Closed)) =>
@@ -311,6 +318,7 @@ async fn run_subscriber(source: Ipv6Addr, reactor: &mut TokioReactor<Event>) -> 
                   pending.retain(|other| *other != key);
                   if activate
                   {
+                     deadline.get_or_insert_with(|| tokio::time::Instant::now() + PAIRING_TIMEOUT);
                      pending.push_back(key);
                   }
                   // Dropping the future closes a revoked or replaced socket.

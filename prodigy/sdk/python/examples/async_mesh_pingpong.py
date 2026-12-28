@@ -207,7 +207,7 @@ async def exchange(pairing: SubscriptionPairing) -> None:
 
 async def run_subscriber(dispatch: MeshDispatch) -> Role:
    tried: set[SubscriptionPairing] = set()
-   async with asyncio.timeout(SUBSCRIBER_TIMEOUT_SECONDS):
+   async with asyncio.timeout(None) as deadline:
       while True:
          pairing = next((p for p in dispatch.subscriptions.values()
                          if is_advertiser_clients(p) and p not in tried), None)
@@ -219,6 +219,8 @@ async def run_subscriber(dispatch: MeshDispatch) -> Role:
                tried.clear()
             continue
 
+         if deadline.when() is None:
+            deadline.reschedule(asyncio.get_running_loop().time() + SUBSCRIBER_TIMEOUT_SECONDS)
          tried.add(pairing)
          try:
             # Bound the exchange too: an advertiser can accept but never reply.

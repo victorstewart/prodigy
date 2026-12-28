@@ -190,10 +190,6 @@ export class MeshPingPong
    {
       if (this.role !== "advertiser")
       {
-         this.deadline = setTimeout(() => {
-            void this.close()
-            this.sink.error(new Error("mesh subscriber timed out"))
-         }, SUBSCRIBER_TIMEOUT_MS)
          return
       }
 
@@ -274,6 +270,13 @@ export class MeshPingPong
          value.peerApplicationName === ADVERTISER_APPLICATION && value.role === ServiceRole.Clients)
       if (pairing !== undefined)
       {
+         if (this.deadline === undefined)
+         {
+            this.deadline = setTimeout(() => {
+               void this.close()
+               this.sink.error(new Error("mesh subscriber timed out"))
+            }, SUBSCRIBER_TIMEOUT_MS)
+         }
          clearTimeout(this.retry)
          this.retry = undefined
          this.tried.add(pairing)

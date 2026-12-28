@@ -739,6 +739,24 @@ void interruptedWaitGoesOn(void)
   (void)::close(pipeFDs[1]);
 }
 
+void subscriberDeadline()
+{
+  State state {ContainerParameters {}};
+  Pairing pairing;
+  pairing.activate = true;
+  pairing.role = ServiceRole::clients;
+  state.applySubscription(pairing);
+  expect(state.deadline == Clock::time_point {}, "unrelated pairing started deadline");
+  pairing.peerApplicationName = meshAdvertiserName;
+  const auto start = Clock::now();
+  state.applySubscription(pairing);
+  const auto deadline = state.deadline;
+  expect(deadline >= start + 45s && deadline <= Clock::now() + 45s, "first pairing starts deadline");
+  ++pairing.port;
+  state.applySubscription(pairing);
+  expect(state.deadline == deadline, "replacement keeps deadline");
+}
+
 void subscriberChangesPeer(bool revoke)
 {
   auto listenOnLoopback = [](Pairing& pairing, std::uint8_t id) {
@@ -898,6 +916,7 @@ int main(void)
   }
 
   listenerFromEnvironment();
+  subscriberDeadline();
   subscriberChangesPeer(false);
   subscriberChangesPeer(true);
   closeWithoutListener();

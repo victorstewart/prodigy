@@ -2006,6 +2006,24 @@ async def test_mesh_example_retries_a_reset_connection(params: prodigy.Container
       server.close()
 
 
+async def test_mesh_subscriber_waits_for_first_pairing() -> None:
+   mesh = load_mesh_example()
+   mesh.SUBSCRIBER_TIMEOUT_SECONDS = 0.5
+   dispatch = mesh.MeshDispatch()
+   advertiser, completed = await mesh.start_advertiser_server(0, dispatch)
+   async with advertiser, asyncio.timeout(3):
+      pairing = dataclasses.replace(
+         demo_subscription_pairing(),
+         address=prodigy.U128(socket.inet_pton(socket.AF_INET6, "::1")),
+         peer_application_name=mesh.ADVERTISER_APPLICATION,
+         port=advertiser.sockets[0].getsockname()[1],
+      )
+      dispatch._track_advertisement(pairing)
+      asyncio.get_running_loop().call_later(0.75, dispatch._track_subscription, pairing)
+      assert await mesh.run_subscriber(dispatch) is mesh.Role.SUBSCRIBER
+      assert await completed is mesh.Role.ADVERTISER
+
+
 async def test_mesh_subscriber(withdraw: bool) -> None:
    mesh = load_mesh_example()
    dispatch = mesh.MeshDispatch()
@@ -2045,6 +2063,7 @@ def main() -> None:
    test_container_parameters_rejections()
    test_malformed_fixtures()
    test_pairings(params)
+   asyncio.run(test_mesh_subscriber_waits_for_first_pairing())
    asyncio.run(test_mesh_subscriber(False))
    asyncio.run(test_mesh_subscriber(True))
    test_frame_helpers(params)

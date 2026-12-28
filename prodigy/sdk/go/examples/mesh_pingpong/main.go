@@ -261,8 +261,8 @@ func handlePing(conn *net.TCPConn) error {
 }
 
 func runSubscriberPing(reactor *neuronhub.Reactor[meshEvent]) (bool, error) {
-	ctx, stop := context.WithTimeout(context.Background(), 45*time.Second)
-	defer stop()
+	ctx := context.Background()
+	var started bool
 
 	var active []neuronhub.SubscriptionPairing
 	tried := make(map[neuronhub.U128]bool)
@@ -338,6 +338,12 @@ func runSubscriberPing(reactor *neuronhub.Reactor[meshEvent]) (bool, error) {
 				}
 			}
 			if p.Activate {
+				if !started {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, 45*time.Second)
+					defer stop()
+					started = true
+				}
 				active = append(active, p)
 			}
 		}

@@ -167,7 +167,7 @@ struct State {
   bool succeeded = false;
   std::uint64_t generation = 0;
   int timerFD = -1;
-  const Clock::time_point deadline = Clock::now() + 45s;
+  Clock::time_point deadline {};
   Clock::time_point attemptEnd {};
   Clock::time_point retryAt {};
   int listenFD = -1;
@@ -254,6 +254,10 @@ struct State {
     if (pairing.activate)
     {
       subscriptions.push_back(pairing);
+      if (deadline == Clock::time_point {})
+      {
+        deadline = Clock::now() + 45s;
+      }
       retryAt = {};
     }
   }
@@ -539,7 +543,7 @@ Result reconcile(
     return Result::ok;
   }
 
-  return state.succeeded ? Result::ok : dialNext(reactor, state);
+  return state.succeeded || state.deadline == Clock::time_point {} ? Result::ok : dialNext(reactor, state);
 }
 
 Result handleAdvertiserReadable(

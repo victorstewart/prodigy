@@ -155,6 +155,34 @@ static void *run_mesh_subscriber(void *result)
   return NULL;
 }
 
+static void test_mesh_first_pairing(void)
+{
+  int neuron[2];
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, neuron) == 0, "mesh socketpair failed");
+  mesh_pingpong_state state = {.hub = create_hub(neuron[0]), .reactor = prodigy_io_uring_reactor_create(),
+                               .role = MESH_PINGPONG_ROLE_SUBSCRIBER, .stream_fd = -1};
+  expect_true(mesh_pingpong_begin_dials(&state) == PRODIGY_RESULT_OK, "mesh begin failed");
+  prodigy_pairing pair = {.activate = 1, .role = PRODIGY_SERVICE_ROLE_CLIENTS};
+  expect_true(mesh_pingpong_handle_subscription_pairing(&state, &pair) == PRODIGY_RESULT_OK &&
+              state.deadline == 0, "unrelated pairing started deadline");
+  pair.peer_application_name_length = sizeof(mesh_pingpong_advertiser_name) - 1;
+  strcpy(pair.peer_application_name, mesh_pingpong_advertiser_name);
+  const int64_t start = mesh_pingpong_now_ms();
+  expect_true(mesh_pingpong_handle_subscription_pairing(&state, &pair) == PRODIGY_RESULT_OK &&
+              state.deadline >= start + 45000, "first pairing did not start deadline");
+  state.deadline = start + 1000;
+  pair.port++;
+  expect_true(mesh_pingpong_handle_subscription_pairing(&state, &pair) == PRODIGY_RESULT_OK &&
+              state.deadline == start + 1000, "replacement reset deadline");
+  free(state.targets);
+  prodigy_io_uring_reactor_destroy(state.reactor);
+  prodigy_neuron_hub_destroy(state.hub);
+  close(state.dial_fd);
+  close(state.timer_fd);
+  close(neuron[0]);
+  close(neuron[1]);
+}
+
 static void test_mesh_dial_timeout(void)
 {
   int neuron[2];
@@ -1070,6 +1098,7 @@ static void test_cousin_progress(void)
 int main(void)
 {
   test_watch_slots();
+  test_mesh_first_pairing();
   test_mesh_dial_timeout();
   test_neuron_stream();
   test_disconnected_frames_follow_replay();

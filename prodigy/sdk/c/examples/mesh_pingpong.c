@@ -463,6 +463,10 @@ static prodigy_result mesh_pingpong_handle_subscription_pairing(
     }
     state->targets = targets;
     targets[state->target_count++] = *pairing;
+    if (state->deadline == 0)
+    {
+      state->deadline = mesh_pingpong_now_ms() + 45000;
+    }
   }
 
   if (state->stream_fd < 0 && state->next_target < state->target_count)
@@ -627,11 +631,9 @@ static prodigy_result mesh_pingpong_watch_dial(mesh_pingpong_state *state)
 static prodigy_result mesh_pingpong_begin_dials(mesh_pingpong_state *state)
 {
   struct epoll_event timer = {.events = EPOLLIN};
-  state->deadline = mesh_pingpong_now_ms() + 45000;
   state->dial_fd = epoll_create1(EPOLL_CLOEXEC);
   state->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
-  if (epoll_ctl(state->dial_fd, EPOLL_CTL_ADD, state->timer_fd, &timer) < 0 ||
-      mesh_pingpong_wake_at(state, state->deadline) != PRODIGY_RESULT_OK)
+  if (epoll_ctl(state->dial_fd, EPOLL_CTL_ADD, state->timer_fd, &timer) < 0)
   {
     return PRODIGY_RESULT_IO;
   }
