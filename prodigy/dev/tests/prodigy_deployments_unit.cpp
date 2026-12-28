@@ -26374,7 +26374,9 @@ int main(void)
       info.si_status = SIGSEGV;
       info.si_pid = container.pid;
 
-      const int64_t failureTimeMs = Time::now<TimeResolution::ms>();
+      // Collection ignores future timestamps, even for the newest bundle in the loop.
+      constexpr uint32_t restarts = containerLogsMaximumEntries + 5;
+      const int64_t failureTimeMs = Time::now<TimeResolution::ms>() - restarts;
       String retainedBundlePath = {};
       String failure = {};
       bool preserved = ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
@@ -26426,7 +26428,7 @@ int main(void)
       // once a log request could no longer return them.
       const std::filesystem::path loopPath = retainedPath.parent_path();
       bool looped = true;
-      for (uint32_t index = 1; index <= containerLogsMaximumEntries + 5; index += 1)
+      for (uint32_t index = 1; index <= restarts; index += 1)
       {
         looped = looped && ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
             retentionRoot.path, &container, info, failureTimeMs + index, SIGSEGV, &retainedBundlePath, &failure);
