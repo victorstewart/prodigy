@@ -469,6 +469,34 @@ static void health(void)
   }
   expect(withdrawals <= 3, "a_flapping_application_does_not_keep_moving_clients");
 
+  Cluster stores(fleetOf(2));
+  stores.control.setPeersTried(true);
+  stores.applications({application(5)});
+  stores.run(60000, {{2, report()}});
+  auto lost = application(5);
+  lost.storesServe = false;
+  stores.applications({lost});
+  stores.run(14000, {{2, report()}});
+  const bool stayed = stores.is(true, Reason::ready);
+  stores.applications({application(5)});
+  stores.run(1000, {{2, report()}});
+  stores.applications({lost});
+  stores.run(14000, {{2, report()}});
+  const bool freshGrace = stores.is(true, Reason::ready);
+  stores.applications({lost});
+  stores.run(1000, {{2, report()}});
+  const bool withdrew = stores.is(false, Reason::storeUnavailable);
+  expect(stayed && freshGrace && withdrew, "only_fifteen_continuous_seconds_without_a_store_move_clients");
+  stores.applications({application(5)});
+  stores.run(2 * Control::resumeMs - 1000, {{2, report()}});
+  const bool waiting = stores.is(false, Reason::resuming);
+  stores.run(1000, {{2, report()}});
+  expect(withdrew && waiting && stores.is(true, Reason::ready), "a_recovered_store_observes_the_usual_return_delay");
+
+  stores.applications({lost});
+  stores.run(15000, {{2, report(false, true)}});
+  expect(stores.is(true, Reason::lastResort), "a_store_loss_keeps_the_last_cluster_serving");
+
   Cluster rollout(fleetOf(2));
   rollout.applications({application(5)});
   rollout.control.setPeersTried(true);

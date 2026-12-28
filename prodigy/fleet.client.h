@@ -234,6 +234,7 @@ struct ProdigyFleetClientLocalApplication {
   uint16_t applicationID = 0;
   bool shared = false;       // has a wormhole at a shared address
   bool healthy = false;      // an instance of it can take a client
+  bool storesServe = true;   // every store it uses has a majority in each group it needs
   bool served = false;       // one could, by the word of the master before, but that machine does not answer
   uint32_t shardGroups = 0;  // of a stateful application whose plan replicates, otherwise 0
   DeploymentFleet fleet;
@@ -251,7 +252,8 @@ enum class ProdigyFleetClientReason : uint8_t {
   applicationUnhealthy,
   applicationMissing, // a peer serves one that this cluster does not have yet
   behind,             // a peer still holds writes for this cluster
-  resuming            // ready, and waits to see that it stays so
+  resuming,           // ready, and waits to see that it stays so
+  storeUnavailable
 };
 
 static inline const char *prodigyFleetClientReasonName(ProdigyFleetClientReason reason)
@@ -269,6 +271,7 @@ static inline const char *prodigyFleetClientReasonName(ProdigyFleetClientReason 
     case ProdigyFleetClientReason::applicationMissing: return "an application that another cluster serves is not healthy here yet";
     case ProdigyFleetClientReason::behind: return "another cluster still holds writes for this one";
     case ProdigyFleetClientReason::resuming: return "ready, and waiting to see that it stays so";
+    case ProdigyFleetClientReason::storeUnavailable: return "a store that an application at a shared address uses has lost the majority of a shard group";
   }
   return "unknown";
 }
@@ -288,6 +291,7 @@ public:
   // report of a connected one.
   static constexpr int64_t settleMs = 15'000;
   static constexpr int64_t unhealthyGraceMs = 5'000;
+  static constexpr int64_t storesLostGraceMs = 15'000;
   // A serving cluster pauses only once it is this far behind, and starts or
   // resumes only below the lower mark. A store confirms every few seconds, so
   // the oldest write it waits for is up to 10 seconds old when all is well.
@@ -416,6 +420,8 @@ public:
         application.unhealthySinceMs = nowMs - unhealthyGraceMs;
       }
       else if (application.unhealthySinceMs < 0) application.unhealthySinceMs = nowMs;
+      if (value.storesServe) application.storesLostSinceMs = -1;
+      else if (application.storesLostSinceMs < 0) application.storesLostSinceMs = nowMs;
       updated.push_back(std::move(application));
     }
     std::sort(updated.begin(), updated.end(),
@@ -570,6 +576,7 @@ private:
     // is no reason to send the clients of all the others away.
     bool everHealthy = false;
     int64_t unhealthySinceMs = -1;
+    int64_t storesLostSinceMs = -1;
   };
 
   struct Progress {
@@ -653,6 +660,14 @@ private:
       if (!application.value.shared || application.value.healthy) continue;
       if (lenient && (!application.everHealthy || nowMs - application.unhealthySinceMs < unhealthyGraceMs)) continue;
       reason = ProdigyFleetClientReason::applicationUnhealthy;
+      return false;
+    }
+    // An answering application can still serve as a last resort.
+    for (const Application& application : applications)
+    {
+      if (!application.value.shared || !application.value.healthy || application.value.storesServe) continue;
+      if (lenient && nowMs - application.storesLostSinceMs < storesLostGraceMs) continue;
+      reason = ProdigyFleetClientReason::storeUnavailable;
       return false;
     }
     for (const Peer& peer : peers)
