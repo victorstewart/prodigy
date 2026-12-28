@@ -55836,6 +55836,14 @@ static void testMemberLostAfterBrainMachineRetiredIsReplaced(TestSuite& suite, b
   local.isBrain = true;
   brain.authoritativeTopology.version = 5;
   brain.authoritativeTopology.machines.push_back(local);
+  Machine localMachine = {};
+  localMachine.uuid = local.uuid;
+  localMachine.isThisMachine = true;
+  localMachine.isBrain = true;
+  localMachine.state = MachineState::healthy;
+  localMachine.runtimeReady = true;
+  brain.machines.insert(&localMachine);
+  brain.machinesByUUID.insert_or_assign(localMachine.uuid, &localMachine);
   for (uint32_t index = 0; index < machineCount; ++index)
   {
     Rack *rack = racks[index] = new Rack();
