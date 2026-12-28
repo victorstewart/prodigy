@@ -6442,7 +6442,12 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
           put(other, member, &machines[slot]);
         }
       }
-      for (Machine& machine : machines) machine.memoryMB_available = 0;
+      for (Machine& machine : machines)
+      {
+        // An isolated core also consumes shared CPU headroom on the destination.
+        prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+        machine.memoryMB_available = 0;
+      }
     }
 
     static void put(ApplicationDeployment& owner, ContainerView *member, Machine *machine)
