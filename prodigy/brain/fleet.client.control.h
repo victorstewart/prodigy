@@ -125,6 +125,7 @@ inline void BrainFleetClients::reset(void)
   lastOwnValue = OwnValue::wait;
   nextOwnReviewMs = nextRetiredReviewMs = retiredReviewMs = 0;
   retiredGeneration = 0;
+  retiredLeasesLeft = 0;
   saidReason = ProdigyFleetClientReason::notInFleet;
 }
 
@@ -521,18 +522,30 @@ inline void BrainFleetClients::reviewDNS(int64_t nowMs)
   }
   if (review) brain.reconcileAuthoritativeDNSState();
 
-  if (control.inFleet() && (retiredGeneration != rosterGeneration || nowMs >= nextRetiredReviewMs))
+  if (!control.inFleet())
+  {
+    retiredGeneration = retiredLeasesLeft = 0;
+    return;
+  }
+  const auto& leases = brain.routableResourceLeaseRuntimeState;
+  const auto *roster = links->fleetRoster();
+  if (!roster) return;
+  if (retiredGeneration != rosterGeneration || nowMs >= nextRetiredReviewMs)
   {
     retiredGeneration = rosterGeneration;
     retiredReviewMs = nowMs;
     nextRetiredReviewMs = nowMs + 24 * hourMs;
-    const auto *roster = links->fleetRoster();
-    if (!roster || std::none_of(roster->retiredTags.begin(), roster->retiredTags.end(), [](uint8_t byte) { return byte != 0; })) return;
-    for (const auto& lease : brain.routableResourceLeaseRuntimeState)
-    {
-      if (lease.kind != RoutableResourceLeaseKind::dnsRecord || lease.registeredPrefixUUID != prodigyFleetOwnIPv6UUID) continue;
-      String failure;
-      if (!brain.removeRetiredFleetValues(lease, *roster, failure)) retiredValuesFailed(failure);
-    }
+    retiredLeasesLeft = std::any_of(roster->retiredTags.begin(), roster->retiredTags.end(),
+                                    [](uint8_t byte) { return byte != 0; }) ? leases.size() : 0;
+  }
+  // An asynchronous provider can fill the queue. Resume at the next
+  // unsent lease on a later tick, even if the list has since shrunk.
+  retiredLeasesLeft = std::min<size_t>(retiredLeasesLeft, leases.size());
+  while (retiredLeasesLeft && brain.dnsOperations.canEnqueue())
+  {
+    const auto& lease = leases[--retiredLeasesLeft];
+    if (lease.kind != RoutableResourceLeaseKind::dnsRecord || lease.registeredPrefixUUID != prodigyFleetOwnIPv6UUID) continue;
+    String failure;
+    if (!brain.removeRetiredFleetValues(lease, *roster, failure)) retiredValuesFailed(failure);
   }
 }

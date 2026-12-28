@@ -85,6 +85,7 @@ private:
   OwnValue lastOwnValue = OwnValue::wait;
   int64_t nextOwnReviewMs = 0;
   uint64_t retiredGeneration = 0;
+  size_t retiredLeasesLeft = 0;
   int64_t nextRetiredReviewMs = 0;
   int64_t retiredReviewMs = 0;
   ProdigyFleetClientReason saidReason = ProdigyFleetClientReason::notInFleet;

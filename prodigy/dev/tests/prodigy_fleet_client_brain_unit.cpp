@@ -638,6 +638,31 @@ static void ownRecords(void)
   expect(completes(false) && completes(true), "a_change_while_an_operation_runs_ends_right");
   {
     OwnRecords f;
+    f.dns.holdAddition = true;
+    f.run(6000);
+    // The first operation is still running. Other leases have already
+    // been applied, but the retirement sweep needs a slot for each.
+    constexpr uint32_t count = ProdigyBrainDNSOperationCoordinator::maximumQueuedOperations + 4;
+    for (uint32_t i = 1; i < count; ++i)
+    {
+      RoutableResourceLease lease = f.lease;
+      String name;
+      name.snprintf<"record{itoa}.example.com"_ctv>(i);
+      lease.dnsName = std::move(name);
+      f.brain.routableResourceLeaseRuntimeState.push_back(lease);
+      f.brain.appliedDNSRecordLeases.push_back(lease);
+    }
+    f.links.roster.retire(3);
+    ++f.links.roster.generation;
+    f.run(6000);
+    const bool full = f.dns.pending && !f.brain.dnsOperations.canEnqueue();
+    if (f.dns.pending) f.dns.pending->co_consume();
+    f.run(6000);
+    expect(full && f.dns.withdrawals.size() == count && f.brain.pendingDNSOperations.empty(),
+           "retired_cleanup_resumes_after_the_dns_queue_fills");
+  }
+  {
+    OwnRecords f;
     f.run(6000);
     const Values retired = {f.value(3), f.value(201)};
     f.dns.values.insert(retired.begin(), retired.end());

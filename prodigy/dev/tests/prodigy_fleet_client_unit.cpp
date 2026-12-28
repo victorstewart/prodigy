@@ -742,6 +742,19 @@ static void entries(void)
          "own_entry_ignores_an_operators_prefix");
   inUse = true;
   const bool kept = withTag(nullptr) && !usable && all.size() == 2 && findRegisteredRoutablePrefix(all, prodigyFleetOwnIPv6UUID);
+  RoutableResourceLeaseOwner claimant = {};
+  claimant.applicationID = claimant.lineageID = 42;
+  auto newClaim = [&](const IPPrefix& reserved) {
+    Wormhole request = {};
+    request.source = ExternalAddressSource::registeredRoutablePrefix;
+    request.routablePrefixUUID = prodigyFleetOwnIPv6UUID;
+    return resolveWormholeRegisteredRoutablePrefix(all, request, nullptr, nullptr, &claimant, &reserved);
+  };
+  IPPrefix current = {}, different = {};
+  prodigyFleetReservedSubnet(roster.aggregate, 1, current);
+  prodigyFleetReservedSubnet(roster.aggregate, 2, different);
+  expect(kept && newClaim(current) && !newClaim({}) && !newClaim(different),
+         "a_retained_cluster_entry_cannot_grant_a_new_address_outside_its_slice");
   inUse = false;
   expect(kept && withTag(nullptr) && all.size() == 1 && all.front().uuid == own.uuid, "own_entry_comes_and_goes_with_the_roster");
 

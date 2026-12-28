@@ -176,7 +176,8 @@ static inline bool routableAddressReserved(const IPPrefix *reserved, const IPAdd
   return reserved != nullptr && reserved->cidr != 0 && reserved->network.is6 == address.is6 && reserved->containsAddress(address);
 }
 
-// With `reserved`, for a new claim, no address inside that subnet is accepted.
+// New claims pass the current reservation, even if empty. Only the
+// cluster entry may use it. A retained lease can still refresh after exit.
 static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<DistributableExternalSubnet>& prefixes,
                                                            Wormhole& wormhole,
                                                            String *failure = nullptr,
@@ -211,7 +212,7 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
 
   const bool own = prodigyFleetOwnPrefixUUID(wormhole.routablePrefixUUID);
   const DistributableExternalSubnet *prefix = findRegisteredRoutablePrefix(prefixes, wormhole.routablePrefixUUID);
-  if (prefix == nullptr)
+  if (prefix == nullptr || (own && reserved && !routableAddressReserved(reserved, prefix->subnet.network)))
   {
     if (failure)
     {
