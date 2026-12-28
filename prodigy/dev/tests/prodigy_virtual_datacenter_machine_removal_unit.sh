@@ -10,13 +10,13 @@ provider="${1:-}"
 tmpdir="$(mktemp -d)"
 trap 'rm -rf -- "${tmpdir:?}"' EXIT
 
-# Load only the removal, without entering the dispatcher. Every command that
+# Load only removal and repair helpers, without entering the dispatcher. Every command that
 # would touch a kernel resource is a recording stand-in below.
 awk '
-   /^(publish_runtime|release_machine_mount|move_site_gateway_from|machine_identity_matches|remove_machine|serve_machine_removal|machine_bpffs_path|remove_datacenter_machine)\(\)$/ { found++; copying=1 }
+   /^(repair_machines|publish_runtime|release_machine_mount|move_site_gateway_from|machine_identity_matches|remove_machine|serve_machine_removal|machine_bpffs_path|remove_datacenter_machine)\(\)$/ { found++; copying=1 }
    copying { print }
    copying && /^}$/ { finished++; copying=0 }
-   END { exit(found == 8 && finished == 8 ? 0 : 1) }
+   END { exit(found == 9 && finished == 9 ? 0 : 1) }
 ' "${provider}" | sed 's/"${EUID}" -eq 0/0 -eq 0/' > "${tmpdir}/removal.sh"
 source "${tmpdir}/removal.sh"
 
@@ -146,6 +146,30 @@ assert [(n["index"], n["role"], n["pid"]) for n in m["nodes"]] == [(1, "brain", 
 PY
    [[ "${machine_removed[1]}" -eq 1 && "${site_gateway}" -eq 1 ]] || fail "$1: supervisor state"
 }
+
+# Exercise the provider's own publication format with a hole in the middle.
+setup
+repair_list()
+{
+   repair_machines "${runtime_path}" "${manifest_path}" "${workspace}" "${parent_ns}" "${pid}"
+}
+machine_pids=("$$" 0 1)
+machine_removed[1]=1
+publish_runtime
+[[ "$(repair_list)" == "1 $$"$'\n3 1' ]] || fail "repair lost the original machine numbers"
+
+machine_pids[2]=99999999
+publish_runtime
+if repair_list >/dev/null 2>&1; then fail "repair accepted a dead machine"; fi
+machine_pids[2]=1
+machine_removed[1]=0
+machine_pids[1]="$$"
+publish_runtime
+printf '%s\n' "$$" 0 1 > "${runtime_path}"
+if repair_list >/dev/null 2>&1; then fail "repair accepted a removed node in the manifest"; fi
+machine_removed[1]=1
+publish_runtime
+if repair_list >/dev/null 2>&1; then fail "repair accepted a missing node"; fi
 
 # A UUID that the slot does not hold changes nothing.
 setup

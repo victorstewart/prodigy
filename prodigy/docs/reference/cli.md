@@ -121,7 +121,7 @@ Mothership can move to another machine with its vault. `removeCluster` then leav
 
 The command also refuses the machine that a public ingress binding routes to, a cluster with an SSH spare, and one whose virtual datacenter was started by a Mothership without this command.
 
-After a removal, `repairTestClusterTransport` refuses that cluster, and `sealUpgradeQualification` rejects its upgrades: both need every machine the virtual datacenter started with. Qualify an upgrade on a cluster that has not lost a machine.
+After a removal, `repairTestClusterTransport` repairs the remaining machines at their original numbers. It still fails if an expected machine is missing. Both `sealUpgradeQualification` and `recoverTestClusterBundle` require every machine the virtual datacenter started with. Qualify an upgrade on a cluster that has kept all its machines.
 
 ### When a removal is refused
 

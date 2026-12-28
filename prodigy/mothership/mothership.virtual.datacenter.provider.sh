@@ -502,6 +502,35 @@ disable_owned_boundary_host_tx_checksum()
    ethtool -k "$host_edge" | grep -Eq '^[[:space:]]*tx-checksum-ip-generic: off([[:space:]]|$)'
 }
 
+repair_machines()
+{
+   python3 -I - "$@" <<'PY'
+import json, os, re, sys
+runtime, manifest, workspace, parent, provider_pid = sys.argv[1:]
+with open(manifest) as source:
+    m = json.load(source)
+if (m["workspaceRoot"], m["parentNamespace"], m["parentPid"]) != (workspace, parent, int(provider_pid)):
+    sys.exit("repair: manifest belongs to another provider")
+machines = {}
+with open(runtime, newline="") as source:
+    for index, line in enumerate(source, 1):
+        pid = line.rstrip("\n")
+        if pid == "0":
+            continue
+        if not re.fullmatch("[1-9][0-9]*", pid) or not os.path.isdir(f"/proc/{pid}"):
+            sys.exit(f"repair: missing process for machine {index}")
+        machines[index] = int(pid)
+if not machines or len(m["nodes"]) != len(machines) or m["machineCount"] != len(machines):
+    sys.exit("repair: manifest and runtime machine counts differ")
+nodes = {n["index"]: (n["pid"], n["namespace"]) for n in m["nodes"]}
+for index, pid in machines.items():
+    if nodes.get(index) != (pid, f"pvd-m{index}-{parent[6:]}"):
+        sys.exit(f"repair: manifest mismatch for machine {index}")
+for index, pid in machines.items():
+    print(index, pid)
+PY
+}
+
 valid_control_socket_path()
 {
    [[ "$1" =~ ^/tmp/prodigy-vdc-0x[0-9a-fA-F]{1,32}(-d([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5]))?/mothership\.sock$ ]]
@@ -1724,7 +1753,7 @@ repair_transport()
    command -v bpftool >/dev/null && command -v nsenter >/dev/null && command -v sha256sum >/dev/null && command -v timeout >/dev/null || return 1
    # The retained provider is the namespace owner; a new provider invocation
    # must enter that exact mount namespace before resolving its netns handles.
-   { declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary disable_owned_boundary_host_tx_checksum; cat <<'VDC_REPAIR'; } | timeout --foreground 30s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${pass_elf}" "${expected_sha}" "${runtime}" "${provider_pid}"
+   { declare -f vdc_interface_suffix vdc_boundary_pair_owned vdc_resolve_owned_boundary disable_owned_boundary_host_tx_checksum repair_machines; cat <<'VDC_REPAIR'; } | timeout --foreground 30s nsenter -t "${provider_pid}" -m -- bash -s -- "${workspace}" "${pass_elf}" "${expected_sha}" "${runtime}" "${provider_pid}"
 set -Eeuo pipefail
 workspace="$1"; pass_elf="$2"; expected_sha="$3"; runtime="$4"; provider_pid="$5"
 [[ "$(stat -Lc %i /proc/self/ns/mnt)" == "$(stat -Lc %i "/proc/${provider_pid}/ns/mnt")" ]]
@@ -1734,22 +1763,14 @@ parent="pvd-p-${runtime}"; bpffs="${workspace}/boundary-bpffs"
 [[ -d "${bpffs}" && ! -L "${bpffs}" && "$(findmnt -n -o FSTYPE -T "${bpffs}")" == bpf ]]
 [[ "$(ip netns exec "${parent}" stat -Lc %i /proc/self/ns/net)" == "$(stat -Lc %i "/run/netns/${parent}")" ]]
 [[ "$(stat -Lc %i "/run/netns/${parent}")" != "$(stat -Lc %i "/proc/${provider_pid}/ns/net")" ]]
-mapfile -t pids < "${workspace}/virtual-datacenter.runtime"
-[[ "${#pids[@]}" -gt 0 ]]
-for i in "${!pids[@]}"; do
-  index=$((i + 1)); pid="${pids[$i]}"
+machines="$(repair_machines "${workspace}/virtual-datacenter.runtime" "${workspace}/test-cluster-manifest.json" "${workspace}" "${parent}" "${provider_pid}")"
+indices=()
+while read -r index pid; do
+  indices+=("${index}")
   [[ "${pid}" =~ ^[1-9][0-9]*$ && -e "/proc/${pid}/ns/net" && -e "/run/netns/pvd-m${index}-${runtime}" ]]
   [[ "$(stat -Lc %i "/proc/${pid}/ns/net")" == "$(stat -Lc %i "/run/netns/pvd-m${index}-${runtime}")" ]]
   ip netns exec "${parent}" ip link show "vp${index}" >/dev/null
-done
-python3 - "${workspace}/test-cluster-manifest.json" "${workspace}" "${parent}" "${provider_pid}" "${pids[@]}" <<'PY'
-import json,sys
-m=json.load(open(sys.argv[1])); workspace,parent,provider_pid,pids=sys.argv[2],sys.argv[3],int(sys.argv[4]),sys.argv[5:]
-assert m['workspaceRoot']==workspace and m['parentNamespace']==parent and m['parentPid']==provider_pid and len(m['nodes'])==len(pids)
-for index,pid in enumerate(pids, 1):
-    node=next(n for n in m['nodes'] if n['index']==index)
-    assert node['pid']==int(pid) and node['namespace']==f'pvd-m{index}-{parent[6:]}'
-PY
+done <<< "${machines}"
 pin_dir="${bpffs}/transport-peer-pass-${runtime}"
 if [[ ! -e "${pin_dir}" && ! -L "${pin_dir}" ]]; then
   mkdir -m 0700 "${pin_dir}"
@@ -1777,14 +1798,14 @@ if not isinstance(p, dict): print("foreign" if attached else 0)
 elif len(attached)==1 and attached[0].get("mode")==1 and attached[0].get("prog", {}).get("id")==p.get("id"): print(p["id"])
 else: print("foreign")'
 }
-for i in "${!pids[@]}"; do
-  dev="vp$((i + 1))"
+for index in "${indices[@]}"; do
+  dev="vp${index}"
   attached="$(xdp_program_id "${dev}")"
   [[ "${attached}" == 0 || "${attached}" == "${program_id}" ]]
 done
 disable_owned_boundary_host_tx_checksum "${runtime}" "${parent}"
-for i in "${!pids[@]}"; do
-  dev="vp$((i + 1))"
+for index in "${indices[@]}"; do
+  dev="vp${index}"
   attached="$(xdp_program_id "${dev}")"
   if [[ "${attached}" == 0 ]]; then
     # No force/replace flag: an intervening or pre-existing XDP owner fails closed.
@@ -1792,7 +1813,7 @@ for i in "${!pids[@]}"; do
   fi
   [[ "$(xdp_program_id "${dev}")" == "${program_id}" ]]
 done
-printf 'version=1 runtimeIdentity=%s parentNamespace=%s programID=%s programSHA256=%s parentVethCount=%s\n' "${runtime}" "${parent}" "${program_id}" "${expected_sha}" "${#pids[@]}" > "${workspace}/transport-peer-pass.receipt.$$.tmp"
+printf 'version=1 runtimeIdentity=%s parentNamespace=%s programID=%s programSHA256=%s parentVethCount=%s\n' "${runtime}" "${parent}" "${program_id}" "${expected_sha}" "${#indices[@]}" > "${workspace}/transport-peer-pass.receipt.$$.tmp"
 mv -f "${workspace}/transport-peer-pass.receipt.$$.tmp" "${workspace}/transport-peer-pass.receipt"
 VDC_REPAIR
 }
