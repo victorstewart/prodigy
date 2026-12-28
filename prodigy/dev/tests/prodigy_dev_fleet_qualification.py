@@ -263,7 +263,7 @@ class Phone(threading.Thread):
                         connection.send(self.request)
                         reply = connection.recv(512).decode('ascii', errors='replace').strip()
                         if reply == self.expected:
-                            self.answers.append(time.monotonic())
+                            self.answers.append((started, time.monotonic()))
                         else:
                             self.wrong = reply
                     except OSError as error:
@@ -279,7 +279,7 @@ class Phone(threading.Thread):
         self.join()
 
     def longest_gap(self):
-        times = [self.started, *self.answers, time.monotonic()]
+        times = [self.started, *(ended for _, ended in self.answers), time.monotonic()]
         return max(b - a for a, b in zip(times, times[1:]))
 
 
@@ -541,7 +541,7 @@ class Qualification:
         def same_front(when):
             since = time.monotonic()
             self.within(5, f'the same home front answers the phone {when}',
-                        lambda: len(phone.answers) >= 3 and phone.answers[-3] >= since, every=0.1)
+                        lambda: bool(phone.answers) and phone.answers[-1][0] >= since, every=0.1)
 
         phone.start()
         try:
