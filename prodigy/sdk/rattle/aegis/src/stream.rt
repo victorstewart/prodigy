@@ -54,6 +54,11 @@ impl AegisStream
          messages.push(self.session.decrypt(frame)?);
          rest = after;
       }
+      // A large frame comes in many reads, and copying it at each would take time in the square of its size.
+      if messages.is_empty()
+      {
+         return Ok(messages);
+      }
       let kept = rest.to_vec();
       self.inbound = kept;
       Ok(messages)

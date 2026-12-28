@@ -79,7 +79,7 @@ ninja -C .run/mothership-macos mothership tests
 ctest --test-dir .run/mothership-macos
 ```
 
-Commands that act on the machine Mothership runs on, such as local and test
+Commands that act on the machine Mothership runs on, such as test
 clusters and local VMs, need Linux and say so.
 
 ## Enter the macOS development guest

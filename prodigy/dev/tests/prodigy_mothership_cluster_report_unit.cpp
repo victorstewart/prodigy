@@ -492,7 +492,7 @@ static bool createUnixListener(ScopedUnixListener& listener, String& failure)
   struct sockaddr_un address = {};
   address.sun_family = AF_UNIX;
   std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", listener.path.c_str());
-  socklen_t addressLen = socklen_t(sizeof(address.sun_family) + std::strlen(address.sun_path));
+  socklen_t addressLen = socklen_t(offsetof(sockaddr_un, sun_path) + std::strlen(address.sun_path));
 
   if (::bind(listener.fd, reinterpret_cast<struct sockaddr *>(&address), addressLen) != 0)
   {
@@ -723,7 +723,7 @@ static bool handleClusterReportStep(int clientFD, ControlServerState& state, uin
       524'288));
   populateMachineIdentityReport(
       report.machineReports.back(),
-      "def456"_ctv,
+      "0xdef456"_ctv,
       "created"_ctv,
       "cloud"_ctv,
       "spot"_ctv,
@@ -754,6 +754,48 @@ static bool handleClusterReportStep(int clientFD, ControlServerState& state, uin
   String response = {};
   Message::construct(response, MothershipTopic::pullClusterReport, serialized);
   return sendAllFragmented(clientFD, response, 257, 20'000, failure);
+}
+
+// After its report the command asks for the data that ended members left.
+static bool handleStatefulCopiesStep(int clientFD, uint128_t clusterUUID, String& failure)
+{
+  if (handleCredentialExpirySnapshotRequest(clientFD, clusterUUID, failure) == false)
+  {
+    return false;
+  }
+
+  String frame = {};
+  if (recvOneMessageFrame(clientFD, frame, failure) == false)
+  {
+    return false;
+  }
+
+  Message *message = reinterpret_cast<Message *>(const_cast<uint8_t *>(frame.data()));
+  if (MothershipTopic(message->topic) != MothershipTopic::statefulCopies)
+  {
+    failure.assign("unexpected topic after the cluster report"_ctv);
+    return false;
+  }
+
+  StatefulCopies listed = {};
+  listed.success = true;
+  for (uint128_t machineUUID : {uint128_t(0xdef456), uint128_t(0x99)})
+  {
+    StatefulCopyReport& copy = listed.copies.emplace_back();
+    copy.machineUUID = machineUUID;
+    copy.containerUUID = 0xc0;
+    copy.deploymentID = 101;
+    copy.shardGroup = 7;
+    copy.storageMB = 512;
+    copy.onMachine = true;
+    copy.applicationName.assign("radar"_ctv);
+    copy.reason.assign("its shard group is not whole"_ctv);
+  }
+  String serialized = {};
+  BitseryEngine::serialize(serialized, listed);
+  String response = {};
+  Message::construct(response, MothershipTopic::statefulCopies, serialized);
+  return sendAllFragmented(clientFD, response, 257, 0, failure);
 }
 
 static bool handleOversizedClusterReportStep(int clientFD, ControlServerState& state, uint128_t clusterUUID, String& failure)
@@ -1921,6 +1963,17 @@ static int runClusterReportUnit(const char *created)
     }
 
     closeClient(clientFD);
+
+    if (acceptNextClient(listener.fd, server, clientFD) == false)
+    {
+      return;
+    }
+    if (handleStatefulCopiesStep(clientFD, storedCluster.clusterUUID, stepFailure) == false)
+    {
+      server.failure = stepFailure;
+      server.stopRequested.store(true);
+    }
+    closeClient(clientFD);
   });
 
   String binaryPath = {};
@@ -1953,7 +2006,7 @@ static int runClusterReportUnit(const char *created)
   serverThread.join();
 
   suite.expect(server.failure.size() == 0, "cluster_report_server_no_failure");
-  suite.expect(server.acceptCount == 1, "cluster_report_server_accept_count");
+  suite.expect(server.acceptCount == 2, "cluster_report_server_accept_count");
   suite.expect(server.sawPullClusterReport, "cluster_report_server_saw_pull_topic");
   if (server.failure.size() > 0)
   {
@@ -1977,11 +2030,14 @@ static int runClusterReportUnit(const char *created)
   suite.expect(stringContains(clusterReportOutput, "stagedBundleSHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"), "cluster_report_output_carries_large_partial_frame");
   suite.expect(stringContains(clusterReportOutput, "Machine: state=hardwareFailure role=worker cloudSchema=report-worker-spot"), "cluster_report_output_worker_state");
   suite.expect(stringContains(clusterReportOutput, "Machine: state=hardwareFailure role=worker cloudSchema=report-worker-spot"), "cluster_report_output_worker_role");
-  suite.expect(stringContains(clusterReportOutput, "identity uuid=def456 source=created backing=cloud lifetime=spot provider=aws region=us-east-1 zone=us-east-1c rackUUID=0 sshAddress=fd00::20 sshPort=2202"), "cluster_report_output_worker_identity");
+  suite.expect(stringContains(clusterReportOutput, "identity uuid=0xdef456 source=created backing=cloud lifetime=spot provider=aws region=us-east-1 zone=us-east-1c rackUUID=0 sshAddress=fd00::20 sshPort=2202"), "cluster_report_output_worker_identity");
   suite.expect(stringContains(clusterReportOutput, "lifecycle controlPlaneReachable=0 runtimeReady=0 currentMaster=0 decommissioning=0 rebooting=0 updatingOS=0 hardwareFailure=1 bootTimeMs=1699999500000 uptimeMs=43210"), "cluster_report_output_worker_lifecycle");
   suite.expect(stringContains(clusterReportOutput, "placement containers=c-worker-1 applications=radar deploymentIDs=101 shardGroups=7"), "cluster_report_output_worker_placement");
   suite.expect(stringContains(clusterReportOutput, "capacity active containers=1 isolatedLogicalCores=2 sharedCPUMillis=1000 memoryMB=2048 storageMB=8192 reserved containers=0 isolatedLogicalCores=0 sharedCPUMillis=0 memoryMB=0 storageMB=0"), "cluster_report_output_worker_capacity");
   suite.expect(stringContains(clusterReportOutput, "maintenance runningProdigyVersion= approvedBundleSHA256= updateStage=idle stagedBundleSHA256="), "cluster_report_output_worker_maintenance");
+
+  suite.expect(stringContains(clusterReportOutput, "\n\t\tstatefulCopy container=0xc0 application=radar deploymentID=101 shardGroup=7 storageMB=512 since=unknown state=kept reason=\"its shard group is not whole\""), "cluster_report_output_names_kept_data");
+  suite.expect(stringContains(clusterReportOutput, "\nmachine=0x99 statefulCopy container=0xc0"), "cluster_report_output_names_kept_data_of_a_machine_it_lacks");
 
   String oversizedClusterReportFailureOutput = {};
   String oversizedClusterReportServerFailure = {};
@@ -2571,6 +2627,7 @@ static int runClusterReportUnit(const char *created)
   suite.expect(helpListsCommand(helpOutput, "configureTestClusterPublicIngressSource"), "help_lists_typed_test_cluster_public_ingress_command");
   suite.expect(stringContains(helpOutput, "setLocalClusterMembership [name|clusterUUID] [json]"), "help_includes_set_local_cluster_membership");
   suite.expect(stringContains(helpOutput, "setTestClusterMachineCount [name|clusterUUID] [json]"), "help_includes_set_test_cluster_machine_count");
+  suite.expect(stringContains(helpOutput, "removeTestClusterMachine [name|clusterUUID] [machineUUID]"), "help_includes_remove_test_cluster_machine");
   suite.expect(stringMissing(helpOutput, "allApplicationsReport"), "help_omits_legacy_alias");
   suite.expect(stringMissing(helpOutput, "updateCluster [name|clusterUUID] [json]"), "help_omits_update_cluster");
 

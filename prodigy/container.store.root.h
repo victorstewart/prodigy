@@ -163,7 +163,7 @@ public:
                strictlyBeneath(normalized, systemRoot));
       for (const std::string& parent : {appRoot, systemRoot, containersRoot + "/storage",
                                         containersRoot + "/.storage-handoffs", containersRoot + "/.storage-provenance",
-                                        containersRoot + "/.storage-teardowns"})
+                                        containersRoot + "/.storage-teardowns", containersRoot + "/.stateful-storage"})
       {
         valid = valid && normalized != parent;
       }

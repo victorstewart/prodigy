@@ -380,6 +380,7 @@ static inline bool mothershipResolveTestPublicIngressBindings(
           return false;
         }
     }
+    binding.nextHopIPv4 = mothershipTestMachineOriginalIPv4(cluster, binding.nextHopIPv4);
     resolved.push_back(std::move(binding));
   }
   if (!mothershipTestPublicIngressBindingsValid(cluster, resolved))

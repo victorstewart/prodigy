@@ -280,6 +280,7 @@ static void testLostShardGrowthStartsAgain(TestSuite& suite)
       fx.deployment->restartLostShardGrowth();
       expect(fx.startedAgain(lost), "starts_again_at_once_when_none_was_healthy");
       expect(fx.brain.progressContaining("no client had used it") == 1 && !fx.reports("are gone"), "says_that_nothing_was_written");
+      expect(fx.brain.emptyStarts.empty(), "loses_nothing_that_only_an_old_copy_has");
       fx.deployment->restartLostShardGrowth();
       expect(fx.brain.progressContaining("no client had used it") == 1 && fx.newest().size() == 3, "starts_again_once");
       fx.launched();
@@ -306,6 +307,7 @@ static void testLostShardGrowthStartsAgain(TestSuite& suite)
       fx.deployment->restartLostShardGrowth();
       expect(fx.startedAgain(lost) && fx.brain.progressContaining("any writes that only the lost members had accepted are gone") == 1,
              "starts_again_once_every_member_is_gone");
+      expect(fx.brain.emptyStarts == std::vector<uint32_t> {1}, "records_that_an_old_copy_may_have_the_lost_writes");
       expect(fx.reports("any writes that only the lost members had accepted are gone"), "reports_the_lost_writes");
     }
     {

@@ -3570,6 +3570,50 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     suite.expect(encode(state).equals(before), "client_trust_ended_writes_the_prior_bytes");
   }
 
+  // v54 appends the stateful data that members left behind, only while there
+  // is any. It carries the tails before it.
+  for (const auto *earlier : {&v36State, &budget})
+  for (const bool trusts : {false, true})
+  {
+    auto state = *earlier;
+    if (trusts) state.clientTrusts = {{7, 0x61, 5}};
+    const auto before = encode(state);
+    ProdigyMasterAuthorityRuntimeState restored = {};
+    const uint64_t first = (uint64_t(7) << 48) | 1;
+    ProdigyStatefulCopyRecord copy = {0x61, 0x71, first, first + 2, 1, 3, 512, 1'700'000'000'000, true, ProdigyStatefulCopyDoubt::startedEmpty}, other = copy;
+    other.containerUUID = 0x62;
+    state.statefulCopies = {copy, other};
+    const auto bytes = encode(state);
+    suite.expect(masterAuthorityRecordVersion(bytes) == 54 && decodes(bytes, &state) && BitseryEngine::deserializeSafe(bytes, restored) &&
+                     restored.statefulCopies == state.statefulCopies && restored.clientTrusts == state.clientTrusts && restored == state,
+                 "stateful_copies_v54_round_trip");
+    suite.expect(!decodes(withVersion(bytes, 53)) && !decodes(withVersion(bytes, 52)), "stateful_copies_require_their_version");
+    suite.expect(BitseryEngine::deserializeSafe(before, restored) && restored.statefulCopies.empty() && masterAuthorityRecordVersion(before) < 54,
+                 "stateful_copies_earlier_decode_clears_a_reused_list");
+    const auto rejects = [&](const char *name, const Vector<ProdigyStatefulCopyRecord>& invalid) {
+      state.statefulCopies = invalid;
+      suite.expect(!decodes(encode(state)), name);
+    };
+    rejects("stateful_copies_reject_another_order", {other, copy});
+    rejects("stateful_copies_reject_a_second_record", {copy, copy});
+    const std::pair<const char *, void (*)(ProdigyStatefulCopyRecord&)> changes[] = {
+        {"stateful_copies_need_a_container", [](auto& record) { record.containerUUID = 0; }},
+        {"stateful_copies_need_a_machine", [](auto& record) { record.machineUUID = 0; }},
+        {"stateful_copies_need_a_deployment", [](auto& record) { record.deploymentID = 0; }},
+        {"stateful_copies_stay_in_their_application", [](auto& record) { record.servingDeploymentID += uint64_t(1) << 48; }},
+        {"stateful_copies_need_an_existing_group", [](auto& record) { record.shardGroup = record.nShardGroups; }},
+        {"stateful_copies_need_a_time", [](auto& record) { record.endedAtMs = 0; }},
+        {"stateful_copies_reject_an_unknown_doubt", [](auto& record) { record.doubt = ProdigyStatefulCopyDoubt(3); }}};
+    for (const auto& [name, change] : changes)
+    {
+      auto invalid = copy;
+      change(invalid);
+      rejects(name, {invalid});
+    }
+    state.statefulCopies.clear();
+    suite.expect(encode(state).equals(before), "stateful_copies_ended_write_the_prior_bytes");
+  }
+
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&

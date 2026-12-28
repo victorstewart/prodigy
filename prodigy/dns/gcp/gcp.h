@@ -182,9 +182,11 @@ private:
 
   ProdigyHostTask<bool> listRecordSets(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& projectPath, const String& zonePath, String& response, String& failure)
   {
+    String qualified = {};
+    prodigyDNSGcpRecordName(record.name, qualified);
     String name = {};
     String type = {};
-    if (prodigyDNSEncodePathPart(record.name, name, failure) == false || prodigyDNSEncodePathPart(record.type, type, failure) == false)
+    if (prodigyDNSEncodePathPart(qualified, name, failure) == false || prodigyDNSEncodePathPart(record.type, type, failure) == false)
     {
       co_return false;
     }

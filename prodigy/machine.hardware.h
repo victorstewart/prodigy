@@ -52,6 +52,11 @@ public:
   uint32_t diskBenchmarkLimit = 2;
   uint32_t internetBenchmarkTimeoutSeconds = 30;
   bool collectOptionalBenchmarks = true;
+  // The first inventory holds up the machine's registration, so a slow driver
+  // gets little time in it.
+  uint32_t gpuProbeTimeoutSeconds = 4;
+  // Take the inventory as it is even if a required probe gave no answer.
+  bool acceptUnansweredProbes = false;
   QuotaRootVerifier verifyQuotaRoot = nullptr;
 };
 
@@ -665,7 +670,12 @@ static inline bool prodigyRunRecordedLocalCommand(
     uint32_t timeoutMs = 6000)
 {
   String commandFailure = {};
-  bool ok = prodigyRunBlockingLocalCommandCaptureStdout(command, output, exitStatus, &commandFailure, timeoutMs);
+  int status = -1;
+  bool ok = prodigyRunBlockingLocalCommandCaptureStdout(command, output, &status, &commandFailure, timeoutMs);
+  if (exitStatus)
+  {
+    *exitStatus = status;
+  }
   if (failure)
   {
     failure->assign(commandFailure);
@@ -679,7 +689,7 @@ static inline bool prodigyRunRecordedLocalCommand(
       output,
       true,
       ok,
-      exitStatus ? *exitStatus : (ok ? 0 : -1),
+      status,
       commandFailure);
   return ok;
 }
@@ -2038,10 +2048,8 @@ static inline bool prodigyParseLsblkJSON(const String& json, Vector<ProdigyLsblk
       row.transport.assign(value.get_c_str());
     }
     uint64_t numericValue = 0;
-    if (node["rota"].get_uint64().get(numericValue) == simdjson::SUCCESS)
-    {
-      row.rotational = (numericValue != 0);
-    }
+    // lsblk prints its yes/no columns as JSON booleans, not numbers.
+    (void)node["rota"].get_bool().get(row.rotational);
     (void)node["size"].get_uint64().get(row.sizeBytes);
     if (node["log-sec"].get_uint64().get(numericValue) == simdjson::SUCCESS)
     {
@@ -2063,7 +2071,8 @@ static inline bool prodigyParseLsblkJSON(const String& json, Vector<ProdigyLsblk
             String text = {};
             text.assign(mountpoint.get_c_str());
             prodigyTrimString(text);
-            if (text.size() > 0)
+            // Active swap is listed as "[SWAP]", which is no filesystem.
+            if (text.size() > 0 && text[0] == '/')
             {
               row.mountPath.assign(text);
               break;
@@ -2298,6 +2307,8 @@ static inline void prodigyBuildDisksFromLsblkRows(const Vector<ProdigyLsblkRow>&
   prodigyAssignDiskMountPathsFromLsblkRows(rows, disks);
 }
 
+static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks);
+
 // Container storage filesystems: the /containers store and each separate
 // data mount the Neuron would place container storage on, one entry per
 // filesystem. statFilesystem(path, sizeMB, deviceID) reads one.
@@ -2306,8 +2317,12 @@ static inline void prodigyAppendContainerStorageFilesystems(
     Vector<MachineDiskHardwareProfile>& disks, StatFilesystem&& statFilesystem,
     ProdigyMachineHardwareCollectorOptions::QuotaRootVerifier verifyQuotaRoot = nullptr)
 {
+  // A machine of a test cluster also sees the disks of the machine it runs on.
+  // Its provider names those that it owns, and its Neuron uses no others.
+  Vector<MachineDiskHardwareProfile> named = {};
+  prodigyAppendDevContainerStorageMountPaths(named);
   Vector<String> dataMounts = {};
-  prodigyCollectUniqueContainerStorageMountPaths(disks, dataMounts);
+  prodigyCollectUniqueContainerStorageMountPaths(named.empty() ? disks : named, dataMounts);
 
   Vector<uint64_t> devices = {};
   auto append = [&](const String& path) -> void {
@@ -2402,16 +2417,33 @@ static inline bool prodigyCollectDiskInventory(
   return disks.size() > 0;
 }
 
-// Name each required part of the inventory the collection could not find.
-static inline void prodigyDescribeIncompleteHardwareInventory(MachineHardwareProfile& hardware, bool haveDisks, bool haveNetworkAddressing)
+// A run of this tool that did not reach its end: it was killed at its time
+// limit, or never started. What it would have listed is unknown, which is not
+// the same as absent. A tool that is missing or refuses answers at once.
+static inline const MachineToolCapture *prodigyUnansweredToolRun(const Vector<MachineToolCapture>& captures, const String& tool)
 {
-  auto failed = [](const Vector<MachineToolCapture>& captures, const String& tool, const String& phase) {
-    for (const auto& capture : captures)
+  for (const MachineToolCapture& capture : captures)
+  {
+    if (capture.tool.equals(tool) && capture.attempted && capture.succeeded == false &&
+        (capture.exitCode < 0 || capture.exitCode >= 128))
     {
-      if (capture.tool.equals(tool) && capture.phase.equals(phase) && !capture.succeeded) return true;
+      return &capture;
     }
-    return false;
-  };
+  }
+  return nullptr;
+}
+
+// Storage mounts come from lsblk, addresses and default routes from ip.
+static inline const MachineToolCapture *prodigyUnansweredInventoryProbe(const MachineHardwareProfile& hardware)
+{
+  if (const MachineToolCapture *disks = prodigyUnansweredToolRun(hardware.captures, "lsblk"_ctv)) return disks;
+  return prodigyUnansweredToolRun(hardware.network.captures, "ip"_ctv);
+}
+
+// Name each required part of the inventory the collection could not find.
+static inline void prodigyDescribeIncompleteHardwareInventory(MachineHardwareProfile& hardware, bool haveDisks, bool haveNetworkAddressing,
+                                                              const MachineToolCapture *unanswered = nullptr)
+{
   hardware.inventoryFailure.assign("hardware inventory incomplete:"_ctv);
   if (hardware.cpu.logicalCores == 0)
   {
@@ -2423,15 +2455,17 @@ static inline void prodigyDescribeIncompleteHardwareInventory(MachineHardwarePro
   }
   if (haveDisks == false && hardware.disks.size() == 0)
   {
-    if (failed(hardware.captures, "lsblk"_ctv, "inventory"_ctv)) hardware.inventoryFailure.append(" storage unknown"_ctv);
+    if (prodigyUnansweredToolRun(hardware.captures, "lsblk"_ctv)) hardware.inventoryFailure.append(" storage unknown"_ctv);
     else hardware.inventoryFailure.append(" no storage"_ctv);
   }
   if (haveNetworkAddressing == false)
   {
-    const bool unknown = failed(hardware.network.captures, "ip"_ctv, "link-show"_ctv) ||
-                         failed(hardware.network.captures, "ip"_ctv, "addr-show"_ctv);
-    if (unknown) hardware.inventoryFailure.append(" network addressing unknown"_ctv);
+    if (prodigyUnansweredToolRun(hardware.network.captures, "ip"_ctv)) hardware.inventoryFailure.append(" network addressing unknown"_ctv);
     else hardware.inventoryFailure.append(" no addressed network interface"_ctv);
+  }
+  if (unanswered != nullptr)
+  {
+    hardware.inventoryFailure.snprintf_add<" no answer from {} ({})"_ctv>(unanswered->tool, unanswered->phase);
   }
 }
 
@@ -3560,6 +3594,16 @@ static inline void prodigyParseEthtoolDriverInfoOutput(const String& output, Mac
   }
 }
 
+static inline bool prodigyCaptureRouteTables(bool is6, Vector<MachineToolCapture>& captures, String& output)
+{
+  String command = {}, inner = {}, phase = {};
+  inner.assign(is6 ? "ip -j -6 route show table all" : "ip -j -4 route show table all");
+  phase.assign(is6 ? "route-show-ipv6" : "route-show-ipv4");
+  prodigyAppendCommandPrefix(command, 4);
+  prodigyAppendMachineHardwareShellSingleQuoted(command, inner);
+  return prodigyRunRecordedLocalCommand("ip"_ctv, phase, command, captures, output);
+}
+
 static inline bool prodigyCollectNicSubnets(Vector<MachineNicHardwareProfile>& nics, Vector<MachineToolCapture>& captures)
 {
   String command = {};
@@ -3575,32 +3619,10 @@ static inline bool prodigyCollectNicSubnets(Vector<MachineNicHardwareProfile>& n
   Vector<ProdigyNicGatewayMapping> defaultGateways = {};
   for (bool is6 : {false, true})
   {
-    String inner = {};
-    inner.append("ip -j "_ctv);
-    if (is6)
-    {
-      inner.append("-6 "_ctv);
-    }
-    else
-    {
-      inner.append("-4 "_ctv);
-    }
-    inner.append("route show table all"_ctv);
-    command.clear();
-    prodigyAppendCommandPrefix(command, 4);
-    prodigyAppendMachineHardwareShellSingleQuoted(command, inner);
-
     String routeOutput = {};
-    if (is6)
+    if (prodigyCaptureRouteTables(is6, captures, routeOutput))
     {
-      if (prodigyRunRecordedLocalCommand("ip"_ctv, "route-show-ipv6"_ctv, command, captures, routeOutput))
-      {
-        prodigyCollectNicDefaultRouteGateways(routeOutput, true, defaultGateways);
-      }
-    }
-    else if (prodigyRunRecordedLocalCommand("ip"_ctv, "route-show-ipv4"_ctv, command, captures, routeOutput))
-    {
-      prodigyCollectNicDefaultRouteGateways(routeOutput, false, defaultGateways);
+      prodigyCollectNicDefaultRouteGateways(routeOutput, is6, defaultGateways);
     }
   }
   if (prodigyPopulateNicSubnetsFromJSON(nics, addressOutput) == false)
@@ -4990,7 +5012,8 @@ static inline void prodigyParseLspciGpuInventory(const String& output, const std
   }
 }
 
-static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>& gpus, const ProdigyMachineHardwareCollectorOptions& options = {})
+static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>& gpus, const ProdigyMachineHardwareCollectorOptions& options = {},
+                                              Vector<MachineToolCapture> *probes = nullptr)
 {
   gpus.clear();
   if (options.allowLocalCommands == false)
@@ -5055,11 +5078,11 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
   };
 
   String command = {};
-  prodigyAppendCommandPrefix(command, 4);
+  const uint32_t gpuTimeoutMs = prodigyAppendCommandPrefix(command, options.gpuProbeTimeoutSeconds);
   prodigyAppendMachineHardwareShellSingleQuoted(command, "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=pci.bus_id,name,memory.total --format=csv,noheader,nounits; else exit 127; fi"_ctv);
   String output = {};
   Vector<MachineToolCapture> captures = {};
-  if (prodigyRunRecordedLocalCommand("nvidia-smi"_ctv, "inventory"_ctv, command, captures, output))
+  if (prodigyRunRecordedLocalCommand("nvidia-smi"_ctv, "inventory"_ctv, command, captures, output, nullptr, nullptr, gpuTimeoutMs))
   {
     parseNvidiaInventory(output);
     if (gpus.empty() == false)
@@ -5077,6 +5100,10 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
       gpu.captures = captures;
     }
     return;
+  }
+  if (probes)
+  {
+    probes->insert(probes->end(), captures.begin(), captures.end());
   }
 
   command.clear();
@@ -5321,7 +5348,7 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
   prodigyAppendDevContainerStorageMountPaths(hardware.disks);
   prodigyAppendContainerStorageFilesystems(hardware.disks, prodigyStatContainerStorageFilesystem, options.verifyQuotaRoot);
   if (!networkProbe.valid()) prodigyCollectNicInventory(hardware.network, options);
-  prodigyCollectGpuInventory(hardware.gpus, options);
+  prodigyCollectGpuInventory(hardware.gpus, options, &hardware.captures);
   if (networkProbe.valid()) networkProbe.get();
 
   bool haveNetworkAddressing = false;
@@ -5334,12 +5361,14 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
     }
   }
 
+  const MachineToolCapture *unanswered = options.acceptUnansweredProbes ? nullptr : prodigyUnansweredInventoryProbe(hardware);
   hardware.inventoryComplete =
-      (hardware.cpu.logicalCores > 0 && hardware.memory.totalMB > 0 && (haveDisks || hardware.disks.size() > 0) && haveNetworkAddressing);
+      (hardware.cpu.logicalCores > 0 && hardware.memory.totalMB > 0 && (haveDisks || hardware.disks.size() > 0) && haveNetworkAddressing &&
+       unanswered == nullptr);
 
   if (hardware.inventoryComplete == false)
   {
-    prodigyDescribeIncompleteHardwareInventory(hardware, haveDisks, haveNetworkAddressing);
+    prodigyDescribeIncompleteHardwareInventory(hardware, haveDisks, haveNetworkAddressing, unanswered);
     return;
   }
 

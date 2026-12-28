@@ -136,9 +136,8 @@ automated scenario driver; use Mothership's ordinary operations for interactive
 experiments instead of adding an infrastructure shell or direct machine access
 to the harness.
 
-`deploymentMode: "test"` is the official virtual-datacenter cluster type and is
-distinct from the single local Prodigy/Brain development cluster. Test clusters
-must be created through `mothership createCluster`. Mothership must use its
+`deploymentMode: "test"` is the official virtual-datacenter cluster type. Test
+clusters must be created through `mothership createCluster`. Mothership must use its
 production-equivalent distribution, installation, bootstrap, and configuration
 paths to install Prodigy on every fake machine. The test-cluster provider's
 machine execution/filesystem boundary may support those paths, but the harness

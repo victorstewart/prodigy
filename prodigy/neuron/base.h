@@ -5,6 +5,7 @@
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/machine.hardware.types.h>
 #include <prodigy/runtime.environment.h>
+#include <prodigy/peer.address.helpers.h>
 #ifdef __linux__
 #include <ebpf/program.h>
 #include <prodigy/neuron/fleet.routing.h>
@@ -234,6 +235,7 @@ public:
   String metro;
   IPAddress private4;
   IPAddress gateway4;
+  int64_t gatewayAnsweredMs = 0; // since boot
   String kernel;
   String osID;
   String osVersionID;
@@ -303,9 +305,12 @@ public:
       pendingContainerLaunchDrained(uuid);
       return true;
     }
-    pendingContainerLaunchPlans.erase(uuid);
     pendingContainerLaunchGenerations.erase(found);
-    pendingContainerLaunchSettled(uuid);
+    auto pending = pendingContainerLaunchPlans.find(uuid);
+    if (pending == pendingContainerLaunchPlans.end()) return true;
+    const ApplicationLifetime lifetime = pending->second.lifetime;
+    pendingContainerLaunchPlans.erase(pending);
+    pendingContainerLaunchSettled(uuid, lifetime);
     return true;
   }
 
@@ -405,6 +410,9 @@ public:
     (void)advertisement;
   }
 
+  // Looks again which address this machine has.
+  virtual void refreshPrivate4(void) {}
+
   virtual void ensureMetricsTickQueued(void)
   {
   }
@@ -497,8 +505,9 @@ public:
   }
   virtual void popContainer(Container *container) = 0;
   virtual void pendingContainerLaunchDrained(uint128_t) {}
-  // A launch of the current control generation ended: published or failed.
-  virtual void pendingContainerLaunchSettled(uint128_t) {}
+  // A launch of the current control generation ended: published or failed. The
+  // lifetime is the last one that the Brain gave it.
+  virtual void pendingContainerLaunchSettled(uint128_t, ApplicationLifetime) {}
   virtual bool ensureHostNetworkingReady(String *failureReport = nullptr) = 0;
 
   // Seeding /sys/fs/cgroup/containers.slice rewrites the cgroup root of the
@@ -612,6 +621,8 @@ public:
   virtual bool hasPendingStartupPairings(uint128_t) const { return false; }
 
 
+  // The addresses that this machine's interfaces hold now. False when unknown.
+  virtual bool collectInterfaceAddresses(Vector<ProdigyInterfaceAddress>&) { return false; }
   virtual uint32_t readyPrivateOverlayInterfaceIndex() const { return 0; }
   virtual uint32_t readyPrivateOverlayMTU() const { return 0; }
 

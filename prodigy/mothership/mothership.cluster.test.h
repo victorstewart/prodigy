@@ -158,6 +158,22 @@ static inline bool mothershipParseTestPublicIngressPrefixes(const String& value,
   return mothershipTestClusterPublicIngressSourcePreservingIPv4Valid(listeners);
 }
 
+// The provider numbers its machines from 1 and never reuses a number, so a
+// machine's number can exceed machineCount once another machine was removed.
+static constexpr uint32_t mothershipVirtualDatacenterMachineSlotsMax = 128;
+
+// A binding names its machine by the address that the provider made it with.
+// After faultTestCluster renumber the machine holds the counterpart of that.
+static inline String mothershipTestMachineOriginalIPv4(const MothershipProdigyCluster& cluster, const String& address)
+{
+  uint32_t host = 0;
+  const uint32_t domain = uint32_t(cluster.datacenterFragment) - 1;
+  if (mothershipParseCanonicalIPv4(address, host) == false || (host >> 8) != (0x0a0100u | domain)) return address;
+  String original = {};
+  original.snprintf<"10.0.{itoa}.{itoa}"_ctv>(domain, host & 0xffu);
+  return original;
+}
+
 static inline bool mothershipTestPublicIngressBindingsValid(
     const MothershipProdigyCluster& cluster, const Vector<MothershipTestPublicIngressBinding>& bindings)
 {
@@ -175,7 +191,7 @@ static inline bool mothershipTestPublicIngressBindingsValid(
     const uint32_t domain = uint32_t(cluster.datacenterFragment) - 1;
     const uint32_t octet = host & 0xffu;
     if ((host >> 8) != (0x0a0000u | domain) || octet < 10 ||
-        octet == 255 || octet - 9 > cluster.test.machineCount) return false;
+        octet == 255 || octet - 9 > mothershipVirtualDatacenterMachineSlotsMax) return false;
     if (!listeners.empty()) listeners.append(',');
     listeners.append(binding.publicIPv4);
     previousSubnet = binding.subnetUUID;

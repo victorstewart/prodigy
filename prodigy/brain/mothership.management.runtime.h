@@ -24,7 +24,8 @@
 // The listener closes any connection that has not authenticated within the
 // handshake timeout, bounds concurrent connections and rate-limits the
 // handshakes it starts, per source first so one source cannot spend the
-// budget of the others.
+// budget of the others. An authenticated connection may stay idle for as long
+// as its peer answers TCP: one that vanished must give its place back.
 
 #include <atomic>
 #include <condition_variable>
@@ -35,6 +36,7 @@
 #include <thread>
 #include <vector>
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <sys/un.h>
 #include <prodigy/mothership.management.io.h>
 
@@ -213,6 +215,23 @@ public:
   }
 
 private:
+  static constexpr int deadPeerIdleSeconds = 60;
+  static constexpr int deadPeerProbeSeconds = 15;
+  static constexpr int deadPeerProbes = 4;
+
+  // Ends a connection whose peer vanished without closing it, such as a phone
+  // that lost its network or a Brain machine that lost power.
+  static void detectDeadPeer(int fd)
+  {
+    const int one = 1, idle = deadPeerIdleSeconds, interval = deadPeerProbeSeconds, probes = deadPeerProbes;
+    const unsigned unansweredMs = unsigned(idle + interval * probes) * 1000;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &unansweredMs, sizeof(unansweredMs));
+  }
+
   Config config;
   std::mutex stateLock;
   std::condition_variable drained;
@@ -262,6 +281,7 @@ private:
         ::close(fd);
         continue;
       }
+      detectDeadPeer(fd);
       std::thread([this, fd, peer] { serveConnection(fd, peer); }).detach();
     }
   }
@@ -397,6 +417,7 @@ private:
     if (targetLength == 0) { counters.relayRefused.fetch_add(1); return; }
     const int upstream = prodigyManagementConnectTCP(reinterpret_cast<sockaddr *>(&target), targetLength, deadlineMs);
     if (upstream < 0) { counters.relayRefused.fetch_add(1); return; }
+    detectDeadPeer(upstream);
     if (!trackLiveFD(upstream)) { ::close(upstream); return; }
     std::array<uint8_t, 4 + prodigyManagementHelloBytes> forwarded = {};
     std::memcpy(forwarded.data(), prodigyManagementRelayMagic, 4);

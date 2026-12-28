@@ -1,11 +1,14 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.machine.leave.h>
+#include <prodigy/peer.address.helpers.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 class TestSuite {
 public:
@@ -493,11 +496,536 @@ int main(void)
     // Only the Brain can issue the credentials that a new member needs.
     suite.expect(built == false && changed == false, "reconcile_local_add_to_existing_cluster_refused");
     suite.expect(request.readyMachines.empty() && request.adoptedMachines.empty(), "reconcile_local_add_requests_nothing");
-    suite.expect(std::strstr(failure.c_str(), "list it in machines") != nullptr, "reconcile_local_add_names_the_way_to_add_it");
+    suite.expect(std::strstr(failure.c_str(), "List other machines in machines") != nullptr, "reconcile_local_add_names_the_way_to_add_it");
 
     built = mothershipBuildDesiredClusterReconcileRequest(
         localControlCluster, localDesiredCluster, remoteOnlyTopology, request, changed, &failure, &localMachine, true);
     suite.expect(built && changed == false && failure.empty(), "reconcile_local_member_needs_no_change");
+  }
+
+  {
+    // Which of the names and addresses that SSH may be given are this machine.
+    std::string pattern = (std::filesystem::temp_directory_path() / "prodigy-host-keys-XXXXXX").string();
+    const std::filesystem::path hostKeys = ::mkdtemp(pattern.data());
+    std::ofstream(hostKeys / "ssh_host_rsa_key.pub") << "ssh-rsa AAAArsa root@here\n";
+    std::ofstream(hostKeys / "ssh_host_ed25519_key.pub") << "ssh-ed25519 AAAAhere root@here\n";
+    std::ofstream(hostKeys / "known_guest.pub") << "ssh-ed25519 AAAAguest root@guest\n";
+    const auto own = [&](const String& address, uint16_t port = 22, const String& hostKey = "ssh-ed25519 AAAAguest"_ctv) {
+      ClusterMachineSSH ssh = {};
+      ssh.address = address;
+      ssh.port = port;
+      ssh.hostPublicKeyOpenSSH = hostKey;
+      return mothershipSSHReachesThisMachine(ssh, hostKeys);
+    };
+    suite.expect(own("127.0.0.1"_ctv) && own("127.0.1.1"_ctv) && own("::1"_ctv) && own("localhost"_ctv), "own_machine_loopback");
+    suite.expect(own("192.0.2.77"_ctv) == false && own("2001:db8::77"_ctv) == false && own({}) == false, "own_machine_not_another");
+    suite.expect(own("127.0.0.1"_ctv, 2222) == false && own("127.0.0.1"_ctv, 2222, {}) == false, "own_machine_not_a_loopback_port_of_a_guest");
+    suite.expect(own("127.0.0.1"_ctv, 2222, "ssh-ed25519 AAAAhere"_ctv) && own("127.0.0.1"_ctv, 2222, "ssh-rsa AAAArsa other comment\n"_ctv), "own_machine_loopback_port_with_its_host_key");
+    suite.expect(own("192.0.2.77"_ctv, 2222, "ssh-ed25519 AAAAhere"_ctv) == false, "own_machine_not_another_address_with_its_host_key");
+    Vector<ClusterMachinePeerAddress> addresses = {};
+    prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, addresses);
+    bool usual = true, guest = false, proven = true;
+    for (const ClusterMachinePeerAddress& candidate : addresses)
+    {
+      usual = usual && own(candidate.address);
+      guest = guest || own(candidate.address, 2222);
+      proven = proven && own(candidate.address, 2222, "ssh-ed25519 AAAAhere"_ctv);
+    }
+    suite.expect(addresses.empty() == false && usual, "own_machine_every_interface_address");
+    suite.expect(guest == false, "own_machine_not_an_interface_port_of_a_guest");
+    suite.expect(proven, "own_machine_interface_port_with_its_host_key");
+    std::filesystem::remove_all(hostKeys);
+
+    Vector<MothershipProdigyClusterMachine> machines = {adoptedBrain}, stored = {};
+    failure.clear();
+    suite.expect(mothershipRefuseOwnMachine(machines, stored, &failure) && failure.empty(), "own_machine_others_are_accepted");
+    machines.push_back(adoptedBrain);
+    machines[1].ssh.address = "127.0.0.1"_ctv;
+    machines[1].ssh.port = 22;
+    suite.expect(mothershipRefuseOwnMachine(machines, stored, &failure) == false && std::strstr(failure.c_str(), "127.0.0.1 is the machine that runs Mothership") != nullptr,
+                 "own_machine_refused_by_address");
+    suite.expect(mothershipRefuseOwnMachine(machines, machines, &failure), "own_machine_of_an_older_cluster_stays");
+  }
+
+  {
+    // A member got another address, and the cluster recorded it.
+    const auto declare = [&](const String& ssh, std::initializer_list<const char *> addresses, const String& key) {
+      MothershipProdigyClusterMachine machine = {};
+      machine.source = MothershipClusterMachineSource::adopted;
+      machine.backing = ClusterMachineBacking::owned;
+      machine.ssh.address = ssh;
+      machine.ssh.user = "root"_ctv;
+      machine.ssh.hostPublicKeyOpenSSH = key;
+      for (const char *address : addresses) machine.addresses.privateAddresses.push_back(ClusterMachineAddress {String(address), 24, {}});
+      return machine;
+    };
+    const auto member = [&](uint128_t uuid, const MothershipProdigyClusterMachine& machine) {
+      ClusterMachine entry = {};
+      mothershipFillAdoptedClusterMachine(machine, entry);
+      entry.uuid = uuid;
+      return entry;
+    };
+    const auto text = [](MothershipProdigyClusterMachine& machine) {
+      std::string out = machine.ssh.address.c_str();
+      for (ClusterMachineAddress& address : machine.addresses.privateAddresses) out += std::string(" ") + address.address.c_str();
+      return out;
+    };
+    const String keyA = "ssh-ed25519 AAAAa"_ctv, keyB = "ssh-ed25519 AAAAb"_ctv;
+    const auto follow = [&](MothershipProdigyClusterMachine machine, const MothershipProdigyClusterMachine& now, uint128_t uuid = 0) {
+      Vector<MothershipProdigyClusterMachine> machines = {machine, declare("10.0.0.6"_ctv, {"10.0.0.6"}, keyB)};
+      machines[0].uuid = uuid;
+      ClusterTopology topology = {};
+      topology.machines.push_back(member(0xA1, now));
+      topology.machines.push_back(member(0xB1, machines[1]));
+      const bool followed = mothershipFollowMovedAdoptedMachines(machines, topology);
+      return followed ? text(machines[0]) : std::string("same");
+    };
+    const auto moved = declare("10.0.0.9"_ctv, {"10.0.0.9"}, "ssh-ed25519 AAAAa root@a"_ctv);
+    suite.expect(follow(declare("10.0.0.5"_ctv, {"10.0.0.5"}, keyA), moved) == "10.0.0.9 10.0.0.9", "declared_machine_follows_its_recorded_address");
+    suite.expect(follow(declare("10.0.0.5"_ctv, {}, keyA), moved) == "10.0.0.9", "declared_ssh_address_follows_alone");
+    suite.expect(follow(declare("203.0.113.5"_ctv, {"10.0.0.5"}, keyA), moved) == "203.0.113.5 10.0.0.9", "declared_public_ssh_address_stays");
+    suite.expect(follow(declare("a.example"_ctv, {"10.0.0.5"}, keyA), moved) == "a.example 10.0.0.9", "declared_ssh_name_stays");
+    suite.expect(follow(declare("10.0.0.6"_ctv, {"10.0.0.6"}, keyA), moved) == "10.0.0.9 10.0.0.9", "declared_machine_is_not_the_one_that_took_its_address");
+    suite.expect(follow(declare("10.0.0.9"_ctv, {"10.0.0.9", "fd00::9"}, keyA), moved) == "same", "declared_new_address_stays");
+    suite.expect(follow(declare("10.0.0.5"_ctv, {"10.0.0.5"}, keyA), moved, 0xA2) == "same", "declared_uuid_of_another_machine_follows_nothing");
+    suite.expect(follow(declare("10.0.0.5"_ctv, {"10.0.0.5"}, keyA), moved, 0xA1) == "10.0.0.9 10.0.0.9", "declared_uuid_follows_its_machine");
+    suite.expect(follow(declare("10.0.0.5"_ctv, {"10.0.0.5"}, keyB), moved) == "same", "declared_machines_with_one_host_key_follow_nothing");
+
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.machines = {declare("10.0.0.5"_ctv, {"10.0.0.5"}, keyA)};
+    ClusterTopology topology = {};
+    topology.machines.push_back(member(0xA1, moved));
+    bool changed = false;
+    failure.clear();
+    suite.expect(mothershipBuildDesiredClusterReconcileRequest(cluster, cluster, topology, request, changed, &failure) == false && request.removedMachines.empty() &&
+                     std::strstr(failure.c_str(), "Declare it at 10.0.0.9") != nullptr,
+                 "moved_machine_is_never_removed_as_another_one");
+    suite.expect(mothershipFollowMovedAdoptedMachines(cluster.machines, topology) &&
+                     mothershipBuildDesiredClusterReconcileRequest(cluster, cluster, topology, request, changed, &failure) && changed == false,
+                 "followed_machine_needs_no_change");
+    {
+      // C took the address that the cluster still has on record for B.
+      const String keyC = "ssh-ed25519 AAAAc"_ctv;
+      const auto a = declare("10.0.0.10"_ctv, {"10.0.0.10"}, keyA), b = declare("10.0.0.11"_ctv, {"10.0.0.11"}, keyB), c = declare("10.0.0.12"_ctv, {"10.0.0.12"}, keyC),
+                 taken = declare("10.0.0.11"_ctv, {"10.0.0.11"}, keyC);
+      MothershipProdigyCluster local = {};
+      local.deploymentMode = MothershipClusterDeploymentMode::local;
+      local.includeLocalMachine = false;
+      local.machines = {a, c};
+      for (const bool awayFirst : {true, false})
+      {
+        ClusterTopology held = {};
+        held.machines.push_back(member(0xA1, a));
+        held.machines.push_back(awayFirst ? member(0xB1, b) : member(0xC1, taken));
+        held.machines.push_back(awayFirst ? member(0xC1, taken) : member(0xB1, b));
+        MothershipProdigyCluster desired = local;
+        suite.expect(mothershipFollowMovedAdoptedMachines(desired.machines, held) && mothershipBuildDesiredClusterReconcileRequest(local, desired, held, request, changed, &failure) && changed &&
+                         request.adoptedMachines.empty() && request.removedMachines.size() == 1 && request.removedMachines[0].uuid == 0xB1,
+                     "member_away_is_removed_though_another_has_its_address");
+        desired.machines = {a, b, c};
+        suite.expect(mothershipFollowMovedAdoptedMachines(desired.machines, held) && mothershipBuildDesiredClusterReconcileRequest(local, desired, held, request, changed, &failure) && changed == false,
+                     "members_with_one_recorded_address_both_stay");
+      }
+
+      // A and B are clones with one host key. B moved, and C took its address.
+      ClusterTopology clones = {};
+      clones.machines.push_back(member(0xA1, a));
+      clones.machines.push_back(member(0xB1, declare("10.0.0.20"_ctv, {"10.0.0.20"}, keyA)));
+      clones.machines.push_back(member(0xC1, taken));
+      MothershipProdigyCluster desired = local;
+      desired.machines = {a, declare("10.0.0.11"_ctv, {"10.0.0.11"}, keyA), c};
+      (void)mothershipFollowMovedAdoptedMachines(desired.machines, clones);
+      failure.clear();
+      suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, clones, request, changed, &failure) == false && request.removedMachines.empty() && std::strstr(failure.c_str(), "Declare it at 10.0.0.20") != nullptr,
+                   "moved_clone_is_never_removed_for_the_machine_at_its_address");
+      desired.machines = {a, c};
+      (void)mothershipFollowMovedAdoptedMachines(desired.machines, clones);
+      suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, clones, request, changed, &failure) && request.removedMachines.size() == 1 && request.removedMachines[0].uuid == 0xB1,
+                   "clone_that_is_not_declared_is_removed");
+      MothershipProdigyClusterMachine wiped = declare("10.0.0.20"_ctv, {"10.0.0.20"}, keyA);
+      wiped.uuid = 0xB1;
+      const ClusterMachine *twin = mothershipMemberWithHostKeyOf(wiped, clones.machines);
+      suite.expect(twin != nullptr && twin->uuid == 0xA1, "removed_clone_is_not_wiped_at_an_address_that_its_twin_can_have");
+      wiped.ssh.hostPublicKeyOpenSSH = keyB;
+      suite.expect(mothershipMemberWithHostKeyOf(wiped, clones.machines) == nullptr, "removed_machine_with_its_own_host_key_is_wiped");
+
+      // B got a new host key, which the cluster does not have. Then B moved,
+      // and C took its address.
+      ClusterTopology repinned = {};
+      repinned.machines.push_back(member(0xA1, a));
+      repinned.machines.push_back(member(0xB1, declare("10.0.0.20"_ctv, {"10.0.0.20"}, keyB)));
+      repinned.machines.push_back(member(0xC1, taken));
+      const String newKeyB = "ssh-ed25519 AAAAb2"_ctv;
+      desired.machines = {a, declare("10.0.0.11"_ctv, {"10.0.0.11"}, newKeyB), c};
+      (void)mothershipFollowMovedAdoptedMachines(desired.machines, repinned);
+      failure.clear();
+      suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, repinned, request, changed, &failure) == false && request.removedMachines.empty() && std::strstr(failure.c_str(), "would leave the cluster: 10.0.0.20") != nullptr,
+                   "machine_with_a_new_host_key_is_never_removed_for_the_one_at_its_address");
+      desired.machines = {a, declare("10.0.0.20"_ctv, {"10.0.0.20"}, newKeyB), c};
+      (void)mothershipFollowMovedAdoptedMachines(desired.machines, repinned);
+      suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, repinned, request, changed, &failure) && changed == false, "machine_with_a_new_host_key_stays_at_its_recorded_address");
+      // B is away and still on record at the address that C has.
+      repinned.machines[1] = member(0xB1, b);
+      repinned.machines.push_back(member(0xD1, declare("10.0.0.13"_ctv, {"10.0.0.13"}, "ssh-ed25519 AAAAd"_ctv)));
+      desired.machines = {a, declare("10.0.0.11"_ctv, {"10.0.0.11"}, newKeyB), c};
+      (void)mothershipFollowMovedAdoptedMachines(desired.machines, repinned);
+      suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, repinned, request, changed, &failure) && request.removedMachines.size() == 1 && request.removedMachines[0].uuid == 0xD1,
+                   "member_with_a_new_host_key_and_a_shared_address_blocks_no_removal");
+
+      // The stored record, from before the move, tells which member is meant.
+      const auto recorded = [&](const MothershipProdigyClusterMachine& declaredB, const MothershipProdigyClusterMachine& memberB) {
+        MothershipProdigyCluster stored = local;
+        stored.machines = {a, declaredB, c};
+        stored.topology.version = 4;
+        stored.topology.machines.push_back(member(0xA1, a));
+        stored.topology.machines.push_back(member(0xB1, memberB));
+        stored.topology.machines.push_back(member(0xC1, c));
+        return stored;
+      };
+      const auto liveWith = [&](const String& keyOfB) {
+        ClusterTopology live = {};
+        live.version = 5;
+        live.machines.push_back(member(0xA1, a));
+        live.machines.push_back(member(0xB1, declare("10.0.0.20"_ctv, {"10.0.0.20"}, keyOfB)));
+        live.machines.push_back(member(0xC1, taken));
+        return live;
+      };
+      const auto bAt = [&](const char *address, const String& key) { return declare(String(address), {address}, key); };
+      for (const bool clone : {false, true})
+      {
+        const String& declaredKey = clone ? keyA : newKeyB;
+        const String& memberKey = clone ? keyA : keyB;
+        const MothershipProdigyCluster stored = recorded(bAt("10.0.0.11", declaredKey), bAt("10.0.0.11", memberKey));
+        const ClusterTopology live = liveWith(memberKey);
+        desired.machines = stored.machines;
+        suite.expect(mothershipFollowMovedAdoptedMachines(desired.machines, live, &stored) && text(desired.machines[0]) == "10.0.0.10 10.0.0.10" &&
+                         text(desired.machines[1]) == "10.0.0.20 10.0.0.20" && text(desired.machines[2]) == "10.0.0.11 10.0.0.11",
+                     clone ? "moved_clone_is_followed_from_its_recorded_address" : "moved_machine_with_a_new_host_key_is_followed_from_its_recorded_address");
+        suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, live, request, changed, &failure) && changed == false,
+                     clone ? "followed_clone_needs_no_change" : "followed_machine_with_a_new_host_key_needs_no_change");
+        desired.machines = stored.machines;
+        desired.machines[1] = bAt("10.0.0.30", declaredKey);
+        (void)mothershipFollowMovedAdoptedMachines(desired.machines, live, &stored);
+        suite.expect(text(desired.machines[1]) == "10.0.0.30 10.0.0.30", clone ? "clone_declared_elsewhere_follows_nothing" : "new_host_key_declared_elsewhere_follows_nothing");
+
+        // The same before a removal, which takes over addresses only.
+        MothershipProdigyCluster removed = stored;
+        ClusterTopology without = live;
+        without.machines.pop_back();
+        suite.expect(mothershipTakeMemberAddresses(removed, without) && removed.topology.version == 4 && removed.topology.machines.size() == 3 &&
+                         removed.topology.machines[1].ssh.address.equals("10.0.0.20"_ctv) && removed.topology.machines[2].ssh.address.equals("10.0.0.12"_ctv) &&
+                         text(removed.machines[1]) == "10.0.0.20 10.0.0.20" && text(removed.machines[2]) == "10.0.0.12 10.0.0.12",
+                     clone ? "removal_takes_the_address_of_a_moved_clone" : "removal_takes_the_address_of_a_moved_machine_with_a_new_host_key");
+        suite.expect(mothershipTakeMemberAddresses(removed, without) == false, "removal_takes_the_same_addresses_once");
+        without.version = 3;
+        removed = stored;
+        suite.expect(mothershipTakeMemberAddresses(removed, without) == false && removed.topology == stored.topology && text(removed.machines[1]) == "10.0.0.11 10.0.0.11",
+                     "removal_takes_no_addresses_from_an_older_topology");
+      }
+
+      // The local member of an older cluster is the one that nothing declares.
+      // A clone that is declared where it is now is not that one.
+      MothershipProdigyCluster older = recorded(bAt("10.0.0.11", keyA), bAt("10.0.0.11", keyA));
+      older.includeLocalMachine = true;
+      older.topology = liveWith(keyA);
+      older.topology.machines.push_back(member(0xD1, declare("10.0.0.13"_ctv, {"10.0.0.13"}, "ssh-ed25519 AAAAd"_ctv)));
+      ClusterMachine localMember = {};
+      suite.expect(mothershipFindIncludedLocalMember(older, localMember) == false, "moved_clone_hides_the_local_member");
+      mothershipAddRedeclaredMachines(older.machines, {a, bAt("10.0.0.20", keyA), bAt("10.0.0.13", "ssh-ed25519 AAAAd"_ctv)});
+      suite.expect(older.machines.size() == 5 && mothershipFindIncludedLocalMember(older, localMember) && localMember.uuid == 0xD1,
+                   "redeclared_clone_is_not_the_local_member");
+
+      // A removal wiped the clone B at its new address. The entry of an earlier
+      // cleanup has the same host key.
+      const ClusterTopology wipedFrom = liveWith(keyA);
+      const Vector<uint128_t> wipedMembers = mothershipMembersOf({bAt("10.0.0.20", keyA)}, wipedFrom.machines);
+      suite.expect(wipedMembers.size() == 1 && wipedMembers[0] == 0xB1 && mothershipMembersOf({taken}, wipedFrom.machines) == Vector<uint128_t> {0xC1} &&
+                       mothershipMembersOf({bAt("10.0.0.40", keyA)}, wipedFrom.machines).empty(),
+                   "wiped_machines_are_the_members_at_their_addresses");
+      MothershipProdigyClusterMachine earlier = bAt("10.0.0.21", keyA);
+      earlier.uuid = 0xE1;
+      const Vector<uint128_t> everyTwin = {0xA1, 0xB1};
+      twin = mothershipMemberWithHostKeyOf(earlier, wipedFrom.machines, wipedMembers);
+      suite.expect(twin != nullptr && twin->uuid == 0xA1 && mothershipMemberWithHostKeyOf(earlier, wipedFrom.machines, everyTwin) == nullptr,
+                   "member_that_was_wiped_elsewhere_is_no_twin");
+      earlier.ssh.address = "10.0.0.20"_ctv;
+      twin = mothershipMemberWithHostKeyOf(earlier, wipedFrom.machines, everyTwin);
+      suite.expect(twin != nullptr && twin->uuid == 0xB1, "member_that_was_wiped_at_this_address_is_a_twin");
+
+      // B was removed and confirmed gone. C lives on at B's address.
+      MothershipProdigyClusterMachine gone = b;
+      gone.uuid = 0xB1;
+      const auto isGone = [&](const MothershipProdigyClusterMachine& machine, const MothershipProdigyClusterMachine& gone, const Vector<ClusterMachine>& members, Vector<MothershipProdigyClusterMachine> machines = {}) {
+        if (machines.empty()) machines.push_back(machine);
+        mothershipDropGoneMachines(machines, {gone}, members);
+        return std::none_of(machines.begin(), machines.end(), [&](const auto& left) { return left.ssh.address.equals(machine.ssh.address) && left.ssh.hostPublicKeyOpenSSH.equals(machine.ssh.hostPublicKeyOpenSSH); });
+      };
+      Vector<ClusterMachine> members = {member(0xA1, a), member(0xC1, taken)};
+      suite.expect(isGone(taken, gone, members) == false, "living_machine_at_the_address_of_one_that_is_gone_is_still_wiped");
+      suite.expect(isGone(b, gone, members), "gone_machine_without_a_member_is_known_by_address_and_host_key");
+      members.push_back(member(0xB1, b));
+      suite.expect(isGone(b, gone, members) && isGone(declare("10.0.0.11"_ctv, {"10.0.0.11"}, keyB), gone, members), "gone_machine_is_known_by_its_member");
+      gone.ssh.hostPublicKeyOpenSSH = "ssh-ed25519 AAAAold"_ctv;
+      suite.expect(isGone(b, gone, members), "gone_machine_with_an_older_host_key_is_known_by_its_member");
+
+      // Its declaration has another address or another host key by now.
+      gone.ssh.hostPublicKeyOpenSSH = keyB;
+      members = {member(0xA1, a), member(0xC1, taken)};
+      const auto movedB = bAt("10.0.0.30", keyB), repinnedB = bAt("10.0.0.11", newKeyB);
+      suite.expect(isGone(movedB, gone, members, {a, movedB, c}), "gone_machine_declared_at_another_address_is_known_by_its_host_key");
+      suite.expect(isGone(movedB, gone, members, {a, movedB, bAt("10.0.0.31", keyB)}) == false, "host_key_of_two_declared_machines_proves_none_gone");
+      suite.expect(isGone(bAt("10.0.0.10", newKeyB), gone, members) == false && isGone(repinnedB, gone, members) == false,
+                   "address_that_a_member_has_proves_nothing_gone");
+      {
+        const auto otherA = bAt("10.0.0.31", keyA);
+        MothershipProdigyClusterMachine goneA = a;
+        goneA.uuid = 0xA1;
+        suite.expect(isGone(a, goneA, members, {a, otherA, c}) && isGone(otherA, goneA, members, {a, otherA, c}) == false, "gone_member_stands_for_one_declared_machine");
+        suite.expect(isGone(c, goneA, members, {a, otherA, c}) == false && isGone(c, gone, members, {a, movedB, c}) == false, "other_machines_stay_when_one_is_gone");
+      }
+      members = {member(0xA1, a), member(0xC1, c)};
+      suite.expect(isGone(repinnedB, gone, members), "gone_machine_with_a_new_host_key_is_known_by_its_address");
+      members.push_back(member(0xB2, bAt("10.0.0.31", keyB)));
+      suite.expect(isGone(movedB, gone, members) == false, "host_key_of_a_member_proves_nothing_gone");
+
+      // A moved to the address that is on record for its clone B, which is away.
+      {
+        const auto oldA = bAt("10.0.0.21", keyA), cloneB = bAt("10.0.0.10", keyA);
+        MothershipProdigyCluster stored = local;
+        stored.machines = {oldA, cloneB, c};
+        stored.topology.version = 4;
+        stored.topology.machines = {member(0xA1, oldA), member(0xB1, cloneB), member(0xC1, c)};
+        ClusterTopology live = stored.topology;
+        live.version = 5;
+        live.machines[0] = member(0xA1, a);
+        MothershipProdigyCluster removed = stored;
+        (void)mothershipTakeMemberAddresses(removed, live);
+        suite.expect(text(removed.machines[0]) == "10.0.0.21 10.0.0.21" && text(removed.machines[1]) == "10.0.0.10 10.0.0.10" && removed.topology.machines[0].ssh.address.equals("10.0.0.10"_ctv),
+                     "clone_is_never_declared_like_its_twin");
+        failure.clear();
+        const Vector<ClusterMachine>& both = live.machines;
+        suite.expect(mothershipMembersOf({cloneB}, both).empty() && mothershipMembersOf({oldA}, both).empty() && mothershipMembersOf({c}, both) == Vector<uint128_t> {0xC1}, "wiped_clone_stands_for_none_of_two_members");
+        desired.machines = {cloneB, c};
+        suite.expect(mothershipBuildDesiredClusterReconcileRequest(stored, desired, live, request, changed, &failure) == false && request.removedMachines.empty() &&
+                         std::strstr(failure.c_str(), "0xa1, 0xb1") != nullptr,
+                     "one_address_for_two_members_is_refused");
+        desired.machines[0].uuid = 0xA1;
+        suite.expect(mothershipBuildDesiredClusterReconcileRequest(stored, desired, live, request, changed, &failure) && request.adoptedMachines.empty() && request.removedMachines.size() == 1 && request.removedMachines[0].uuid == 0xB1,
+                     "uuid_tells_which_of_two_members_stays");
+
+        // Both are confirmed gone, or only the one that is away.
+        MothershipProdigyClusterMachine goneA = a, goneB = cloneB;
+        goneA.uuid = 0xA1;
+        goneB.uuid = 0xB1;
+        Vector<MothershipProdigyClusterMachine> machines = stored.machines;
+        mothershipDropGoneMachines(machines, {goneA, goneB}, both);
+        suite.expect(machines.size() == 1 && text(machines[0]) == text(stored.machines[2]), "two_clones_that_are_gone_are_both_known");
+        machines = stored.machines;
+        mothershipDropGoneMachines(machines, {goneB}, both);
+        suite.expect(machines.size() == 2 && text(machines[0]) == "10.0.0.10 10.0.0.10" && text(machines[1]) == text(stored.machines[2]), "clone_that_is_gone_leaves_its_twin");
+
+        // Both moved, B to a new address. An address names two of them then.
+        const MothershipProdigyCluster away = removed;
+        live.machines[1] = member(0xB1, bAt("10.0.0.22", keyA));
+        machines = away.machines;
+        suite.expect(mothershipFollowMovedAdoptedMachines(machines, live, &away) == false && mothershipFollowMovedAdoptedMachines(machines, live, &away, true) && text(machines[0]) == "10.0.0.22 10.0.0.22" &&
+                         text(machines[1]) == "10.0.0.10 10.0.0.10",
+                     "clone_that_is_back_is_the_one_that_is_left");
+        machines = away.machines;
+        machines.push_back(bAt("10.0.0.23", keyA));
+        suite.expect(mothershipFollowMovedAdoptedMachines(machines, live, &away, true) == false, "two_unknown_clones_follow_nothing");
+        machines = stored.machines;
+        suite.expect(mothershipFollowMovedAdoptedMachines(machines, live, &stored) && text(machines[0]) == "10.0.0.10 10.0.0.10" && text(machines[1]) == "10.0.0.22 10.0.0.22", "two_moved_clones_are_both_followed");
+        failure.clear();
+        suite.expect(mothershipRefuseAddressOfTwoMembers({cloneB, c}, live, stored.topology, &failure) == false && std::strstr(failure.c_str(), "0xa1 has that address now, and 0xb1 had it") != nullptr,
+                     "address_that_names_another_clone_by_now_is_refused");
+        MothershipProdigyCluster now = stored;
+        now.machines = machines;
+        now.topology = live;
+        suite.expect(mothershipRefuseAddressOfTwoMembers({cloneB, c}, live, now.topology, &failure) && mothershipRefuseAddressOfTwoMembers({bAt("10.0.0.22", keyA), c}, live, stored.topology, &failure) &&
+                         mothershipRefuseAddressOfTwoMembers({bAt("10.0.0.21", keyA), c}, live, stored.topology, &failure),
+                     "address_that_names_one_clone_is_accepted");
+        desired.machines = {cloneB, c};
+        suite.expect(mothershipBuildDesiredClusterReconcileRequest(now, desired, live, request, changed, &failure) && request.removedMachines.size() == 1 && request.removedMachines[0].uuid == 0xB1, "clone_at_its_current_address_stays");
+      }
+
+      // B got a new host key and moved to the address on record for C, which is
+      // away. So the address of B's entry names two members.
+      {
+        const auto movedB = bAt("10.0.0.12", keyB), newB = bAt("10.0.0.12", newKeyB);
+        ClusterTopology live = {};
+        for (const bool awayFirst : {true, false})
+        {
+          live.machines = awayFirst ? Vector<ClusterMachine> {member(0xC1, c), member(0xB1, movedB)} : Vector<ClusterMachine> {member(0xB1, movedB), member(0xC1, c)};
+          suite.expect(mothershipMembersOf({newB, c}, live.machines) == Vector<uint128_t> {0xB1, 0xC1} && mothershipMembersOf({newB}, live.machines, {c}) == Vector<uint128_t> {0xB1} &&
+                           mothershipMembersOf({newB}, live.machines).empty() && mothershipMembersOf({newB}, {member(0xC1, c)}, {c}).empty(),
+                       "machine_with_a_new_host_key_is_the_member_that_is_left");
+          suite.expect(isGone(c, [&] { auto machine = c; machine.uuid = 0xC1; return machine; }(), live.machines, {newB, c}), "gone_machine_leaves_the_one_with_a_new_host_key");
+          suite.expect(isGone(newB, [&] { auto machine = movedB; machine.uuid = 0xB1; return machine; }(), live.machines, {newB, c}), "gone_machine_with_a_new_host_key_leaves_the_other");
+          suite.expect(isGone(newB, [&] { auto machine = c; machine.uuid = 0xC1; return machine; }(), live.machines, {newB}) == false, "machine_at_the_address_of_one_that_is_gone_stays");
+          desired.machines = {newB, c};
+          suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, live, request, changed, &failure) && changed == false, "both_members_with_one_recorded_address_are_wanted");
+          desired.machines = {newB};
+          failure.clear();
+          suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, live, request, changed, &failure) == false && std::strstr(failure.c_str(), "Add the uuid of the one that you mean") != nullptr,
+                       "member_that_is_not_declared_is_never_kept_in_silence");
+          desired.machines[0].uuid = 0xB1;
+          suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, live, request, changed, &failure) && request.adoptedMachines.empty() && request.removedMachines.size() == 1 && request.removedMachines[0].uuid == 0xC1 &&
+                           desired.machines[0].ssh.hostPublicKeyOpenSSH == newKeyB,
+                       "uuid_names_the_member_with_a_new_host_key");
+          desired.machines = {c};
+          suite.expect(mothershipBuildDesiredClusterReconcileRequest(local, desired, live, request, changed, &failure) && request.removedMachines.size() == 1 && request.removedMachines[0].uuid == 0xB1, "member_at_a_shared_address_is_removed");
+
+          // B moves on. Only the exclusive match tells which one its entry was.
+          MothershipProdigyCluster stored = local;
+          stored.machines = {newB, c};
+          stored.topology = live;
+          ClusterTopology moved = live;
+          moved.machines[awayFirst ? 1 : 0] = member(0xB1, bAt("10.0.0.20", keyB));
+          desired.machines = stored.machines;
+          (void)mothershipFollowMovedAdoptedMachines(desired.machines, moved, &stored);
+          suite.expect(text(desired.machines[0]) == "10.0.0.20 10.0.0.20" && text(desired.machines[1]) == "10.0.0.12 10.0.0.12", "machine_with_a_new_host_key_is_followed_from_a_shared_address");
+        }
+      }
+
+      // B has the host key and the address of C, which leaves.
+      {
+        auto rekeyed = bAt("10.0.0.12", keyC);
+        rekeyed.uuid = 0xB1;
+        auto leaving = c;
+        leaving.uuid = 0xC1;
+        const Vector<ClusterMachine> staying = {member(0xB1, bAt("10.0.0.12", keyB))};
+        const ClusterMachine *twin = mothershipMemberWithHostKeyOf(leaving, mothershipMembersUnderEveryKey({rekeyed}, staying));
+        suite.expect(twin != nullptr && twin->uuid == 0xB1, "leaving_machine_is_never_wiped_through_one_that_got_its_host_key");
+        suite.expect(mothershipMembersUnderEveryKey({a, b, c}, topology.machines).size() == topology.machines.size() && mothershipMembersUnderEveryKey({rekeyed}, {}).empty(), "members_keep_one_host_key_unless_another_is_declared");
+      }
+
+      // A clone that joined unrecorded is not the one that never became a member.
+      {
+        const auto cloneD = declare("10.0.0.16"_ctv, {"10.0.0.16"}, keyA), joined = declare("10.0.0.11"_ctv, {"10.0.0.11"}, keyA);
+        MothershipProdigyCluster stored = local;
+        stored.machines = {a, cloneD};
+        stored.topology.machines = {member(0xA1, a)};
+        ClusterTopology live = stored.topology;
+        live.machines.push_back(member(0xB1, joined));
+        for (const bool known : {false, true})
+        {
+          Vector<MothershipProdigyClusterMachine> machines = stored.machines;
+          suite.expect(mothershipFollowMovedAdoptedMachines(machines, live, &stored, true) == false && text(machines[1]) == "10.0.0.16 10.0.0.16", "clone_that_joined_unrecorded_takes_no_other_entry");
+          if (known == false) stored.topology = live;
+        }
+      }
+
+      const auto declaredAs = [&](const MothershipProdigyClusterMachine& machine, uint128_t uuid = 0) {
+        return member(uuid, machine);
+      };
+      const Vector<ClusterMachine>& known = clones.machines;
+      const auto cloneOfA = declare("10.0.0.11"_ctv, {"10.0.0.11"}, keyA);
+      suite.expect(mothershipAreDifferentMembers(declaredAs(cloneOfA), known, declaredAs(taken), known) && mothershipAreDifferentMembers(declaredAs(cloneOfA, 0xB1), known, declaredAs(taken), known),
+                   "clone_or_uuid_does_not_make_two_members_one");
+      suite.expect(mothershipAreDifferentMembers(declaredAs(cloneOfA), known, declaredAs(a), known) == false && mothershipAreDifferentMembers(declaredAs(taken, 0xC1), known, declaredAs(cloneOfA, 0xC1), known) == false &&
+                       mothershipAreDifferentMembers(declaredAs(taken), known, declaredAs(b), known) == false && mothershipAreDifferentMembers(declaredAs(taken), known, declaredAs(cloneOfA), {}) == false,
+                   "same_key_same_uuid_or_a_key_without_a_member_does_not_tell_machines_apart");
+    }
+    // Where Mothership looks for it when no recorded address answers.
+    Vector<ProdigyInterfaceAddress> held = {};
+    for (const auto& [interface, address] : std::initializer_list<std::pair<const char *, IPAddress>> {
+             {"lo0", IPAddress("fe80::1", true)}, {"en0", IPAddress("10.0.0.40", false)}, {"en0", IPAddress("fe80::40", true)}, {"awdl0", IPAddress("fe80::41", true)}})
+    {
+      ProdigyInterfaceAddress entry = {};
+      entry.interface.assign(interface);
+      entry.address = address;
+      entry.loopback = std::strcmp(interface, "lo0") == 0;
+      held.push_back(entry);
+    }
+    ClusterMachine reachable = topology.machines[0];
+    MachineNicHardwareProfile nic = {};
+    for (const IPAddress& address : {IPAddress("10.0.0.5", false), IPAddress("fe80::5", true)})
+    {
+      MachineNicSubnetHardwareProfile entry = {};
+      entry.address = address;
+      nic.subnets.push_back(entry);
+    }
+    reachable.hardware.network.nics.push_back(nic);
+    const auto linkLocal = [&](const String& address, uint16_t port, bool cloud) {
+      ClusterMachine machine = reachable;
+      machine.hasCloud = true; // an owned machine can have a schema too
+      machine.backing = cloud ? ClusterMachineBacking::cloud : ClusterMachineBacking::owned;
+      ClusterMachineSSH ssh = {};
+      ssh.address = address;
+      ssh.port = port;
+      Vector<String> addresses = {};
+      mothershipLinkLocalSSHAddresses(machine, ssh, held, addresses);
+      std::string out;
+      for (String& entry : addresses) out += std::string(entry.c_str()) + " ";
+      return out;
+    };
+    suite.expect(linkLocal("10.0.0.5"_ctv, 22, false) == "fe80::5%en0 ", "own_network_offers_a_link_local_ssh_address");
+    suite.expect(linkLocal("203.0.113.5"_ctv, 22, false).empty() && linkLocal("a.example"_ctv, 22, false).empty() && linkLocal("10.0.0.5"_ctv, 2222, false).empty() &&
+                     linkLocal("10.0.0.5"_ctv, 22, true).empty(),
+                 "machine_elsewhere_offers_no_link_local_ssh_address");
+
+    cluster.machines = {declare("10.0.0.7"_ctv, {"10.0.0.7"}, keyB)};
+    suite.expect(mothershipBuildDesiredClusterReconcileRequest(cluster, cluster, topology, request, changed, &failure) && request.adoptedMachines.size() == 1 && request.removedMachines.size() == 1,
+                 "machine_with_another_host_key_replaces_one");
+  }
+
+  {
+    // The registry of a cluster that includes "the local machine" moved.
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "old"_ctv;
+    cluster.clusterUUID = 0xC1;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::local;
+    cluster.includeLocalMachine = true;
+    cluster.machines.push_back(adoptedBrain);
+    ClusterMachine declared = {}, member = {}, found = {};
+    mothershipFillAdoptedClusterMachine(adoptedBrain, declared);
+    member.uuid = 0xD2;
+    member.isBrain = true;
+    prodigyAppendUniqueClusterMachineAddress(member.addresses.privateAddresses, "10.9.0.5"_ctv);
+    prodigyAppendUniqueClusterMachinePeerAddress(member.peerAddresses, ClusterMachinePeerAddress {"10.9.0.5"_ctv, 24});
+    cluster.topology.machines.push_back(declared);
+    cluster.topology.machines.push_back(member);
+    suite.expect(mothershipFindIncludedLocalMember(cluster, found) && found.uuid == 0xD2, "local_member_is_the_undeclared_one");
+
+    MothershipThisMachine here = {};
+    prodigyAppendUniqueClusterMachinePeerAddress(here.probe.peerAddresses, ClusterMachinePeerAddress {"10.9.0.6"_ctv, 24});
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here) == false, "local_member_not_a_machine_without_state");
+    here.hasState = true;
+    here.ownerClusterUUID = 0xC2;
+    here.probe.peerAddresses[0].address = "10.9.0.5"_ctv;
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here) == false, "local_member_not_a_machine_of_another_cluster_with_its_address");
+    here.ownerClusterUUID = 0xC1;
+    here.probe.peerAddresses[0].address = "10.9.0.6"_ctv;
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here), "local_member_after_its_address_changed");
+    here = {};
+    prodigyAppendUniqueClusterMachinePeerAddress(here.probe.peerAddresses, ClusterMachinePeerAddress {"10.9.0.5"_ctv, 24});
+    suite.expect(mothershipThisMachineIsLocalMember(cluster, here), "local_member_that_was_wiped_already");
+    {
+      Vector<ClusterMachine> members = cluster.topology.machines;
+      const uint32_t index = std::find_if(members.begin(), members.end(), [&](const ClusterMachine& member) { return member.sameIdentityAs(here.probe); }) - members.begin();
+      members[index].uuid = 0x77;
+      suite.expect(mothershipThisMachineAmongMembers(members, here) == 0x77, "local_member_is_known_by_its_uuid");
+      members.push_back(members[index]);
+      members.back().uuid = 0x78;
+      suite.expect(mothershipThisMachineAmongMembers(members, here) == 0 && mothershipThisMachineAmongMembers({}, here) == 0, "local_member_is_never_guessed");
+    }
+
+    String text = {};
+    mothershipDescribeAbsentLocalMember(cluster, found, text);
+    suite.expect(std::strstr(text.c_str(), "10.9.0.5") != nullptr && std::strstr(text.c_str(), "still has the cluster's keys and data") != nullptr, "local_member_is_named_with_its_address");
+
+    // From elsewhere the member can stay or leave, and is wiped like others.
+    MothershipProdigyCluster desired = cluster;
+    AddMachines built = {};
+    bool changed = true;
+    suite.expect(mothershipBuildDesiredClusterReconcileRequest(cluster, desired, cluster.topology, built, changed, &failure, &found, true) && changed == false,
+                 "local_member_stays_when_managed_from_elsewhere");
+    desired.includeLocalMachine = false;
+    suite.expect(mothershipBuildDesiredClusterReconcileRequest(cluster, desired, cluster.topology, built, changed, &failure, &found, true) &&
+                     built.removedMachines.size() == 1 && built.removedMachines[0].uuid == 0xD2,
+                 "local_member_leaves_when_managed_from_elsewhere");
   }
 
   {

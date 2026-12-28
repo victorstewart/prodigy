@@ -13,6 +13,9 @@
 #include <fstream>
 #include <string>
 
+#include <csignal>
+#include <sys/resource.h>
+
 // Unit coverage for the serial-upgrade release gate:
 //  - typed per-member rollout receipts and the serial contract validator;
 //  - live workload owners for overlap capacity and public baseline;
@@ -595,6 +598,7 @@ static void testReceiptAndGate(void)
 struct JournalScenario {
   String caseName = text("serial-normal");
   bool faultInjected = false;
+  bool faultSucceeded = true;
   const char *faultMode = "flap";
   uint32_t faultIndex = 2; // followerA
   int64_t faultStart = 0, faultEnd = 0;
@@ -615,6 +619,8 @@ struct JournalScenario {
   uint32_t staleExecutableMachine = 0; // final executable is still the source
   uint32_t unobservedMachine = 0;   // no baseline runtime for this machine
   bool baselineAfterDispatch = false;
+  uint64_t baselineDispatch = 71;   // the update that observed the baseline
+  bool repeatedBaseline = false;
   const char *containersBaseline = "0x10,0x11";
   const char *containersFinal = "0x10,0x11";
   bool unknownContinuityRecord = false;
@@ -632,6 +638,14 @@ struct JournalScenario {
   int64_t unreachableStart = 0, unreachableEnd = 0;
   int64_t masterGapStart = 0, masterGapEnd = 0;
   bool malformedMasterRecord = false;
+  // Observations whose result never reached the journal, by their time.
+  int64_t lostProbe = 0;
+  int64_t lostMasterSample = 0;
+  bool lostFault = false;
+  // Further results in the fault journal; each gets its start.
+  Vector<String> otherFaults = {};
+  // Text behind the last whole record of the probe journal.
+  const char *probeJournalTail = "";
   // The coordinator reports expectedFollowers=0 while workers transition and
   // its follower count only once the follower phase begins.
   bool followerCountAfterWorkers = false;
@@ -671,9 +685,9 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
   Vector<ProdigyUpgradeRolloutReport> reports = scenario.incarnations;
   if (reports.empty()) reports.push_back(serialReport(targetDigest, targetDigest, scenario.reportWorkers));
   ProdigyUpgradeQualificationJournals journals = {};
-  journals.update.snprintf<"update operationID=0x1234 targetBundleSHA256={} sourceBundleSHA256={} atMs=10000\n"_ctv>(
+  journals.update.snprintf<"update dispatch=71 operationID=0x1234 targetBundleSHA256={} sourceBundleSHA256={} atMs=10000\n"_ctv>(
       String(targetDigest), String(sourceDigest));
-  journals.update.snprintf_add<"update operationID=0x9999 targetBundleSHA256={} sourceBundleSHA256={} atMs=500\n"_ctv>(
+  journals.update.snprintf_add<"update dispatch=70 operationID=0x9999 targetBundleSHA256={} sourceBundleSHA256={} atMs=500\n"_ctv>(
       String(otherDigest), String(sourceDigest));
   // Receipts are observed one per 500ms from 10200ms; repeated polls repeat
   // every receipt seen so far.
@@ -732,39 +746,55 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
       if (scenario.faultInjected && at >= scenario.faultStart && at < scenario.faultEnd) success = false;
       for (const auto& failed : scenario.failedProbes)
         if (failed.first == index && failed.second == at) success = false;
-      journals.probes.snprintf_add<"probe atMs={itoa} address={} port=19090 success={itoa}\n"_ctv>(
-          uint64_t(at), String(publicEndpoint(index)), uint64_t(success ? 1 : 0));
+      const uint64_t id = uint64_t(at) * 10 + index;
+      journals.probes.snprintf_add<"start id={itoa} atMs={itoa}\n"_ctv>(id, uint64_t(at));
+      if (at == scenario.lostProbe) continue;
+      journals.probes.snprintf_add<"probe id={itoa} atMs={itoa} address={} port=19090 success={itoa}\n"_ctv>(
+          id, uint64_t(at), String(publicEndpoint(index)), uint64_t(success ? 1 : 0));
     }
   }
+  journals.probes.append(String(scenario.probeJournalTail));
   for (int64_t at = 10000; scenario.masterJournal && at <= completedAt; at += scenario.masterSampleStepMs)
   {
     if (scenario.masterGapStart != 0 && at > scenario.masterGapStart && at < scenario.masterGapEnd) continue;
     const bool reachable = !(scenario.unreachableStart != 0 && at >= scenario.unreachableStart && at <= scenario.unreachableEnd);
-    journals.master.snprintf_add<"master observedAtMs={itoa} reachable={itoa} coordinator={}\n"_ctv>(
-        uint64_t(at), uint64_t(reachable ? 1 : 0), String(reachable ? "0xa0" : "0x0"));
+    journals.master.snprintf_add<"start id={itoa} atMs={itoa}\n"_ctv>(uint64_t(at), uint64_t(at));
+    if (at == scenario.lostMasterSample) continue;
+    journals.master.snprintf_add<"master id={itoa} observedAtMs={itoa} reachable={itoa} coordinator={}\n"_ctv>(
+        uint64_t(at), uint64_t(at), uint64_t(reachable ? 1 : 0), String(reachable ? "0xa0" : "0x0"));
   }
-  if (scenario.malformedMasterRecord) journals.master.append("master observedAtMs=12000 reachable=1 coordinator=0x0\n"_ctv);
+  if (scenario.malformedMasterRecord) journals.master.append("start id=1 atMs=12000\nmaster id=1 observedAtMs=12000 reachable=1 coordinator=0x0\n"_ctv);
+  if (scenario.lostFault) journals.faults.append("start id=1 atMs=9000\n"_ctv);
   if (scenario.faultInjected)
-    journals.faults.snprintf_add<"fault mode={} indices={itoa} startMs={itoa} endMs={itoa} success=1\n"_ctv>(
-        String(scenario.faultMode), uint64_t(scenario.faultIndex), uint64_t(scenario.faultStart), uint64_t(scenario.faultEnd));
+    journals.faults.snprintf_add<"start id=2 atMs={itoa}\nfault id=2 mode={} indices={itoa} startMs={itoa} endMs={itoa} success={itoa}\n"_ctv>(
+        uint64_t(scenario.faultStart),
+        String(scenario.faultMode), uint64_t(scenario.faultIndex), uint64_t(scenario.faultStart), uint64_t(scenario.faultEnd),
+        uint64_t(scenario.faultSucceeded ? 1 : 0));
+
+  for (size_t index = 0; index < scenario.otherFaults.size(); ++index)
+    journals.faults.snprintf_add<"start id={itoa} atMs=9000\nfault id={itoa} {}\n"_ctv>(
+        uint64_t(10 + index), uint64_t(10 + index), scenario.otherFaults[index]);
 
   // Continuity baseline, journaled by Mothership before dispatch (10000ms).
-  // An older observation from a previous run must be superseded.
-  auto runtimeLine = [&](uint64_t at, uint32_t index, uint64_t pid, uint64_t net, const char *exe) {
-    journals.continuity.snprintf_add<"runtime observedAtMs={itoa} machine={itoa} pid={itoa} start={itoa} mnt={itoa} net={itoa} cgroup={itoa} exe={}\n"_ctv>(
-        at, uint64_t(index), pid, uint64_t(5000 + index), uint64_t(4026531840ull + index), net, uint64_t(4026531900ull + index),
+  // The observation of a previous update is no baseline.
+  auto runtimeLine = [&](uint64_t dispatch, uint64_t at, uint32_t index, uint64_t pid, uint64_t net, const char *exe) {
+    journals.continuity.snprintf_add<"runtime dispatch={itoa} observedAtMs={itoa} machine={itoa} pid={itoa} start={itoa} mnt={itoa} net={itoa} cgroup={itoa} exe={}\n"_ctv>(
+        dispatch, at, uint64_t(index), pid, uint64_t(5000 + index), uint64_t(4026531840ull + index), net, uint64_t(4026531900ull + index),
         String(exe));
   };
   const uint64_t baselineAt = scenario.baselineAfterDispatch ? 10001 : 9000;
   for (uint32_t index = 1; index <= scenario.machines; ++index)
   {
     if (index == scenario.unobservedMachine) continue;
-    runtimeLine(100, index, 99, 1, otherDigest);
-    runtimeLine(baselineAt, index, 100 + index, 4026532000ull + index, sourceExecutable);
+    runtimeLine(70, 100, index, 99, 1, otherDigest);
+    runtimeLine(scenario.baselineDispatch, baselineAt, index, 100 + index, 4026532000ull + index, sourceExecutable);
   }
-  journals.continuity.append("containers observedAtMs=100 set=0x99\n"_ctv);
-  journals.continuity.snprintf_add<"containers observedAtMs={itoa} set={}\n"_ctv>(baselineAt, String(scenario.containersBaseline));
-  if (scenario.unknownContinuityRecord) journals.continuity.append("process observedAtMs=9000 machine=1\n"_ctv);
+  if (scenario.repeatedBaseline)
+    runtimeLine(scenario.baselineDispatch, baselineAt, 1, 101, 4026532001ull, sourceExecutable);
+  journals.continuity.append("containers dispatch=70 observedAtMs=100 set=0x99\n"_ctv);
+  journals.continuity.snprintf_add<"containers dispatch={itoa} observedAtMs={itoa} set={}\n"_ctv>(
+      scenario.baselineDispatch, baselineAt, String(scenario.containersBaseline));
+  if (scenario.unknownContinuityRecord) journals.continuity.append("process dispatch=71 observedAtMs=9000 machine=1\n"_ctv);
 
   ProdigyUpgradeQualificationInput input = {};
   input.caseName = scenario.caseName;
@@ -981,6 +1011,16 @@ static int64_t firstFollowerReadyObservedAt(void)
   return 0;
 }
 
+// evaluateScenario has Mothership observe completion 2000ms after the transfer.
+static int64_t completionObservedAt(void)
+{
+  const ProdigyUpgradeRolloutReport report = serialReport();
+  for (size_t index = 0; index < report.receipts.size(); ++index)
+    if (report.receipts[index].kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued))
+      return 10200 + int64_t(index) * 500 + 2000;
+  return 0;
+}
+
 static void testEvaluator(void)
 {
   JournalScenario normal = {};
@@ -1001,6 +1041,13 @@ static void testEvaluator(void)
   gap.probeGapEnd = 16000;
   expect(!evaluateScenario(gap).pass, "a probe gap longer than the bound fails qualification");
 
+  JournalScenario stopped = normal;
+  stopped.probeGapStart = completionObservedAt() - 4000;
+  stopped.probeGapEnd = completionObservedAt() + 1;
+  verdict = evaluateScenario(stopped);
+  expect(!verdict.pass && verdict.failure == "probe stream has a gap during the rollout"_ctv,
+         "probes that stop before the rollout completes fail qualification");
+
   JournalScenario incomplete = normal;
   incomplete.completion = false;
   expect(!evaluateScenario(incomplete).pass, "a rollout Mothership never observed completing fails qualification");
@@ -1020,6 +1067,15 @@ static void testEvaluator(void)
   verdict = evaluateScenario(flap);
   expect(verdict.pass && verdict.faultExcusedFailures > 0 && verdict.probeFailures == 0,
          "follower link flap excuses public endpoint failures only during its outage");
+
+  JournalScenario failedFlap = flap;
+  failedFlap.faultSucceeded = false;
+  verdict = evaluateScenario(failedFlap);
+  expect(!verdict.pass && verdict.failure == "the test provider failed to inject the fault"_ctv,
+         "a fault the provider failed to inject does not qualify a fault case");
+  JournalScenario failedUnexpected = unexpectedFault;
+  failedUnexpected.faultSucceeded = false;
+  expect(!evaluateScenario(failedUnexpected).pass, "serial-normal rejects a failed fault too");
 
   JournalScenario collateral = flap;
   const int64_t afterRecovery = flap.faultEnd + 1000 - (flap.faultEnd + 1000) % 250;
@@ -1128,6 +1184,12 @@ static void testEvaluator(void)
   JournalScenario lateBaseline = normal;
   lateBaseline.baselineAfterDispatch = true;
   expect(!evaluateScenario(lateBaseline).pass, "continuity observed only after dispatch is not a baseline");
+  JournalScenario otherBaseline = normal;
+  otherBaseline.baselineDispatch = 72;
+  expect(!evaluateScenario(otherBaseline).pass, "continuity observed for another update is not a baseline, however recent");
+  JournalScenario repeatedBaseline = normal;
+  repeatedBaseline.repeatedBaseline = true;
+  expect(!evaluateScenario(repeatedBaseline).pass, "two baselines of one machine for one update are rejected");
   JournalScenario lostContainer = normal;
   lostContainer.containersFinal = "0x10";
   expect(!evaluateScenario(lostContainer).pass, "a container lost during the in-place upgrade fails qualification");
@@ -1237,13 +1299,122 @@ static void testEvaluator(void)
   malformedMaster.malformedMasterRecord = true;
   expect(!evaluateScenario(malformedMaster).pass, "a master sample claiming reachability without a coordinator fails closed");
 
+  // The disk refused a result, or its writer died: only the start is there.
   String buildFailure = {};
+  JournalScenario lostProbe = normal;
+  lostProbe.lostProbe = 12000;
+  expect(!evaluateScenario(lostProbe, &buildFailure).pass &&
+             buildFailure == "a probe during the rollout has no recorded result"_ctv,
+         "a probe whose result was lost during the rollout fails qualification");
+  lostProbe.lostProbe = 8000;
+  expect(evaluateScenario(lostProbe).pass, "a probe lost before the update says nothing about the rollout");
+  JournalScenario lostSample = normal;
+  lostSample.lostMasterSample = 12000;
+  expect(!evaluateScenario(lostSample, &buildFailure).pass &&
+             buildFailure == "a master sample since the update has no recorded result"_ctv,
+         "a master sample whose result was lost during the rollout fails qualification");
+  JournalScenario lostFault = normal;
+  lostFault.lostFault = true;
+  expect(!evaluateScenario(lostFault, &buildFailure).pass && buildFailure == "an injected fault has no recorded result"_ctv,
+         "a fault whose result was lost fails qualification");
+
+  // Faults other than the ones the cases name, armed before the dispatch.
+  JournalScenario armed = normal;
+  armed.otherFaults.push_back(text("mode=target-exec-failed indices=4 startMs=9000 endMs=open success=1"));
+  verdict = evaluateScenario(armed);
+  expect(!verdict.pass && verdict.failure == "serial-normal run contains an injected fault"_ctv,
+         "serial-normal rejects a fault that is still armed from before the dispatch");
+  armed.otherFaults[0] = text("mode=link indices=2 startMs=8000 endMs=9000 success=1");
+  expect(evaluateScenario(armed).pass, "a fault that ended before the dispatch does not concern the rollout");
+  armed.otherFaults[0] = text("mode=management-endpoint indices=- startMs=9000 endMs=10500 success=1");
+  verdict = evaluateScenario(armed);
+  expect(!verdict.pass && verdict.failure == "serial-normal run contains an injected fault"_ctv,
+         "serial-normal rejects a fault that names no machine");
+  JournalScenario armedFlap = flap;
+  armedFlap.otherFaults.push_back(text("mode=late-revocation indices=4 startMs=9000 endMs=open success=1"));
+  verdict = evaluateScenario(armedFlap);
+  expect(!verdict.pass && verdict.failure == "more than one fault was injected during the rollout"_ctv,
+         "a fault case accepts no fault beside the one it names");
+  armed.otherFaults[0] = text("mode=link indices=2 startMs=8000 endMs=closed success=1");
+  expect(!evaluateScenario(armed, &buildFailure).pass && buildFailure == "fault journal contains a malformed record"_ctv,
+         "a fault with an unreadable end is rejected");
+  JournalScenario partial = normal;
+  partial.probeJournalTail = "start id=7 atMs=12001\nprobe id=7 atMs=12001 address=198.18.0.1 port=19090 success=1";
+  expect(!evaluateScenario(partial, &buildFailure).pass &&
+             buildFailure == "a qualification journal ends in an incomplete record"_ctv,
+         "a last record without its end fails qualification");
+  partial.probeJournalTail = "start id=7 atMs=12001\nprobe id=7 atMs=12001 address=198.18.0.1 port=19090 success=1\n";
+  expect(evaluateScenario(partial).pass, "the same record with its end qualifies");
+  partial.probeJournalTail = "start id=7 atMs=12001\nstart id=8 atMs=12002\n"
+                             "probe id=7 atMs=12001 address=198.18.0.1 port=19090 succ"
+                             "probe id=8 atMs=12002 address=198.18.0.1 port=19090 success=1\n";
+  expect(!evaluateScenario(partial, &buildFailure).pass && buildFailure == "probe journal contains a malformed record"_ctv,
+         "a record behind part of another fails qualification");
+  partial.probeJournalTail = "probe id=7 atMs=12001 address=198.18.0.1 port=19090 success=1\n";
+  expect(!evaluateScenario(partial, &buildFailure).pass &&
+             buildFailure == "probe journal contains a result without its start"_ctv,
+         "a result without its start fails qualification");
+
   ProdigyUpgradeQualificationJournals tampered = {};
   tampered.update.assign("update operationID=0x1234 atMs=10000\n"_ctv);
   ProdigyUpgradeQualificationInput input = {};
   input.targetBundleSHA256 = text(targetDigest);
   expect(!prodigyBuildUpgradeQualificationInput(tampered, text("0x1234"), 0x99, input, buildFailure),
          "a malformed journal record fails closed instead of being skipped");
+}
+
+// The file size limit stands in for a full disk: the kernel takes the part of
+// the record that still fits and refuses the rest.
+static void testJournalWriter(void)
+{
+  namespace fs = std::filesystem;
+  std::string directory = (fs::temp_directory_path() / "prodigy-upgrade-journal-XXXXXX").string();
+  if (::mkdtemp(directory.data()) == nullptr)
+  {
+    expect(false, "journal writer fixture created");
+    return;
+  }
+  const std::string file = directory + "/probes.log";
+  const String path(file.c_str());
+  auto content = [&] {
+    std::ifstream stream(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(stream), {});
+  };
+  String failure = {};
+  expect(prodigyAppendUpgradeQualificationJournal(path, "start id=1 atMs=5"_ctv, failure) &&
+             prodigyAppendUpgradeQualificationJournal(path, "probe id=1"_ctv, failure) &&
+             content() == "start id=1 atMs=5\nprobe id=1\n",
+         "journal records are appended as whole lines");
+
+  auto appendWithLimit = [&](uint64_t bytes, const String& line) {
+    struct rlimit before = {}, limited = {};
+    if (::getrlimit(RLIMIT_FSIZE, &before) != 0) return true;
+    auto previous = std::signal(SIGXFSZ, SIG_IGN);
+    limited = before;
+    limited.rlim_cur = rlim_t(bytes);
+    const bool set = ::setrlimit(RLIMIT_FSIZE, &limited) == 0;
+    const bool appended = prodigyAppendUpgradeQualificationJournal(path, line, failure);
+    (void)::setrlimit(RLIMIT_FSIZE, &before);
+    std::signal(SIGXFSZ, previous);
+    return !set || appended;
+  };
+  const std::string whole = content();
+#if defined(__APPLE__)
+  // Darwin checks the limit against the descriptor's offset, which is 0 here,
+  // not against the end of the file it appends to.
+  const uint64_t full = 0;
+#else
+  const uint64_t full = whole.size();
+#endif
+  expect(!appendWithLimit(full, "start id=2 atMs=6"_ctv) && failure.size() > 0 && content() == whole,
+         "a record that a full disk refuses is reported");
+  expect(!appendWithLimit(full + 5, "start id=2 atMs=6"_ctv) && failure.size() > 0 && content() == whole + "start",
+         "a record that a full disk takes only in part is reported");
+  expect(!prodigyAppendUpgradeQualificationJournal(path, "start id=3 atMs=7"_ctv, failure) &&
+             failure == "the journal ends in an incomplete record"_ctv && content() == whole + "start",
+         "nothing is written behind an incomplete record");
+  std::error_code ignored;
+  fs::remove_all(directory, ignored);
 }
 
 int main(void)
@@ -1256,6 +1427,7 @@ int main(void)
   testMixedVersionAdmissionObservation();
   testReceiptAndGate();
   testEvaluator();
+  testJournalWriter();
   if (failures != 0)
   {
     std::fprintf(stderr, "prodigy_upgrade_release_gate_unit failed=%d\n", failures);

@@ -246,6 +246,18 @@ static void testGcpDeletionsUseLiveTTL(TestSuite& suite)
    address.ttl = 300;
    suite.expect(run(unchanged, Op::upsert, address, credential, failure) && unchanged.requests.size() == 1,
                 "dns_provider_gcp_matching_ttl_skips_write");
+
+   // Cloud DNS refuses a name without the trailing dot, which a binding may
+   // leave out.
+   address.name = "api.example.com"_ctv;
+   RecordingHTTPProvider<GcpCloudDNSProvider> relative = {};
+   relative.responses.push_back("{\"rrsets\":[]}"_ctv);
+   relative.responses.push_back("{\"id\":\"change-3\"}"_ctv);
+   const bool added = run(relative, Op::upsert, address, credential, failure);
+   suite.expect(added && relative.requests.size() == 2 &&
+                    contains(relative.requests[0].url, "/rrsets?name=api.example.com.&type=A") &&
+                    contains(relative.requests[1].body, "\"additions\":[{\"name\":\"api.example.com.\",\"type\":\"A\","),
+                "dns_provider_gcp_qualifies_a_name_without_trailing_dot");
 }
 
 static void testZoneAndBearerChecks(TestSuite& suite)

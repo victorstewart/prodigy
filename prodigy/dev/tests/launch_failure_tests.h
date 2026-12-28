@@ -559,7 +559,7 @@ static void testBrainBoundsUnconfirmedContainerLaunch(TestSuite& suite)
   String frame = {};
   brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::containerLaunched, task->uuid));
   suite.expect(task->launchConfirmationDeadlineMs == 0, "launch_deadline_cleared_by_neuron_confirmation");
-  brain.expireUnconfirmedContainerLaunches(Time::now<TimeResolution::ms>() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs) + 1);
+  brain.expireUnconfirmedContainerLaunches(Time::msSinceBoot() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs) + 1);
   suite.expect(brain.masterAuthorityRuntimeState.taskExecutions.at(executionID).state == TaskExecutionState::running &&
                    framesOf(NeuronTopic::killContainer, task->uuid) == 0,
                "confirmed_launch_is_never_expired");
@@ -567,6 +567,9 @@ static void testBrainBoundsUnconfirmedContainerLaunch(TestSuite& suite)
   // Unconfirmed: nothing before the deadline, a named failure at it.
   brain.requestContainerLaunchConfirmation(task);
   const int64_t deadline = task->launchConfirmationDeadlineMs;
+  // The wall clock can be stepped while a launch is in progress.
+  suite.expect(deadline <= Time::msSinceBoot() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs),
+               "launch_deadline_does_not_follow_the_wall_clock");
   brain.expireUnconfirmedContainerLaunches(deadline - 1);
   suite.expect(brain.masterAuthorityRuntimeState.taskExecutions.at(executionID).state == TaskExecutionState::running,
                "unconfirmed_launch_waits_for_its_deadline");
@@ -576,6 +579,8 @@ static void testBrainBoundsUnconfirmedContainerLaunch(TestSuite& suite)
                    record.finalAttempt.termination.kind == TaskTerminationKind::startupFailed &&
                    launchFailureTextContains(record.finalAttempt.termination.summary, "not confirmed by its neuron"),
                "unconfirmed_task_launch_becomes_named_failed_attempt");
+  suite.expect(std::abs(record.finalAttempt.termination.observedAtMs - Time::now<TimeResolution::ms>()) < 60'000,
+               "unconfirmed_task_launch_is_reported_with_the_wall_clock");
   suite.expect(framesOf(NeuronTopic::killContainer, task->uuid) == 1 && task->launchConfirmationExpired,
                "unconfirmed_launch_is_killed_on_its_neuron");
   // The kill echo must not tear down the view while the terminal commit runs.

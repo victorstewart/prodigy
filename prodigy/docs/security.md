@@ -27,16 +27,43 @@ After bootstrap, runtime machines should rely on provider-native identity where 
 
 ### Keep keys and credentials in 1Password
 
-Mothership's registry holds each cluster's SSH keys, management keys and provider credentials. Losing it means losing control of the cluster. Mothership can keep a copy of each one in a 1Password vault:
+Mothership's registry holds each cluster's SSH keys, management keys and provider credentials. Losing it means losing control of the cluster. Mothership keeps a copy of what cannot be regained in a vault. 1Password is the only one supported for now:
 
 1. Install the 1Password CLI (`op`) and turn on **Settings > Developer > Integrate with 1Password CLI** in the 1Password app.
 2. Run `mothership configureSecretStore Prodigy`. It creates the vault if the account has none by that name and copies everything.
 
-Later commands copy what they change. If 1Password is locked or unreachable, the command still succeeds and warns on standard error; `syncSecretStore` finishes the copy. Removing a cluster or provider credential also deletes its item. Test clusters are never copied.
+Without a vault, Mothership still works. It warns on standard error when you create a cluster, change something or print a cluster report.
 
-On another Mac, run `configureSecretStore` with the same vault and then `restoreSecretStore`. Share the vault with a person to let them manage the same clusters. If two Motherships change the same record, the second copy is refused. Take the stored one with `restoreSecretStore <clusterUUID> --replace`, or overwrite it with `syncSecretStore --replace <clusterUUID>`.
+Later commands copy what they change. If 1Password is locked or unreachable, the command still succeeds and names the records that are not copied. `syncSecretStore` finishes the copy. `printClusters` and `clusterReport` end with a line for programs: `secretStore=missing`, `current`, `behind` or `notNeeded`, and the uncopied items. Removing a record also deletes its item. Test clusters are never copied.
 
-The copy holds the cluster record, not upgrade history or delegated IPv6 origins. Secrets are passed to `op` on standard input, never as arguments.
+A record of more than 1 MiB, such as an unfinished recovery of a cluster with many containers, continues in further items named "part 2 of 3" and so on. Mothership writes and deletes them with the first one. It cannot copy a record of more than 64 MiB. It then warns with the record's size, as for a vault that it cannot reach: before the first step that cannot be undone if the record is that large by then, and otherwise with the next copy.
+
+The vault holds:
+
+| Item | What it holds |
+| --- | --- |
+| `cluster/<clusterUUID>` | The cluster record with its SSH and management keys, and a removal that was started |
+| `credential/<name>` | A provider credential |
+| `acme-account/<name>` | An ACME account's contact |
+| `fleet/ipv6-pool` | The fleet's public IPv6 prefix |
+| `origin/<clusterUUID>` | A delegated public IPv6 origin |
+| `cleanup/<clusterUUID>`, `recovery/<clusterUUID>`, `reseed/<clusterUUID>` | Unfinished work on the cluster's machines, a runtime recovery, or stateful reseeds |
+
+It does not hold upgrade history or records of virtual machines on the lost machine. It also cannot hold a credential that only refers to a login or a file, such as `gcloud`, `az`, `aws` or an external account file. Mothership names such a credential when it is stored and copied. Set it up again on a new machine, or use a credential with static material.
+
+#### Move to another machine
+
+Run `mothership attachSecretStore Prodigy` on the new machine. It restores every cluster and credential from the vault and says which clusters answer. Share the vault with a person to let them manage the same clusters.
+
+If two Motherships change the same record, the second copy is refused. Take the stored one with `restoreSecretStore <clusterUUID> --replace`, or overwrite it with `syncSecretStore --replace <clusterUUID>`.
+
+Only one machine may run an unfinished operation. After a restore, the command that would continue it stops and names the machine that started it and when. Make sure that it no longer runs there, then repeat the command with `--resume-restored` as its last argument. If the first machine is still in use, it stops at its next attempt. Drop its record of work that ended elsewhere with `restoreSecretStore <item> --replace`.
+
+An operation is copied before its first step that cannot be undone. Mothership waits for the vault for at most 20 seconds and then goes on with a warning.
+
+A newer Mothership can store items that an older one does not know. The older one names them and restores the rest.
+
+Secrets are passed to `op` on standard input, never as arguments.
 
 ## Application credentials
 
