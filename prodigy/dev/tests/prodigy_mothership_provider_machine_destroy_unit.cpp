@@ -85,11 +85,12 @@ public:
   }
 
   void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
-                              const Vector<String>& skipCloudIDs = {}) override
+                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override
   {
     (void)coro;
     destroyedClusterUUID = clusterUUID;
     clusterSkipCloudIDs = skipCloudIDs;
+    if (foundMachine && destroyedClusterCount) *foundMachine = true;
     destroyed = destroyedClusterCount;
     error = clusterDestroyFailure;
     co_return;

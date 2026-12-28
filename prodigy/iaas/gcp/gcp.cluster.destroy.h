@@ -831,7 +831,7 @@ public:
            const String& clusterUUID,
            uint32_t& destroyed,
            String& failure,
-           Vector<String> skipCloudIDs = {})
+           Vector<String> skipCloudIDs = {}, bool *foundMachine = nullptr)
   {
     String clusterLabel;
     clusterLabel.assign(clusterUUID);
@@ -890,6 +890,7 @@ public:
       co_return;
     }
 
+    if (foundMachine) *foundMachine = true;
     bool deletePhaseStarted = false;
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           mutate(coro, clusterLabel, targets, deletePhaseStarted, failure);

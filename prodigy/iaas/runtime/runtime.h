@@ -648,7 +648,7 @@ public:
   }
 
   void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
-                              const Vector<String>& skipCloudIDs = {}) override
+                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override
   {
     if (coro == nullptr)
     {
@@ -659,7 +659,7 @@ public:
     BrainIaaS *delegate = activeDelegate();
     DelegatedOperation operation(*this, delegate);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error, skipCloudIDs);
+          delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error, skipCloudIDs, foundMachine);
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);

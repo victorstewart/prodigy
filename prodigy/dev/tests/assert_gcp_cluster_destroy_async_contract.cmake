@@ -12,7 +12,7 @@ file(READ "${PRODIGY_ROOT}/prodigy/mothership/mothership.gcp.host.operations.h" 
 file(READ "${PRODIGY_ROOT}/prodigy/mothership/mothership.cpp" mothership_source)
 
 foreach(required
-      "destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,\n                                      const Vector<String>& skipCloudIDs = {})")
+      "destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,\n                                      const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr)")
    string(FIND "${iaas_source}" "${required}" found)
    if(found EQUAL -1)
       message(FATAL_ERROR "async copied-identity cluster-destroy provider contract missing: ${required}")
@@ -34,9 +34,9 @@ endforeach()
 # it afterwards, so a provider reconfiguration staged meanwhile applies only once
 # the delegate has no active control operations.
 require_cpp_method_steps(runtime_source
-   "  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,\n                              const Vector<String>& skipCloudIDs = {}) override"
+   "  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,\n                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override"
    "DelegatedOperation operation(*this, delegate);"
-   "delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error, skipCloudIDs);"
+   "delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error, skipCloudIDs, foundMachine);"
    "co_await coro->suspendAtIndex(suspendIndex);"
    "operation.complete();")
 
@@ -45,7 +45,7 @@ require_cpp_method_steps(gcp_source "  void destroyClusterMachines("
    "prodigyOwnSweepExclusions(skipCloudIDs)"
    "co_await coro->suspendAtIndex(suspendIndex);"
    "GcpClusterDestroyTransaction transaction"
-   "transaction.run(coro, targetClusterUUID, destroyed, failure, std::move(skipped));")
+   "transaction.run(coro, targetClusterUUID, destroyed, failure, std::move(skipped), foundMachine);")
 
 foreach(required
       "#include <prodigy/iaas/gcp/gcp.cluster.destroy.h>"

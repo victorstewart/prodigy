@@ -485,6 +485,20 @@ public:
     return true;
   }
 
+  MothershipProdigyCluster purchaseRecord = {};
+  bool failPurchaseRecord = false;
+
+  bool recordSeedPurchase(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
+  {
+    if (failPurchaseRecord || createSeedCalls)
+    {
+      if (failure) failure->assign("purchase record failed"_ctv);
+      return false;
+    }
+    purchaseRecord = mothershipUnfinishedCreationRecord(cluster);
+    return true;
+  }
+
   Vector<MothershipProdigyCluster> recordedCreations = {};
   bool recordedBeforeBootstrap = false;
   bool failRecordCreatedSeed = false;
@@ -3144,6 +3158,16 @@ int main(void)
       hooks.createdSeedMachine = seed;
       hooks.failBootstrapRemoteSeed = true;
       (void)mothershipStandUpCluster(killed, &credential, hooks, nullptr, &failure);
+      suite.expect(hooks.createSeedCalls == 1 && hooks.purchaseRecord.clusterUUID == cluster.clusterUUID &&
+                       hooks.purchaseRecord.topology.machines.empty() && !hooks.purchaseRecord.lastRefreshFailure.empty(),
+                   "create_records_the_open_purchase_before_buying");
+      MothershipProdigyCluster blocked = cluster;
+      FakeClusterCreateHooks unavailable;
+      unavailable.createdSeedMachine = seed;
+      unavailable.failPurchaseRecord = true;
+      suite.expect(!mothershipStandUpCluster(blocked, &credential, unavailable, nullptr, &failure) &&
+                       failure == "purchase record failed"_ctv && !unavailable.createSeedCalls && !unavailable.remoteBootstrapCalls,
+                   "create_cannot_buy_without_a_purchase_record");
       const bool recorded = hooks.recordedCreations.size() == 1 && hooks.recordedBeforeBootstrap;
       suite.expect(recorded, "create_records_the_created_seed_before_its_bootstrap");
       if (recorded)

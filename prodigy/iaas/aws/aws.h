@@ -4171,7 +4171,7 @@ private:
   }
 
   ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro, const String& requestedClusterUUID, uint32_t& destroyed, String& error,
-                                                     const Vector<String>& exclusions)
+                                                     const Vector<String>& exclusions, bool *foundMachine)
   {
     String clusterUUID;
     clusterUUID.assign(requestedClusterUUID);
@@ -4225,6 +4225,7 @@ private:
             prodigyCloudIDSkipped(skipCloudIDs, std::string_view(reinterpret_cast<const char *>(id.data()), id.size())) ||
             refused.contains(id))
           continue;
+        if (foundMachine) *foundMachine = true;
         pending = true;
         if (poll == 0 && instance.termination == AwsInventoryIdentity::Termination::none)
           cloudIDs.push_back(id);
@@ -4282,9 +4283,9 @@ private:
 public:
 
   void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
-                              const Vector<String>& skipCloudIDs = {}) override
+                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override
   {
-    if (!co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs) && error.empty())
+    if (!co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs, foundMachine) && error.empty())
       error.assign("aws cluster termination failed"_ctv);
   }
 

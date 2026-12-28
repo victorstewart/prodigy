@@ -11136,7 +11136,7 @@ private:
   }
 
   bool destroyCloudClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& createdMachines,
-                                   bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyedCloudMachines, String& failure)
+                                   bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyedCloudMachines, String& failure, bool *foundMachine = nullptr)
   {
     failure.clear();
     destroyedCloudMachines = 0;
@@ -11187,7 +11187,7 @@ private:
       return true;
     }
     uint32_t sweptCloudMachines = 0;
-    if (sweepProviderClusterMachines(cluster.clusterUUID, credential, runtimeEnvironment, skipCloudIDs, sweptCloudMachines, failure) == false)
+    if (sweepProviderClusterMachines(cluster.clusterUUID, credential, runtimeEnvironment, skipCloudIDs, sweptCloudMachines, failure, foundMachine) == false)
     {
       return false;
     }
@@ -11208,7 +11208,7 @@ private:
 
   bool sweepProviderClusterMachines(uint128_t clusterUUIDValue, const MothershipProviderCredential& credential,
                                     const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, const Vector<String>& skipCloudIDs,
-                                    uint32_t& destroyed, String& failure)
+                                    uint32_t& destroyed, String& failure, bool *foundMachine = nullptr)
   {
     destroyed = 0;
     failure.clear();
@@ -11221,7 +11221,7 @@ private:
     clusterUUID.assignItoh(clusterUUIDValue);
     return mothershipRunProviderClusterSweepJob(
         hostRuntime, credential, runtimeEnvironment, clusterUUID, destroyed, failure,
-        MultiCurlClient::Clock::now() + mothershipMachineDestroyTimeout(runtimeEnvironment.kind), skipCloudIDs);
+        MultiCurlClient::Clock::now() + mothershipMachineDestroyTimeout(runtimeEnvironment.kind), skipCloudIDs, foundMachine);
   }
 
   bool clearReleasedAdoptedVultrMachineTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String& failure)
@@ -11593,10 +11593,10 @@ private:
     }
 
     bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines,
-                                     bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr) override
+                                     bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr, bool *foundMachine = nullptr) override
     {
       String localFailure = {};
-      bool ok = mothership->destroyCloudClusterMachines(cluster, machines, sweepClusterTag, skipCloudIDs, destroyed, localFailure);
+      bool ok = mothership->destroyCloudClusterMachines(cluster, machines, sweepClusterTag, skipCloudIDs, destroyed, localFailure, foundMachine);
       if (failure != nullptr)
       {
         *failure = localFailure;
@@ -13676,6 +13676,11 @@ private:
       }
       if (failure) failure->clear();
       return true;
+    }
+
+    bool recordSeedPurchase(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
+    {
+      return recordCreatedSeed(cluster, failure);
     }
 
     bool recordCreatedSeed(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
@@ -31428,7 +31433,17 @@ LOCAL_RUNTIME
       bool exists = false;
       if (clusterRegistry.clusterExists(request.name, exists, &failure) == false || exists)
       {
-        if (exists) failure.assign("cluster already exists"_ctv);
+        if (exists)
+        {
+          failure.assign("cluster already exists"_ctv);
+          MothershipProdigyCluster existing = {};
+          if (clusterRegistry.getClusterByIdentity(request.name, existing) && mothershipSeedPurchaseOpen(existing))
+          {
+            String tag = {};
+            tag.assignItoh(existing.clusterUUID);
+            failure.snprintf<"cluster already exists with an open seed purchase. Run removeCluster {} before creating it again"_ctv>(tag);
+          }
+        }
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }
@@ -32719,7 +32734,8 @@ LOCAL_RUNTIME
     }
 
     uint128_t localMember = 0;
-    readMemberAddressesBeforeRemoval(cluster);
+    const bool openPurchase = mothershipSeedPurchaseOpen(cluster);
+    if (!openPurchase) readMemberAddressesBeforeRemoval(cluster);
     if ((cluster.deploymentMode == MothershipClusterDeploymentMode::local && !settleAbsentLocalMember(cluster, localMember, failure)) ||
         (mothershipClusterListsItsMachines(cluster) && !dropConfirmedGoneMachines(cluster, failure)))
     {
@@ -32733,6 +32749,8 @@ LOCAL_RUNTIME
     if (summary.stoppedLocalMachine == false) localMember = 0;
     String clusterTag = {};
     clusterTag.assignItoh(cluster.clusterUUID);
+    if (!summary.openPurchaseWarning.empty())
+      basics_log("removeCluster warning: %s\n", summary.openPurchaseWarning.c_str());
     if (summary.removedWithoutBrains)
     {
       basics_log("removeCluster warning: no Brain answered to freeze purchases or list its machines (%s); only the machines this registry records are destroyed. Machines a Brain bought, elastic addresses the cluster registered, and the cluster's provider network, may remain: check the provider for resources tagged with cluster %s\n",
@@ -32785,7 +32803,7 @@ LOCAL_RUNTIME
       basics_log("removeCluster liveTopologyRead=0 identity=%s failure=%s\n", name.c_str(), summary.liveTopologyFailure.c_str());
     }
 
-    if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure, {}, localMember))
+    if (!openPurchase && !finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure, {}, localMember))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n",
                  name.c_str(), failure.c_str());

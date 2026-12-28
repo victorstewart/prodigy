@@ -95,6 +95,7 @@ public:
   // Set when an adopted machine's tag cannot be cleared, so only exact
   // deletion of the frozen roster was authorized.
   bool sweepUnavailable = false;
+  String openPurchaseWarning = {};
   // Set when no Brain froze purchases or reported its machines, and the
   // registry's own machines were destroyed instead: machines a Brain bought
   // after the registry's last snapshot may remain. freezeFailure says why.
@@ -128,7 +129,7 @@ public:
   virtual bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   // Exact deletion precedes any authorized tag sweep. Exclusions apply only to the sweep.
   virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines,
-                                           bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr) = 0;
+                                           bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr, bool *foundMachine = nullptr) = 0;
   // Waits between two tag sweeps, so a purchase accepted before the Brains
   // stopped is listed by the provider before the next sweep.
   virtual void waitBeforeNextSweep(uint32_t milliseconds) = 0;
@@ -1406,6 +1407,85 @@ static inline bool mothershipFrozenRemovalIDs(const FreezeProvisioning& report,
   return true;
 }
 
+static inline bool mothershipSweepClusterMachines(const MothershipProdigyCluster& cluster, MothershipClusterRemoveHooks& hooks,
+                                                  const Vector<ClusterMachine>& createdCloudMachines, const Vector<String>& releasedCloudIDs,
+                                                  MothershipClusterRemoveSummary& summary, String *failure, bool *foundMachine = nullptr)
+{
+  constexpr uint32_t maximumCleanupSweeps = 6;
+  constexpr uint32_t emptySweepsToConverge = 2;
+  uint32_t emptySweeps = 0;
+  for (uint32_t round = 0; round < maximumCleanupSweeps; ++round)
+  {
+    if (round > 0)
+    {
+      hooks.waitBeforeNextSweep(mothershipRemovalSweepQuietMs);
+    }
+    uint32_t destroyed = 0;
+    if (hooks.destroyCreatedCloudMachines(cluster, round == 0 ? createdCloudMachines : Vector<ClusterMachine>(),
+                                          true, releasedCloudIDs, destroyed, failure, foundMachine) == false)
+    {
+      return false;
+    }
+    const uint32_t named = round == 0 ? uint32_t(createdCloudMachines.size()) : 0u;
+    summary.destroyedCreatedCloudMachines += destroyed;
+    summary.cleanupSweeps += 1;
+    summary.lastSweepDestroyed = destroyed > named ? destroyed - named : 0u;
+    emptySweeps = destroyed <= named ? emptySweeps + 1 : 0u;
+    if (emptySweeps == emptySweepsToConverge)
+    {
+      summary.convergedBySweep = true;
+      return true;
+    }
+  }
+
+  if (failure)
+  {
+    failure->snprintf<"cluster machines were still being bought after {itoa} cleanup sweeps; the last found {itoa}"_ctv>(
+        uint64_t(summary.cleanupSweeps), uint64_t(summary.lastSweepDestroyed));
+  }
+  return false;
+}
+
+static inline bool mothershipSeedPurchaseOpen(const MothershipProdigyCluster& cluster)
+{
+  return cluster.deploymentMode == MothershipClusterDeploymentMode::remote && !mothershipClusterHasNoProvider(cluster) &&
+         cluster.clusterUUID && !cluster.environmentConfigured && !cluster.removalCommitted &&
+         cluster.topology.machines.empty() && !cluster.lastRefreshFailure.empty() &&
+         std::none_of(cluster.machines.begin(), cluster.machines.end(), [](const auto& machine) { return machine.isBrain; });
+}
+
+static inline bool mothershipRemoveOpenSeedPurchase(const MothershipProdigyCluster& cluster, MothershipClusterRemoveHooks& hooks,
+                                                    MothershipClusterRemoveSummary& summary, bool brainsUnreachable, String *failure)
+{
+  Vector<String> excluded;
+  for (const auto& machine : cluster.machines)
+    if (machine.source == MothershipClusterMachineSource::adopted && !machine.cloud.cloudID.empty())
+      excluded.push_back(machine.cloud.cloudID);
+
+  String tag = {}, error = {};
+  tag.assignItoh(cluster.clusterUUID);
+  bool foundMachine = false;
+  const bool swept = mothershipSweepClusterMachines(cluster, hooks, {}, excluded, summary, &error, &foundMachine);
+  if (swept && summary.destroyedCreatedCloudMachines) return true;
+  if (!swept && (foundMachine || summary.destroyedCreatedCloudMachines))
+  {
+    if (failure) failure->snprintf<"seed cleanup failed for tag {}, keeping the cluster record ({})"_ctv>(tag, error);
+    return false;
+  }
+
+  // Even two empty inventories cannot rule out a purchase still in flight.
+  String reason = {};
+  if (swept) reason.snprintf<"no machine found with cluster tag {}"_ctv>(tag);
+  else reason.snprintf<"could not list machines with cluster tag {} ({})"_ctv>(tag, error);
+  if (!brainsUnreachable)
+  {
+    if (failure) failure->snprintf<"{}, keeping the cluster record. Check the tag at the provider before running removeCluster {} --brains-unreachable"_ctv>(reason, tag);
+    return false;
+  }
+  summary.openPurchaseWarning.snprintf<"{}. A purchased machine may remain and incur charges"_ctv>(reason);
+  return true;
+}
+
 // brainsUnreachable is the operator's explicit statement that the cluster's
 // Brains cannot answer. Without it a refused or unanswered freeze, or an
 // unread live topology, fails removal, except when resuming after a completed
@@ -1455,6 +1535,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     if (failure) failure->assign("committed removal has inconsistent provider or adoption state"_ctv);
     return false;
   }
+  if (mothershipSeedPurchaseOpen(cluster))
+    return mothershipRemoveOpenSeedPurchase(cluster, hooks, summary, brainsUnreachable, failure);
+
   // A committed removal proved this before its checkpoint, and nothing can
   // adopt a machine into a cluster whose removal is committed.
   if (remote && sweepableCluster && !cluster.removalCommitted)
@@ -1828,37 +1911,6 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   // destroy or an empty sweep returning proves nothing on its own: on AWS a
   // destroyed machine is not listed once it is shutting-down.  A cluster
   // still growing after the last round fails removal and stays registered.
-  constexpr uint32_t maximumCleanupSweeps = 6;
-  constexpr uint32_t emptySweepsToConverge = 2;
-  uint32_t emptySweeps = 0;
-  for (uint32_t round = 0; round < maximumCleanupSweeps; ++round)
-  {
-    if (round > 0)
-    {
-      hooks.waitBeforeNextSweep(mothershipRemovalSweepQuietMs);
-    }
-    uint32_t destroyed = 0;
-    if (hooks.destroyCreatedCloudMachines(cluster, round == 0 ? createdCloudMachines : Vector<ClusterMachine>(),
-                                          true, releasedCloudIDs, destroyed, failure) == false)
-    {
-      return false;
-    }
-    const uint32_t named = round == 0 ? uint32_t(createdCloudMachines.size()) : 0u;
-    summary.destroyedCreatedCloudMachines += destroyed;
-    summary.cleanupSweeps += 1;
-    summary.lastSweepDestroyed = destroyed > named ? destroyed - named : 0u;
-    emptySweeps = destroyed <= named ? emptySweeps + 1 : 0u;
-    if (emptySweeps == emptySweepsToConverge)
-    {
-      summary.convergedBySweep = true;
-      return releaseElasticPrefixes();
-    }
-  }
-
-  if (failure)
-  {
-    failure->snprintf<"cluster machines were still being bought after {itoa} cleanup sweeps; the last found {itoa}"_ctv>(
-        uint64_t(summary.cleanupSweeps), uint64_t(summary.lastSweepDestroyed));
-  }
-  return false;
+  return mothershipSweepClusterMachines(cluster, hooks, createdCloudMachines, releasedCloudIDs, summary, failure) &&
+         releaseElasticPrefixes();
 }
