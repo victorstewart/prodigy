@@ -498,9 +498,10 @@ static void testStoredPlanSections(TestSuite& suite)
   combined.networkAccess = ContainerNetworkAccess::declaredOnly;
   combined.fleet.scope = DeploymentFleetScope::named;
   combined.fleet.tags.push_back(3);
-  combined.machineTypes.allowed.push_back("type-a"_ctv);
-  combined.machineTypes.allowed.push_back("type-b"_ctv);
-  combined.machineTypes.preferred.push_back("type-a"_ctv);
+  // The reader reuses these strings. Give it writable storage.
+  combined.machineTypes.allowed.emplace_back().assign("type-a"_ctv);
+  combined.machineTypes.allowed.emplace_back().assign("type-b"_ctv);
+  combined.machineTypes.preferred.emplace_back().assign("type-a"_ctv);
   auto compatible = [&](DeploymentPlan plan) {
     StoredPlanSections reference{{plan}}, decoded = {};
     DeploymentPlan restored = combined; // Reading either old layout must clear the other section.
