@@ -276,6 +276,20 @@ The final replication program exited 0 with three Neuron wormhole checks skipped
 SKIP: neuron wormhole checks refused (running in the host network namespace); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them
 ```
 
+### Follow-up on the skipped checks
+
+On Prodigy `fce7b85e`, the dedicated runner completed the checks skipped by the general replication program. The Mac's pinned Apple guest ran Linux 7.1.3-appledev on aarch64, Clang 22.1.6, six CPUs and 24 GiB. The outer runner verified a separate network and mount namespace, mounted a private BPF filesystem and entered a PID namespace and delegated scope. The repository runner then created its own private namespaces and test interface. The two allocator symbols shared an address.
+
+```text
+$ cmake -S "$src/prodigy/dev" -B "$build" -GNinja -DPRODIGY_DEV_BASICS_SOURCE_MODE=LOCAL -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$top/lb" -DPROJECT_ENABLE_TESTS=ON -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DDEPOS_ROOT="$DEPOS_ROOT" -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$top/release" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+-- Configuring done (48.8s)
+$ ninja -C "$build" -j6 -k0 prodigy_brain_replication_credentials_unit
+build rc=0
+$ PRODIGY_DEV_ALLOW_BPF_ATTACH=1 bash "$src/prodigy/dev/tests/prodigy_brain_neuron_wormholes_isolated_unit.sh" "$build/prodigy_brain_replication_credentials_unit"
+NEURON_WORMHOLES_RESULT passed=76 failed=0
+exit=0
+```
+
 ## Second reading
 
 The independent branch review found that 93380355 (2026-12-27) compared a possibly anonymous Btrfs mount device number to its physical backing device. 94d22a90 compares canonical block sources and checks for exactly two NVMe disks before checking the data layout. Repeated the fixture syntax checks above with the same output. Documentation still passed 41 pages and `git diff --check c0ae978 HEAD` exited 0 with no output.
