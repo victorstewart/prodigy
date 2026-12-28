@@ -5361,10 +5361,10 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
     }
   }
 
-  const MachineToolCapture *unanswered = options.acceptUnansweredProbes ? nullptr : prodigyUnansweredInventoryProbe(hardware);
+  const MachineToolCapture *unanswered = prodigyUnansweredInventoryProbe(hardware);
   hardware.inventoryComplete =
       (hardware.cpu.logicalCores > 0 && hardware.memory.totalMB > 0 && (haveDisks || hardware.disks.size() > 0) && haveNetworkAddressing &&
-       unanswered == nullptr);
+       (options.acceptUnansweredProbes || unanswered == nullptr));
 
   if (hardware.inventoryComplete == false)
   {

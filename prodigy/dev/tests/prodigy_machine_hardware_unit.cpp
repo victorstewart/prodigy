@@ -1735,6 +1735,15 @@ static void testUnansweredProbeKeepsInventoryIncomplete(TestSuite& suite)
   prodigyCollectGpuInventory(hardware.gpus, options);
   suite.expect(hardware.gpus.size() == 1, "slow_gpu_probe_answers_within_its_second_limit");
 
+  // The last retry may ignore unanswered tools, but cannot accept a
+  // machine without an address or lose the reason that it is missing.
+  options.acceptUnansweredProbes = true;
+  write("ip", "#!/bin/sh\nexec sleep 30\n");
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(!hardware.inventoryComplete && stringContains(hardware.inventoryFailure, "network addressing unknown") &&
+                   stringContains(hardware.inventoryFailure, "no answer from ip (link-show)"),
+               "inventory_after_the_last_try_names_the_unanswered_address_probe");
+
   std::error_code ignored;
   fs::remove_all(directory, ignored);
 }
