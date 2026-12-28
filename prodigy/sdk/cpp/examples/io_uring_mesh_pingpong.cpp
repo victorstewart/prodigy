@@ -173,6 +173,7 @@ struct State {
   int listenFD = -1;
   int sessionFD = -1;
   std::string readBuffer;
+  unsigned expectedRound = 0;
   // Each pairing contains one address. Scan in activation order.
   std::vector<SubscriptionPairing> subscriptions;
   std::size_t next = 0;
@@ -601,7 +602,8 @@ Result handleConnectReady(Reactor<Event>& reactor, State& state)
   {
     return Result::io;
   }
-  Result result = sendLine(state.sessionFD, "ping", 1);
+  state.expectedRound = 1;
+  Result result = sendLine(state.sessionFD, "ping", state.expectedRound);
   if (result != Result::ok)
   {
     return result;
@@ -679,12 +681,12 @@ Result handleSessionReadable(
     }
     else
     {
-      if (parseLine(line, "pong %u", value) == false)
+      if (line != "pong " + std::to_string(state.expectedRound))
       {
         return Result::protocol;
       }
 
-      if (value >= requiredRounds)
+      if (state.expectedRound == requiredRounds)
       {
         Result result = maybeSignalReady(neuron, state);
         state.succeeded = true;
@@ -692,7 +694,7 @@ Result handleSessionReadable(
         return result;
       }
 
-      Result result = sendLine(state.sessionFD, "ping", value + 1);
+      Result result = sendLine(state.sessionFD, "ping", ++state.expectedRound);
       if (result != Result::ok)
       {
         return result;
@@ -810,7 +812,7 @@ int main(int argc, char *argv[])
         }
         result = app.kind == Event::connectReady ? handleConnectReady(reactor, state)
                                                  : handleSessionReadable(reactor, handle, state);
-        if (result == Result::io || (state.advertiser && result == Result::protocol))
+        if (result == Result::io || result == Result::protocol)
         {
           // The session broke, not this process: an advertiser serves the
           // next subscriber, and a subscriber connects again.

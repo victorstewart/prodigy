@@ -183,7 +183,7 @@ static void test_mesh_first_pairing(void)
   close(neuron[1]);
 }
 
-enum mesh_failure { MESH_DIAL_TIMEOUT, MESH_SILENT, MESH_CLOSED };
+enum mesh_failure { MESH_DIAL_TIMEOUT, MESH_SILENT, MESH_CLOSED, MESH_WRONG_REPLY, MESH_WRONG_ROUND };
 
 static void test_mesh_retry(enum mesh_failure failure)
 {
@@ -244,12 +244,18 @@ static void test_mesh_retry(enum mesh_failure failure)
     {
       shutdown(first, SHUT_WR);
     }
+    else if (failure == MESH_WRONG_REPLY || failure == MESH_WRONG_ROUND)
+    {
+      const char *reply = failure == MESH_WRONG_REPLY ? "oops 1\n" : "pong 3\n";
+      write_all(first, (const uint8_t *)reply, strlen(reply));
+    }
   }
   if (failure == MESH_DIAL_TIMEOUT || failure == MESH_SILENT)
   {
     expect_true(poll(&second, 1, 1500) == 0, "skipped first dial or timed out early");
   }
-  expect_true(poll(&second, 1, 3000) == 1, "subscriber did not try second pairing");
+  const int wait_ms = failure == MESH_WRONG_REPLY || failure == MESH_WRONG_ROUND ? 1000 : 3000;
+  expect_true(poll(&second, 1, wait_ms) == 1, "subscriber did not try second pairing");
   int peer = accept(listeners[1], NULL, NULL);
   for (unsigned round = 1; round <= mesh_pingpong_rounds; ++round)
   {
@@ -1129,6 +1135,8 @@ int main(void)
   test_mesh_first_pairing();
   test_mesh_retry(MESH_SILENT);
   test_mesh_retry(MESH_CLOSED);
+  test_mesh_retry(MESH_WRONG_REPLY);
+  test_mesh_retry(MESH_WRONG_ROUND);
   test_mesh_retry(MESH_DIAL_TIMEOUT);
   test_neuron_stream();
   test_disconnected_frames_follow_replay();

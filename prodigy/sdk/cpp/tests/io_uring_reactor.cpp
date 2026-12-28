@@ -757,7 +757,7 @@ void subscriberDeadline()
   expect(state.deadline == deadline, "replacement keeps deadline");
 }
 
-void subscriberChangesPeer(bool revoke)
+void subscriberChangesPeer(bool revoke, const char *wrongReply = nullptr)
 {
   auto listenOnLoopback = [](Pairing& pairing, std::uint8_t id) {
     int fd = ::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -823,8 +823,14 @@ void subscriberChangesPeer(bool revoke)
     first.activate = false;
     announce(first);
   }
-  const int connected = acceptWithin(live, revoke ? 1000 : 3500);
-  expect(connected >= 0, revoke ? "revocation cancels pending attempt" : "silent peer times out");
+  if (wrongReply)
+  {
+    const auto size = std::strlen(wrongReply);
+    expect(::send(stalled, wrongReply, size, MSG_NOSIGNAL) == static_cast<ssize_t>(size), "send wrong reply");
+  }
+  const int connected = acceptWithin(live, revoke || wrongReply ? 1000 : 3500);
+  expect(connected >= 0, wrongReply ? "wrong reply ends attempt" :
+                         revoke ? "revocation cancels pending attempt" : "silent peer times out");
   if (connected >= 0)
   {
     pollfd closed {stalled, POLLIN, 0};
@@ -919,6 +925,8 @@ int main(void)
   subscriberDeadline();
   subscriberChangesPeer(false);
   subscriberChangesPeer(true);
+  subscriberChangesPeer(false, "oops 1\n");
+  subscriberChangesPeer(false, "pong 3\n");
   closeWithoutListener();
   fullSubmissionQueue();
   interruptedWaitGoesOn();

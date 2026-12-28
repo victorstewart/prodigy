@@ -43,6 +43,8 @@ typedef struct mesh_pingpong_state {
   int timer_fd;
   int64_t deadline;
   int64_t attempt_end;
+  unsigned expected_round;
+  size_t pong_bytes;
   uint8_t stream_armed;
   uint8_t ready_sent;
   uint64_t pairing_events;
@@ -663,7 +665,7 @@ static prodigy_result mesh_pingpong_handle_dial(mesh_pingpong_state *state)
     if (now < state->attempt_end && event.data.u32 == EPOLLIN)
     {
       prodigy_result result = mesh_pingpong_handle_stream(state);
-      if (state->timer_fd < 0 || result == PRODIGY_RESULT_PROTOCOL)
+      if (state->timer_fd < 0)
       {
         return result;
       }
@@ -676,6 +678,8 @@ static prodigy_result mesh_pingpong_handle_dial(mesh_pingpong_state *state)
              getsockopt(state->stream_fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0 &&
              mesh_pingpong_send_line(state->stream_fd, "ping 1\n") == PRODIGY_RESULT_OK)
     {
+      state->expected_round = 1;
+      state->pong_bytes = 0;
       /* Keep the original attempt timer running through the last pong. */
       struct epoll_event readable = {.events = EPOLLIN, .data.u32 = EPOLLIN};
       if (epoll_ctl(state->dial_fd, EPOLL_CTL_MOD, state->stream_fd, &readable) < 0)
@@ -769,12 +773,22 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
     return mesh_pingpong_arm_stream(state);
   }
 
-  if (sscanf(buffer, "pong %u", &round) != 1)
+  /* A reply can span reads. Match only the round we just sent. */
+  char expected[32];
+  size_t length = snprintf(expected, sizeof(expected), "pong %u\n", state->expected_round);
+  if ((size_t)received > length - state->pong_bytes ||
+      memcmp(buffer, expected + state->pong_bytes, (size_t)received) != 0)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }
+  state->pong_bytes += (size_t)received;
+  if (state->pong_bytes < length)
+  {
+    return PRODIGY_RESULT_OK;
+  }
+  state->pong_bytes = 0;
 
-  if (round >= mesh_pingpong_rounds)
+  if (state->expected_round == mesh_pingpong_rounds)
   {
     mesh_pingpong_close_fd(&state->stream_fd);
     mesh_pingpong_close_fd(&state->timer_fd);
@@ -784,7 +798,7 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
 
   {
     char next_ping[32];
-    snprintf(next_ping, sizeof(next_ping), "ping %u\n", round + 1u);
+    snprintf(next_ping, sizeof(next_ping), "ping %u\n", ++state->expected_round);
     if (mesh_pingpong_send_line(state->stream_fd, next_ping) != PRODIGY_RESULT_OK)
     {
       return PRODIGY_RESULT_IO;
