@@ -95,14 +95,26 @@ public:
     co_return co_await removeExact(coro, record, credential, id, failure);
   }
 
+  ProdigyHostTask<bool> addValue(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    if (!prodigyDNSRecordAddressValues(record, true, failure)) co_return false;
+    co_return co_await changeValues(coro, false, record, credential, failure, true);
+  }
+
+  ProdigyHostTask<bool> removeValues(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    if (!prodigyDNSRecordAddressValues(record, false, failure)) co_return false;
+    co_return co_await changeValues(coro, true, record, credential, failure, true);
+  }
+
   ProdigyHostTask<bool> presentTXT(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
-    co_return co_await changeTXT(coro, false, record, credential, failure);
+    co_return co_await changeValues(coro, false, record, credential, failure);
   }
 
   ProdigyHostTask<bool> cleanupTXT(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
-    co_return co_await changeTXT(coro, true, record, credential, failure);
+    co_return co_await changeValues(coro, true, record, credential, failure);
   }
 
 private:
@@ -127,10 +139,10 @@ private:
     return true;
   }
 
-  ProdigyHostTask<bool> changeTXT(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)
+  ProdigyHostTask<bool> changeValues(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure, bool address = false)
   {
     String ignored = {};
-    if (prodigyDNSRecordSingleTXTValue(record, ignored, failure) == false)
+    if (!address && prodigyDNSRecordSingleTXTValue(record, ignored, failure) == false)
     {
       co_return false;
     }
@@ -141,12 +153,24 @@ private:
       co_return false;
     }
     ProdigyDNSRecordPresence presence = {};
-    if (co_await findRecord(coro, record, relativeName, credential, presence, id, failure, true) == false)
+    Vector<String> matches;
+    uint32_t liveTTL = 0;
+    if (co_await findRecord(coro, record, relativeName, credential, presence, id, failure, true,
+                            address && !removing ? &liveTTL : nullptr, address && removing ? &matches : nullptr) == false)
     {
       co_return false;
     }
+    if (address && removing)
+    {
+      for (const String& match : matches)
+        if (!co_await removeExact(coro, record, credential, match, failure, true)) co_return false;
+      failure.clear();
+      co_return true;
+    }
     if (presence == ProdigyDNSRecordPresence::exact)
     {
+      if (address && liveTTL != record.ttl)
+        co_return co_await updateTTL(coro, record, credential, id, failure);
       co_return removing ? co_await removeExact(coro, record, credential, id, failure) : true;
     }
     if (removing)
@@ -199,7 +223,7 @@ private:
     co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns ttl update failed");
   }
 
-  ProdigyHostTask<bool> removeExact(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& id, String& failure)
+  ProdigyHostTask<bool> removeExact(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& id, String& failure, bool allowMissing = false)
   {
     ProdigyDNSHTTPRequest request = {};
     request.method = MultiCurlClient::Method::delete_;
@@ -213,12 +237,19 @@ private:
     }
     String response = {};
     long httpCode = 0;
-    co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns delete failed");
+    const bool sent = co_await sendHTTP(coro, request, response, httpCode, failure);
+    // Another writer may have removed the same row since the listing.
+    if (allowMissing && sent && httpCode == 404)
+    {
+      failure.clear();
+      co_return true;
+    }
+    co_return acceptHTTP(sent, httpCode, response, failure, "vultr dns delete failed");
   }
 
   // A zone can hold more records than one page; a record on a later page is
   // still present, so every page is read before reporting it missing.
-  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const String& relativeName, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false, uint32_t *liveTTL = nullptr)
+  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const String& relativeName, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false, uint32_t *liveTTL = nullptr, Vector<String> *matchingIDs = nullptr)
   {
     constexpr uint32_t maximumPages = 200;
     presence = ProdigyDNSRecordPresence::missing;
@@ -252,7 +283,7 @@ private:
       {
         co_return false;
       }
-      if (prodigyDNSFindJSONRecord(response, "records", record, relativeName, "data", exactOnly, presence, id, failure, liveTTL) == false)
+      if (prodigyDNSFindJSONRecord(response, "records", record, relativeName, "data", exactOnly, presence, id, failure, liveTTL, matchingIDs) == false)
       {
         co_return false;
       }

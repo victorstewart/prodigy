@@ -46,6 +46,28 @@ static inline bool prodigyDNSRecordSingleTXTValue(const ProdigyDNSRecordBinding&
   return prodigyDNSRecordSingleValue(record, value, failure);
 }
 
+// One new address at a time. A cleanup can withdraw several old values.
+static inline bool prodigyDNSRecordAddressValues(const ProdigyDNSRecordBinding& record, bool adding, String& failure)
+{
+  const bool ipv6 = routableResourceDNSPartEquals(record.type, "AAAA"_ctv, false);
+  if ((!ipv6 && !routableResourceDNSPartEquals(record.type, "A"_ctv, false)) ||
+      record.values.empty() || (adding && record.values.size() != 1))
+  {
+    failure.assign("DNS address operation needs A or AAAA values and one value for an addition"_ctv);
+    return false;
+  }
+  for (const String& value : record.values)
+  {
+    IPAddress address = {};
+    if (!ClusterMachine::parseIPAddressLiteral(value, address) || address.is6 != ipv6)
+    {
+      failure.assign("DNS address value does not match record type"_ctv);
+      return false;
+    }
+  }
+  return true;
+}
+
 static inline bool prodigyBuildDNSRecordBinding(const RoutableResourceLease& lease, ProdigyDNSRecordBinding& binding, String *failure = nullptr)
 {
   binding = {};
@@ -104,6 +126,16 @@ public:
                                        const ProdigyDNSRecordBinding& record,
                                        const ApiCredential& credential,
                                        String& failure) = 0;
+  virtual ProdigyHostTask<bool> addValue(CoroutineStack *, const ProdigyDNSRecordBinding&, const ApiCredential&, String& failure)
+  {
+    failure.assign("DNS provider does not implement adding one address"_ctv);
+    co_return false;
+  }
+  virtual ProdigyHostTask<bool> removeValues(CoroutineStack *, const ProdigyDNSRecordBinding&, const ApiCredential&, String& failure)
+  {
+    failure.assign("DNS provider does not implement removing individual addresses"_ctv);
+    co_return false;
+  }
   virtual ProdigyHostTask<bool> presentTXT(CoroutineStack *,
                                            const ProdigyDNSRecordBinding& record,
                                            const ApiCredential& credential,

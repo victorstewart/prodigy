@@ -58,14 +58,26 @@ public:
     co_return co_await removeExact(coro, record, credential, id, failure);
   }
 
+  ProdigyHostTask<bool> addValue(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    if (!prodigyDNSRecordAddressValues(record, true, failure)) co_return false;
+    co_return co_await changeValues(coro, false, record, credential, failure, true);
+  }
+
+  ProdigyHostTask<bool> removeValues(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    if (!prodigyDNSRecordAddressValues(record, false, failure)) co_return false;
+    co_return co_await changeValues(coro, true, record, credential, failure, true);
+  }
+
   ProdigyHostTask<bool> presentTXT(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
-    co_return co_await changeTXT(coro, false, record, credential, failure);
+    co_return co_await changeValues(coro, false, record, credential, failure);
   }
 
   ProdigyHostTask<bool> cleanupTXT(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
-    co_return co_await changeTXT(coro, true, record, credential, failure);
+    co_return co_await changeValues(coro, true, record, credential, failure);
   }
 
 private:
@@ -181,7 +193,7 @@ private:
     return true;
   }
 
-  ProdigyHostTask<bool> changeTXT(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& declared, const ApiCredential& credential, String& failure)
+  ProdigyHostTask<bool> changeValues(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& declared, const ApiCredential& credential, String& failure, bool address = false)
   {
     ProdigyDNSRecordBinding record = declared;
     if (co_await resolveZone(coro, record, credential, failure) == false)
@@ -189,18 +201,30 @@ private:
       co_return false;
     }
     String ignored = {};
-    if (prodigyDNSRecordSingleTXTValue(record, ignored, failure) == false)
+    if (!address && prodigyDNSRecordSingleTXTValue(record, ignored, failure) == false)
     {
       co_return false;
     }
     String id = {};
     ProdigyDNSRecordPresence presence = {};
-    if (co_await findRecord(coro, record, credential, presence, id, failure, true) == false)
+    Vector<String> matches;
+    uint32_t liveTTL = 0;
+    if (co_await findRecord(coro, record, credential, presence, id, failure, true,
+                            address && !removing ? &liveTTL : nullptr, address && removing ? &matches : nullptr) == false)
     {
       co_return false;
     }
+    if (address && removing)
+    {
+      for (const String& match : matches)
+        if (!co_await removeExact(coro, record, credential, match, failure, true)) co_return false;
+      failure.clear();
+      co_return true;
+    }
     if (presence == ProdigyDNSRecordPresence::exact)
     {
+      if (address && liveTTL != record.ttl)
+        co_return co_await write(coro, record, credential, id, failure);
       co_return removing ? co_await removeExact(coro, record, credential, id, failure) : true;
     }
     if (removing)
@@ -236,7 +260,7 @@ private:
     co_return acceptCloudflareResponse(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "cloudflare dns upsert failed");
   }
 
-  ProdigyHostTask<bool> removeExact(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& id, String& failure)
+  ProdigyHostTask<bool> removeExact(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& id, String& failure, bool allowMissing = false)
   {
     ProdigyDNSHTTPRequest request = {};
     request.method = MultiCurlClient::Method::delete_;
@@ -250,17 +274,18 @@ private:
     }
     String response = {};
     long httpCode = 0;
-    co_return acceptCloudflareResponse(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "cloudflare dns delete failed");
+    const bool sent = co_await sendHTTP(coro, request, response, httpCode, failure);
+    // Another writer may have removed the same row since the listing.
+    if (allowMissing && sent && httpCode == 404)
+    {
+      failure.clear();
+      co_return true;
+    }
+    co_return acceptCloudflareResponse(sent, httpCode, response, failure, "cloudflare dns delete failed");
   }
 
-  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false, uint32_t *liveTTL = nullptr)
+  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false, uint32_t *liveTTL = nullptr, Vector<String> *matchingIDs = nullptr)
   {
-    ProdigyDNSHTTPRequest request = {};
-    request.method = MultiCurlClient::Method::get;
-    if (cloudflareURL(record, {}, request.url, failure) == false)
-    {
-      co_return false;
-    }
     String type = {};
     String name = {};
     String normalizedName = cloudflareRecordName(record.name);
@@ -268,18 +293,35 @@ private:
     {
       co_return false;
     }
-    request.url.snprintf_add<"?type={}&name={}"_ctv>(type, name);
-    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    const bool address = exactOnly && (liveTTL || matchingIDs);
+    uint64_t pages = 1;
+    for (uint32_t page = 1; page <= 200; ++page)
     {
-      co_return false;
+      ProdigyDNSHTTPRequest request = {};
+      request.method = MultiCurlClient::Method::get;
+      if (cloudflareURL(record, {}, request.url, failure) == false)
+      {
+        co_return false;
+      }
+      request.url.snprintf_add<"?type={}&name={}"_ctv>(type, name);
+      if (page > 1) request.url.snprintf_add<"&page={itoa}"_ctv>(page);
+      if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+      {
+        co_return false;
+      }
+      String response = {};
+      long httpCode = 0;
+      if (acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "cloudflare dns list failed") == false)
+      {
+        co_return false;
+      }
+      if (!prodigyDNSFindJSONRecord(response, "result", record, normalizedName, "content", exactOnly,
+                                    presence, id, failure, liveTTL, matchingIDs, address ? &pages : nullptr))
+        co_return false;
+      if (presence == ProdigyDNSRecordPresence::exact || page >= pages) co_return true;
     }
-    String response = {};
-    long httpCode = 0;
-    if (acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "cloudflare dns list failed") == false)
-    {
-      co_return false;
-    }
-    co_return prodigyDNSFindJSONRecord(response, "result", record, normalizedName, "content", exactOnly, presence, id, failure, liveTTL);
+    failure.assign("cloudflare dns list exceeded page limit"_ctv);
+    co_return false;
   }
 
   static String cloudflareRecordName(const String& name)
