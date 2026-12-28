@@ -3011,6 +3011,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_runtime_authority_commit_backpressure
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=authority-commit-backpressure ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
    set_tests_properties(prodigy_runtime_authority_commit_backpressure PROPERTIES TIMEOUT 60)
+   # Metric history may never refuse a state save, and a master's own store may
+   # never keep a lost container as healthy.
+   add_test(NAME prodigy_runtime_metric_history_bounds
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=metric-history-bounds ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
+   add_test(NAME prodigy_runtime_container_health_save
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=container-health-save ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
    add_test(NAME prodigy_async_persistence_callers
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-persistence-callers ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_bundle_update_membership_unit

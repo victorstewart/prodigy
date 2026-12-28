@@ -870,11 +870,7 @@ static inline bool prodigyPrepareSwitchboardWormholeOperation(uint32_t container
 
 static inline const DeploymentPlan *prodigyWormholeDeploymentPlan(const BrainBase& brain, uint64_t deploymentID)
 {
-  if (const auto active = brain.deployments.find(deploymentID); active != brain.deployments.end() && active->second != nullptr)
-    return &active->second->plan;
-  if (const auto retained = brain.deploymentPlans.find(deploymentID); retained != brain.deploymentPlans.end())
-    return &retained->second;
-  return nullptr;
+  return brain.deploymentPlan(deploymentID);
 }
 
 static inline bool prodigyPrepareContainerWormholeOperation(const BrainBase& brain, ContainerView *container,
@@ -22486,6 +22482,7 @@ public:
     {
       deployment->containerIsRuntimeReady(container);
     }
+    noteContainerRuntimeStateRecorded(container);
     if (weAreMaster && desiredUpgraded)
     {
       sendNeuronOpenSwitchboardWormholes(container, replicatedDesired.wormholes);
@@ -22695,6 +22692,20 @@ public:
     return true;
   }
 
+  // A container changed or went away since the last local snapshot was
+  // requested for one. Followers save a container's record when they apply it;
+  // the master saves all of its changes together, once a tick.
+  bool containerRuntimeStateSaveDue = false;
+  bool containerRuntimeStateSavePending = false;
+  uint64_t recordedContainers = 0;
+
+  static void noteContainerRuntimeStateRecorded(ContainerView *container)
+  {
+    container->recordedState = container->state;
+    container->recordedRuntimeReady = container->runtimeReady;
+    container->runtimeRecordDeferredByUpdate = false;
+  }
+
   void replicateContainerRuntimeStateToFollowers(ContainerView *container) override
   {
     if (weAreMaster == false)
@@ -22702,6 +22713,8 @@ public:
       return;
     }
 
+    containerRuntimeStateSaveDue = true;
+    if (container != nullptr) noteContainerRuntimeStateRecorded(container);
     BrainReplicatedContainerRuntimeState state = {};
     if (captureReplicatedContainerRuntimeState(container, state) == false)
     {
@@ -22714,6 +22727,84 @@ public:
     String serialized = {};
     BitseryEngine::serialize(serialized, state);
     queueBrainReplication(BrainTopic::replicateContainerRuntimeState, serialized);
+  }
+
+  // A container that gains health or readiness is recorded where that happens.
+  // It loses them in many places: its process ends, its machine goes away, an
+  // inventory reports less, an update stops it. A master that takes over, or
+  // this one after a restart, must not count on a member that was lost.
+  void recordContainerRuntimeStateChange(ContainerView *container)
+  {
+    if (weAreMaster == false || container == nullptr) return;
+    const bool changed = container->recordedState != container->state || container->recordedRuntimeReady != container->runtimeReady;
+    if (!changed && !container->runtimeRecordDeferredByUpdate) return;
+    const bool served = container->runtimeRecordDeferredByUpdate || container->recordedState == ContainerState::healthy || container->recordedRuntimeReady ||
+                        container->state == ContainerState::healthy || container->runtimeReady;
+    // A retirement has its own records, and so does an update in place: a
+    // record of the member between its two versions would precede theirs.
+    const bool runs = container->state == ContainerState::scheduled || container->state == ContainerState::healthy ||
+                      container->state == ContainerState::crashedRestarting;
+    const bool updating = std::any_of(statefulInPlaceUpdateRuntimeState.begin(), statefulInPlaceUpdateRuntimeState.end(),
+                                      [&](const auto& update) { return update.containerUUID == container->uuid; });
+    if (served && runs && updating)
+    {
+      if (changed)
+      {
+        noteContainerRuntimeStateRecorded(container);
+        container->runtimeRecordDeferredByUpdate = true;
+        containerRuntimeStateSaveDue = true;
+      }
+      return;
+    }
+    if (served && runs)
+    {
+      replicateContainerRuntimeStateToFollowers(container);
+      return;
+    }
+    noteContainerRuntimeStateRecorded(container);
+    containerRuntimeStateSaveDue = true;
+  }
+
+  void recordContainerRuntimeStateChanges(void)
+  {
+    if (weAreMaster == false) return;
+    uint64_t expected = recordedContainers;
+    Vector<uint128_t> changed;
+    for (const auto& [uuid, container] : containers)
+    {
+      if (container == nullptr) continue;
+      if (std::exchange(container->seenByRuntimeStateRecord, true) == false) ++expected;
+      if (container->recordedState != container->state || container->recordedRuntimeReady != container->runtimeReady ||
+          container->runtimeRecordDeferredByUpdate) changed.push_back(uuid);
+    }
+    if (expected > containers.size())
+    {
+      // Some are gone. No record can say so of a container; the list of those
+      // that remain does.
+      containerRuntimeStateSaveDue = true;
+      for (BrainView *peer : brains)
+        if (peer != nullptr) peer->retainedContainersDue = true;
+    }
+    recordedContainers = containers.size();
+    // Queueing a send may run other work. Keep no iterator or borrowed
+    // container across those calls.
+    for (uint128_t uuid : changed)
+      if (auto live = containers.find(uuid); live != containers.end()) recordContainerRuntimeStateChange(live->second);
+  }
+
+  void saveContainerRuntimeStatesWhereDue(void)
+  {
+    if (!weAreMaster || !containerRuntimeStateSaveDue || containerRuntimeStateSavePending) return;
+    containerRuntimeStateSaveDue = false;
+    containerRuntimeStateSavePending = true;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    // The tick owns retries. A capacity waiter could otherwise resubmit
+    // after step-down, independently of this authority epoch.
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, epoch = masterAuthorityEpoch](RuntimePersistenceResult result) {
+      if (lifetime.expired() || epoch != masterAuthorityEpoch) return;
+      containerRuntimeStateSavePending = false;
+      if (result != RuntimePersistenceResult::durable) containerRuntimeStateSaveDue = true;
+    });
   }
 
   bool publishDeploymentWormholeState(ApplicationDeployment *deployment)
@@ -33834,6 +33925,10 @@ public:
     recoverPersistenceWriterAfterFailure();
     driveNonDurableStepDownRecovery(Time::msSinceBoot());
     renewLocalTransportCertificateIfDue(Time::now<TimeResolution::ms>());
+    // An idle follower no longer has incoming samples to drive eviction.
+    trimContainerMetrics(Time::now<TimeResolution::ms>());
+    recordContainerRuntimeStateChanges();
+    saveContainerRuntimeStatesWhereDue();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       // Without peer heartbeats this tick is the only retry owner of a
@@ -42486,6 +42581,8 @@ public:
       masterAuthorityEpoch = 1;
     }
     promotionPending = false;
+    containerRuntimeStateSavePending = false;
+    containerRuntimeStateSaveDue = false;
     committedAuthorityGeneration = 0;
     observingAuthorityCommits = false;
     // The writes that could still refuse these cancellations belong to the
@@ -60241,7 +60338,7 @@ public:
           ProdigyMetricSamplesSnapshot snapshot;
           if (BitseryEngine::deserializeSafe(serialized, snapshot))
           {
-            metrics.importSamples(snapshot.samples);
+            importContainerMetrics(snapshot.samples);
             persistLocalRuntimeStateAsync();
           }
           break;
@@ -73259,6 +73356,7 @@ public:
     }
 
     deployment->containerFailed(container, approxTimeMs, signal, report, restarted);
+    if (auto live = containers.find(containerUUID); live != containers.end()) recordContainerRuntimeStateChange(live->second);
 
     if (restoredInventoryProgress)
     {
@@ -75050,7 +75148,7 @@ public:
           }
 
           const int64_t nowMs = Time::now<TimeResolution::ms>();
-          if (sampleTimeMs <= 0 || sampleTimeMs > nowMs + 10'000 || sampleTimeMs < nowMs - BrainBase::metricRetentionMs)
+          if (sampleTimeMs <= 0 || sampleTimeMs > nowMs + 10'000 || sampleTimeMs < nowMs - metricRetentionMsFor(deploymentID))
           {
             // Restamping a late report can make pre-resize telemetry appear fresh.
             break;

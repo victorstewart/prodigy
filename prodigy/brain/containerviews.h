@@ -92,6 +92,13 @@ public:
   bool launchConfirmationExpired = false;
   bool suppressStartupPairingNotifications = false;
   bool runtimeReady = false;
+  // The state and readiness in the last record of this container that the
+  // master sent out or was itself given, and whether its once-a-tick look has
+  // seen this view (Brain::recordContainerRuntimeStateChanges).
+  ContainerState recordedState = ContainerState::none;
+  bool recordedRuntimeReady = false;
+  bool seenByRuntimeStateRecord = false;
+  bool runtimeRecordDeferredByUpdate = false;
   // The latest recovery progress its Neuron relayed (not durable; the Neuron
   // replays it to a new master), and the Neuron-observed time of its last
   // advance. recoveryProgressReported is false until a frame arrives.

@@ -10803,6 +10803,23 @@ static void testTlsResumptionRotationAckCoverage(TestSuite& suite)
                "resumption_reconcile_successful_ack_suppresses_future_retry");
 }
 
+static void testIdleFollowerTrimsUnknownDeploymentMetrics(TestSuite& suite)
+{
+  TestBrain brain;
+  NoopBrainIaaS iaas;
+  brain.iaas = &iaas;
+  brain.weAreMaster = false;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  // Simulate history aging without another append or an autoscaling pass.
+  brain.metrics.record(101, 1, 7, nowMs - BrainBase::metricRetentionMs - 1, 0);
+  brain.metrics.record(102, 2, 8, nowMs, 0);
+  brain.runBrainMaintenanceTick();
+  Vector<ProdigyMetricSample> samples;
+  brain.metrics.exportSamples(samples);
+  suite.expect(samples.size() == 1 && samples.front().deploymentID == 102 && samples.front().value == 0,
+               "idle_follower_expires_unknown_deployment_history_and_keeps_recent_zero");
+}
+
 static void testBrainHandlerReplicationPaths(TestSuite& suite)
 {
   TestBrain brain;
@@ -10968,6 +10985,10 @@ static void testBrainHandlerReplicationPaths(TestSuite& suite)
   suite.expect(brain.persistCalls == 5, "replicate_application_id_reservation_persists_on_apply");
 
   DeploymentPlan plan = makeDeploymentPlan(40'001, 101);
+  VerticalScaler cpuScaler = {};
+  cpuScaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+  cpuScaler.lookbackSeconds = 60;
+  plan.verticalScalers.push_back(cpuScaler);
   {
     String serialized;
     BitseryEngine::serialize(serialized, plan);
@@ -11109,14 +11130,23 @@ static void testBrainHandlerReplicationPaths(TestSuite& suite)
   suite.expect(brain.masterAuthorityApplyCalls == 2, "replicate_master_authority_ignores_duplicate_state");
   suite.expect(brain.persistCalls == 8, "replicate_master_authority_duplicate_does_not_persist");
 
+  // The cull above removed the plan. A follower without one keeps every key.
+  brain.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
   Vector<ProdigyMetricSample> metricSamples;
   ProdigyMetricSample metric = {};
-  metric.ms = 1'700'000'000'000;
+  metric.ms = Time::now<TimeResolution::ms>() - 1'000;
   metric.deploymentID = plan.config.deploymentID();
   metric.containerUUID = 0x9911;
   metric.metricKey = ProdigyMetrics::runtimeContainerCpuUtilPctKey();
   metric.value = 87.0f;
   metricSamples.push_back(metric);
+  // An older master sends keys that no scaler reads, and hours of history.
+  ProdigyMetricSample unread = metric;
+  unread.metricKey = ProdigyMetrics::runtimeContainerMemoryUtilPctKey();
+  metricSamples.push_back(unread);
+  ProdigyMetricSample expired = metric;
+  expired.ms -= BrainBase::metricRetentionMs;
+  metricSamples.push_back(expired);
   {
     String serialized;
     ProdigyMetricSamplesSnapshot snapshot = {};
@@ -11428,7 +11458,7 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
 {
   constexpr uint32_t sampleCount = uint32_t(UINT16_MAX) + 1;
   constexpr uint32_t samplesPerSeries = 1024;
-  constexpr int64_t firstSampleMs = 1'700'000'100'000;
+  const int64_t firstSampleMs = Time::now<TimeResolution::ms>() - 2 * int64_t(sampleCount);
   constexpr uint64_t deploymentID = 0x5511;
   constexpr uint64_t metricKey = 0x5522;
 
@@ -30177,6 +30207,8 @@ static void testMasterAuthorityPersistenceRetryAfterRejectedReceipt(TestSuite& s
   tlsContainer.machine = &tlsMachine;
   tlsContainer.deploymentID = tlsPlan.config.deploymentID();
   tlsContainer.state = ContainerState::healthy;
+  // This existing container has no health change to save ahead of the retry.
+  tlsRetry.noteContainerRuntimeStateRecorded(&tlsContainer);
   tlsDeployment.containers.insert(&tlsContainer);
   tlsRetry.deployments.insert_or_assign(tlsPlan.config.deploymentID(), &tlsDeployment);
   tlsRetry.containers.insert_or_assign(tlsContainer.uuid, &tlsContainer);
@@ -47280,6 +47312,14 @@ static void testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(TestSu
 
   ApplicationDeployment deployment = {};
   deployment.plan = makeDeploymentPlan(62'021, 1);
+  // Only what the plan's scalers read is kept.
+  for (const char *name : {ProdigyMetrics::runtimeContainerCpuUtilPctName, ProdigyMetrics::runtimeContainerMemoryUtilPctName})
+  {
+    VerticalScaler scaler = {};
+    scaler.name.assign(name);
+    scaler.lookbackSeconds = 60;
+    deployment.plan.verticalScalers.push_back(scaler);
+  }
   brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
 
   ContainerView *container = new ContainerView();
@@ -47310,7 +47350,9 @@ static void testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(TestSu
         cpuMetricKey,
         uint64_t(55),
         memoryMetricKey,
-        uint64_t(66));
+        uint64_t(66),
+        ProdigyMetrics::runtimeContainerStorageUtilPctKey(),
+        uint64_t(77));
     brain.neuronHandler(&machine.neuron, message);
   };
   reportMetrics(measuredAtMs);
@@ -73210,6 +73252,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "credential-fixture-repairs") == 0)
   {
     ScopedRing ring = {};
+    testIdleFollowerTrimsUnknownDeploymentMetrics(suite);
     testBrainHandlerReplicationPaths(suite);
     testLegacyAuthorityOrdersRequireCurrentMaster(suite);
     testReconcileStateReplicatesCredentialAndTlsState(suite);
@@ -74310,6 +74353,7 @@ int main(void)
   testTlsResumptionRotationAckCoverage(suite);
   testTlsResumptionWindowsAfterClockStep(suite);
   testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutBrainStream(suite);
+  testIdleFollowerTrimsUnknownDeploymentMetrics(suite);
   testBrainHandlerReplicationPaths(suite);
   testLegacyAuthorityOrdersRequireCurrentMaster(suite);
   testReconcileStateReplicatesCredentialAndTlsState(suite);

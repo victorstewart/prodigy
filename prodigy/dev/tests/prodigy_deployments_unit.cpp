@@ -10482,6 +10482,7 @@ static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
         fixture.brain.containers.size() == viewsBefore && member->uuid == uuid && member->fragment == fragment;
     if (outcome == ContainerInPlaceUpdateResult::refused)
     {
+      suite.expect(member->runtimeRecordDeferredByUpdate, "routine_inplace_refusal_owes_a_final_runtime_record");
       suite.expect(halted && std::strstr(fixture.brain.lastFailureMessage.c_str(), "refused") != nullptr &&
                        fixture.source->containers.contains(member) && member->deploymentID == sourceID &&
                        member->state == ContainerState::healthy && member->runtimeReady &&
