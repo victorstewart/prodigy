@@ -2,7 +2,7 @@
 
 **Result** — Partly done. Linux checks complete. The fixed-fleet deadline decision remains open.
 
-**Branch** — prodigy `codex/prodigy-moves`, base `f9d60773887a095f9006aa9f2bc92050ebc841cf`, last code commit `701ebeca`.
+**Branch** — prodigy `codex/prodigy-moves`, base `f9d60773887a095f9006aa9f2bc92050ebc841cf`, last code commit `63212026`.
 
 ## Findings
 
@@ -35,7 +35,7 @@ The fixed-fleet question below remains open. No unrelated defects observed.
 
 ## Linux verification
 
-On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. Each revision used a separate source archive under `$B/src` and a separate build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
+On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. The base and branch used separate archives in their own `$B/src` and separate builds. Each fix was rebuilt incrementally in its branch build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
 
 ```sh
 export CC=clang CXX=clang++ CMAKE_BUILD_PARALLEL_LEVEL=6 CARGO_BUILD_JOBS=6 MAKEFLAGS=-j6 DEPOS_LINUX_ISOLATION=host
@@ -67,7 +67,7 @@ ninja -C "$B/build" -j6 -k0 prodigy_pingpong_container_artifact $suite
 
 Both configurations and all builds exited 0. The proof prefix identifies the new Crowd checks transplanted into the old deployment test. The temporary script retained the old refusal API and counted calls through its per-member hook. The original base file was restored afterwards. All six original suites passed. On the old planner the added cases reported 18 failures. Pricing printed `base_pricing fits=1 roomChecks=9 storeChecks=9`. These are calls, with no timing inferred.
 
-The corrected fixture reproduced the same 18 failures and nine calls on the old planner (updated-proof). The branch now asserts one check of the Brain and three store checks across the three moves. All 598 checks and all six suites passed in the final runs. No failures were dismissed as environmental.
+The corrected fixture reproduced the same 18 failures and nine calls on the old planner (updated-proof). The branch now asserts one check of the Brain and three store checks across the three moves. All 598 checks and all six suites passed at 701ebeca before the short-gap follow-up. No failures were dismissed as environmental.
 
 - Fixture, f9d60773 (2026-12-27), exposed by cfe28ece (2026-12-27), fixed in ca5e7017 (fix prefix). The eight free cores had zero shared availability. Simulating an isolated core then took shared CPU below zero. Kept the negative-capacity guard and populated both counters with the production helper.
 - Regression, cfe28ece (2026-12-27), fixed in 701ebeca (wait and final prefixes). The first fixture failure returned early, hiding `a_later_change_gets_the_whole_wait`. A scratch rerun of the same selector with a diagnostic in the test reproduced the failure, exit 1, and printed `later grew=1 moves=2 was=2 scale=1`. The prior change had remained on the clock for 5,642,000 ms of simulated time, even though the neighbor had recovered before a direct move and grant. Growth now rechecks previously timed stores even when the ordinary wait path is bypassed. A store that remains unsettled keeps its original timestamp.
@@ -163,3 +163,27 @@ b1 final-prodigy_brain_retirement_authority_ack_unit exit=0
 The independent reviewer found a direct relocation refusal that skipped supply, an admission gap for drain and resize callers, and a cooldown that could expire during a slow seed. The earlier implementation commit 422f6180 addresses these f9d60773 (2026-12-27) paths and extends direct refusal and slow-seed coverage. The common admission check also protects pre-feature callers. `git diff --check` exited 0 with no output.
 
 One conflict remains on a fixed fleet. Where a move demonstrably fits but the only move slot never frees, growing a shard after the deadline would contradict the rule requiring proof no vertical step fits. I kept the proof requirement. Recommend explicitly deciding whether an occupied slot may be treated as permanent after the deadline. The bounded growth tests for fixed fleets cover actual shortfalls, not this case.
+
+
+A fresh Linux review found that 701ebeca cleared the recovered neighbor’s timestamp but left the requester’s wait active. The original regression advanced an hour. Added a second incident inside the scaler pause, checking both a fresh wait and its deadline. The new case failed at 154100ee and on the original f9d60773 (2026-12-27) with only that case added. This corrects the attribution in 63212026. The requester’s clock already survived an in-place grant at the feature base, before cfe28ece. Fix 63212026 ends it after a full grant or direct move if no other blocker still needs it.
+
+Used the commands above in fresh b1origin (f9d60773) and b1review (154100ee) builds. Both configurations exited 0. Rebuilt `prodigy_deployments_unit` after adding the case and again with the fix (short prefix), then the six-target suite and fixture (last prefix), all build exits 0. The reviewer also confirmed the first two tested source hashes and pointed out the incremental rebuilds, clarified above.
+
+```text
+b1origin prodigy_deployments_unit.stateful-combined-scalers exit=1
+FAIL: a_new_change_after_a_grant_has_its_own_wait
+stateful_combined_scalers passed=498 failed=1
+b1review prodigy_deployments_unit.stateful-combined-scalers exit=1
+FAIL: a_new_change_after_a_grant_has_its_own_wait
+stateful_combined_scalers passed=605 failed=1
+b1review short-prodigy_deployments_unit.stateful-combined-scalers exit=0
+stateful_combined_scalers passed=606 failed=0
+b1review last-prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=526 failed=0
+b1review last-prodigy_deployments_unit exit=0
+b1review last-prodigy_brain_replication_credentials_unit exit=0
+b1review last-prodigy_mothership_pricing_unit exit=0
+b1review last-prodigy_brain_machine_lifecycle_unit exit=0
+b1review last-prodigy_brain_master_uuid_unit exit=0
+b1review last-prodigy_brain_retirement_authority_ack_unit exit=0
+```
