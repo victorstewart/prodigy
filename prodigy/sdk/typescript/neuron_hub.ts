@@ -548,7 +548,7 @@ export const ContainerTopic =
    // Neuron -> container only: the clusters of the fleet, whole each time.
    FleetClusters: 46,
    // Container -> Neuron only: how far one cousin stream has got.
-   CousinProgress: 47
+   CousinProgress: 47,
    // Move the clients to other copies before the stop. This SDK does not take
    // part yet, so the Neuron never asks; it accepts the topic and ignores the
    // body.
