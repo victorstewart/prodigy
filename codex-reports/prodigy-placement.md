@@ -1,8 +1,8 @@
 # Placement by machine type
 
-**Result** — Partly done. New plans, scheduling and supply implemented. Live policy-only replacement and Linux verification remain open.
+**Result** — Partly done. Linux placement, supply and plan compatibility tests pass. Updating only the type policy of an existing release still needs a design decision.
 
-**Branch** — prodigy `codex/prodigy-placement`, base `0e3aa5958d53128a0fab3860ccb63ddbd760c509`, last code commit `1bd31498`. Version 82.
+**Branch** — prodigy `codex/prodigy-placement`, base `0e3aa5958d53128a0fab3860ccb63ddbd760c509`, last code commit `0f9b576d`. Version 82.
 
 ## Changes
 
@@ -26,13 +26,114 @@ PASS: 38 documentation pages; local links, anchors, JSON and shell examples; REA
 $ git diff --check 0e3aa595 HEAD
 ```
 
-Whitespace check exited 0. Another session held the Linux slot. No pre-edit runtime baseline or C++ builds and tests ran. New coverage includes admission, deploy, single-type traversal, heterogeneous storage, restrictions, claims, budget fallback, spread, scale, loss, drain, member moves and compaction. Run the plan admission, deployments and replication suites on the branch and base before integration.
+Whitespace check exited 0. Coverage includes admission, deployment, single-type traversal, heterogeneous storage, restrictions, claims, budget fallback, spread, scale, loss, drain, member moves and compaction.
 
 ## Not done and open questions
 
 The plan's digest is part of a version reservation (`reserveDeploymentVersionID`). A deployment ID binds a retained plan, image and storage identity (`deploymentIDAdmissionAllowed`). The separate committed placement policy is an immutable UUID eligibility list for a specific stateless successor. None provides a mutable, replicated type policy for an existing release. Silently replacing a plan under the same ID would invalidate recovery evidence. Recommend a separately versioned, acknowledged policy change bound to an existing deployment and its release digest. Pending that decision, there is no general live update. Release comparison normalizes resource floors and version metadata but cannot prove equivalence across arbitrary runtime plan rewrites.
 
 No unrelated defects identified. No deployment plan files changed.
+
+## Linux verification
+
+On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. Each original revision used a separate source archive under `$B/src` and a separate build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
+
+```sh
+export CC=clang CXX=clang++ CMAKE_BUILD_PARALLEL_LEVEL=6 CARGO_BUILD_JOBS=6 MAKEFLAGS=-j6 DEPOS_LINUX_ISOLATION=host
+cmake -S "$B/src/prodigy/dev" -B "$B/build" -GNinja \
+  -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics \
+  -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$B/lb" -DDEPOS_ROOT="$B/depos-root" \
+  -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$B/release-depofiles" \
+  -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release -DPROJECT_ENABLE_TESTS=ON \
+  -DPRODIGY_DEV_BASICS_SOURCE_MODE=RELEASE
+# In each test namespace, from "$B/build", with the unit name in $unit.
+# A suffix after ".unit" or "_unit" gives PRODIGY_TEST_ONLY. Otherwise it was unset.
+bash "$B/src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$B/build/$unit"
+```
+
+```sh
+suite="prodigy_deployments_unit prodigy_brain_replication_credentials_unit prodigy_mothership_pricing_unit prodigy_brain_machine_lifecycle_unit prodigy_brain_master_uuid_unit prodigy_brain_retirement_authority_ack_unit"
+# Base 0e3aa595 (b2base), then b4 65f47dad before and after 41f0da0c
+ninja -C "$B/build" -j6 -k0 $suite prodigy_plan_admission_unit prodigy_pingpong_container_artifact
+# Separate proof binary for the two prior review fixes
+python3 relink.py "$B/build" /root/build/check-b4/src prodigy_deployments_unit /root/build/check-b4/prodigy_deployments_unit
+# After changing the log fixture, then for the digest diagnostic and its correction
+ninja -C "$B/build" -j6 -k0 prodigy_deployments_unit
+ninja -C "$B/build" -j6 -k0 prodigy_plan_admission_unit
+```
+
+The pristine release base runs from the drain task used this same commit, compiler, options and tests, including plan admission. Base and branch had separate archives and builds. Base, configure and rebuild commands exited 0. The first branch build exited 1, so the first proof attempt exited 2 at its prerequisite check without running. The initial build produced only the lifecycle unit of the requested test programs. The same compiler error affected all seven objects below.
+
+```text
+FAILED: [code=1] CMakeFiles/prodigy.dir/root/build/b4/src/prodigy/prodigy.cpp.o
+FAILED: [code=1] CMakeFiles/mothership.dir/root/build/b4/src/prodigy/mothership/mothership.cpp.o
+FAILED: [code=1] CMakeFiles/prodigy_deployments_unit.dir/tests/prodigy_deployments_unit.cpp.o
+FAILED: [code=1] CMakeFiles/prodigy_brain_retirement_authority_ack_unit.dir/tests/prodigy_brain_retirement_authority_ack_unit.cpp.o
+FAILED: [code=1] CMakeFiles/prodigy_brain_master_uuid_unit.dir/tests/prodigy_brain_master_uuid_unit.cpp.o
+FAILED: [code=1] CMakeFiles/prodigy_mothership_pricing_unit.dir/tests/prodigy_mothership_pricing_unit.cpp.o
+FAILED: [code=1] CMakeFiles/prodigy_plan_admission_unit.dir/tests/prodigy_plan_admission_unit.cpp.o
+/root/build/b4/src/prodigy/brain/deployments.h:16268:28: error: return statement not allowed in coroutine; did you mean 'co_return'?
+```
+
+- Regression from 1bd31498 (2026-12-27), fixed in 41f0da0c. The deployment lifetime check must exit the coroutine with `co_return`. The coro runs use that fix.
+- The old runs used production code at 892384e9 with the two newer review tests and the old pointer-vector argument for the drain call. The temporary script reused the Ninja compile and link commands for a separate deployment test object and binary with `-O0 -g0 -fno-lto`. Both regressions failed there and passed on the corrected branch.
+- Pre-existing fixture race from 62909af4 (2026-12-26), fixed in 0686f100. The pristine base reproduced it on repeat. The newest bundle had a future timestamp and could be correctly ignored. Move the simulated restarts into the past. The full deployment program then passed.
+- Test regression from c52dd40d (2026-12-27), fixed in 0f9b576d. The diagnostic printed `legacy=224 plain=224 empty=224 raw_equal=1 empty_equal=1 hashes=64/64 version=1/1 id=15/15 blob=0 bytes=0`. All three wire encodings already matched. The base release function zeroes the version and clears artifact metadata. The new comparison hashed raw version 1. Now the test independently encodes the normalized legacy release and checks the digest of both absent and empty lists, while retaining the raw byte assertions. No wire change.
+
+All seven final programs passed. Unit malloc and mi_malloc symbols shared an address. No live cluster calls, eBPF or speed measurements.
+
+```text
+b2base prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=526 failed=0
+b2base prodigy_deployments_unit.stateful-combined-scalers exit=0
+stateful_combined_scalers passed=353 failed=0
+b2base prodigy_brain_replication_credentials_unit.pending-addmachines-provisioning-intent exit=0
+b2base prodigy_brain_replication_credentials_unit.machine-purchase-status exit=0
+MACHINE_PURCHASE_STATUS_RESULT passed=149 failed=0
+b2base prodigy_brain_replication_credentials_unit.managed-machine-demand exit=0
+MANAGED_MACHINE_DEMAND_RESULT passed=232 failed=0
+b2base prodigy_deployments_unit exit=0
+b2base prodigy_brain_replication_credentials_unit exit=0
+b2base prodigy_mothership_pricing_unit exit=0
+b2base prodigy_brain_machine_lifecycle_unit exit=0
+b2base prodigy_brain_master_uuid_unit exit=0
+b2base prodigy_brain_retirement_authority_ack_unit exit=0
+b2base prodigy_plan_admission_unit exit=0
+b2base pristine-prodigy_brain_replication_credentials_unit.master-machine-loss exit=0
+MASTER_MACHINE_LOSS_RESULT passed=68 failed=0
+b2base pristine-prodigy_deployments_unit exit=1
+FAIL: container_logs_one_unreadable_log_leaves_the_others_readable
+b4 prodigy_brain_machine_lifecycle_unit exit=0
+b4 coro-prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=554 failed=0
+b4 coro-prodigy_deployments_unit.stateful-combined-scalers exit=0
+stateful_combined_scalers passed=362 failed=0
+b4 coro-prodigy_brain_replication_credentials_unit.machine-purchase-status exit=0
+MACHINE_PURCHASE_STATUS_RESULT passed=155 failed=0
+b4 coro-prodigy_brain_replication_credentials_unit.managed-machine-demand exit=0
+MANAGED_MACHINE_DEMAND_RESULT passed=259 failed=0
+b4 coro-prodigy_deployments_unit exit=1
+FAIL: container_logs_one_unreadable_log_leaves_the_others_readable
+b4 coro-prodigy_brain_replication_credentials_unit exit=0
+b4 coro-prodigy_mothership_pricing_unit exit=0
+b4 coro-prodigy_brain_machine_lifecycle_unit exit=0
+b4 coro-prodigy_brain_master_uuid_unit exit=0
+b4 coro-prodigy_brain_retirement_authority_ack_unit exit=0
+b4 coro-prodigy_plan_admission_unit exit=1
+FAIL: machine_types_absent_preserves_pre_82_bytes_and_digest
+b4 old-prodigy_deployments_unit.deployment-audit exit=1
+FAIL: store_prefers_storage_machine_even_when_both_fit
+FAIL: machine_type_store
+deployment_audit passed=553 failed=1
+b4 old-prodigy_deployments_unit.stateful-combined-scalers exit=1
+FAIL: drain_capacity_resume_does_not_rearm_wait_or_touch_removed_member
+stateful_combined_scalers passed=361 failed=1
+b4 logfix-prodigy_deployments_unit exit=0
+b4 diag-prodigy_plan_admission_unit exit=1
+FAIL: machine_types_absent_preserves_pre_82_bytes_and_digest
+b4 release-prodigy_plan_admission_unit exit=0
+```
 
 ## Second reading
 
@@ -42,4 +143,4 @@ An independent review found three issues.
 - New in 96acf2db (2026-12-27), ranking used the old grant for a proposed resize. Fixed by 5b3c439b, including topology growth and a test that asks for a different storage grant.
 - Pre-existing since 9084b8f5 (2026-12-26), drain callbacks could invalidate the next view or consume a wait before it was set. Fixed in 1bd31498 by recording identities before callbacks, checking lifetime and membership and setting the wait before the call. Added a synchronous callback regression.
 
-Repeated the three local checks above on 1bd31498 with the same output and exit 0. The Linux slot remained occupied, so the C++ regressions have not been run on either revision.
+Repeated the three local checks above on 1bd31498 with the same output and exit 0.
