@@ -729,6 +729,74 @@ static void testRefusedInstallerSeedKeepsStoredBootState(TestSuite& suite)
   effectiveBootstrapConfig = {};
 }
 
+static void testStartupWithMissingBrainSecrets(TestSuite& suite)
+{
+  ScopedPersistentRoot root;
+  suite.expect(!root.path.empty(), "runtime_missing_secrets_create_root");
+  if (root.path.empty()) return;
+  ProdigyPersistentStateStore store(root.path);
+  const auto boot = runtimePersistenceBootState();
+  const auto brain = projectionEnrollment(0x7281, 0x7280, 10);
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  snapshot.brainConfig.clusterUUID = brain.clusterUUID;
+  auto& authority = snapshot.masterAuthority.runtimeState;
+  authority.generation = 10;
+  authority.transportCredentialAuthorityRoot = projectionCredentialAuthorityRoot();
+  authority.transportCredentialEnrollments = {brain, projectionNeuronEnrollment(0x7284, brain.nodeUUID, 10)};
+  ProdigyPersistentLocalBrainState local = {};
+  String failure = {};
+  const bool ready = prodigyBuildLocalTransportCredentialState(authority.transportCredentialAuthorityRoot,
+      authority.transportCredentialEnrollments, brain.nodeUUID, brain.role, local, authority.generation) &&
+      store.saveBootState(boot, &failure) && store.saveBrainSnapshot(snapshot, &failure) &&
+      store.saveLocalBrainState(local, &failure);
+  store.close();
+  suite.expect(ready, "runtime_missing_secrets_save_fixture");
+  if (!ready) return;
+
+  String secretsPath = {};
+  secretsPath.snprintf<"{}.secrets"_ctv>(root.path);
+  std::error_code error;
+  const bool removed = secretsPath.equals(store.secretsPath()) &&
+      std::filesystem::remove_all(secretsPath.c_str(), error) > 0 && !error;
+  suite.expect(removed, "runtime_missing_secrets_remove_only_fixture_sidecar");
+  if (!removed) return;
+  const auto missingSecrets = [&] {
+    const std::string_view message(failure.c_str(), failure.size());
+    return message.find("secrets are missing") != std::string_view::npos &&
+        message.find(secretsPath.c_str()) != std::string_view::npos;
+  };
+  suite.expect(!loadProdigyStartupState(""_ctv, false, failure, store) && missingSecrets(),
+               "runtime_startup_reports_missing_snapshot_secrets");
+
+  auto installerBoot = boot;
+  installerBoot.bootstrapSshUser.assign("installer-user"_ctv);
+  installerBoot.bootstrapConfig.controlSocketPath.assign("/run/prodigy/control.sock"_ctv);
+  String bootJSON = {}, seedJSON = {}, seedPath = {};
+  renderProdigyPersistentBootStateJSON(installerBoot, bootJSON);
+  renderProdigyPersistentLocalBrainStateJSON(local, seedJSON);
+  seedPath.snprintf<"{}/seed.json"_ctv>(root.path);
+  std::ofstream seed(seedPath.c_str());
+  seed.write(reinterpret_cast<const char *>(seedJSON.data()), std::streamsize(seedJSON.size()));
+  seed.close();
+  failure.clear();
+  suite.expect(seed.good() && !loadProdigyStartupState(bootJSON, true, failure, store, seedPath) && missingSecrets(),
+               "runtime_installer_reports_missing_identity_secrets");
+  ProdigyPersistentBootState unchanged = {};
+  suite.expect(store.loadBootState(unchanged) && prodigyPersistentSerializedEqual(boot, unchanged),
+               "runtime_missing_identity_secrets_preserve_stored_boot_state");
+
+  failure.clear();
+  suite.expect(loadProdigyStartupState(""_ctv, true, failure, store) && !havePersistedBrainSnapshot &&
+                   store.removeBrainSnapshot(&failure) && !store.loadBrainSnapshot(snapshot, &failure) &&
+                   failure.equals("record not found"_ctv),
+               "runtime_explicit_reset_can_remove_snapshot_with_missing_secrets");
+  store.close();
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  effectiveBootstrapConfig = {};
+}
+
 static void testTerminalLocalBrainFenceOverridesOlderSnapshot(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -5161,6 +5229,7 @@ int main(void)
   }
   testExplicitBrainSnapshotResetSkipsInvalidSnapshotDecode(suite);
   testRefusedInstallerSeedKeepsStoredBootState(suite);
+  testStartupWithMissingBrainSecrets(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "reentrant-update-persistence") == 0)
   {
