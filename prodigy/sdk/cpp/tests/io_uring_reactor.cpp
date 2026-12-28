@@ -927,6 +927,8 @@ int main(void)
   subscriberChangesPeer(true);
   subscriberChangesPeer(false, "oops 1\n");
   subscriberChangesPeer(false, "pong 3\n");
+  subscriberChangesPeer(false, "pong 1\npong 2\n");
+  subscriberChangesPeer(false, "invalid without a newline");
   closeWithoutListener();
   fullSubmissionQueue();
   interruptedWaitGoesOn();

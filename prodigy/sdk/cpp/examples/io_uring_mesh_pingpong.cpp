@@ -645,6 +645,17 @@ Result handleSessionReadable(
     }
 
     state.readBuffer.append(buffer, buffer + bytesRead);
+    if (!state.advertiser)
+    {
+      // Only one ping is outstanding. Return to the reactor between reads
+      // so a busy peer cannot prevent a timeout or withdrawal.
+      const std::string expected = "pong " + std::to_string(state.expectedRound) + "\n";
+      if (!expected.starts_with(state.readBuffer))
+      {
+        return Result::protocol;
+      }
+      break;
+    }
   }
 
   while (true)
@@ -681,11 +692,6 @@ Result handleSessionReadable(
     }
     else
     {
-      if (line != "pong " + std::to_string(state.expectedRound))
-      {
-        return Result::protocol;
-      }
-
       if (state.expectedRound == requiredRounds)
       {
         Result result = maybeSignalReady(neuron, state);
