@@ -183,6 +183,7 @@ public:
     machine->cloudID.assign(brain.authoritativeTopology.machines.back().cloud.cloudID);
     machine->topologySource = uint8_t(ClusterMachineSource::created);
     machine->state = MachineState::healthy;
+    machine->runtimeReady = isBrain;
     machine->rack = &rack;
     machine->neuron.machine = machine;
     rack.machines.insert(machine);
