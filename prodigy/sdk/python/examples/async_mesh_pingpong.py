@@ -67,6 +67,7 @@ def drop_revoked(held: dict[bytes, Pairing], revoke: Pairing) -> None:
 class MeshDispatch(DefaultDispatch):
    def __init__(self) -> None:
       self.subscriptions_changed = asyncio.Event()
+      self.subscriber_deadline: float | None = None
       self.dial: tuple[SubscriptionPairing, asyncio.Timeout] | None = None
       self.pairing_events = 0
       self.resource_delta_events = 0
@@ -140,6 +141,8 @@ class MeshDispatch(DefaultDispatch):
       key = subscription_key(pairing)
       if pairing.activate:
          self.subscriptions[key] = pairing
+         if self.subscriber_deadline is None and is_advertiser_clients(pairing):
+            self.subscriber_deadline = asyncio.get_running_loop().time() + SUBSCRIBER_TIMEOUT_SECONDS
       else:
          drop_revoked(self.subscriptions, pairing)
       if self.dial is not None:
@@ -209,6 +212,8 @@ async def run_subscriber(dispatch: MeshDispatch) -> Role:
    tried: set[SubscriptionPairing] = set()
    async with asyncio.timeout(None) as deadline:
       while True:
+         if deadline.when() is None and dispatch.subscriber_deadline is not None:
+            deadline.reschedule(dispatch.subscriber_deadline)
          pairing = next((p for p in dispatch.subscriptions.values()
                          if is_advertiser_clients(p) and p not in tried), None)
          if pairing is None:
@@ -219,8 +224,6 @@ async def run_subscriber(dispatch: MeshDispatch) -> Role:
                tried.clear()
             continue
 
-         if deadline.when() is None:
-            deadline.reschedule(asyncio.get_running_loop().time() + SUBSCRIBER_TIMEOUT_SECONDS)
          tried.add(pairing)
          try:
             # Bound the exchange too: an advertiser can accept but never reply.

@@ -8,6 +8,7 @@ import * as fs from "node:fs"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import { mock } from "node:test"
 import { fileURLToPath } from "node:url"
 
 import { Event, MeshPingPong, PairingDispatch, servePingPong } from "../examples/mesh_pingpong.ts"
@@ -1710,6 +1711,33 @@ async function testAsyncNeuron(): Promise<void>
    }
 }
 
+async function testMeshDeadlineSurvivesWithdrawal(): Promise<void>
+{
+   const parameters = sdk.decodeContainerParameters(encodeCurrentDemoContainerParameters())
+   const reactor = new sdk.Reactor<Event>()
+   const sink = reactor.sink()
+   const dispatch = new PairingDispatch(() => {})
+   const hub = new sdk.NeuronHub(dispatch, parameters, 0, false, { listenerFD: null, write: () => {} })
+   const subscriber = new MeshPingPong(parameters, dispatch, sink, "::1")
+   const pairing = { ...demoSubscriptionPairing(), peerApplicationName: "TypeScriptMeshPingPongAdvertiser" }
+   mock.timers.enable({ apis: ["setTimeout"] })
+   try
+   {
+      await subscriber.start()
+      dispatch.subscriptionPairing(hub, pairing)
+      dispatch.subscriptionPairing(hub, { ...pairing, activate: false })
+      subscriber.refresh()
+      mock.timers.tick(45_001)
+      sink.app(Event.PairingsChanged) // Bound the check if the timer never fired.
+      await assert.rejects(reactor.next(), /mesh subscriber timed out/)
+   }
+   finally
+   {
+      await subscriber.close()
+      mock.timers.reset()
+   }
+}
+
 async function testMeshSubscriber(withdraw: boolean): Promise<void>
 {
    const parameters = sdk.decodeContainerParameters(encodeCurrentDemoContainerParameters())
@@ -1931,6 +1959,7 @@ async function main(): Promise<void>
    assert.ok(sdk.applicationNameValid("Inventory") && sdk.applicationNameValid("a9"))
    assert.ok(!sdk.applicationNameValid("9lives") && !sdk.applicationNameValid("12345"))
 
+   await testMeshDeadlineSurvivesWithdrawal()
    await testMeshSubscriber(false)
    await testMeshSubscriber(true)
    await testAsyncNeuron()

@@ -45,10 +45,16 @@ export const Event = {
 export type Event = (typeof Event)[keyof typeof Event]
 type Role = "advertiser" | "subscriber"
 
+function isAdvertiserClients(pairing: SubscriptionPairing): boolean
+{
+   return pairing.peerApplicationName === ADVERTISER_APPLICATION && pairing.role === ServiceRole.Clients
+}
+
 export class PairingDispatch extends DefaultDispatch
 {
    readonly advertisementPairings: AdvertisementPairing[] = []
    readonly subscriptionPairings: SubscriptionPairing[] = []
+   subscriberDeadline?: number
    private readonly onPairingsChanged: () => void
    private readonly tlsIdentities = new Map<string, TlsIdentity>()
    private pairingEvents = 0
@@ -148,6 +154,10 @@ export class PairingDispatch extends DefaultDispatch
       this.pairingEvents += 1
       if (pairing.activate)
       {
+         if (isAdvertiserClients(pairing))
+         {
+            this.subscriberDeadline ??= performance.now() + SUBSCRIBER_TIMEOUT_MS
+         }
          upsertSubscriptionPairing(this.subscriptionPairings, pairing)
          return
       }
@@ -256,6 +266,15 @@ export class MeshPingPong
          return
       }
 
+      const expires = this.dispatch.subscriberDeadline
+      if (this.deadline === undefined && expires !== undefined)
+      {
+         this.deadline = setTimeout(() => {
+            void this.close()
+            this.sink.error(new Error("mesh subscriber timed out"))
+         }, expires - performance.now())
+      }
+
       const active = this.dispatch.subscriptionPairings
       if (this.dial !== undefined)
       {
@@ -266,17 +285,9 @@ export class MeshPingPong
          return
       }
 
-      const pairing = active.find((value) => !this.tried.has(value) &&
-         value.peerApplicationName === ADVERTISER_APPLICATION && value.role === ServiceRole.Clients)
+      const pairing = active.find((value) => !this.tried.has(value) && isAdvertiserClients(value))
       if (pairing !== undefined)
       {
-         if (this.deadline === undefined)
-         {
-            this.deadline = setTimeout(() => {
-               void this.close()
-               this.sink.error(new Error("mesh subscriber timed out"))
-            }, SUBSCRIBER_TIMEOUT_MS)
-         }
          clearTimeout(this.retry)
          this.retry = undefined
          this.tried.add(pairing)

@@ -2024,6 +2024,25 @@ async def test_mesh_subscriber_waits_for_first_pairing() -> None:
       assert await completed is mesh.Role.ADVERTISER
 
 
+async def test_mesh_subscriber_deadline_survives_withdrawal() -> None:
+   mesh = load_mesh_example()
+   mesh.SUBSCRIBER_TIMEOUT_SECONDS = 0.05
+   dispatch = mesh.MeshDispatch()
+   pairing = dataclasses.replace(demo_subscription_pairing(), peer_application_name=mesh.ADVERTISER_APPLICATION)
+
+   def update() -> None:
+      dispatch._track_subscription(pairing)
+      dispatch._track_subscription(dataclasses.replace(pairing, activate=False))
+
+   asyncio.get_running_loop().call_soon(update)
+   async with asyncio.timeout(1):
+      try:
+         await mesh.run_subscriber(dispatch)
+      except TimeoutError:
+         return
+      raise AssertionError("subscriber succeeded after withdrawal")
+
+
 async def test_mesh_subscriber(withdraw: bool) -> None:
    mesh = load_mesh_example()
    dispatch = mesh.MeshDispatch()
@@ -2064,6 +2083,7 @@ def main() -> None:
    test_malformed_fixtures()
    test_pairings(params)
    asyncio.run(test_mesh_subscriber_waits_for_first_pairing())
+   asyncio.run(test_mesh_subscriber_deadline_survives_withdrawal())
    asyncio.run(test_mesh_subscriber(False))
    asyncio.run(test_mesh_subscriber(True))
    test_frame_helpers(params)
