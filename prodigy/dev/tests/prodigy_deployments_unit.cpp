@@ -6586,11 +6586,19 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
                    !std::strstr(crowded.c_str(), "perMember") && brain.progressCount == 8,
                "combined_crowded_hold_preserves_original_shortfalls_without_partial_detail");
   deployment.inPlaceRolloutHold.clear();
+  // A move quote is live only while a member still needs a destination.
+  Machine leaving = {};
+  leaving.state = MachineState::decommissioning;
+  ContainerView moving = {};
+  moving.machine = &leaving;
+  moving.drainAwaitingCapacity = true;
+  deployment.containers.insert(&moving);
   suite.expect(deployment.setMachineCapacityDemand(base, 0, schema, 1, 0, config, Purpose::move) &&
                    stringContains(deployment.generateReport().rolloutHold, "needed=1 available=0 purpose=move") &&
                    deployment.clearMachineCapacityDemand(base, 0, Purpose::move) &&
                    deployment.generateReport().rolloutHold.equal(full),
                "member_move_budget_is_independent_of_shard_and_resize");
+  deployment.containers.erase(&moving);
   brain.deployments.erase(config.deploymentID());
   thisBrain = savedBrain;
 }
