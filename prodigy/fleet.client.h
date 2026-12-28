@@ -234,6 +234,7 @@ struct ProdigyFleetClientLocalApplication {
   uint16_t applicationID = 0;
   bool shared = false;       // has a wormhole at a shared address
   bool healthy = false;      // an instance of it can take a client
+  bool served = false;       // one could, by the word of the master before, but that machine does not answer
   uint32_t shardGroups = 0;  // of a stateful application whose plan replicates, otherwise 0
   DeploymentFleet fleet;
   Vector<ProdigyFleetQuicKeys> quicKeys; // one for each shared address and port
@@ -284,7 +285,7 @@ public:
   static constexpr int64_t reportMs = 5'000;
   static constexpr int64_t reportStaleMs = 30'000;
   // How long a new master, once every peer was tried, waits for the first
-  // report of a connected one and for its own inventory.
+  // report of a connected one.
   static constexpr int64_t settleMs = 15'000;
   static constexpr int64_t unhealthyGraceMs = 5'000;
   // A serving cluster pauses only once it is this far behind, and starts or
@@ -408,6 +409,12 @@ public:
         application.everHealthy = true;
         application.unhealthySinceMs = -1;
       }
+      else if (value.served && !application.everHealthy)
+      {
+        // It was lost before this master came, which has waited for it already.
+        application.everHealthy = true;
+        application.unhealthySinceMs = nowMs - unhealthyGraceMs;
+      }
       else if (application.unhealthySinceMs < 0) application.unhealthySinceMs = nowMs;
       updated.push_back(std::move(application));
     }
@@ -484,6 +491,9 @@ public:
   void takeReports(int64_t nowMs, Vector<Outgoing>& outgoing)
   {
     outgoing.clear();
+    // Until then a report would say that nothing runs here. A peer could take
+    // that for a fact and remove a DNS record that this cluster still serves.
+    if (!applicationsKnown) return;
     for (Peer& peer : peers)
     {
       ProdigyFleetClientReport report = reportFor(peer.tag);
@@ -697,7 +707,13 @@ private:
     if (stateOf(localTag) != ProdigyFleetClusterState::serving) return because(ProdigyFleetClientReason::notServing, false);
     if (!settled)
     {
-      if (!settle(nowMs)) return because(ProdigyFleetClientReason::settling, advertising || announced);
+      if (!settle(nowMs))
+      {
+        // Clients that nothing here can answer need not wait for that while
+        // another cluster would take them.
+        if (applicationsKnown && !somethingHealthy(nowMs) && servedElsewhere(nowMs)) return because(ProdigyFleetClientReason::nothingHealthy, false);
+        return because(ProdigyFleetClientReason::settling, advertising || announced);
+      }
       // Judge what it already does by the rules for a cluster that serves.
       advertising = lenient = advertising || announced;
       unready = ProdigyFleetClientReason::ready;
@@ -716,9 +732,9 @@ private:
   {
     if (!peersTried) return false;
     if (triedMs < 0) triedMs = nowMs;
-    settled = applicationsKnown;
-    for (const Peer& peer : peers) settled = settled && peer.heard;
-    settled = settled || nowMs - triedMs >= settleMs;
+    // Without its applications it cannot tell whether anything answers here.
+    if (!applicationsKnown) return false;
+    settled = nowMs - triedMs >= settleMs || std::all_of(peers.begin(), peers.end(), [](const Peer& peer) { return peer.heard; });
     return settled;
   }
 

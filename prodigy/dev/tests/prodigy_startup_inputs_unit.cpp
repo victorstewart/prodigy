@@ -1,7 +1,11 @@
 #include <prodigy/kernel.version.h>
 #include <prodigy/startup.inputs.h>
+#include <services/bitsery.h>
+#include <networking/ip.h>
+#include <prodigy/netdev.detect.h>
 #include <services/debug.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -131,6 +135,41 @@ static void testPrivateInputFile(TestSuite& suite, const std::string& root)
   }
 }
 
+// A machine that starts before the router does has no address yet.
+static void testStartWaitsForPrimaryNetwork(TestSuite& suite)
+{
+  using Wait = ProdigyPrimaryNetworkWait;
+  // The network at each second; its last state lasts.
+  uint32_t second = 0;
+  auto await = [&](std::vector<ProdigyPrimaryNetworkProbe> network, uint32_t limit, uint32_t stopAt = UINT32_MAX) -> Wait {
+    second = 0;
+    return prodigyAwaitPrimaryNetwork([&] { return network[std::min<size_t>(second, network.size() - 1)]; },
+                                      [&] { return limit; }, [&] { return ++second != stopAt; });
+  };
+  constexpr ProdigyPrimaryNetworkProbe none = {}, address = {.addressed = true}, route = {.addressed = true, .routed = true};
+  constexpr uint32_t forever = prodigyPrimaryNetworkWaitForever;
+
+  suite.expect(await({route}, forever) == Wait::ready && second == 0, "routed_machine_starts_at_once");
+  suite.expect(await({address}, forever) == Wait::ready && second == 0, "machine_without_a_default_route_starts_at_once");
+  std::vector<ProdigyPrimaryNetworkProbe> slowRouter(3600, none);
+  slowRouter.push_back(address);
+  slowRouter.push_back(route);
+  suite.expect(await(slowRouter, forever) == Wait::ready && second == 3601, "machine_waits_for_its_address_and_route");
+  suite.expect(await({none, address}, forever) == Wait::ready && second == 1 + prodigyPrimaryNetworkRouteWaitSeconds,
+               "wait_for_the_route_is_bounded");
+  suite.expect(await({none}, 600) == Wait::gaveUp && second == 600, "limited_wait_ends");
+  suite.expect(await({none}, 0) == Wait::gaveUp && second == 0, "first_start_alone_does_not_wait");
+  suite.expect(await({none}, forever, 5) == Wait::stopped && second == 5, "wait_ends_with_the_process");
+
+  suite.expect(prodigyPrimaryNetworkWaitSeconds(false, false, false) == forever &&
+                   prodigyPrimaryNetworkWaitSeconds(false, true, false) == forever,
+               "cluster_member_waits_without_limit");
+  suite.expect(prodigyPrimaryNetworkWaitSeconds(false, false, true) == prodigyPrimaryNetworkLimitedWaitSeconds &&
+                   prodigyPrimaryNetworkWaitSeconds(true, false, false) == prodigyPrimaryNetworkLimitedWaitSeconds,
+               "lone_or_ipv6_machine_waits_for_a_while");
+  suite.expect(prodigyPrimaryNetworkWaitSeconds(true, true, false) == 0, "lone_first_start_has_no_wait");
+}
+
 static void testSupportedKernels(TestSuite& suite)
 {
   for (const char *release : {"7.1.0", "7.1.3-appledev", "7.1.8-arch1-1", "7.2.14", "7.2.15-arch1-1", "7.3.2", "7.3.11-arch1-1", "7.4.0-rc1", "7.4-rc1", "7.10.0", "8.0.0"})
@@ -147,6 +186,7 @@ int main(void)
 {
   TestSuite suite;
   testBootJSONArgumentRejected(suite);
+  testStartWaitsForPrimaryNetwork(suite);
   testSupportedKernels(suite);
 
   std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-startup-inputs-XXXXXX");

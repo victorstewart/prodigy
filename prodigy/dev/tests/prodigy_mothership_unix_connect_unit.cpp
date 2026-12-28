@@ -576,7 +576,7 @@ static bool createUnixListener(ScopedUnixListener& listener, String& failure)
   struct sockaddr_un address = {};
   address.sun_family = AF_UNIX;
   std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", listener.path.c_str());
-  socklen_t addressLen = socklen_t(sizeof(address.sun_family) + std::strlen(address.sun_path));
+  socklen_t addressLen = socklen_t(offsetof(sockaddr_un, sun_path) + std::strlen(address.sun_path));
 
   if (::bind(listener.fd, reinterpret_cast<struct sockaddr *>(&address), addressLen) != 0)
   {
@@ -851,7 +851,8 @@ static void testLocalMachineIsFoundBesideItsRunningBrain(TestSuite& suite)
   prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, candidates);
   if (candidates.empty())
   {
-    basics_log("SKIP: this host has no address besides the loopback\n");
+    // basics_log prints only in debug builds.
+    std::printf("SKIP: local_machine_is_found_beside_its_running_brain (this host has no address besides the loopback)\n");
     return;
   }
   ClusterTopology topology = {};
@@ -1668,7 +1669,7 @@ int main(void)
     // instead of hanging the suite.
     ScopedUnixListener wedgedBrain = {};
     String wedgedFailure = {};
-    bool wedgedReady = createUnixListener(wedgedBrain, wedgedFailure) && ::listen(wedgedBrain.fd, 0) == 0;
+    bool wedgedReady = createUnixListener(wedgedBrain, wedgedFailure) && ::listen(wedgedBrain.fd, 1) == 0;
     suite.expect(wedgedReady, "wedged_brain_listener_created");
     Vector<int> backlog;
     bool backlogFull = false;
@@ -1687,7 +1688,7 @@ int main(void)
         backlog.push_back(fd);
         continue;
       }
-      backlogFull = (errno == EAGAIN || errno == EWOULDBLOCK);
+      backlogFull = errno == EAGAIN || errno == ECONNREFUSED; // Linux, macOS
       ::close(fd);
     }
     suite.expect(backlogFull, "wedged_brain_backlog_full");

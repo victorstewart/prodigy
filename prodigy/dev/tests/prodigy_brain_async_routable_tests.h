@@ -1035,7 +1035,7 @@ struct ElasticOutcomeFixture {
   String request;
   ProdigyMasterAuthorityRuntimeState held;
 
-  ElasticOutcomeFixture(TestSuite& tests, int32_t peerSlot, const String& name, bool assignmentIsValid) : suite(tests)
+  ElasticOutcomeFixture(TestSuite& tests, const String& name, bool assignmentIsValid) : suite(tests)
   {
     self.uuid = 0x9a01;
     thisNeuron = &self;
@@ -1053,7 +1053,8 @@ struct ElasticOutcomeFixture {
     peer.uuid = 0x9a02;
     peer.boottimens = 0x9a02;
     peer.connected = peer.registrationFresh = peer.isFixedFile = true;
-    peer.fslot = peerSlot;
+    peer.fslot = 58;
+    peer.pendingSend = true; // a send in the ring would outlive the fixture
     peer.existingMasterUUID = self.uuid;
     peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
     brain.brains.insert(&peer);
@@ -1109,13 +1110,10 @@ struct ElasticOutcomeFixture {
 static void testElasticOutcomeHoldsAfterMasterLoss(TestSuite& suite)
 {
   ScopedFreshRing ring;
-  ScopedSocketPair sockets;
-  if (!sockets.create(suite, "elastic_outcome_socket")) return;
-  const int32_t peerSlot = sockets.adoptLeftIntoFixedFileSlot();
   RoutableSubnetRegistration response;
 
   {
-    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-rollback"_ctv, false);
+    ElasticOutcomeFixture app(suite, "elastic-outcome-rollback"_ctv, false);
     suite.expect(app.iaas.assignCalls == 0, "elastic_outcome_assignment_waits_for_a_majority");
     app.acknowledge();
     suite.expect(app.iaas.assignCalls == 1 && app.iaas.releaseCalls == 0 && !app.replied(response) && app.successorRegistersThePrefix(),
@@ -1129,7 +1127,7 @@ static void testElasticOutcomeHoldsAfterMasterLoss(TestSuite& suite)
 
   // The target changes while no provider call is running.
   {
-    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-target"_ctv, true);
+    ElasticOutcomeFixture app(suite, "elastic-outcome-target"_ctv, true);
     app.machine.cloudID.assign("cloud-elastic-replaced"_ctv);
     app.acknowledge();
     suite.expect(app.iaas.assignCalls == 0 && app.iaas.releaseCalls == 0 && !app.replied(response),
@@ -1140,7 +1138,7 @@ static void testElasticOutcomeHoldsAfterMasterLoss(TestSuite& suite)
   }
 
   {
-    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-registered"_ctv, true);
+    ElasticOutcomeFixture app(suite, "elastic-outcome-registered"_ctv, true);
     app.acknowledge();
     suite.expect(app.iaas.assignCalls == 1 && app.brain.brainConfig.distributableExternalSubnets.size() == 1 && !app.replied(response),
                  "elastic_registration_is_not_reported_while_a_successor_could_roll_it_back");
@@ -1150,7 +1148,7 @@ static void testElasticOutcomeHoldsAfterMasterLoss(TestSuite& suite)
   }
 
   {
-    ElasticOutcomeFixture app(suite, peerSlot, "elastic-outcome-unknown"_ctv, true);
+    ElasticOutcomeFixture app(suite, "elastic-outcome-unknown"_ctv, true);
     app.acknowledge();
     app.brain.observeAuthorityCommits(Time::msSinceBoot() + TestBrain::apiCredentialCommitTimeoutMs + 1);
     suite.expect(app.replied(response) && !response.success && !response.created && textContains(response.failure, "not known yet") &&
@@ -1164,11 +1162,8 @@ static void testElasticOutcomeHoldsAfterMasterLoss(TestSuite& suite)
 static void testPlainRoutablePrefixReplyHoldsAfterMasterLoss(TestSuite& suite)
 {
   ScopedFreshRing ring;
-  ScopedSocketPair sockets;
-  if (!sockets.create(suite, "plain_prefix_outcome_socket")) return;
-  const int32_t peerSlot = sockets.adoptLeftIntoFixedFileSlot();
   // The fixture's own elastic request fails in the provider and is over first.
-  ElasticOutcomeFixture app(suite, peerSlot, "plain-outcome-setup"_ctv, false);
+  ElasticOutcomeFixture app(suite, "plain-outcome-setup"_ctv, false);
   app.acknowledge();
   app.acknowledge();
   RoutableSubnetRegistration registered;

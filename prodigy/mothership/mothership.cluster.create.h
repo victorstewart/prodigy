@@ -741,7 +741,7 @@ static inline bool mothershipSelectClusterSeedPlan(const MothershipProdigyCluste
 
     if (failure)
     {
-      failure->assign("local clusters without includeLocalMachine require at least one adopted brain machine"_ctv);
+      failure->assign("list at least one machine with isBrain in machines"_ctv);
     }
     return false;
   }
@@ -1439,7 +1439,7 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
       cluster.deploymentMode == MothershipClusterDeploymentMode::local &&
       !mothershipClusterIncludesLocalMachine(cluster))
   {
-    if (failure) failure->assign("local AEGIS creation requires the fresh local machine as seed"_ctv);
+    if (failure) failure->assign("a local cluster cannot use internalTransportProfile aegis-x25519-v1; leave it out"_ctv);
     return false;
   }
 

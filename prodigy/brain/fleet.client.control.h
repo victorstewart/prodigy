@@ -93,11 +93,8 @@ inline void BrainFleetClients::fleetTick(int64_t nowMs)
   control.setAnnounceable(prefixesUsable && brain.environmentBGPEnabled());
   control.setAnnounced(announcesShared());
   refreshQuicKeys();
-  if (!brain.recoveringPersistedNeuronInventory)
-  {
-    collectApplications();
-    control.setApplications(applications, nowMs);
-  }
+  collectApplications();
+  if (knowsEnough(nowMs)) control.setApplications(applications, nowMs);
   collectProgress();
   if (control.tick(nowMs) && resendRouting) resendRouting();
   if (saidReason != control.reason())
@@ -118,6 +115,8 @@ inline void BrainFleetClients::reset(void)
   applications.clear();
   master = rosterGiven = prefixesUsable = prefixCommitPending = prefixCommitAgain = false;
   peersMissed = true;
+  recoveringSinceMs = -1;
+  knewAll = false;
   rosterTag = 0;
   rosterGeneration = 0;
   prefixProblem.clear();
@@ -267,6 +266,62 @@ inline bool BrainFleetClients::admits(const DeploymentPlan& plan, String& failur
   return false;
 }
 
+// A machine that is away takes no client and gets every route on its return, so
+// what it has yet to acknowledge does not make a ready process unreachable.
+inline bool BrainFleetClients::routed(const ContainerView *container) const
+{
+  if (container->runtimeReady) return true;
+  return container->wormholeRuntimeFailureSuppressedReady &&
+         std::none_of(brain.machines.begin(), brain.machines.end(), [&](const Machine *machine) {
+           return Brain::neuronControlStreamActive(machine) && (container->wormholeRuntimePendingMachines.contains(machine->fragment) ||
+                                                                container->wormholeRuntimeFailedMachines.contains(machine->fragment));
+         });
+}
+
+inline bool BrainFleetClients::toldHealthy(const ContainerView *container) const
+{
+  return container != nullptr && container->state == ContainerState::healthy && !container->processLost && routed(container);
+}
+
+inline bool BrainFleetClients::answersHere(const ContainerView *container) const
+{
+  if (!toldHealthy(container)) return false;
+  // A new master has the states that its predecessor told it, those of a
+  // machine that crashed with it included. Only the machine's own word counts.
+  return !brain.recoveringPersistedNeuronInventory ||
+         (container->machine != nullptr && brain.persistedMachineInventoryUploaded.contains(container->machine->uuid) &&
+          !brain.persistedInventoryConfirmedAbsentContainers.contains(container->uuid));
+}
+
+// Whether the applications collected are what this cluster should be judged by.
+// A new master has all of them at once when every machine answers. When one is
+// away it goes by the others: at once if they serve everything, or else within
+// seconds, so that a site where nothing answers does not keep its clients.
+inline bool BrainFleetClients::knowsEnough(int64_t nowMs)
+{
+  if (!brain.recoveringPersistedNeuronInventory)
+  {
+    recoveringSinceMs = -1;
+    knewAll = true;
+    return true;
+  }
+  // A master that has known everything collects the inventory anew when it is
+  // about to update itself. Its last word stands until then.
+  if (knewAll) return false;
+  if (recoveringSinceMs < 0) recoveringSinceMs = nowMs;
+  if (brain.plansMayArrive()) return false;
+  // One that restarts for an update returns within its patience.
+  const bool restarting = std::any_of(brain.machines.begin(), brain.machines.end(), [this](const Machine *machine) {
+    return brain.inheritedBundleExecPending(machine) && !brain.persistedMachineInventoryUploaded.contains(machine->uuid);
+  });
+  if (nowMs - recoveringSinceMs >= (!restarting && brain.everyMachineInReachReported() ? absencePatienceMs : inventoryPatienceMs)) return true;
+  // At once only if the list has no gap at all.
+  return brain.copiesLackedAtPromotion.empty() && announcesShared() &&
+         std::all_of(applications.begin(), applications.end(), [](const ProdigyFleetClientLocalApplication& application) {
+           return !application.shared || application.healthy;
+         });
+}
+
 inline void BrainFleetClients::collectApplications(void)
 {
   applications.clear();
@@ -299,8 +354,10 @@ inline void BrainFleetClients::collectApplications(void)
         keys.keyMaterialByIndex[1] = state.keyMaterialByIndex[1];
       }
       for (const ContainerView *container : deployment->containers)
-        application.healthy = application.healthy ||
-            (container != nullptr && container->state == ContainerState::healthy && container->runtimeReady && !container->processLost);
+      {
+        if (answersHere(container)) application.healthy = true;
+        else if (toldHealthy(container)) application.served = true;
+      }
     }
     if (application.shared || application.shardGroups > 0) applications.push_back(std::move(application));
   }

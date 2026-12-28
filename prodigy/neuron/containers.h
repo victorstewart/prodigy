@@ -42,6 +42,7 @@
 #include <future>
 #include <optional>
 #include <limits>
+#include <map>
 #include <string>
 
 #include <ebpf/common/structs.h>
@@ -1814,6 +1815,9 @@ public:
   uint32_t deviceMapIfidx = 0;
   uint32_t networkDeviceRetirementIfidx = 0;
   bool deleteStorageOnCleanUp = true;
+  // The master stops this container for good, but not its data: the group may
+  // still need it.
+  bool keepStorage = false;
   bool artifactQuotaVerified = false;
   bool storageUsesLoopFilesystem = false;
   ResourceDeltaMode resourceDeltaMode = ResourceDeltaMode::none;
@@ -6093,15 +6097,16 @@ public:
     }
 
     // Every external storage command is bounded. Past the deadline the
-    // child is killed and reaped, and the caller sees a failure.
-    const int64_t deadlineMs = Time::now<TimeResolution::ms>() + timeoutMs;
+    // child is killed and reaped, and the caller sees a failure. A step of
+    // the wall clock must not end it early or let a hung one hold the Ring.
+    const int64_t deadlineMs = Time::msSinceBoot() + timeoutMs;
     bool timedOut = false;
     if (capturing)
     {
       char buffer[512];
       while (true)
       {
-        const int64_t remaining = deadlineMs - Time::now<TimeResolution::ms>();
+        const int64_t remaining = deadlineMs - Time::msSinceBoot();
         struct pollfd output = {stdoutPipe[0], POLLIN, 0};
         const int ready = remaining > 0 ? poll(&output, 1, int(std::min<int64_t>(remaining, 1'000))) : 0;
         if (ready < 0 && errno == EINTR) continue;
@@ -6137,9 +6142,9 @@ public:
 
     int status = 0;
     if (timedOut) (void)prodigySignalProcess(pid, SIGKILL);
-    const bool succeeded = waitBoundedChild(pid, status, timedOut ? Time::now<TimeResolution::ms>() : deadlineMs);
+    const bool succeeded = waitBoundedChild(pid, status, timedOut ? Time::msSinceBoot() : deadlineMs);
     if (timedOut || (!succeeded && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL &&
-                     Time::now<TimeResolution::ms>() >= deadlineMs))
+                     Time::msSinceBoot() >= deadlineMs))
     {
       if (failureReport)
       {
@@ -8297,7 +8302,7 @@ public:
           // one call share a single deadline, since callers include Ring.
           if (flushedAt == from)
           {
-            const int64_t now = Time::now<TimeResolution::ms>();
+            const int64_t now = Time::msSinceBoot();
             if (!settleDeadlineMs) settleDeadlineMs = now + settleBudgetMs;
             if (now >= settleDeadlineMs)
               return refuse("unsettled", "storage backing has a delayed range that did not settle after write back");
@@ -11843,40 +11848,408 @@ public:
     unprovenStorageTeardowns.push_back(std::move(snapshot));
   }
 
-  // The grant a record names, or null for a file that is not such a record.
-  static std::shared_ptr<Container> recordedStorageTeardown(const char *name)
+  // Reads "v1 <number> <number> ...\n" into the given numbers and leaves the
+  // lines after it in text.
+  static bool parseStorageRecord(std::string_view& text, auto&... numbers)
   {
-    const int fd = open((std::string(ContainerStoreRoot::containersPath(".storage-teardowns").c_str()) + "/" + name).c_str(),
-                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return nullptr;
-    char text[128] = {};
-    const ssize_t length = read(fd, text, sizeof(text) - 1);
-    close(fd);
-    if (length <= 0) return nullptr;
-
-    auto snapshot = std::make_shared<Container>();
-    uint64_t deploymentID = 0;
-    uint32_t storageMB = 0;
-    const char *end = text + length;
-    const char *cursor = text;
-    auto literal = [&](std::string_view expected) {
-      if (std::string_view(cursor, size_t(end - cursor)).starts_with(expected) == false) return false;
-      cursor += expected.size();
-      return true;
-    };
+    const char *cursor = text.data(), *const end = text.data() + text.size();
+    if (!text.starts_with("v1")) return false;
+    cursor += 2;
     auto number = [&](auto& value) {
-      const auto parsed = std::from_chars(cursor, end, value);
+      if (cursor == end || *cursor != ' ') return false;
+      const auto parsed = std::from_chars(cursor + 1, end, value);
       cursor = parsed.ptr;
       return parsed.ec == std::errc();
     };
-    if (!literal("v1 ") || !number(snapshot->plan.uuid) || !literal(" ") || !number(deploymentID) || !literal(" ") ||
-        !number(storageMB) || !literal("\n") || cursor != end) return nullptr;
-    snapshot->name.assignItoa(snapshot->plan.uuid);
-    if (snapshot->plan.uuid == 0 || storageMB == 0 || !snapshot->name.equals(String(name))) return nullptr;
-    snapshot->plan.config.applicationID = uint16_t(deploymentID >> 48);
-    snapshot->plan.config.versionID = deploymentID & ((uint64_t(1) << 48) - 1);
-    snapshot->plan.config.storageMB = storageMB;
+    if (!(number(numbers) && ...) || cursor == end || *cursor != '\n') return false;
+    text.remove_prefix(size_t(cursor + 1 - text.data()));
+    return true;
+  }
+
+  static std::string readStorageRecordFile(const char *path)
+  {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return {};
+    std::string text;
+    char block[4096];
+    ssize_t length = 0;
+    while ((length = read(fd, block, sizeof(block))) > 0 && text.size() < 256 * 1024) text.append(block, size_t(length));
+    close(fd);
+    return length == 0 ? text : std::string {};
+  }
+
+  // A container that is no longer there, as far as its storage needs one.
+  struct AbsentStorageOwner {
+    uint128_t uuid = 0;
+    uint64_t deploymentID = 0;
+    uint32_t storageMB = 0;
+  };
+
+  static std::shared_ptr<Container> absentStorageOwner(const AbsentStorageOwner& owner)
+  {
+    auto snapshot = std::make_shared<Container>();
+    snapshot->plan.uuid = owner.uuid;
+    snapshot->name.assignItoa(owner.uuid);
+    snapshot->plan.config.applicationID = uint16_t(owner.deploymentID >> 48);
+    snapshot->plan.config.versionID = owner.deploymentID & ((uint64_t(1) << 48) - 1);
+    snapshot->plan.config.storageMB = owner.storageMB;
     return snapshot;
+  }
+
+  // The grant a record names, or nothing for a file that is not such a record.
+  static std::optional<AbsentStorageOwner> recordedStorageTeardown(const char *name)
+  {
+    const std::string file =
+        readStorageRecordFile((std::string(ContainerStoreRoot::containersPath(".storage-teardowns").c_str()) + "/" + name).c_str());
+    std::string_view text = file;
+    AbsentStorageOwner owner;
+    if (!parseStorageRecord(text, owner.uuid, owner.deploymentID, owner.storageMB) || !text.empty() || owner.uuid == 0 || owner.storageMB == 0 ||
+        containerUUIDFromEntryName(name) != owner.uuid) return {};
+    return owner;
+  }
+
+  // What a stateful member's storage holds. The storage outlives its member,
+  // and names neither the application nor the shard group itself.
+  struct StatefulStorage {
+    uint128_t uuid = 0;
+    uint64_t deploymentID = 0;
+    uint32_t shardGroup = 0;
+    uint32_t storageMB = 0;
+    // When it was first seen without a member. Zero while it has one.
+    int64_t sinceMs = 0;
+    // Empty until the images exist, and for storage without images.
+    std::vector<std::string> images;
+    bool operator==(const StatefulStorage&) const = default;
+  };
+
+  static String statefulStoragePath(uint128_t uuid)
+  {
+    String path;
+    path.snprintf<"{}/{itoa}"_ctv>(ContainerStoreRoot::containersPath(".stateful-storage"), uuid);
+    return path;
+  }
+
+  static bool readStatefulStorage(uint128_t uuid, StatefulStorage& storage)
+  {
+    storage = {};
+    const std::string file = readStorageRecordFile(statefulStoragePath(uuid).c_str());
+    std::string_view text = file;
+    if (!parseStorageRecord(text, storage.uuid, storage.deploymentID, storage.shardGroup, storage.storageMB, storage.sinceMs) ||
+        storage.uuid != uuid) return false;
+    for (size_t end = 0; (end = text.find('\n')) != text.npos; text.remove_prefix(end + 1)) storage.images.emplace_back(text.substr(0, end));
+    return text.empty();
+  }
+
+  static bool writeStatefulStorage(const StatefulStorage& storage)
+  {
+    String payload, failure;
+    payload.snprintf<"v1 {itoa} {itoa} {itoa} {itoa} {itoa}\n"_ctv>(storage.uuid, storage.deploymentID, storage.shardGroup,
+                                                                    storage.storageMB, uint64_t(storage.sinceMs));
+    for (const std::string& image : storage.images)
+    {
+      payload.append(image.data(), image.size());
+      payload.append('\n');
+    }
+    if (ContainerStore::atomicWriteRuntimeFile(statefulStoragePath(storage.uuid), payload, &failure)) return true;
+    std::fprintf(stderr, "could not record the stateful storage of container uuid=%llu reason=%s\n",
+                 (unsigned long long)storage.uuid, failure.c_str());
+    return false;
+  }
+
+  // Whether the record already says this, and what it has to say.
+  static bool statefulStorageRecorded(const Container *container, int64_t sinceMs, StatefulStorage& storage)
+  {
+    const ContainerPlan& plan = container->plan;
+    if (plan.config.storageMB == 0 || storageEndsWithMember(plan)) return true;
+    StatefulStorage known;
+    const bool recorded = readStatefulStorage(plan.uuid, known);
+    storage = {plan.uuid, plan.config.deploymentID(), plan.shardGroup, plan.config.storageMB, sinceMs, known.images};
+    if (container->storageUsesLoopFilesystem && !container->storageLoopDevices.empty())
+    {
+      storage.images.clear();
+      for (const auto& device : container->storageLoopDevices)
+        storage.images.emplace_back(reinterpret_cast<const char *>(device.backingFilePath.data()), device.backingFilePath.size());
+    }
+    return recorded && storage == known;
+  }
+
+  // Written before the storage exists and again with its images, so that no
+  // power loss leaves data that nothing names.
+  static void noteStatefulStorage(const Container *container, int64_t sinceMs = 0)
+  {
+    StatefulStorage storage;
+    if (!statefulStorageRecorded(container, sinceMs, storage)) (void)writeStatefulStorage(storage);
+  }
+
+  // Not "gone" while the disk that held it is not mounted.
+  static bool storageImageGone(const std::string& image)
+  {
+    struct stat metadata = {};
+    if (lstat(image.c_str(), &metadata) == 0 || errno != ENOENT) return false;
+    return lstat(std::filesystem::path(image).parent_path().c_str(), &metadata) == 0 && S_ISDIR(metadata.st_mode);
+  }
+
+  // Members whose storage a launch on this machine is about to take over.
+  // They have no container for a part of that time.
+  static inline std::vector<uint128_t> storageHandoffSources;
+
+  struct StorageHandoff {
+    uint128_t source = 0;
+    explicit StorageHandoff(uint128_t uuid) : source(uuid) { if (source) storageHandoffSources.push_back(source); }
+    StorageHandoff(const StorageHandoff&) = delete;
+    StorageHandoff& operator=(const StorageHandoff&) = delete;
+    ~StorageHandoff()
+    {
+      if (const auto it = std::find(storageHandoffSources.begin(), storageHandoffSources.end(), source); it != storageHandoffSources.end())
+        storageHandoffSources.erase(it);
+    }
+  };
+
+  // Copies that this process already tried to unmount.
+  static inline bytell_hash_set<uint128_t> unmountedStatefulCopies;
+
+  // The decision to delete one copy, on its way to the worker.
+  struct StatefulCopyDeletion {
+    // An operator who extracts the copy holds a shared lock on its record.
+    // This exclusive one lasts until the copy is gone.
+    ProdigyBundleArtifactFD lock;
+    std::chrono::steady_clock::time_point decidedAt;
+  };
+  // The group that was whole at the decision can lose members while a disk
+  // hangs. The master decides again.
+  static constexpr auto statefulCopyDecisionLifetime = std::chrono::seconds(10);
+
+  // One look at the stateful storage of this machine. Ring fills in what it
+  // knows, the artifact worker reads the disks, and Ring decides at the end:
+  // a disk that hangs then holds up neither control nor any container.
+  struct StatefulCopyScan {
+    Vector<String> mountPaths;
+    Vector<ProdigyStatefulCopyName> remove;
+    std::chrono::steady_clock::time_point decidedAt;
+
+    struct Holder {
+      bool owned = false;
+      std::shared_ptr<Container> member;
+    };
+    // The images of each container's storage, and who had it before the scan.
+    std::map<uint128_t, std::vector<std::string>> found;
+    std::map<uint128_t, Holder> holders;
+
+    // Why the list may miss a copy, if it may.
+    std::string unlisted;
+    ProdigyStatefulCopyList list;
+    std::vector<uint128_t> unrecorded;
+    std::vector<AbsentStorageOwner> unfinished;
+    std::vector<AbsentStorageOwner> mounted;
+    std::vector<std::pair<AbsentStorageOwner, std::shared_ptr<StatefulCopyDeletion>>> deletions;
+  };
+
+  static bool storageHasOwner(const std::function<bool(uint128_t)>& mayOwn, uint128_t uuid)
+  {
+    return thisNeuron->containers.contains(uuid) || mayOwn(uuid) ||
+        std::find(storageHandoffSources.begin(), storageHandoffSources.end(), uuid) != storageHandoffSources.end();
+  }
+
+  // Leaves a reason in the scan if some storage may be missing.
+  static void findStatefulStorage(StatefulCopyScan& scan)
+  {
+    scan.unlisted.clear();
+    scan.found.clear();
+    auto eachEntry = [&](const std::string& directory, auto&& take) {
+      const auto unreadable = [&](int error) { scan.unlisted = "cannot read " + directory + ": " + std::strerror(error); };
+      DIR *entries = opendir(directory.c_str());
+      if (entries == nullptr)
+      {
+        if (errno != ENOENT) unreadable(errno);
+        return;
+      }
+      for (errno = 0; struct dirent *entry = readdir(entries); errno = 0) take(std::string_view(entry->d_name));
+      if (errno != 0) unreadable(errno);
+      closedir(entries);
+    };
+    for (const char *directory : {".stateful-storage", "storage"})
+      eachEntry(ContainerStoreRoot::containersPath(directory).c_str(), [&](std::string_view name) {
+        if (const uint128_t uuid = containerUUIDFromEntryName(name)) (void)scan.found[uuid];
+      });
+    for (String& mountPath : scan.mountPaths)
+    {
+      const std::string directory = std::string(mountPath.c_str()) + "/.prodigy/container-storage";
+      eachEntry(directory, [&](std::string_view name) {
+        constexpr std::string_view suffix = ".btrfs.loop";
+        if (!name.ends_with(suffix)) return;
+        if (const uint128_t uuid = containerUUIDFromEntryName(name.substr(0, name.size() - suffix.size())))
+          scan.found[uuid].push_back(directory + "/" + std::string(name));
+      });
+    }
+  }
+
+  // On the worker. It writes only under UUIDs that nobody had when Ring
+  // looked: a launch that takes one later writes its record after this step.
+  static void readStatefulCopies(StatefulCopyScan& scan)
+  {
+    ProdigyStatefulCopyList& list = scan.list;
+    findStatefulStorage(scan);
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    for (auto& [uuid, images] : scan.found)
+    {
+      // New storage belongs to a launch that Ring has not described yet.
+      const auto holder = scan.holders.find(uuid);
+      if (holder == scan.holders.end() || holder->second.owned)
+      {
+        StatefulStorage known;
+        // A member of an older Neuron has no record yet.
+        if (holder != scan.holders.end() && holder->second.member &&
+            !statefulStorageRecorded(holder->second.member.get(), 0, known)) scan.unrecorded.push_back(uuid);
+        if (list.inUse.size() == ProdigyStatefulCopyList::maximumCopies) scan.unlisted = "too many containers have storage";
+        else list.inUse.push_back(uuid);
+        continue;
+      }
+      String name, root;
+      name.assignItoa(uuid);
+      StatefulStorage storage;
+      const bool recorded = readStatefulStorage(uuid, storage);
+      const bool unreadable = !recorded && pathExists(statefulStoragePath(uuid));
+      const auto teardown = recordedStorageTeardown(name.c_str());
+      if (!recorded && !unreadable && teardown) continue; // The storage of a member that ended with it.
+
+      prodigyContainerStorageRootPathForName(name, root);
+      std::error_code error;
+      const auto rootStatus = std::filesystem::symlink_status(root.c_str(), error);
+      const bool rootHoldsData = rootStatus.type() != std::filesystem::file_type::not_found &&
+          (rootStatus.type() != std::filesystem::file_type::directory || !std::filesystem::is_empty(root.c_str(), error) || error);
+      if (images.empty() && !rootHoldsData && !teardown && std::all_of(storage.images.begin(), storage.images.end(), storageImageGone))
+      {
+        if (recorded) (void)::unlink(statefulStoragePath(uuid).c_str());
+        continue;
+      }
+
+      for (const std::string& image : storage.images)
+        if (std::find(images.begin(), images.end(), image) == images.end()) images.push_back(image);
+      if (!recorded)
+      {
+        // Nothing says what it held. Its size is what it takes.
+        storage = {};
+        storage.uuid = uuid;
+        uint64_t bytes = 0;
+        struct stat metadata = {};
+        for (const std::string& image : images)
+          if (lstat(image.c_str(), &metadata) == 0 && metadata.st_size > 0) bytes += uint64_t(metadata.st_size);
+        storage.storageMB = images.empty() ? observedStorageGrantMB(name)
+                                           : uint32_t(std::min<uint64_t>((bytes + storageBytesForMB(1) - 1) / storageBytesForMB(1), INT32_MAX));
+        storage.images = images;
+      }
+      if (storage.sinceMs == 0)
+      {
+        storage.sinceMs = nowMs;
+        if (!unreadable) (void)writeStatefulStorage(storage);
+      }
+
+      ProdigyStatefulCopy copy = {};
+      copy.containerUUID = uuid;
+      copy.deploymentID = storage.deploymentID;
+      copy.shardGroup = storage.shardGroup;
+      copy.storageMB = storage.storageMB;
+      copy.sinceMs = storage.sinceMs;
+      copy.deleting = teardown.has_value();
+      if (images.empty()) copy.paths.push_back(root);
+      for (const std::string& image : images) copy.paths.push_back(String(image.c_str()));
+      if (list.copies.size() == ProdigyStatefulCopyList::maximumCopies || copy.paths.size() > ProdigyStatefulCopy::maximumPaths ||
+          std::any_of(copy.paths.begin(), copy.paths.end(), [](const String& path) { return path.size() > ProdigyStatefulCopy::maximumPathBytes; }))
+      {
+        scan.unlisted = "the list has no room for the data of container " + std::string(name.c_str());
+        continue;
+      }
+      list.copies.push_back(std::move(copy));
+
+      // Its last attempt did not finish.
+      if (teardown) scan.unfinished.push_back(*teardown);
+      else if (storageRootMounts(root) > 0) scan.mounted.push_back({uuid, storage.deploymentID, storage.storageMB});
+    }
+    list.complete = scan.unlisted.empty();
+
+    // Only a copy that the request names exactly as the list shows it.
+    for (const ProdigyStatefulCopyName& name : scan.remove)
+    {
+      const auto copy = std::find_if(list.copies.begin(), list.copies.end(), [&](const ProdigyStatefulCopy& held) {
+        return held.containerUUID == name.containerUUID;
+      });
+      if (copy == list.copies.end() || copy->deleting || copy->deploymentID != name.deploymentID || copy->shardGroup != name.shardGroup) continue;
+      auto deletion = std::make_shared<StatefulCopyDeletion>();
+      deletion->decidedAt = scan.decidedAt;
+      deletion->lock = open(statefulStoragePath(name.containerUUID).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      if (deletion->lock < 0 || flock(deletion->lock, LOCK_EX | LOCK_NB) != 0) continue;
+      scan.deletions.emplace_back(AbsentStorageOwner {name.containerUUID, name.deploymentID, std::max<uint32_t>(1, copy->storageMB)}, std::move(deletion));
+    }
+  }
+
+  // Lists the stateful storage of this machine that no container owns, and
+  // deletes the copies that remove names. mayOwn knows every member that the
+  // caller owns and every live process; mayDelete says whether the request
+  // still counts. A list that may miss a copy is not complete, and unlisted
+  // says why.
+  static ProdigyHostTask<bool> listStatefulCopies(std::function<bool(uint128_t)> mayOwn, std::function<bool()> mayDelete,
+                                                  Vector<ProdigyStatefulCopyName> remove, std::chrono::steady_clock::time_point decidedAt,
+                                                  ProdigyStatefulCopyList& list, String& unlisted)
+  {
+    if (storageMountsAwaitInventory())
+    {
+      unlisted.assign("the disks of this machine are not known yet"_ctv);
+      co_return false;
+    }
+    auto scan = std::make_shared<StatefulCopyScan>();
+    collectConfiguredContainerStorageMountPaths(scan->mountPaths);
+    scan->remove = std::move(remove);
+    scan->decidedAt = decidedAt;
+    if (!co_await runStorageStepOnWorker([scan](String *) { findStatefulStorage(*scan); return true; }, &unlisted)) co_return false;
+    for (const auto& [uuid, images] : scan->found)
+    {
+      StatefulCopyScan::Holder& holder = scan->holders[uuid];
+      holder.owned = storageHasOwner(mayOwn, uuid);
+      if (const auto member = thisNeuron->containers.find(uuid);
+          member != thisNeuron->containers.end() && member->second && !member->second->pendingDestroy) holder.member = storageSnapshot(member->second);
+    }
+    if (!co_await runStorageStepOnWorker([scan](String *) { readStatefulCopies(*scan); return true; }, &unlisted)) co_return false;
+
+    // The disks took their time. A launch or a handoff may have begun.
+    for (uint128_t uuid : scan->unrecorded)
+      if (const auto member = thisNeuron->containers.find(uuid);
+          member != thisNeuron->containers.end() && member->second && !member->second->pendingDestroy) noteStatefulStorage(member->second);
+    list.complete = scan->list.complete;
+    if (!list.complete) unlisted.assign(scan->unlisted.data(), scan->unlisted.size());
+    list.inUse = std::move(scan->list.inUse);
+    for (ProdigyStatefulCopy& copy : scan->list.copies)
+      if (!storageHasOwner(mayOwn, copy.containerUUID)) list.copies.push_back(std::move(copy));
+      else if (list.inUse.size() < ProdigyStatefulCopyList::maximumCopies) list.inUse.push_back(copy.containerUUID);
+      else
+      {
+        list.complete = false;
+        unlisted.assign("too many containers have storage"_ctv);
+      }
+    const auto free = [&](uint128_t uuid) { return !storageHasOwner(mayOwn, uuid) && !unprovenStorageTeardownUUIDs.contains(uuid); };
+    for (const AbsentStorageOwner& owner : scan->unfinished)
+      if (free(owner.uuid)) queueUnprovenStorageTeardown(absentStorageOwner(owner), false);
+    // Its process died while no Neuron ran. The data stays, the mount goes.
+    for (const AbsentStorageOwner& owner : scan->mounted)
+      if (free(owner.uuid) && unmountedStatefulCopies.insert(owner.uuid).second)
+      {
+        auto snapshot = absentStorageOwner(owner);
+        snapshot->deleteStorageOnCleanUp = false;
+        queueUnprovenStorageTeardown(std::move(snapshot), false);
+      }
+    resumeUnprovenStorageTeardowns();
+    for (auto& [owner, deletion] : scan->deletions)
+    {
+      const uint128_t uuid = owner.uuid;
+      if (!free(uuid) || !mayDelete()) continue;
+      auto snapshot = absentStorageOwner(owner);
+      // Deleted data leaves no other trace on its machine.
+      std::fprintf(stderr, "neuron deletes the stateful copy uuid=%s deploymentID=%llu\n", snapshot->name.c_str(),
+                   (unsigned long long)owner.deploymentID);
+      for (ProdigyStatefulCopy& copy : list.copies) copy.deleting = copy.deleting || copy.containerUUID == uuid;
+      unprovenStorageTeardownUUIDs.insert(uuid);
+      teardownUnprovenStorage(std::move(snapshot), std::move(deletion));
+    }
+    co_return true;
   }
 
   // A restarted Neuron takes up the teardowns its predecessor still owed,
@@ -11889,7 +12262,7 @@ public:
     while (struct dirent *entry = readdir(directory))
     {
       if (entry->d_name[0] == '.') continue;
-      if (auto snapshot = recordedStorageTeardown(entry->d_name)) recorded.push_back(std::move(snapshot));
+      if (const auto owner = recordedStorageTeardown(entry->d_name)) recorded.push_back(absentStorageOwner(*owner));
     }
     closedir(directory);
     for (auto& snapshot : recorded)
@@ -11983,6 +12356,13 @@ public:
     if (storageRootMounts(root) != 0 || !ContainerStoreRoot::removable(root, "unmounted storage removal") ||
         !std::filesystem::is_directory(std::filesystem::symlink_status(root.c_str(), error)) ||
         !std::filesystem::is_empty(root.c_str(), error) || error) return false;
+    // With one of its disks away, a part of it would come back unnamed.
+    StatefulStorage stateful;
+    const bool recorded = readStatefulStorage(container->plan.uuid, stateful) && !stateful.images.empty();
+    if (recorded && std::any_of(stateful.images.begin(), stateful.images.end(), [](const std::string& image) {
+          struct stat metadata = {};
+          return lstat(image.c_str(), &metadata) != 0 && !storageImageGone(image);
+        })) return false;
 
     Vector<String> mountPaths;
     collectConfiguredContainerStorageMountPaths(mountPaths);
@@ -11996,16 +12376,34 @@ public:
       if (!S_ISREG(metadata.st_mode) || ::unlink(backing.c_str()) != 0) return false;
       ++deleted;
     }
-    return deleted != 0 && ::rmdir(root.c_str()) == 0;
+    // An attempt cut short may have deleted every image before.
+    if (recorded ? !std::all_of(stateful.images.begin(), stateful.images.end(), storageImageGone) : deleted == 0) return false;
+    return ::rmdir(root.c_str()) == 0;
   }
 
   // Proves the grant as adoption would have, then tears down exactly what was
   // proved. Storage that cannot be proved stays, as after a failed adoption.
-  static void teardownUnprovenStorage(std::shared_ptr<Container> snapshot)
+  // The record comes before the first change and the storage's own record goes
+  // last, so a crash in between leaves work that the next list takes up again.
+  static void teardownUnprovenStorage(std::shared_ptr<Container> snapshot, std::shared_ptr<StatefulCopyDeletion> deletion = {})
   {
     String failure;
     if (!co_await runStorageStepOnWorker(
-            [snapshot](String *stepFailure) {
+            [snapshot, deletion](String *stepFailure) {
+              if (deletion)
+              {
+                if (std::chrono::steady_clock::now() - deletion->decidedAt >= statefulCopyDecisionLifetime)
+                {
+                  stepFailure->assign("the decision to delete it is too old"_ctv);
+                  return false;
+                }
+                recordStorageTeardown(snapshot.get());
+                if (!pathExists(storageTeardownRecordPath(snapshot->plan.uuid)))
+                {
+                  stepFailure->assign("its teardown could not be recorded"_ctv);
+                  return false;
+                }
+              }
               if (!hydrateObservedContainerStorageBackend(snapshot.get(), stepFailure)) return deleteUnmountedLoopStorage(snapshot.get());
               teardownContainerStorageNow(snapshot.get());
               return true;
@@ -12036,7 +12434,8 @@ public:
   static void teardownContainerStorage(Container *container)
   {
     if (container == nullptr || container->plan.config.storageMB == 0) co_return;
-    const bool deleteStorage = container->deleteStorageOnCleanUp;
+    const bool deleteStorage = container->deleteStorageOnCleanUp && !container->keepStorage;
+    if (!deleteStorage) noteStatefulStorage(container, Time::now<TimeResolution::ms>());
     // The Brain may forget the member before the worker gets to its grant.
     if (deleteStorage && container->storageRootPath.size() > 0 && thisNeuron != nullptr &&
         thisNeuron->containerArtifactIO() != nullptr) recordStorageTeardown(container);
@@ -14177,7 +14576,7 @@ public:
   // its last 4 MiB.
   static constexpr uint64_t failedContainerArtifactMaximumBytes = 4ull * 1024 * 1024;
 
-  // Reap a child within the deadline, killing it once the deadline passes.
+  // Reap a child within the deadline (since boot), killing it once that passes.
   static bool waitBoundedChild(pid_t pid, int& status, int64_t deadlineMs)
   {
     status = 0;
@@ -14188,7 +14587,7 @@ public:
       const pid_t waited = waitpid(pid, &status, WNOHANG);
       if (waited == pid) return !killed && WIFEXITED(status) && WEXITSTATUS(status) == 0;
       if (waited < 0 && errno != EINTR) return false;
-      if (!killed && Time::now<TimeResolution::ms>() >= deadlineMs)
+      if (!killed && Time::msSinceBoot() >= deadlineMs)
       {
         (void)prodigySignalProcess(pid, SIGKILL);
         killed = true;
@@ -14250,7 +14649,7 @@ public:
     sigemptyset(&pipeSignal);
     sigaddset(&pipeSignal, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &pipeSignal, &previousMask);
-    const int64_t started = Time::now<TimeResolution::ms>();
+    const int64_t started = Time::msSinceBoot();
     int64_t progressed = started;
     uint64_t total = 0;
     const char *problem = spawned ? nullptr : "could not start the image receive pipeline";
@@ -14260,7 +14659,7 @@ public:
     bool eof = false;
     while (!problem && !(eof && pending == offset))
     {
-      const int64_t now = Time::now<TimeResolution::ms>();
+      const int64_t now = Time::msSinceBoot();
       if (now - started > overallMs || now - progressed > idleMs)
       {
         problem = "image receive exceeded its time bound";
@@ -14320,7 +14719,7 @@ public:
       if (receiver > 0) (void)prodigySignalProcess(receiver, SIGKILL);
     }
     int zstdStatus = 0, receiveStatus = 0;
-    const int64_t deadline = Time::now<TimeResolution::ms>() + externalCommandTimeoutMs;
+    const int64_t deadline = Time::msSinceBoot() + externalCommandTimeoutMs;
     const bool zstdOK = decompressor > 0 && waitBoundedChild(decompressor, zstdStatus, deadline);
     const bool receiveOK = receiver > 0 && waitBoundedChild(receiver, receiveStatus, deadline);
     errno = relayErrno;
@@ -15028,7 +15427,10 @@ public:
               [container, retained](String *stepFailure) {
                 // A predecessor's data is not this launch's to give up.
                 if (retained == nullptr) noteStorageLaunch(container);
-                return prepareGrantedContainerStorage(container, stepFailure, retained != nullptr, retained);
+                noteStatefulStorage(container);
+                if (!prepareGrantedContainerStorage(container, stepFailure, retained != nullptr, retained)) return false;
+                noteStatefulStorage(container);
+                return true;
               },
               &storageFailure) == false)
       {
@@ -17792,6 +18194,7 @@ public:
         }
       }
     } pendingLaunch {thisNeuron, plan.uuid, launchAdmissionGeneration};
+    const StorageHandoff storageHandoff(replaceContainerUUID);
     prodigyTraceContainerStage("neuron-launch-admitted", plan.config.deploymentID(), plan.uuid);
 
     bool skipLaunch = false;
@@ -19659,7 +20062,9 @@ public:
     if (co_await runStorageStepOnWorker(
             [container](String *stepFailure) {
               noteStorageLaunch(container);
-              return prepareGrantedContainerStorage(container, stepFailure, true);
+              if (!prepareGrantedContainerStorage(container, stepFailure, true)) return false;
+              noteStatefulStorage(container);
+              return true;
             },
             &storageFailure) == false)
     {

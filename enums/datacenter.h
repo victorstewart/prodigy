@@ -221,7 +221,11 @@ enum class MothershipTopic : uint16_t {
   // should own, and the master orders the missing ones within that type's
   // budget. Master only; one shared payload for request and reply. Appended so
   // an older Brain rejects the request.
-  growMachines = 97
+  growMachines = 97,
+  // Lists the stateful data that members left on their machines, and deletes
+  // one named copy. One shared payload for request and reply. Appended so an
+  // older Brain rejects the request.
+  statefulCopies
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -316,6 +320,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "resolveMachinePurchase";
     case MothershipTopic::confirmMachineGone:
       return "confirmMachineGone";
+    case MothershipTopic::statefulCopies:
+      return "statefulCopies";
     case MothershipTopic::configureFleet:
       return "configureFleet";
     case MothershipTopic::pullFleetStatus:
@@ -674,8 +680,15 @@ enum class NeuronTopic : uint16_t {
   // container's encapsulation table reaches it, and says nothing before that.
   // A question ends with the connection that carried it.
   pairingForwarding = 100,
-  // 101 to 103 are for changes that were numbered before these and merge after
-  // them.
+  // Brain -> Neuron: step(1) owners{4}, the SwitchboardReplayOwners it names. It
+  // stands in for resetSwitchboardState on a new control stream: the routing
+  // rows of the last stream serve on until the replay between the first and
+  // the last of these frames claims them. No reply.
+  switchboardReplay = 101,
+  // Brain -> Neuron: request{4}, a ProdigyStatefulCopyRequest: which stateful
+  // storage does this machine still hold that no container owns, and which of
+  // it may go now. Neuron -> Brain: list{4}, a ProdigyStatefulCopyList.
+  statefulCopies = 103,
   // Brain -> Neuron: one ProdigyFleetRouting{4}, whole each time; only to a
   // Neuron running the Brain's own bundle. Neuron -> Brain: generation(8) once
   // the host programs hold it, before which no pairing with another cluster is
@@ -691,6 +704,17 @@ enum class NeuronTopic : uint16_t {
   // Neuron -> Brain, only once this connection's Brain sent fleetRouting: the
   // prefixes this machine announces over established BGP sessions now.
   fleetAnnouncing = 107
+};
+
+enum class SwitchboardReplayStep : uint8_t {
+  // The replay begins. Rows of a container outside the list close now.
+  beginComplete = 0,
+  // The replay begins, but the master does not know every container yet. Rows
+  // of a container in the list close now.
+  beginPartial = 1,
+  // The replay is complete. Rows that it did not claim close, except those of
+  // a container in the list.
+  end = 2
 };
 
 enum class ContainerTopic : uint16_t {

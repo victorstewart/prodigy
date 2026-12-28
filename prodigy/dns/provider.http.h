@@ -258,13 +258,26 @@ static inline bool prodigyDNSRemoveProviderValue(const ProdigyDNSRecordBinding& 
   return false;
 }
 
+// Cloud DNS accepts only fully qualified names, with the trailing dot that a
+// binding may leave out.
+static inline void prodigyDNSGcpRecordName(const String& name, String& qualified)
+{
+  qualified.assign(name);
+  if (qualified.size() == 0 || qualified[qualified.size() - 1] != '.')
+  {
+    qualified.append('.');
+  }
+}
+
 // Cloud DNS applies a deletion only when it matches the live rrset exactly,
 // TTL included, so a deletion carries the TTL that was read back and an
 // addition carries the binding's.
 static inline void prodigyDNSAppendGcpRRSet(String& body, const ProdigyDNSRecordBinding& record, uint32_t ttl, const Vector<String>& values)
 {
+  String name = {};
+  prodigyDNSGcpRecordName(record.name, name);
   body.append("{\"name\":"_ctv);
-  prodigyAppendEscapedJSONStringLiteral(body, record.name);
+  prodigyAppendEscapedJSONStringLiteral(body, name);
   prodigyDNSAppendJSONKV(body, "type", record.type);
   body.snprintf_add<",\"ttl\":{itoa},\"rrdatas\":["_ctv>(ttl);
   for (uint64_t index = 0; index < values.size(); ++index)

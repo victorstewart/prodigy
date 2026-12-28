@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import socket
 import sys
@@ -52,6 +53,13 @@ def advertisement_key(pairing: AdvertisementPairing) -> bytes:
 
 def subscription_key(pairing: SubscriptionPairing) -> bytes:
    return pairing.secret.bytes
+
+
+# A peer that moved has its old address revoked under the same secret.
+def drop_revoked(held: dict[bytes, Pairing], revoke: Pairing) -> None:
+   current = held.get(revoke.secret.bytes)
+   if current is not None and current.address.bytes == revoke.address.bytes:
+      del held[revoke.secret.bytes]
 
 
 class MeshDispatch(DefaultDispatch):
@@ -124,7 +132,7 @@ class MeshDispatch(DefaultDispatch):
          self._active_advertisements[advertisement_key(pairing)] = pairing
          self.advertisements.put_nowait(pairing)
       else:
-         self._active_advertisements.pop(advertisement_key(pairing), None)
+         drop_revoked(self._active_advertisements, pairing)
 
    def _track_subscription(self, pairing: SubscriptionPairing) -> None:
       self.pairing_events += 1
@@ -132,7 +140,7 @@ class MeshDispatch(DefaultDispatch):
          self._active_subscriptions[subscription_key(pairing)] = pairing
          self.subscriptions.put_nowait(pairing)
       else:
-         self._active_subscriptions.pop(subscription_key(pairing), None)
+         drop_revoked(self._active_subscriptions, pairing)
 
 
 def is_advertiser_clients(pairing: Pairing) -> bool:
@@ -212,7 +220,8 @@ async def run_subscriber(pairing: SubscriptionPairing) -> Role:
       finally:
          if writer is not None:
             writer.close()
-            await writer.wait_closed()
+            with contextlib.suppress(OSError):
+               await writer.wait_closed()
 
    raise RuntimeError(f"timed out connecting to [{pairing.ipv6_addr()}]:{pairing.port}") from last_error
 

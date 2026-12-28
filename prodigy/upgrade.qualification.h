@@ -21,7 +21,13 @@
 #include <services/filesystem.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // Bump when the scenario specification changes what a passing run proves.
 // Every older receipt then stops admitting a rollout.
@@ -33,7 +39,10 @@
 // target executable) with the original container set still running.
 // Version 4: Mothership samples master reachability throughout the rollout,
 // and serial-normal's observed masterless interval is bounded.
-inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 4;
+// Version 5: every endpoint is probed up to the observed completion, a fault
+// case's fault must have succeeded, and every probe, fault and master sample
+// is journaled before it starts, so one whose result was lost is refused.
+inline constexpr uint32_t ProdigyUpgradeQualificationScenarioVersion = 5;
 inline constexpr uint32_t ProdigyUpgradeQualificationMinimumWorkers = 2;
 inline constexpr uint32_t ProdigyUpgradeQualificationReceiptVersion = 2;
 inline constexpr const char *ProdigyUpgradeQualificationRequiredCases[] = {
@@ -330,9 +339,10 @@ struct ProdigyUpgradeQualificationMasterSample {
 
 struct ProdigyUpgradeQualificationFault {
   String mode = {};
-  uint32_t machineIndex = 0;
+  uint32_t machineIndex = 0; // 0: the fault names no machine
   int64_t startMs = 0;
   int64_t endMs = 0;
+  bool success = false;
 };
 
 struct ProdigyUpgradeQualificationObservedReceipt {
@@ -567,6 +577,8 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
     if ((linkFlap && !(fault->mode.equal("flap"_ctv) || fault->mode.equal("link"_ctv))) ||
         (controllerCrash && !fault->mode.equal("crash"_ctv)))
       return fail("injected fault mode does not match the case");
+    // A fault the provider could not inject proves nothing about surviving it.
+    if (!fault->success) return fail("the test provider failed to inject the fault");
     uint128_t firstFollower = 0;
     const int64_t firstReady =
         prodigyUpgradeQualificationFirstObserved(input, ProdigyUpgradeRolloutReceiptKind::followerReady, 0, &firstFollower);
@@ -632,6 +644,9 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
     if (!before) return fail("an endpoint was not serving before the update");
     if (!after) return fail("an endpoint was not serving after the rollout completed");
     if (!recovered) return fail("the faulted endpoint never regained service");
+    // Probes that stop before the rollout completes say nothing about the rest.
+    if (input.completionObservedAtMs - previous > int64_t(ProdigyUpgradeQualificationMaximumProbeGapMs))
+      return fail("probe stream has a gap during the rollout");
   }
   if (verdict.probeSamples == 0) return fail("no probe sample covered the rollout");
   if (verdict.probeFailures != 0) return fail("application probes failed outside the injected fault");
@@ -759,6 +774,51 @@ struct ProdigyUpgradeQualificationJournals {
   String master = {};
 };
 
+// Appends one whole line, one writer at a time. A full disk can take only part
+// of a line. Nothing is added behind such a part, so it stays the last thing in
+// the journal, where the evaluator refuses it.
+[[nodiscard]] static inline bool prodigyAppendUpgradeQualificationJournal(const String& path, const String& line, String& failure)
+{
+  failure.clear();
+  String file = {};
+  file.assign(path);
+  const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+  int locked = -1;
+  while (fd >= 0 && (locked = ::flock(fd, LOCK_EX)) != 0 && errno == EINTR) {}
+  struct stat metadata = {};
+  char last = '\n';
+  bool appended = locked == 0 && ::fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
+      (metadata.st_size == 0 || ::pread(fd, &last, 1, metadata.st_size - 1) == 1);
+  if (appended && last != '\n')
+  {
+    (void)::close(fd);
+    failure.assign("the journal ends in an incomplete record"_ctv);
+    return false;
+  }
+  String record = {};
+  record.assign(line);
+  record.append('\n');
+  for (uint64_t written = 0; appended && written < record.size();)
+  {
+    const ssize_t wrote = ::write(fd, record.data() + written, record.size() - written);
+    if (wrote > 0) written += uint64_t(wrote);
+    else if (wrote == 0 || errno != EINTR) appended = false;
+  }
+  int error = errno;
+  if (fd >= 0 && ::close(fd) != 0 && appended)
+  {
+    error = errno;
+    appended = false;
+  }
+  if (!appended) failure.assign(std::strerror(error));
+  return appended;
+}
+
+static inline bool prodigyUpgradeQualificationJournalWhole(const String& text)
+{
+  return text.empty() || text.data()[text.size() - 1] == '\n';
+}
+
 static inline void prodigyUpgradeQualificationSplitLines(const String& text, Vector<String>& lines)
 {
   lines.clear();
@@ -773,10 +833,12 @@ static inline void prodigyUpgradeQualificationSplitLines(const String& text, Vec
 }
 
 // Returns the value of ` key=` in a journal line (the record word is first).
+// A line that names the key twice is two damaged records, not one.
 static inline bool prodigyUpgradeQualificationJournalField(const String& line, const char *key, String& value)
 {
   value.clear();
   const uint64_t keyLength = std::strlen(key);
+  bool found = false;
   uint64_t index = 0;
   while (index < line.size())
   {
@@ -787,11 +849,12 @@ static inline bool prodigyUpgradeQualificationJournalField(const String& line, c
     if (length > keyLength && line.data()[start + keyLength] == '=' &&
         std::memcmp(line.data() + start, key, keyLength) == 0)
     {
+      if (found) return false;
       value = line.substr(start + keyLength + 1, length - keyLength - 1, Copy::yes);
-      return true;
+      found = true;
     }
   }
-  return false;
+  return found;
 }
 
 static inline bool prodigyUpgradeQualificationJournalRecord(const String& line, const char *record)
@@ -824,6 +887,63 @@ static inline bool prodigyUpgradeQualificationJournalHex128(const String& line, 
   return value != 0;
 }
 
+// Mothership writes `start id=<id> atMs=<time>` before it probes, samples the
+// master or injects a fault, and the result names the same id. If the result
+// could not be written, or its writer died, the start remains to show it.
+static inline void prodigyUpgradeQualificationStartRecord(uint64_t id, int64_t atMs, String& record)
+{
+  record.snprintf<"start id={itoa} atMs={itoa}"_ctv>(id, uint64_t(atMs));
+}
+
+class ProdigyUpgradeQualificationStarts {
+private:
+
+  struct Start {
+    uint64_t id = 0;
+    int64_t atMs = 0;
+    bool finished = false;
+  };
+  Vector<Start> starts = {};
+
+  Start *find(uint64_t id)
+  {
+    for (size_t index = starts.size(); index-- > 0;)
+      if (starts[index].id == id) return &starts[index];
+    return nullptr;
+  }
+
+public:
+
+  bool add(const String& line)
+  {
+    uint64_t id = 0, atMs = 0;
+    if (!prodigyUpgradeQualificationJournalUnsigned(line, "id", id) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "atMs", atMs) || id == 0 || find(id) != nullptr) return false;
+    Start start = {};
+    start.id = id;
+    start.atMs = int64_t(atMs);
+    starts.push_back(start);
+    return true;
+  }
+
+  // Every result belongs to exactly one start.
+  bool finish(const String& line)
+  {
+    uint64_t id = 0;
+    Start *start = prodigyUpgradeQualificationJournalUnsigned(line, "id", id) ? find(id) : nullptr;
+    if (start == nullptr || start->finished) return false;
+    start->finished = true;
+    return true;
+  }
+
+  bool unfinished(int64_t fromMs, int64_t toMs) const
+  {
+    for (const Start& start : starts)
+      if (!start.finished && start.atMs >= fromMs && start.atMs <= toMs) return true;
+    return false;
+  }
+};
+
 // Builds evaluator input from Mothership's journals. The caller supplies the
 // machine topology and the final-state facts it observed itself.
 static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQualificationJournals& journals,
@@ -842,21 +962,30 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   input.incarnations.clear();
   if (!prodigyIsSHA256HexDigest(input.targetBundleSHA256) || clusterUUID == 0)
     return fail("qualification requires a target bundle digest and a cluster identity");
+  for (const String *journal : {&journals.update, &journals.rollout, &journals.probes, &journals.faults, &journals.cluster,
+                                &journals.continuity, &journals.master})
+    if (!prodigyUpgradeQualificationJournalWhole(*journal)) return fail("a qualification journal ends in an incomplete record");
 
   Vector<String> lines = {};
+  uint64_t dispatch = 0;
   prodigyUpgradeQualificationSplitLines(journals.update, lines);
   for (const String& line : lines)
   {
     String operation = {}, target = {};
-    uint64_t atMs = 0;
+    uint64_t atMs = 0, id = 0;
     if (!prodigyUpgradeQualificationJournalRecord(line, "update") ||
         !prodigyUpgradeQualificationJournalField(line, "operationID", operation) ||
         !prodigyUpgradeQualificationJournalField(line, "targetBundleSHA256", target) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "dispatch", id) || id == 0 ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "atMs", atMs))
       return fail("update journal contains a malformed record");
     if (!operation.equals(operationID)) continue;
     if (target != input.targetBundleSHA256) return fail("update journal dispatched this operation to a different target");
-    if (input.updateDispatchedAtMs == 0 || int64_t(atMs) < input.updateDispatchedAtMs) input.updateDispatchedAtMs = int64_t(atMs);
+    if (input.updateDispatchedAtMs == 0 || int64_t(atMs) < input.updateDispatchedAtMs)
+    {
+      input.updateDispatchedAtMs = int64_t(atMs);
+      dispatch = id;
+    }
   }
   if (input.updateDispatchedAtMs == 0) return fail("Mothership never dispatched this upgrade operation");
 
@@ -1008,9 +1137,15 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   if (input.completionObservedAtMs == 0)
     return fail("Mothership never observed every Brain ready on the target bundle with healthy workloads after the master transfer");
 
+  ProdigyUpgradeQualificationStarts probeStarts = {};
   prodigyUpgradeQualificationSplitLines(journals.probes, lines);
   for (const String& line : lines)
   {
+    if (prodigyUpgradeQualificationJournalRecord(line, "start"))
+    {
+      if (!probeStarts.add(line)) return fail("probe journal contains a malformed start");
+      continue;
+    }
     uint64_t atMs = 0, port = 0, success = 0;
     ProdigyUpgradeQualificationProbe probe = {};
     if (!prodigyUpgradeQualificationJournalRecord(line, "probe") ||
@@ -1019,18 +1154,29 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
         !prodigyUpgradeQualificationJournalUnsigned(line, "port", port) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "success", success) || success > 1)
       return fail("probe journal contains a malformed record");
+    if (!probeStarts.finish(line)) return fail("probe journal contains a result without its start");
     probe.atMs = int64_t(atMs);
     probe.success = success == 1;
     input.probes.push_back(std::move(probe));
   }
+  if (probeStarts.unfinished(input.updateDispatchedAtMs, input.completionObservedAtMs))
+    return fail("a probe during the rollout has no recorded result");
   std::stable_sort(input.probes.begin(), input.probes.end(),
                    [](const ProdigyUpgradeQualificationProbe& lhs, const ProdigyUpgradeQualificationProbe& rhs) {
                      return lhs.atMs < rhs.atMs;
                    });
 
+  // A sample's result is written after the rollout receipts and the cluster
+  // state that it observed, so a sample without one may have lost those too.
+  ProdigyUpgradeQualificationStarts masterStarts = {};
   prodigyUpgradeQualificationSplitLines(journals.master, lines);
   for (const String& line : lines)
   {
+    if (prodigyUpgradeQualificationJournalRecord(line, "start"))
+    {
+      if (!masterStarts.add(line)) return fail("master journal contains a malformed start");
+      continue;
+    }
     uint64_t observedAtMs = 0, reachable = 0;
     uint128_t coordinator = 0;
     if (!prodigyUpgradeQualificationJournalRecord(line, "master") ||
@@ -1042,61 +1188,81 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
         (!coordinatorText.equal("0x0"_ctv) && !prodigyUpgradeQualificationJournalHex128(line, "coordinator", coordinator)) ||
         (reachable == 1) != (coordinator != 0))
       return fail("master journal contains a malformed coordinator");
+    if (!masterStarts.finish(line)) return fail("master journal contains a result without its start");
     ProdigyUpgradeQualificationMasterSample sample = {};
     sample.atMs = int64_t(observedAtMs);
     sample.reachable = reachable == 1;
     input.masterSamples.push_back(sample);
   }
+  if (masterStarts.unfinished(input.updateDispatchedAtMs, INT64_MAX))
+    return fail("a master sample since the update has no recorded result");
   std::stable_sort(input.masterSamples.begin(), input.masterSamples.end(),
                    [](const ProdigyUpgradeQualificationMasterSample& lhs, const ProdigyUpgradeQualificationMasterSample& rhs) {
                      return lhs.atMs < rhs.atMs;
                    });
 
+  ProdigyUpgradeQualificationStarts faultStarts = {};
   prodigyUpgradeQualificationSplitLines(journals.faults, lines);
   for (const String& line : lines)
   {
+    if (prodigyUpgradeQualificationJournalRecord(line, "start"))
+    {
+      if (!faultStarts.add(line)) return fail("fault journal contains a malformed start");
+      continue;
+    }
     uint64_t startMs = 0, endMs = 0, success = 0;
-    String mode = {}, indices = {};
+    String mode = {}, indices = {}, end = {};
+    // An open end counts as active ever since.
+    const bool stillActive = prodigyUpgradeQualificationJournalField(line, "endMs", end) && end.equal("open"_ctv);
+    if (stillActive) endMs = uint64_t(INT64_MAX);
     if (!prodigyUpgradeQualificationJournalRecord(line, "fault") ||
         !prodigyUpgradeQualificationJournalField(line, "mode", mode) ||
         !prodigyUpgradeQualificationJournalField(line, "indices", indices) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "startMs", startMs) ||
-        !prodigyUpgradeQualificationJournalUnsigned(line, "endMs", endMs) ||
+        (!stillActive && !prodigyUpgradeQualificationJournalUnsigned(line, "endMs", endMs)) ||
+        startMs > uint64_t(INT64_MAX) || endMs > uint64_t(INT64_MAX) ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "success", success) || success > 1)
       return fail("fault journal contains a malformed record");
-    // Every named machine is a separate fault; a failed provider fault still
-    // counts, because it may have disrupted the cluster before failing.
+    if (!faultStarts.finish(line)) return fail("fault journal contains a result without its start");
+    // Every named machine is a separate fault, and so is one that names none
+    // ("-"). A failed provider fault still counts, because it may have disrupted
+    // the cluster before failing.
     uint64_t start = 0;
     for (uint64_t index = 0; index <= indices.size(); ++index)
     {
       if (index != indices.size() && indices.data()[index] != ',') continue;
       uint64_t machineIndex = 0;
-      if (!prodigyUpgradeQualificationParseUnsigned(indices.substr(start, index - start, Copy::yes), machineIndex) ||
-          machineIndex == 0 || machineIndex > UINT32_MAX)
+      if (!indices.equal("-"_ctv) &&
+          (!prodigyUpgradeQualificationParseUnsigned(indices.substr(start, index - start, Copy::yes), machineIndex) ||
+           machineIndex == 0 || machineIndex > UINT32_MAX))
         return fail("fault journal names an invalid machine index");
       ProdigyUpgradeQualificationFault fault = {};
       fault.mode = mode;
       fault.machineIndex = uint32_t(machineIndex);
       fault.startMs = int64_t(startMs);
       fault.endMs = int64_t(endMs);
+      fault.success = success == 1;
       input.faults.push_back(std::move(fault));
       start = index + 1;
     }
   }
 
-  // Continuity baseline: the last runtime and container observation at or
-  // before the dispatch of this operation.
+  // Nothing says when such a fault ended, so it may have reached the rollout.
+  if (faultStarts.unfinished(0, input.completionObservedAtMs)) return fail("an injected fault has no recorded result");
+
+  // Continuity baseline: what this very dispatch observed just before it. An
+  // observation of an earlier update says nothing about what ran since.
   input.runtimeBaseline.clear();
   input.containersBaselineObserved = false;
   input.containersBaseline.clear();
-  int64_t containersAtMs = -1;
-  Vector<int64_t> runtimeAtMs = {};
   prodigyUpgradeQualificationSplitLines(journals.continuity, lines);
   for (const String& line : lines)
   {
-    uint64_t observedAtMs = 0;
-    if (!prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs))
+    uint64_t observedAtMs = 0, observedFor = 0;
+    if (!prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs) ||
+        !prodigyUpgradeQualificationJournalUnsigned(line, "dispatch", observedFor))
       return fail("continuity journal contains a malformed record");
+    const bool baseline = observedFor == dispatch && observedAtMs <= uint64_t(input.updateDispatchedAtMs);
     if (prodigyUpgradeQualificationJournalRecord(line, "runtime"))
     {
       ProdigyUpgradeQualificationRuntime runtime = {};
@@ -1112,28 +1278,18 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
           !prodigyIsSHA256HexDigest(runtime.executableSHA256))
         return fail("continuity journal contains a malformed runtime record");
       runtime.machineIndex = uint32_t(machineIndex);
-      if (int64_t(observedAtMs) > input.updateDispatchedAtMs) continue;
-      size_t position = 0;
-      for (; position < input.runtimeBaseline.size(); ++position)
-        if (input.runtimeBaseline[position].machineIndex == runtime.machineIndex) break;
-      if (position == input.runtimeBaseline.size())
-      {
-        input.runtimeBaseline.push_back(std::move(runtime));
-        runtimeAtMs.push_back(int64_t(observedAtMs));
-      }
-      else if (int64_t(observedAtMs) >= runtimeAtMs[position])
-      {
-        input.runtimeBaseline[position] = std::move(runtime);
-        runtimeAtMs[position] = int64_t(observedAtMs);
-      }
+      if (!baseline) continue;
+      for (const ProdigyUpgradeQualificationRuntime& observed : input.runtimeBaseline)
+        if (observed.machineIndex == runtime.machineIndex) return fail("one dispatch observed a machine twice");
+      input.runtimeBaseline.push_back(std::move(runtime));
     }
     else if (prodigyUpgradeQualificationJournalRecord(line, "containers"))
     {
       String set = {};
       if (!prodigyUpgradeQualificationJournalField(line, "set", set))
         return fail("continuity journal contains a malformed container record");
-      if (int64_t(observedAtMs) > input.updateDispatchedAtMs || int64_t(observedAtMs) < containersAtMs) continue;
-      containersAtMs = int64_t(observedAtMs);
+      if (!baseline) continue;
+      if (input.containersBaselineObserved) return fail("one dispatch observed the container set twice");
       input.containersBaselineObserved = true;
       input.containersBaseline = set.equal("-"_ctv) ? String() : set;
     }

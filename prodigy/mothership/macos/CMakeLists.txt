@@ -99,7 +99,7 @@ mothership_program(mothership)
 # The Mothership tests that need no Linux host. Build with the tests target.
 enable_testing()
 add_custom_target(tests)
-foreach(_test IN ITEMS cluster_registry provider_credential_registry registry_store_format)
+foreach(_test IN ITEMS cluster_registry provider_credential_registry registry_store_format vault)
    set(_name prodigy_mothership_${_test}_unit)
    add_executable(${_name} EXCLUDE_FROM_ALL "${PRODIGY_ROOT}/prodigy/dev/tests/${_name}.cpp" "${_vdc}" "${_vm}"
       $<TARGET_OBJECTS:mothership_providers>)
@@ -122,7 +122,7 @@ mothership_program(practice_cluster)
 add_test(NAME prodigy_mothership_daemon_cli_unit
    COMMAND bash "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_daemon_cli_unit.sh" $<TARGET_FILE:mothership>)
 add_test(NAME prodigy_mothership_secret_store_unit
-   COMMAND bash "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_secret_store_unit.sh" $<TARGET_FILE:mothership>)
+   COMMAND bash "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_secret_store_unit.sh" $<TARGET_FILE:mothership> $<TARGET_FILE:prodigy_mothership_vault_unit>)
 
 # TidesDB links libatomic, which macOS builds into the compiler runtime. An
 # empty target of that name replaces the missing library.

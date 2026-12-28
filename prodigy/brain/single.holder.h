@@ -233,6 +233,12 @@ inline bool BrainBase::singleHolderEligible(ContainerView *container, uint64_t s
     armSingleHolderRecheck(uint32_t(int64_t(prodigyBrainSingleHolderStreamLossGraceMs) - elapsed));
     return true;
   }
+  // It may still serve its clients, and a second holder would write beside it.
+  if (loneBrainMayBeCutOff())
+  {
+    armSingleHolderRecheck(prodigyBrainSingleHolderStreamLossGraceMs);
+    return true;
+  }
   // The only reason this otherwise eligible holder loses the role.
   if (streamLossDemotes != nullptr) *streamLossDemotes = true;
   return false;

@@ -61,13 +61,32 @@ static inline bool prodigyManagementReadExact(int fd, uint8_t *out, uint32_t siz
   return true;
 }
 
+// Sends what fits right now, also on a blocking socket. macOS ignores
+// MSG_DONTWAIT in send(), so there the descriptor is non-blocking meanwhile.
+static inline ssize_t prodigySendWithoutWaiting(int fd, const uint8_t *data, uint64_t size)
+{
+#ifdef __APPLE__
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0) return -1;
+  const bool blocking = (flags & O_NONBLOCK) == 0;
+  if (blocking && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return -1;
+  const ssize_t sent = ::send(fd, data, size, MSG_NOSIGNAL);
+  const int saved = errno;
+  if (blocking) (void)::fcntl(fd, F_SETFL, flags);
+  errno = saved;
+  return sent;
+#else
+  return ::send(fd, data, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+#endif
+}
+
 static inline bool prodigyManagementWriteAll(int fd, const uint8_t *data, uint64_t size, int64_t deadlineMs)
 {
   uint64_t done = 0;
   while (done < size)
   {
     if (!prodigyManagementWait(fd, POLLOUT, deadlineMs)) return false;
-    const ssize_t sent = ::send(fd, data + done, size - done, MSG_DONTWAIT | MSG_NOSIGNAL);
+    const ssize_t sent = prodigySendWithoutWaiting(fd, data + done, size - done);
     if (sent > 0) { done += uint64_t(sent); continue; }
     if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
   }
@@ -75,7 +94,7 @@ static inline bool prodigyManagementWriteAll(int fd, const uint8_t *data, uint64
 }
 
 // Connect a TCP socket to a numeric address within the deadline. Returns a
-// blocking-mode fd (all I/O above uses MSG_DONTWAIT plus poll) or -1.
+// blocking-mode fd (all I/O above polls and never waits in a call) or -1.
 static inline int prodigyManagementConnectTCP(const sockaddr *address, socklen_t length, int64_t deadlineMs)
 {
   const int fd = ::socket(address->sa_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);

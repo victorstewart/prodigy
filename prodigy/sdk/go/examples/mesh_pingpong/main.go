@@ -46,15 +46,13 @@ const (
 type eventKind uint8
 
 const (
-	eventAdvertisementPairing eventKind = iota + 1
-	eventSubscriptionPairing
+	eventSubscriptionPairing eventKind = iota + 1
 	eventSubscriberPong
 )
 
 type meshEvent struct {
-	Kind          eventKind
-	Advertisement neuronhub.AdvertisementPairing
-	Subscription  neuronhub.SubscriptionPairing
+	Kind         eventKind
+	Subscription neuronhub.SubscriptionPairing
 }
 
 type meshDispatch struct {
@@ -77,10 +75,6 @@ func (dispatch *meshDispatch) AdvertisementPairing(hub *neuronhub.NeuronHub, pai
 		metric(statDatacenterTag, uint64(hub.Parameters.DatacenterUniqueTag)),
 		metric(statAdvertisementPairing, boolValue(pairing.Activate)),
 	)
-	dispatch.sink.Emit(meshEvent{
-		Kind:          eventAdvertisementPairing,
-		Advertisement: pairing,
-	})
 }
 
 func (dispatch *meshDispatch) SubscriptionPairing(hub *neuronhub.NeuronHub, pairing neuronhub.SubscriptionPairing) {
@@ -170,7 +164,10 @@ func run() error {
 		if err := handle.SignalRuntimeReady(); err != nil {
 			return err
 		}
-		seedAdvertisements(dispatch.sink, params.AdvertisementPairings)
+		// It serves from here on, also while it has no subscriber yet.
+		if err := handle.SignalReady(); err != nil {
+			return err
+		}
 	} else {
 		// A subscriber signals runtimeReady before it waits for a pairing.
 		if err := handle.SignalRuntimeReady(); err != nil {
@@ -179,6 +176,7 @@ func run() error {
 		seedSubscriptions(dispatch.sink, params.SubscriptionPairings)
 	}
 
+	exchanging := false
 	for {
 		event, err := reactor.Wait()
 		if err != nil {
@@ -195,20 +193,18 @@ func run() error {
 		}
 
 		switch event.App.Kind {
-		case eventAdvertisementPairing:
-			if event.App.Advertisement.Activate {
-				if err := handle.SignalReady(); err != nil {
-					return err
-				}
-			}
 		case eventSubscriptionPairing:
 			pairing := event.App.Subscription
-			if !pairing.Activate ||
+			// The Neuron replays the pairings on every connection. One
+			// exchange is enough, and a second that fails must not end a
+			// healthy container.
+			if exchanging || !pairing.Activate ||
 				pairing.Role != neuronhub.ServiceRoleClients ||
 				pairing.PeerApplicationName != advertiserApplication {
 				continue
 			}
 
+			exchanging = true
 			reactor.Once(meshEvent{Kind: eventSubscriberPong}, func() error {
 				return runSubscriberPing(pairing)
 			})
@@ -228,15 +224,6 @@ func detectRole(params neuronhub.ContainerParameters) (role, uint16) {
 	}
 
 	return roleSubscriber, 0
-}
-
-func seedAdvertisements(sink neuronhub.ReactorSink[meshEvent], pairings []neuronhub.AdvertisementPairing) {
-	for _, pairing := range pairings {
-		sink.Emit(meshEvent{
-			Kind:          eventAdvertisementPairing,
-			Advertisement: pairing,
-		})
-	}
 }
 
 func seedSubscriptions(sink neuronhub.ReactorSink[meshEvent], pairings []neuronhub.SubscriptionPairing) {

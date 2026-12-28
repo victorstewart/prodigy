@@ -3042,6 +3042,47 @@ int main(void)
     }
   }
 
+  // A new master knows a machine that is away only from the topology, which
+  // keeps no captures. The others go on using the route they have.
+  for (bool awayChooses : {true, false})
+  {
+    TestBrain brain = {};
+    brain.brainConfig.datacenterFragment = 1;
+    NoopBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+
+    Machine here = {}, away = {};
+    here.uuid = uint128_t(0x9480); here.fragment = 0x61;
+    away.uuid = uint128_t(awayChooses ? 0x947f : 0x9481); away.fragment = 0x62;
+    for (Machine *machine : {&here, &away})
+    {
+      const bool first = machine == &here;
+      machine->hardware.inventoryComplete = true;
+      machine->hardware.cpu.logicalCores = 4;
+      machine->hardware.memory.totalMB = 4096;
+      machine->hardware.network.nics.push_back(makeNic("lan0", first ? "5e:b7:78:2a:48:7b" : "fa:6d:18:7d:9f:5e", first ? "fd00:71::10/64" : "fd00:71::20/64"));
+      machine->hardware.network.nics.push_back(makeNic("lan1", first ? "5e:b7:78:2a:48:7c" : "fa:6d:18:7d:9f:5f", first ? "fd00:72::10/64" : "fd00:72::20/64"));
+      // The first network is routed, although neither address names a gateway.
+      machine->hardware.network.captures.push_back(MachineToolCapture {
+          .tool = "ip"_ctv,
+          .phase = "route-show-ipv6"_ctv,
+          .output = "[{\"dst\":\"fd00:72::/64\",\"dev\":\"lan1\",\"protocol\":\"kernel\"}]"_ctv,
+          .attempted = true,
+          .succeeded = true});
+      brain.machines.insert(machine);
+    }
+
+    SwitchboardOverlayRoutingConfig before = {}, during = {};
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&here, before) && before.machineRoutes.size() == 1 &&
+                     before.machineRoutes[0].nextHop.equals(IPAddress("fd00:72::20", true)) && before.machineRoutes[0].useGatewayMAC == false,
+                 "build_overlay_routing_config_prefers_the_on_link_network");
+    prodigyStripMachineHardwareCapturesForTopology(away.hardware);
+    away.hardwareRestoredFromTopology = true;
+    suite.expect(brain.testBuildSwitchboardOverlayRoutingConfig(&here, during) && during == before,
+                 awayChooses ? "build_overlay_routing_config_keeps_the_route_that_an_absent_machine_chose"
+                             : "build_overlay_routing_config_keeps_the_route_to_an_absent_machine");
+  }
+
   {
     TestBrain brain = {};
     brain.brainConfig.datacenterFragment = 1;

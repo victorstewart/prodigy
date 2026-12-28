@@ -62,6 +62,21 @@ Implemented owners:
   (`mothership.upgrade.workload.h`).
 - Mothership-owned journals and the evaluator are in
   `prodigy/upgrade.qualification.h`.
+- A probe, a fault and a master sample each write `start id=... atMs=...`
+  before they happen, and their result names the same id. A master sample
+  writes its result after the rollout receipts and the cluster state it saw.
+  So a result that a full disk refused, or whose writer died, leaves its start,
+  and the evaluator refuses that start. The writer never appends behind an
+  incomplete record. Once the application was probed, `updateProdigy` stops
+  before dispatch if it cannot observe or journal the baseline and the dispatch.
+  Both carry the same `dispatch=...` id, and only that baseline counts. An update
+  on a cluster that was never probed logs the failure and goes on.
+- Every fault command is journaled: `faultTestCluster` in all its modes,
+  `faultTestClusterMemberStorage` and `armTestWorkerExecFault`. A result ends
+  with `endMs=open` if nothing says when the fault ended: an armed worker exec
+  fault, a link or machine taken down without a duration, or a failed provider
+  call. The evaluator counts such a fault as active in every later rollout, so
+  use a new cluster for the next case.
 - Serial worker transitions record typed receipts in the same log
   (`workerBundleStaged`, `workerTransitionIssued`, `workerRegistration`,
   `workerStateUploaded`, report version 2). The validator allows one worker
@@ -220,7 +235,7 @@ They are useful diagnostics, but not a typed runtime-qualification interface.
    needed to prove the canary and to select the controller fault target.
 
 4. **Digest mismatch fault.** Existing `faultTestCluster` exposes only
-   `link|crash|flap`
+   `link|crash|flap|renumber`
    ([mothership.cpp](../../mothership/mothership.cpp)).
    `recoverTestClusterBundle` cannot replace a Brain in a three-Brain
    cluster: recovery only admits a worker after all Brains
