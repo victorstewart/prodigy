@@ -14815,11 +14815,6 @@ public:
   void resetCopyFetches()
   {
     copiesLackedAtPromotion.clear();
-    // An acceptance can be the only durable reference to a task. Include it
-    // before a follower's first reconciliation can cull the last copy.
-    if (weAreMaster)
-      for (const auto& [id, task] : masterAuthorityRuntimeState.taskExecutions)
-        if (!task.terminal() && lacksCopyOf(id)) copiesLackedAtPromotion.insert(id);
     imagesLacked.clear();
     imagesDamaged.clear();
     copyFetches.clear();
@@ -14865,24 +14860,27 @@ public:
     {
       if (copyHeldElsewhere(deploymentID)) continue;
       auto task = masterAuthorityRuntimeState.taskExecutions.find(deploymentID);
-      if (task != masterAuthorityRuntimeState.taskExecutions.end() && !task->second.terminal() && lacksCopyOf(deploymentID))
+      if (task != masterAuthorityRuntimeState.taskExecutions.end() && lacksPlanOfUnfinishedTask(task->second))
       {
-        // An assigned attempt may still have an outcome at a Neuron. A
-        // missing plan alone cannot authorize another run of that attempt.
         auto& record = task->second;
-        if (!isActiveMaster() || recoveringPersistedNeuronInventory || !taskReadyForAdmission(deploymentID, record) ||
-            pendingMothershipSpinArtifacts.contains(deploymentID)) continue;
+        if (!isActiveMaster() || recoveringPersistedNeuronInventory || pendingMothershipSpinArtifacts.contains(deploymentID)) continue;
         if (!allReported) allReported = everyBrainReportedCopies();
         if (!*allReported) continue;
         if (!failedTask && masterAuthorityGenerationExhaustedInTerm()) return;
         const int64_t now = Time::now<TimeResolution::ms>();
-        if (!taskExecutionTransition(record, TaskExecutionState::failed, now)) continue;
+        // Once an attempt has started, only a final loss fences late receipts
+        // and prevents untilSucceeded from creating a second execution.
+        const bool unstarted = taskReadyForAdmission(deploymentID, record);
+        const bool counted = record.state == TaskExecutionState::retrying;
+        if (!taskExecutionTransition(record, unstarted ? TaskExecutionState::failed : TaskExecutionState::lost, now)) continue;
+        if (!unstarted && !counted) ++record.attemptsLost;
         record.hasFinalAttempt = true;
         auto& failure = record.finalAttempt;
+        failure.attemptNumber = record.currentAttemptNumber;
         failure.state = record.state;
         failure.acceptedAtMs = record.acceptedAtMs;
         failure.completedAtMs = failure.termination.observedAtMs = now;
-        failure.termination.kind = TaskTerminationKind::startupFailed;
+        failure.termination.kind = unstarted ? TaskTerminationKind::startupFailed : TaskTerminationKind::lost;
         failure.termination.summary.assign(lostTaskPlanReason);
         failedTask = true;
       }

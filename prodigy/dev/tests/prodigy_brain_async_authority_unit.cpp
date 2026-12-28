@@ -1217,7 +1217,7 @@ static void testTaskPlanRecovery(Suite& suite)
     brain.brainConfig.clusterUUID = 0xB001;
     brain.masterAuthorityRuntimeState.taskExecutions.emplace(id, task);
     brain.resetCopyFetches();
-    suite.expect(brain.copiesLackedAtPromotion.contains(id), "promotion_seeks_an_unstarted_tasks_plan");
+    brain.copiesLackedAtPromotion.insert(id); // activateElectedMaster has identified the missing plan.
   };
   for (bool held : {false, true})
   {
@@ -1276,16 +1276,40 @@ static void testTaskPlanRecovery(Suite& suite)
     }
     brain.brains.erase(&peer);
   }
+  for (TaskExecutionState state : {TaskExecutionState::assigned, TaskExecutionState::running, TaskExecutionState::retrying})
   {
     EffectProbeBrain started;
-    promote(started, 1);
-    ContainerView attempt = {};
-    attempt.taskAttemptNumber = 1;
-    started.noteTaskAttemptAssigned(plan, attempt);
+    BrainView peer;
+    peer.uuid = started.selfBrainUUID() + 1;
+    peer.isFixedFile = true;
+    peer.fslot = 7;
+    peer.registrationFresh = true;
+    peer.quarantined = false;
+    started.brains.insert(&peer);
+    promote(started, 2);
+    auto& attempt = started.masterAuthorityRuntimeState.taskExecutions.at(id);
+    attempt.policy = TaskExecutionPolicy::untilSucceeded;
+    attempt.state = state;
+    attempt.currentAttemptNumber = attempt.attemptsStarted = 1;
+    if (state == TaskExecutionState::retrying) attempt.attemptsLost = 1;
+    started.copyInventoryReporters.insert(peer.uuid);
+    peer.connected = false;
     started.forgetCopiesNoBrainHolds();
-    const auto& running = started.masterAuthorityRuntimeState.taskExecutions.at(id);
-    suite.expect(running.state == TaskExecutionState::running && !started.taskReadyForAdmission(id, running),
-                 "plan_loss_cannot_reopen_an_assigned_attempt");
+    suite.expect(attempt.state == state && started.copiesLackedAtPromotion.contains(id), "an_absent_brain_can_still_hold_the_started_plan");
+    peer.connected = true;
+    started.recoveringPersistedNeuronInventory = true;
+    started.forgetCopiesNoBrainHolds();
+    suite.expect(attempt.state == state && started.copiesLackedAtPromotion.contains(id), "plan_loss_waits_for_started_attempt_recovery");
+    started.recoveringPersistedNeuronInventory = false;
+    started.forgetCopiesNoBrainHolds();
+    suite.expect(attempt.state == TaskExecutionState::lost && attempt.hasFinalAttempt &&
+                     attempt.finalAttempt.attemptNumber == 1 && attempt.finalAttempt.state == TaskExecutionState::lost &&
+                     attempt.finalAttempt.termination.kind == TaskTerminationKind::lost &&
+                     attempt.finalAttempt.termination.summary.equals("task plan was lost"_ctv) &&
+                     attempt.attemptsLost == 1 && started.copiesLackedAtPromotion.empty() &&
+                     !started.taskReadyForAdmission(id, attempt) && started.writes == 1,
+                 state == TaskExecutionState::retrying ? "plan_loss_does_not_count_a_retry_twice" : "plan_loss_cannot_reopen_an_assigned_attempt");
+    started.brains.erase(&peer);
   }
   EffectProbeBrain brain;
   promote(brain, 1);
