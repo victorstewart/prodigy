@@ -8230,6 +8230,23 @@ static void testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTic
   machineA.claims.clear();
   machineB.claims.clear();
   machineC.claims.clear();
+
+  // Deliberately prefer the last candidate in the original traversal.
+  Vector<Machine *> order;
+  for (auto *machine : brain.machines) order.push_back(machine);
+  ApplicationDeployment ranked = {};
+  seedStatefulDeployRequestPlan(ranked.plan, 62'004);
+  ranked.nShardGroups = 1;
+  ranked.nTargetBase = 3;
+  ranked.plan.machineTypes.allowed.push_back(order[1]->slug);
+  ranked.plan.machineTypes.allowed.push_back(order[2]->slug);
+  ranked.plan.machineTypes.preferred.push_back(order[2]->slug);
+  MachineTicket single = {};
+  single.shardGroups.push_back(0);
+  brain.requestMachines(&single, &ranked, ApplicationLifetime::base, 1);
+  suite.expect(order[0]->claims.empty() && order[1]->claims.empty() && order[2]->claims.size() == 1,
+               "managed_demand_claim_prefers_allowed_machine");
+  for (auto *machine : order) machine->claims.clear();
   delete ticket.coro;
 
   brain.machinesByUUID.erase(machineA.uuid);
@@ -8286,7 +8303,8 @@ static void testScaleOutRequiresWholeMembers(TestSuite& suite)
 
 enum class ManagedReceiptCut {
   immediate, backpressure, backpressureDeposed, failed, superseded, lostAuthority, replacedDelegate,
-  attemptAck, attemptFailed, staleEpoch, canceled, changedDemand, explicitFailure
+  preferred, fallback, allowedOnly,
+  attemptAck, attemptFailed, staleEpoch, canceled, changedDemand, changedAllowed, explicitFailure
 };
 
 static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
@@ -8387,6 +8405,37 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
     brain.mesh = nullptr;
   };
   schema.budget = 6;
+  if (cut == ManagedReceiptCut::preferred || cut == ManagedReceiptCut::fallback ||
+      cut == ManagedReceiptCut::allowedOnly || cut == ManagedReceiptCut::changedAllowed)
+  {
+    auto other = schema;
+    other.schema = "second"_ctv;
+    other.providerMachineType = "second-vm"_ctv;
+    other.deployable.logicalCores = 16;
+    if (cut == ManagedReceiptCut::fallback) other.budget = 2;
+    state.machineSchemas.push_back(other);
+    brain.upsertManagedMachineSchemaConfig(other);
+    if (cut != ManagedReceiptCut::changedAllowed)
+    {
+      auto& policy = deployment.plan.machineTypes;
+      if (cut == ManagedReceiptCut::allowedOnly) policy.allowed.push_back(other.schema);
+      else
+      {
+        policy.preferred.push_back(other.schema);
+        if (cut == ManagedReceiptCut::preferred) policy.preferred.push_back(state.machineSchemas.front().schema);
+      }
+      request();
+      const auto& intents = state.pendingAddMachinesProvisioningIntents;
+      const auto& expected = cut == ManagedReceiptCut::fallback ? state.machineSchemas.front().schema : other.schema;
+      suite.expect(provider.purchasePermits == 1 && intents.size() == 1 && intents.front().instructions.size() == 1 &&
+                       intents.front().instructions.front().cloud.schema == expected,
+                   cut == ManagedReceiptCut::preferred ? "managed_demand_first_funded_preference" :
+                   cut == ManagedReceiptCut::fallback ? "managed_demand_unfunded_preference_falls_back" :
+                                                        "managed_demand_excludes_cheaper_disallowed_type");
+      cleanup();
+      return;
+    }
+  }
   const bool attemptCut = cut >= ManagedReceiptCut::attemptAck;
   brain.holdNext = !attemptCut && cut != ManagedReceiptCut::immediate;
   brain.holdAttempt = attemptCut;
@@ -8401,6 +8450,7 @@ static void runManagedMachineDemand(TestSuite& suite, ManagedReceiptCut cut)
     if (cut == ManagedReceiptCut::staleEpoch) brain.advanceMasterAuthorityEpoch();
     if (cut == ManagedReceiptCut::canceled) deployment.operatorCancellationOwnsTransition = true;
     if (cut == ManagedReceiptCut::changedDemand) --deployment.nTargetBase;
+    if (cut == ManagedReceiptCut::changedAllowed) deployment.plan.machineTypes.allowed.emplace_back("second"_ctv);
   };
   const auto originalID = state.nextPendingAddMachinesOperationID;
   request();
@@ -8666,7 +8716,9 @@ static void testManagedMachineDemandUsesFundedJournal(TestSuite& suite)
                    ManagedReceiptCut::failed,
                    ManagedReceiptCut::superseded, ManagedReceiptCut::lostAuthority, ManagedReceiptCut::replacedDelegate,
                    ManagedReceiptCut::attemptAck, ManagedReceiptCut::attemptFailed, ManagedReceiptCut::staleEpoch,
-                   ManagedReceiptCut::canceled, ManagedReceiptCut::changedDemand, ManagedReceiptCut::explicitFailure})
+                   ManagedReceiptCut::preferred, ManagedReceiptCut::fallback, ManagedReceiptCut::allowedOnly,
+                   ManagedReceiptCut::canceled, ManagedReceiptCut::changedDemand, ManagedReceiptCut::changedAllowed,
+                   ManagedReceiptCut::explicitFailure})
     runManagedMachineDemand(suite, cut);
 }
 
@@ -66588,6 +66640,45 @@ static void testGrowthMaximumNeedsEveryBrainReader(TestSuite& suite)
 
 // An older Brain or Neuron refuses a plan that allows nested namespaces, so
 // none is admitted, or placed on a machine, while one takes part.
+static void testMachineTypeAdmission(TestSuite& suite)
+{
+  ScopedRing ring;
+  StreamingTestBrain brain = {};
+  BrainView peer = {};
+  peer.version = ProdigyMachineTypesMinimumVersion - 1;
+  peer.registrationFresh = true;
+  brain.brains.insert(&peer);
+  String failure, warning;
+  ApplicationDeployment running;
+  seedDeployRequestPlan(running.plan, 0x3815);
+  running.plan.config.containerBlobSHA256.assign("fixture"_ctv);
+  running.state = DeploymentState::running;
+  auto candidate = running.plan;
+  candidate.config.versionID += 1;
+  auto& policy = candidate.machineTypes;
+  suite.expect(brain.validateMachineTypes(policy, failure), "old_brain_accepts_unrestricted_placement");
+  policy.allowed.emplace_back("general"_ctv);
+  suite.expect(!brain.validateMachineTypes(policy, failure) && textContains(failure, "connected Brain"),
+               "machine_types_need_current_brain_readers");
+  peer.version = ProdigyMachineTypesMinimumVersion;
+  suite.expect(!brain.validateMachineTypes(policy, failure) && textContains(failure, "none of the allowed"),
+               "machine_types_need_one_approved_type");
+  brain.masterAuthorityRuntimeState.machineSchemas.emplace_back().schema.assign("general"_ctv);
+  policy.allowed.emplace_back("future"_ctv);
+  brain.appendMachineTypeWarning(policy, warning);
+  suite.expect(brain.validateMachineTypes(policy, failure) && textContains(warning, "future") && !textContains(warning, "general"),
+               "machine_types_accept_and_name_future_types");
+  brain.deploymentsByApp.insert_or_assign(running.plan.config.applicationID, &running);
+  suite.expect(brain.changesOnlyMachineTypes(candidate, running.plan.config.containerBlobSHA256) &&
+                   !brain.changesOnlyMachineTypes(candidate, "different"_ctv),
+               "machine_type_only_change_does_not_start_a_rollout");
+  candidate.config.memoryMB += 1;
+  suite.expect(!brain.changesOnlyMachineTypes(candidate, running.plan.config.containerBlobSHA256),
+               "machine_types_do_not_hide_a_resource_update");
+  brain.deploymentsByApp.clear();
+  brain.brains.erase(&peer);
+}
+
 static void testNestedNamespacesNeedEveryReader(TestSuite& suite)
 {
   ScopedRing ring;
@@ -72895,6 +72986,7 @@ int main(void)
     testProvisioningFreezeReceipts(suite);
     testProvisioningFreezeNeedsEveryBrainReader(suite);
     testGrowthMaximumNeedsEveryBrainReader(suite);
+    testMachineTypeAdmission(suite);
     testNestedNamespacesNeedEveryReader(suite);
     std::printf("MACHINE_PURCHASE_STATUS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -74553,6 +74645,7 @@ int main(void)
   testProvisioningFreezeReceipts(suite);
   testProvisioningFreezeNeedsEveryBrainReader(suite);
   testGrowthMaximumNeedsEveryBrainReader(suite);
+  testMachineTypeAdmission(suite);
   testNestedNamespacesNeedEveryReader(suite);
   testMachinePurchaseStatus(suite);
   testConcurrentPurchasesBothPermitted(suite);

@@ -209,6 +209,7 @@ public:
   String requestMemberMoveCapacity(ApplicationDeployment *) override
   {
     ++moveRequests;
+    if (onScaleRequest) onScaleRequest();
     String reason;
     reason.assign("waiting for member capacity"_ctv);
     return reason;
@@ -216,12 +217,14 @@ public:
 
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
+  std::function<void()> onScaleRequest;
   bool scaleFunded = false;
   bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
   {
     ++scaleRequests;
     minimumMachines = minimum;
     requestedScale = target;
+    if (onScaleRequest) onScaleRequest();
     return scaleFunded;
   }
   Vector<ProdigyManagedMachineSchema> approved;
@@ -5541,7 +5544,15 @@ static void testContestedTopologyPlacement(TestSuite& suite)
     suite.expect(!deployment.memberRelocationsFit(first, destination, target, pending),
                  "relocation_admission_rechecks_complete_assignment");
   }
+  // One constrained member remains. The other spare has room but is
+  // outside the policy, including when the allowed spare fills up.
   ordered[5]->memoryMB_available = 8192;
+  deployment.plan.machineTypes.allowed.push_back(ordered[1]->slug);
+  suite.expect(select() && destination == ordered[1] && pending.empty(), "relocation_uses_allowed_spare");
+  ordered[1]->memoryMB_available = 0;
+  suite.expect(!select(), "relocation_does_not_fall_back_to_excluded_spare");
+  ordered[1]->memoryMB_available = 768;
+  deployment.plan.machineTypes.allowed.clear();
   ordered[4]->memoryMB_available = 128;
   Rack *originalRack = ordered[1]->rack;
   ordered[1]->rack = ordered[0]->rack;
@@ -5998,8 +6009,8 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     // Both machines with spare resources already hold this group.
     f.brain.relocationSpare = &f.machines[1];
     f.brain.secondRelocationSpare = &f.machines[2];
-    deployment.relocateDrainedMembers({member});
-    deployment.relocateDrainedMembers({member});
+    deployment.relocateDrainedMembers({{member, member->uuid}});
+    deployment.relocateDrainedMembers({{member, member->uuid}});
     suite.expect(f.ready && member->drainAwaitingCapacity && !f.brain.scaleRequests && f.brain.moveRequests == 2 &&
                      stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
                  neverShard ? "never_shard_drain_retries_member_supply" : "drain_retries_member_supply");
@@ -6015,7 +6026,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      !f.brain.scaleRequests && f.brain.moveRequests == 4,
                  "refused_grant_retries_member_supply");
     f.brain.relocationSpare = &f.machines[3];
-    deployment.relocateDrainedMembers({member});
+    deployment.relocateDrainedMembers({{member, member->uuid}});
     suite.expect(!member->drainAwaitingCapacity && f.brain.moveRequests == 4 &&
                      !stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
                  "destination_ends_member_supply_wait");
@@ -6294,7 +6305,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     spare.slug = f.machines[3].slug;
     f.brain.brainConfig.configBySlug.insert_or_assign(spare.slug, spare);
     auto drain = [&] {
-      store.relocateDrainedMembers({f.existing[0]});
+      store.relocateDrainedMembers({{f.existing[0], f.existing[0]->uuid}});
       return store.generateReport().rolloutHold;
     };
     const String refused = drain();
@@ -6346,6 +6357,22 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(f.brain.relocationPreparations == 1 && f.brain.servingResourceCalls == 0 &&
                      f.deployment.plan.config.memoryMB == 512 && f.deployment.nShardGroups == 1,
                  "stateful_vertical_rule_moves_a_member_when_its_machine_is_full");
+  }
+
+  {
+    Fixture f(suite);
+    f.deployment.plan.moveConstructively = true;
+    for (Machine& machine : f.machines) machine.memoryMB_available = 0;
+    ContainerView *first = f.existing[0], *second = f.existing[1];
+    f.brain.onScaleRequest = [&] {
+      // The scheduler consumes the wait and removes the next view synchronously.
+      first->drainAwaitingCapacity = false;
+      f.deployment.containers.erase(second);
+    };
+    f.deployment.relocateDrainedMembers({{first, first->uuid}, {second, second->uuid}});
+    suite.expect(f.ready && !f.brain.scaleRequests && f.brain.moveRequests == 1 && !first->drainAwaitingCapacity,
+                 "drain_capacity_resume_does_not_rearm_wait_or_touch_removed_member");
+    f.deployment.containers.insert(second);
   }
 
   {
@@ -6706,6 +6733,11 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(f.ready && fits() && f.brain.roomChecks == 1 && f.brain.storeChecks == 3,
                  "pricing_checks_the_brain_once_and_each_store_once_across_three_moves");
     auto& other = f.others[0];
+    other.plan.machineTypes.allowed.push_back("type-a"_ctv);
+    suite.expect(!f.deployment.rentedMachinesMakeRoom(next, shape, 1, {}, "type-b"_ctv) &&
+                 f.deployment.rentedMachinesMakeRoom(next, shape, 1, {}, "type-a"_ctv),
+                 "pricing_a_move_respects_the_other_stores_allowed_types");
+    other.plan.machineTypes.allowed.clear();
     other.plan.config.nicSpeedGbps = 10;
     const bool nic = fits();
     other.plan.config.nicSpeedGbps = 0;
@@ -21844,16 +21876,146 @@ static void testSuccessorKeepsItsPredecessorsGPU(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+enum class TypePlacement {
+  sameType, storageFree, store, allowed, untyped, preferred, full, spread, scale, drain, loss
+};
+
+static void testMachineTypePlacement(TestSuite& suite, TypePlacement scenario)
+{
+  StatelessAutoscaleHarness h(suite, 31'160);
+  auto& deployment = h.deployment;
+  auto& plan = deployment.plan;
+  const bool scale = scenario == TypePlacement::scale;
+  const bool loss = scenario == TypePlacement::loss;
+  const bool move = loss || scenario == TypePlacement::drain;
+  h.addMachine(MachineLifetime::owned, 4);
+  h.addMachine(MachineLifetime::owned, 4);
+  if (scale || move) h.addMachine(MachineLifetime::owned, 4);
+  suite.expect(h.ready, "machine_type_fixture_ready");
+  if (!h.ready) return;
+
+  // Dedicated CPUs follow rack iteration order before type ranking.
+  Vector<Machine *> order;
+  for (const auto& entry : h.brain.racks) order.push_back(*entry.second->machines.begin());
+  Machine *first = order[0], *second = order[1];
+  const bool restricted = scenario == TypePlacement::allowed || scale || move;
+  Machine *large = (restricted || scenario == TypePlacement::store || scenario == TypePlacement::preferred) ? second : first;
+  Machine *small = large == first ? second : first;
+  large->slug = "storage"_ctv;
+  small->slug = "compute"_ctv;
+  large->hardware.disks.back().sizeMB = 14336;
+  large->refreshStorageCapacity();
+  large->ownedStorageMB = large->totalStorageMB = large->storageMB_available = 16384;
+  plan.config.storageMB = 0;
+  Machine *expected = second;
+  if (scenario == TypePlacement::store)
+  {
+    plan.isStateful = true;
+    plan.config.type = ApplicationType::stateful;
+    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    plan.config.memoryMB = 2048;
+    auto target = plan.config;
+    target.storageMB = 1792;
+    deployment.nShardGroups = 1;
+    Vector<ApplicationDeployment::StatefulPlacement> placements;
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, small, 1, ApplicationDeployment::noResourceDelta, &target, false, false) == 1 &&
+                     deployment.selectTopologyPlacements(target, {0}, placements) == ApplicationDeployment::TopologyFit::ready &&
+                     placements.size() == 1 && placements[0].machine == large,
+                 "store_prefers_storage_machine_even_when_both_fit");
+    return;
+  }
+  if (scenario == TypePlacement::sameType)
+  {
+    // Different observed capacities within a type must not reorder it.
+    first->slug = second->slug;
+    expected = first;
+  }
+  if (scenario == TypePlacement::untyped)
+  {
+    first->slug.clear();
+    second->slug.clear();
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, first, 1) == 1, "untyped_machine_accepts_unrestricted_app");
+    plan.machineTypes.allowed.push_back("compute"_ctv);
+  }
+  if (scenario == TypePlacement::preferred || scenario == TypePlacement::full || scenario == TypePlacement::spread)
+  {
+    plan.machineTypes.preferred.push_back(large->slug);
+    if (scenario != TypePlacement::full) plan.machineTypes.preferred.push_back(small->slug);
+    if (scenario == TypePlacement::full) large->nLogicalCores_available = 0;
+    else expected = large;
+    if (scenario == TypePlacement::spread)
+    {
+      plan.stateless.nBase = 2;
+      plan.stateless.maxPerRackRatio = .5f;
+    }
+  }
+  // Exclude the machine that would win on both order and storage.
+  if (restricted) plan.machineTypes.allowed.push_back(second->slug);
+  if (scenario == TypePlacement::allowed)
+  {
+    MachineTicket ticket = {};
+    ticket.deployment = &deployment;
+    suite.expect(!deployment.nFitOnMachineClaim(&ticket, first, 1) && first->claims.empty(),
+                 "claim_rejects_excluded_type_before_reserving");
+  }
+  if (scale || move)
+  {
+    Machine *source = order[2];
+    h.seedHealthy(source, ApplicationLifetime::base);
+    if (scale)
+    {
+      h.addSurgeScalers();
+      h.feedHighQueueWait();
+      h.tick();
+      suite.expect(h.liveOn(source, ApplicationLifetime::base) == 1 && h.liveOn(expected, ApplicationLifetime::surge) == 1 &&
+                       h.liveOn(first, ApplicationLifetime::surge) == 0, "scale_keeps_existing_replica_and_adds_on_allowed_type");
+    }
+    else
+    {
+      plan.moveConstructively = true;
+      source->state = loss ? MachineState::missing : MachineState::decommissioning;
+      deployment.drainMachine(source, loss);
+      suite.expect(h.liveOn(expected, ApplicationLifetime::base) == 1 && h.liveOn(first, ApplicationLifetime::base) == 0,
+                   loss ? "loss_replaces_on_allowed_type" : "drain_moves_to_allowed_type");
+    }
+  }
+  else
+  {
+    deployment.state = DeploymentState::none;
+    deployment.deploy();
+    if (scenario == TypePlacement::untyped)
+      suite.expect(deployment.containers.empty() && stringContains(deployment.generateReport().rolloutHold, "allowed machine types"),
+                   "untyped_machine_reports_type_exclusion");
+    else if (scenario == TypePlacement::spread)
+      suite.expect(h.liveOn(first, ApplicationLifetime::base) == 1 && h.liveOn(second, ApplicationLifetime::base) == 1,
+                   "preferred_type_respects_rack_limit");
+    else
+      suite.expect(h.liveOn(expected, ApplicationLifetime::base) == 1 && deployment.containers.size() == 1,
+                   "rollout_selects_expected_machine");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class CompactionPolicy { unrestricted, excluded, preferred, storageFree };
+
 // Compaction frees a machine by moving another application's replica away.
 // What it frees counts once, whether that replica leaves at once or after its
 // replacement is healthy, and for a rollout and a serving deployment alike.
-static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, bool constructive)
+static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, bool constructive,
+                                                CompactionPolicy policy = CompactionPolicy::unrestricted)
 {
   StatelessAutoscaleHarness h(suite, uint16_t(31'140 + (rollout ? 2 : 0) + (constructive ? 1 : 0)));
   h.deployment.plan.config.memoryMB = 1500;
   Machine *host = h.addMachine(MachineLifetime::owned, 4);     // eight cores
   Machine *receiver = h.addMachine(MachineLifetime::owned, 2); // four cores
   receiver->memoryMB_available = 1200;                         // room for the moved replica only
+
+  if (policy != CompactionPolicy::unrestricted)
+  {
+    host->slug = "compute"_ctv;
+    receiver->slug = "storage"_ctv;
+  }
 
   // Two four-core replicas fill the host. Only the donor's may move.
   ApplicationDeployment fixed, donor;
@@ -21866,6 +22028,12 @@ static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, 
     owner->plan.stateless.nBase = 1;
     owner->plan.stateless.moveableDuringCompaction = owner == &donor;
     owner->plan.moveConstructively = constructive;
+    if (owner == &donor)
+    {
+      if (policy == CompactionPolicy::excluded) owner->plan.machineTypes.allowed.push_back(host->slug);
+      if (policy == CompactionPolicy::preferred) owner->plan.machineTypes.preferred.push_back(host->slug);
+      if (policy == CompactionPolicy::storageFree) owner->plan.config.storageMB = 0;
+    }
     owner->state = DeploymentState::running;
     owner->nTargetBase = owner->nDeployedBase = owner->nHealthyBase = 1;
     owner->countPerMachine[host] = 1;
@@ -21900,6 +22068,13 @@ static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, 
   }
   uint32_t donorsOnReceiver = 0;
   for (ContainerView *container : donor.containers) donorsOnReceiver += container->machine == receiver ? 1 : 0;
+  if (policy != CompactionPolicy::unrestricted)
+  {
+    suite.expect(!donorsOnReceiver && !h.deployment.waitingOnCompactions && donor.containers.size() == 1 &&
+                     donor.toSchedule.empty() && h.deployment.nDeployedBase == 0, "compaction_preserves_machine_type_choice");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
   suite.expect(donorsOnReceiver == 1 && h.deployment.waitingOnCompactions, "compaction_once_moves_the_donor");
   suite.expect(h.liveOn(host, ApplicationLifetime::base) == 2 && h.deployment.nDeployedBase == 2 && h.brain.lastRequestedMachines == 2,
                "compaction_once_places_what_the_donor_frees");
@@ -23195,6 +23370,26 @@ static void testUnfinishedFailureBundlesGoFirst(TestSuite& suite)
 
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  auto placement = [&](const char *name, TypePlacement scenario) {
+    expectChildScenario(suite, name, [=](TestSuite& local) { testMachineTypePlacement(local, scenario); });
+  };
+  placement("machine_type_same_type", TypePlacement::sameType);
+  placement("machine_type_storage_free", TypePlacement::storageFree);
+  placement("machine_type_store", TypePlacement::store);
+  placement("machine_type_allowed", TypePlacement::allowed);
+  placement("machine_type_untyped", TypePlacement::untyped);
+  placement("machine_type_preferred", TypePlacement::preferred);
+  placement("machine_type_full", TypePlacement::full);
+  placement("machine_type_spread", TypePlacement::spread);
+  placement("machine_type_scale", TypePlacement::scale);
+  placement("machine_type_drain", TypePlacement::drain);
+  placement("machine_type_loss", TypePlacement::loss);
+  auto compact = [&](const char *name, CompactionPolicy policy) {
+    expectChildScenario(suite, name, [=](TestSuite& local) { testCompactionCountsWhatItFreesOnce(local, false, true, policy); });
+  };
+  compact("compaction_respects_allowed_types", CompactionPolicy::excluded);
+  compact("compaction_preserves_preferred_type", CompactionPolicy::preferred);
+  compact("compaction_keeps_storage_free_app_on_compute", CompactionPolicy::storageFree);
   testUnfinishedFailureBundlesGoFirst(suite);
   testGrownShardGroupCountWaitsForDurability(suite);
   testShardGroupCullRechecksAfterLostHealth(suite);

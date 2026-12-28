@@ -419,6 +419,186 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
   mothership.unitTestPullApplicationReport = nullptr;
 }
 
+// The pre-82 layout for a plan without panels, independent of the current
+// serializer. Its digest is the release identity before the new lists.
+struct LegacyPlanWithoutPanels {
+  DeploymentPlan plan;
+};
+
+template <typename S>
+static void serialize(S&& serializer, LegacyPlanWithoutPanels& legacy)
+{
+  auto& plan = legacy.plan;
+  serializer.object(plan.config);
+  serializer.value4b(plan.minimumSubscriberCapacity);
+  serializer.object(plan.horizontalScalers);
+  serializer.object(plan.verticalScalers);
+
+  serializer.value1b(plan.isStateful);
+  serializer.object(plan.stateful);
+  serializer.object(plan.stateless);
+
+  serializer.value4b(plan.canaryCount);
+  serializer.value4b(plan.canariesMustLiveForMinutes);
+
+  serializer.object(plan.wormholes);
+  serializer.object(plan.publicTLS);
+
+  serializer.object(plan.whiteholes);
+  serializer.value1b(plan.networkAccess);
+  serializer.value1b(plan.useHostNetworkNamespace);
+
+  serializer.object(plan.subscriptions);
+  serializer.object(plan.advertisements);
+
+  serializer.value1b(plan.moveConstructively);
+  serializer.value1b(plan.requiresDatacenterUniqueTag);
+
+  serializer.value1b(plan.hasTlsIssuancePolicy);
+  serializer.object(plan.tlsIssuancePolicy);
+  serializer.value1b(plan.hasApiCredentialPolicy);
+  serializer.object(plan.apiCredentialPolicy);
+  serializer.object(plan.verticalFloor);
+}
+
+// The two branches appended separate sections to the same body. Use their
+// layouts independently of serialize(DeploymentPlan), with no panels or
+// wormholes. The fleet section still carries its key-chain presence byte.
+struct StoredPlanSections {
+  LegacyPlanWithoutPanels body;
+};
+
+template <typename S>
+static void serialize(S&& serializer, StoredPlanSections& stored)
+{
+  auto& plan = stored.body.plan;
+  if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    plan.networkAccess = ContainerNetworkAccess(uint8_t(plan.networkAccess) |
+        (plan.fleet.absent() ? 0 : 0x40) | (plan.machineTypes.empty() ? 0 : 0x20));
+  serializer.object(stored.body);
+  const uint8_t flags = uint8_t(plan.networkAccess);
+  plan.networkAccess = ContainerNetworkAccess(flags & ~0x60);
+  if (flags & 0x40)
+  {
+    serializer.object(plan.fleet);
+    bool chains = false;
+    serializer.value1b(chains);
+  }
+  if (flags & 0x20)
+  {
+    auto name = [](auto& nested, String& slug) { nested.text1b(slug, prodigyMachineBudgetSchemaMaximumBytes); };
+    serializer.container(plan.machineTypes.allowed, MachineTypePolicy::maximumNames, name);
+    serializer.container(plan.machineTypes.preferred, MachineTypePolicy::maximumNames, name);
+  }
+}
+
+static void testStoredPlanSections(TestSuite& suite)
+{
+  DeploymentPlan combined = {};
+  combined.networkAccess = ContainerNetworkAccess::declaredOnly;
+  combined.fleet.scope = DeploymentFleetScope::named;
+  combined.fleet.tags.push_back(3);
+  combined.machineTypes.allowed.push_back("type-a"_ctv);
+  combined.machineTypes.allowed.push_back("type-b"_ctv);
+  combined.machineTypes.preferred.push_back("type-a"_ctv);
+  auto compatible = [&](DeploymentPlan plan) {
+    StoredPlanSections reference{{plan}}, decoded = {};
+    DeploymentPlan restored = combined; // Reading either old layout must clear the other section.
+    String expected, wire, expectedDigest, digest;
+    auto matches = [&](const DeploymentPlan& actual) {
+      return actual.networkAccess == plan.networkAccess && actual.fleet == plan.fleet && actual.machineTypes == plan.machineTypes;
+    };
+    return BitseryEngine::serialize(expected, reference) && BitseryEngine::deserializeSafe(expected, restored) && matches(restored) &&
+           BitseryEngine::serialize(wire, plan) && wire.equals(expected) &&
+           BitseryEngine::deserializeSafe(wire, decoded) && matches(decoded.body.plan) &&
+           prodigyComputeSHA256Hex(expected, expectedDigest) && mothershipDeploymentPlanReleaseSHA256(plan, digest) && digest.equals(expectedDigest);
+  };
+  DeploymentPlan fleet = combined, placement = combined;
+  fleet.machineTypes = {};
+  placement.fleet = {};
+  suite.expect(compatible(fleet), "fleet_only_plan_keeps_its_bytes_in_both_directions");
+  suite.expect(compatible(placement), "machine_types_only_plan_keeps_its_bytes_in_both_directions");
+  suite.expect(compatible(combined), "stored_fleet_section_precedes_machine_types");
+}
+
+static void testMachineTypes(TestSuite& suite, Mothership& mothership)
+{
+  auto parse = [&](const std::string& policy, DeploymentPlan& plan) {
+    std::string json = roleReferencePlan("PlacementClient", {});
+    if (!policy.empty()) json.insert(1, R"("machineTypes":)" + policy + ",");
+    String failure;
+    return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+  };
+
+  DeploymentPlan plain = {}, empty = {}, selected = {};
+  suite.expect(parse("", plain) && parse(R"({"allowed":[],"preferred":[]})", empty) && empty.machineTypes.empty(),
+               "machine_types_absent_and_empty_are_valid");
+  LegacyPlanWithoutPanels legacy{plain};
+  String before, after, noLists;
+  suite.expect(BitseryEngine::serialize(before, legacy) && BitseryEngine::serialize(after, plain) &&
+                   BitseryEngine::serialize(noLists, empty) && before.equals(after) && before.equals(noLists),
+               "machine_types_absent_preserves_pre_82_wire_bytes");
+  // A release excludes the version and artifact identity even on a pre-82 writer.
+  legacy.plan.config.versionID = 0;
+  legacy.plan.config.containerBlobSHA256.clear();
+  legacy.plan.config.containerBlobBytes = 0;
+  String release, beforeDigest, afterDigest, emptyDigest;
+  suite.expect(BitseryEngine::serialize(release, legacy) && prodigyComputeSHA256Hex(release, beforeDigest) &&
+                   mothershipDeploymentPlanReleaseSHA256(plain, afterDigest) && beforeDigest.equals(afterDigest) &&
+                   mothershipDeploymentPlanReleaseSHA256(empty, emptyDigest) && beforeDigest.equals(emptyDigest),
+               "machine_types_absent_preserves_pre_82_bytes_and_digest");
+
+  const String a("type-a"_ctv), b("type-b"_ctv), missing = {};
+  suite.expect(parse(R"({"allowed":[],"preferred":["type-a"]})", selected) && selected.machineTypes.allows(missing) &&
+                   selected.machineTypes.allows(b) && selected.machineTypes.preference(a) == 0,
+               "machine_types_empty_allowed_permits_every_machine");
+  suite.expect(parse(R"({"preferred":["type-b","type-a"],"allowed":["type-a","type-b"]})", selected) &&
+                   selected.machineTypes.allows(a) && !selected.machineTypes.allows(missing) &&
+                   selected.machineTypes.preference(b) == 0 && selected.machineTypes.preference(a) == 1 &&
+                   selected.machineTypes.preference(missing) == SIZE_MAX,
+               "machine_types_preserve_order_and_exclude_untyped_machines");
+  String wire, digest;
+  DeploymentPlan restored = {};
+  suite.expect(BitseryEngine::serialize(wire, selected) && BitseryEngine::deserializeSafe(wire, restored) &&
+                   restored.machineTypes == selected.machineTypes && !BitseryEngine::deserializeSafe(wire, legacy) &&
+                   mothershipDeploymentPlanReleaseSHA256(selected, digest) && !beforeDigest.equals(digest),
+               "machine_types_change_the_digest_and_require_a_new_reader");
+  auto& panel = selected.panels.emplace_back();
+  panel.title.assign("Usage"_ctv);
+  panel.path.assign("/usage/"_ctv);
+  selected.networkAccess = ContainerNetworkAccess::declaredOnly;
+  suite.expect(BitseryEngine::serialize(wire, selected) && BitseryEngine::deserializeSafe(wire, restored) &&
+                   restored.machineTypes == selected.machineTypes && restored.panels.size() == 1 &&
+                   restored.networkAccess == ContainerNetworkAccess::declaredOnly &&
+                   BitseryEngine::deserializeSafe(before, restored) && restored.machineTypes.empty(),
+               "machine_types_coexist_with_panels_and_clear_on_legacy_read");
+
+  for (const char *invalid : {
+           "null", "[]", R"({"extra":[]})", R"({},"machineTypes":{})",
+           R"({"allowed":[],"allowed":[]})", R"({"preferred":[],"preferred":[]})",
+           R"({"allowed":"a"})", R"({"preferred":[1]})", R"({"allowed":[""]})",
+           R"({"allowed":["a","a"]})", R"({"preferred":["a","a"]})",
+           R"({"allowed":["a"],"preferred":["b"]})"})
+    suite.expect(!parse(invalid, selected), "machine_types_reject_invalid_object_or_lists");
+
+  std::string names;
+  for (unsigned index = 0; index < 16; ++index)
+    names += std::string(index ? ",\"" : "\"") + std::to_string(index) + "\"";
+  for (const char *list : {"allowed", "preferred"})
+  {
+    const std::string start = std::string("{\"") + list + "\":[";
+    suite.expect(parse(start + names + "]}", selected) && !parse(start + names + ",\"16\"]}", selected) &&
+                     !parse(start + "\"" + std::string(257, 'a') + "\"]}", selected),
+                 "machine_types_bound_each_list_and_name");
+  }
+  plain.machineTypes.allowed.push_back(a);
+  plain.machineTypes.preferred.push_back(b);
+  String failure;
+  suite.expect(!prodigyValidateDeploymentPlanAdmission(plain, failure) && failureContains(failure, "machineTypes") &&
+                   BitseryEngine::serialize(wire, plain) && !BitseryEngine::deserializeSafe(wire, restored),
+               "machine_types_refuse_invalid_policy_on_admission_and_wire");
+}
+
 // A plan missing a field it cannot run without, or carrying a number its field
 // cannot hold, is refused rather than deployed as zero or a wrapped value.
 static void testPlanFieldsAreCompleteAndInRange(TestSuite& suite, Mothership& mothership)
@@ -1086,6 +1266,8 @@ int main(int argc, char **argv)
 #endif
     testServiceReferenceRoles(suite, mothership, brainIdentity);
     testPlanFieldsAreCompleteAndInRange(suite, mothership);
+    testMachineTypes(suite, mothership);
+    testStoredPlanSections(suite);
     testGrowthMaximumAdmission(suite);
     testDeploymentSelector(suite, mothership, brainIdentity);
     testDeploymentReleaseDigests(suite, mothership, brainIdentity, directory);

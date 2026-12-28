@@ -24067,12 +24067,75 @@ public:
     return unpairedSubscriptions;
   }
 
+  bool validateMachineTypes(const MachineTypePolicy& policy, String& failure) const
+  {
+    if (policy.empty()) return true;
+    if (!policy.valid())
+    {
+      failure.assign("invalid machineTypes lists"_ctv);
+      return false;
+    }
+    for (const BrainView *peer : brains)
+      if (peer && (peer->registrationFresh || peer->connected) && peer->version < ProdigyMachineTypesMinimumVersion)
+      {
+        failure.assign("a connected Brain cannot read machineTypes, update Prodigy on every Brain first"_ctv);
+        return false;
+      }
+    if (policy.allowed.empty()) return true;
+    for (const String& slug : policy.allowed)
+      if (prodigyFindManagedMachineSchema(masterAuthorityRuntimeState.machineSchemas, slug)) return true;
+    failure.assign("none of the allowed machine types is approved in this cluster"_ctv);
+    return false;
+  }
+
+  void appendMachineTypeWarning(const MachineTypePolicy& policy, String& warning) const
+  {
+    // A nonempty allow list already includes every preference.
+    const auto& names = policy.allowed.empty() ? policy.preferred : policy.allowed;
+    for (const auto& name : names)
+    {
+      if (prodigyFindManagedMachineSchema(masterAuthorityRuntimeState.machineSchemas, name)) continue;
+      if (!warning.empty()) warning.append("; "_ctv);
+      warning.snprintf_add<"machine type '{}' is not yet approved here"_ctv>(name);
+    }
+  }
+
+  // A new release runs the rollout machinery even with an identical image.
+  // Do not start a rollout just to change a scheduling preference. The
+  // immutable deployment ID cannot be reused for a different retained plan.
+  bool changesOnlyMachineTypes(const DeploymentPlan& proposed, const String& artifact) const
+  {
+    const auto head = deploymentsByApp.find(proposed.config.applicationID);
+    if (head == deploymentsByApp.end() || !head->second || head->second->state != DeploymentState::running ||
+        proposed.config.type == ApplicationType::task) return false;
+    const auto& live = head->second->plan;
+    if (live.machineTypes == proposed.machineTypes || artifact.empty() ||
+        !live.config.containerBlobSHA256.equals(artifact)) return false;
+    auto sameRelease = [](DeploymentPlan plan) {
+      plan.machineTypes = {};
+      if (plan.verticalFloor.recorded())
+      {
+        applicationApplyCPUCoreTarget(plan.config, plan.verticalFloor.nLogicalCores);
+        plan.config.memoryMB = plan.verticalFloor.memoryMB;
+        plan.config.storageMB = plan.verticalFloor.storageMB;
+      }
+      plan.verticalFloor = {};
+      String digest;
+      if (!mothershipDeploymentPlanReleaseSHA256(plan, digest)) digest.clear();
+      return digest;
+    };
+    const auto expected = sameRelease(live);
+    const auto actual = sameRelease(proposed);
+    return expected.empty() || actual.empty() || expected.equals(actual);
+  }
+
   // The plan-only part of spinApplication admission (deployment.plan.admission.h).
   // Cluster-state checks (reservation, deployment ID, retained recovery) follow it.
   bool validateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure) const
   {
     return prodigyValidateDeploymentPlanAdmission(plan, failure) && prodigyValidateDeploymentPlanRequiredFields(plan, failure) &&
            validateDeploymentApplicationIdentity(plan, failure) &&
+           validateMachineTypes(plan.machineTypes, failure) &&
            (!plan.hasGrowthMaximum() || growthMaximumReadersCurrent(failure)) &&
            (plan.panels.empty() || panelReadersCurrent(failure)) &&
            (!plan.config.allowNestedNamespaces || nestedNamespacesReadersCurrent(failure)) &&
@@ -44058,7 +44121,8 @@ public:
                                           const ApplicationConfig& config, uint32_t nMore, String& selectedSlug,
                                           const MachineConfig *& selectedConfig, uint32_t *selectedCount = nullptr,
                                           uint32_t minimumMachines = 1,
-                                          const bytell_hash_map<String, uint32_t> *placementCounts = nullptr)
+                                          const bytell_hash_map<String, uint32_t> *placementCounts = nullptr,
+                                          const MachineTypePolicy& machineTypes = {})
   {
     selectedSlug.clear();
     selectedConfig = nullptr;
@@ -44095,6 +44159,7 @@ public:
     uint64_t requiredMemoryMB = uint64_t(nMore) * config.totalMemoryMB();
     uint64_t requiredStorageMB = uint64_t(nMore) * config.totalStorageMB();
 
+    size_t bestPreference = SIZE_MAX;
     uint32_t bestMachineCount = UINT32_MAX;
     uint128_t bestWasteCores = UINT64_MAX;
     uint64_t bestWasteMemoryMB = UINT64_MAX;
@@ -44102,6 +44167,7 @@ public:
 
     for (const auto& [candidateSlug, candidateConfig] : configBySlug)
     {
+      if (!machineTypes.allows(candidateSlug)) continue;
       if (config.architecture != MachineCpuArchitecture::unknown)
       {
         if (candidateConfig.cpu.architecture == MachineCpuArchitecture::unknown || candidateConfig.cpu.architecture != config.architecture)
@@ -44137,8 +44203,10 @@ public:
       uint64_t wasteMemoryMB = (uint64_t(machineCount) * candidateConfig.nMemoryMB) - requiredMemoryMB;
       uint64_t wasteStorageMB = (uint64_t(machineCount) * candidateConfig.nStorageMB) - requiredStorageMB;
 
+      const auto preference = machineTypes.preference(candidateSlug);
+      if (preference > bestPreference) continue;
       bool takeCandidate = false;
-      if (selectedConfig == nullptr)
+      if (selectedConfig == nullptr || preference < bestPreference)
       {
         takeCandidate = true;
       }
@@ -44177,6 +44245,7 @@ public:
         selectedSlug = candidateSlug;
         selectedConfig = &candidateConfig;
         if (selectedCount) *selectedCount = machineCount;
+        bestPreference = preference;
         bestMachineCount = machineCount;
         bestWasteCores = wasteCores;
         bestWasteMemoryMB = wasteMemoryMB;
@@ -44252,6 +44321,14 @@ public:
     const auto owner = deployments.find(origin.live.deploymentID());
     if (owner == deployments.end() || !owner->second ||
         !owner->second->ownsSupplyAdmission(origin.lifetime, origin.purpose, id, wake.admissionEpoch)) return false;
+    // A plan can tighten its allowed types while a reservation awaits durable receipts.
+    const auto& types = owner->second->plan.machineTypes;
+    if (!types.allowed.empty())
+    {
+      const auto *intent = findPendingAddMachinesProvisioningIntent(id);
+      if (!intent || intent->instructions.empty() || !types.allows(intent->instructions.front().cloud.schema))
+        return false;
+    }
     const bool scaling = origin.purpose != ApplicationDeployment::MachineCapacityDemand::Purpose::launch;
     if (scaling && !prodigyStatefulServingApplicationConfigEqual(origin.live, owner->second->plan.config)) return false;
     return !validateSupplyDemand(*owner->second, origin.live, origin.lifetime, origin.members, scaling,
@@ -44315,7 +44392,7 @@ public:
       {
         uint32_t high = members;
         auto enough = [&](uint32_t machineCount) {
-          return deployment.rentedMachinesMakeRoom(target, shape, machineCount, mayMove) ||
+          return deployment.rentedMachinesMakeRoom(target, shape, machineCount, mayMove, schema.schema) ||
               deployment.statefulScaleCapacityFits(target, machineCount, fit);
         };
         if (!enough(high)) return;
@@ -44346,7 +44423,7 @@ public:
     const MachineConfig *selected = nullptr;
     uint32_t count = 0;
     if (!selectScaleOutMachineConfig(funded.empty() ? exhausted : funded, target, scaling ? minimum : members,
-                                     slug, selected, &count, minimum, &counts))
+                                     slug, selected, &count, minimum, &counts, deployment.plan.machineTypes))
       return MachineSupply::ineligible;
     if (funded.empty())
     {
@@ -44618,47 +44695,24 @@ public:
     ticket->deployment = deployment;
     ticket->lifetime = lifetime;
     const ApplicationConfig config = deployment->plan.config;
+    Vector<Machine *> candidates;
     for (Machine *machine : machines)
     {
-      if (machine->state == MachineState::deploying)
-      {
-        switch (lifetime)
-        {
-          case ApplicationLifetime::base:
-          case ApplicationLifetime::canary:
-            {
-              if (machine->lifetime == MachineLifetime::spot)
-              {
-                continue;
-              }
-              break;
-            }
-          case ApplicationLifetime::surge:
-            {
-              if (machine->lifetime != MachineLifetime::spot)
-              {
-                continue;
-              }
-              break;
-            }
-        }
-
-        // we need to log claims on machines otherwise it's impossible to know from one invocation of requestMachines to the next
-        // how many of the resources of previously requested machines are spoken for, and thus would have to spin up new machines for
-        // each invocation
-
-        uint32_t nFit = deployment->nFitOnMachineClaim(ticket, machine, nMore);
-
-        if (nFit > 0)
-        {
-          nMore -= nFit;
-
-          if (nMore == 0)
-          {
-            break;
-          }
-        }
-      }
+      if (machine->state != MachineState::deploying) continue;
+      if ((lifetime == ApplicationLifetime::surge) != (machine->lifetime == MachineLifetime::spot)) continue;
+      candidates.push_back(machine);
+    }
+    if (candidates.size() > 1)
+    {
+      ProdigyMachineTypeRanks ranks(deployment);
+      std::stable_sort(candidates.begin(), candidates.end(),
+                       [&](Machine *a, Machine *b) { return ranks.before(a, b); });
+    }
+    // Claims reserve capacity for subsequent requests while the machine boots.
+    for (Machine *machine : candidates)
+    {
+      nMore -= deployment->nFitOnMachineClaim(ticket, machine, nMore);
+      if (!nMore) break;
     }
 
     if (nMore > 0 && containerRecordRoom() == 0)
@@ -62662,6 +62716,7 @@ public:
   {
     String warning = {};
     appendFailingApiCredentialWarning(plan, warning);
+    appendMachineTypeWarning(plan.machineTypes, warning);
     if (warning.size() > 0)
       Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay), warning);
     else
@@ -71052,7 +71107,8 @@ public:
             break;
           }
           String identityFailure;
-          if (!validateDeploymentApplicationIdentity(deployment->plan, identityFailure)) {
+          if (!validateDeploymentApplicationIdentity(deployment->plan, identityFailure) ||
+              !validateMachineTypes(deployment->plan.machineTypes, identityFailure)) {
             Message::construct(mothership->wBuffer, MothershipTopic::measureApplication,
                 uint32_t(0), uint32_t(0), uint32_t(0), identityFailure);
             delete deployment;
@@ -71792,6 +71848,11 @@ public:
           String trustedContainerBlobSHA256 = {};
           trustedContainerBlobSHA256.assign(pending->expectedDigest);
           uint64_t trustedContainerBlobBytes = pending->expectedBytes;
+          if (changesOnlyMachineTypes(deployment->plan, trustedContainerBlobSHA256))
+          {
+            rejectInvalidPlan("changing only machineTypes on a live release is unsupported, no rollout started"_ctv);
+            return;
+          }
 
           String taskFingerprint = {};
           if (deployment->plan.config.type == ApplicationType::task)

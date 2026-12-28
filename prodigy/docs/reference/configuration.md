@@ -64,6 +64,26 @@ The deployment report's `rolloutHold` says what the group waits for. The next ve
 
 All connected Brains must run a Prodigy version that supports this. Until they do, the group stays held after a change of master. The earlier groups delete their copy only after the end of the growth is recorded: by a majority of Brains where the cluster elects its master by authority state, and by every Brain elsewhere, so there a Brain that is down delays it.
 
+## Machine types
+
+By default, after checking capacity, rack spread and placement limits, Prodigy favors a machine whose proportions of CPU, memory and storage suit the container. This leaves storage-rich machines available for workloads that need them. A cluster with a single machine type keeps its existing placement order.
+
+Add an optional top-level object to a deployment plan to control which types it can use. For example, this application can run on either listed type and tries `type-b` first.
+
+```json
+{
+  "machineTypes": {
+    "allowed": ["type-a", "type-b"],
+    "preferred": ["type-b"]
+  }
+}
+```
+
+- Use exact `machineSchemas[].schema` names. Each list accepts up to 16 distinct names of 1 to 256 bytes.
+- Omit `allowed` or leave it empty to allow every machine, including untyped machines. A nonempty list excludes untyped machines and must name at least one known cluster type. It may also name future types.
+- `preferred` ranks eligible types in order, before resource fit breaks ties. Unlisted types come last. With a nonempty `allowed` list, every preference must appear there. When renting, Prodigy tries the first preferred type that fits and has budget, then the existing comparison of machine count, unused capacity and type name.
+- Nonempty lists require Brain version 82 or later. The lists apply to new placements. A list-only edit to a running release is currently refused to avoid restarting its containers.
+
 ## Panels
 
 An application can add pages to the Prodigy apps. Each one appears while the application is deployed and goes when it is destroyed.

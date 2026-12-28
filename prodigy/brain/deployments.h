@@ -1715,6 +1715,8 @@ static bool prodigyTakeAssignedGPUsForScheduling(
   return prodigyReservePlanningGPUsForInstance(machine, deltas, config, assignedGPUMemoryMBs, assignedGPUDevices);
 }
 
+#include <prodigy/brain/machine.type.ranks.h>
+
 class ApplicationDeployment : public TimeoutDispatcher {
 public:
 
@@ -2489,8 +2491,24 @@ private:
     if (nUnplaced() > 0) setCanaryTimeout();
   }
 
+  // Reuse each displaced application's recipient order across donors.
+  struct CompactionRecipients {
+    ProdigyMachineTypeRanks ranks;
+    Vector<Machine *> machines;
+
+    CompactionRecipients(ApplicationDeployment *deployment, const Vector<Machine *>& candidates)
+        : ranks(deployment), machines(candidates)
+    {
+      std::stable_sort(machines.begin(), machines.end(), [&](Machine *a, Machine *b) {
+        return ranks.before(a, b);
+      });
+    }
+  };
+
+  using CompactionRecipientsByDeployment = bytell_hash_map<uint64_t, CompactionRecipients>;
+
   // before calling this we check that if we move all stateless off machineA, that we could even fit any instanes of the desired
-  CoroutineGenerator<Machine *> compactAtoBs(uint32_t nToFit, Machine *machineA, const bytell_hash_set<uint64_t>& excludeDeploymentIDs, Vector<Machine *>& machinesB, bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool planCompactionWork)
+  CoroutineGenerator<Machine *> compactAtoBs(uint32_t nToFit, Machine *machineA, const bytell_hash_set<uint64_t>& excludeDeploymentIDs, const Vector<Machine *>& machinesB, CompactionRecipientsByDeployment& recipients, bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool planCompactionWork)
   {
     struct PlannedMove {
 
@@ -2587,9 +2605,15 @@ private:
       // planned onto at most one of them.
       bytell_hash_set<ContainerView *> plannedDonorContainers;
 
-      for (Machine *machineB : machinesB)
+      if (!budget) continue;
+      auto entry = recipients.find(deploymentID);
+      if (entry == recipients.end())
+        entry = recipients.emplace(deploymentID, CompactionRecipients(thisDeployment, machinesB)).first;
+      const auto& choices = entry->second;
+      for (Machine *machineB : choices.machines)
       {
-        if (machineB == machineA)
+        // Freeing space must never downgrade the displaced application.
+        if (machineB == machineA || choices.ranks.before(machineA, machineB))
         {
           continue;
         }
@@ -3007,7 +3031,8 @@ private:
     }
   }
 
-  CoroutineGenerator<Machine *> compact(bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool planCompactionWork, bool scheduleSurgeOnReserved)
+  CoroutineGenerator<Machine *> compact(bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool planCompactionWork, bool scheduleSurgeOnReserved,
+                                      const ProdigyMachineTypeRanks& ranks)
   {
     Vector<Machine *> recepientMachines;
     Vector<Machine *> donorMachines;
@@ -3111,6 +3136,10 @@ private:
     // such a further minuta of compaction... which would quickly become worthless anyway.
     // also if a machine is both a donor and a recepient... it is possible to for two way compactions to occur?
 
+    std::stable_sort(donorMachines.begin(), donorMachines.end(), [&](Machine *a, Machine *b) {
+      return ranks.before(a, b);
+    });
+    CompactionRecipientsByDeployment recipients;
     for (Machine *donor : donorMachines)
     {
       if (machineSatisfiesExternalPlacementForDeployment(this, donor) == false)
@@ -3135,7 +3164,7 @@ private:
       // theoreticaly have some rack and machine budget room to schedule onto this machine not taking into account moveable resources
       if (uint32_t budget = clampBudgetByRackAndMachine(this, donor, nToFit); budget > 0)
       {
-        for (Machine *machine : compactAtoBs(budget, donor, excludeDeploymentIDs, recepientMachines, deltasByMachine, planCompactionWork))
+        for (Machine *machine : compactAtoBs(budget, donor, excludeDeploymentIDs, recepientMachines, recipients, deltasByMachine, planCompactionWork))
         {
           co_yield machine;
         }
@@ -3192,7 +3221,7 @@ private:
   // an instance from while it consumes this generator. The generator reads and
   // empties it, so like deltasByMachine it must outlive the generator.
   template <typename TicketSpecializer = DefaultTicketSpecializer>
-  CoroutineGenerator<std::pair<Machine *, MachineTicket *>> gatherMachinesForScheduling(CoroutineStack *coro, bool& scheduleSurgeOnReserved, bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool allowCompaction, bool allowNewMachines, TicketSpecializer ticketSpecializer = {}, bytell_hash_set<Machine *> *freedMachines = nullptr, bool planCompactionWork = true)
+  CoroutineGenerator<std::pair<Machine *, MachineTicket *>> gatherMachinesForScheduling(CoroutineStack *coro, bool& scheduleSurgeOnReserved, bytell_hash_map<Machine *, MachineResourcesDelta>& deltasByMachine, bool allowCompaction, bool allowNewMachines, TicketSpecializer ticketSpecializer = {}, bytell_hash_set<Machine *> *freedMachines = nullptr, bool planCompactionWork = true, const ApplicationConfig *rankTarget = nullptr)
   {
     struct CleanupGuard {
       MachineTicket *ticket = nullptr;
@@ -3213,6 +3242,22 @@ private:
     }
     MachineTicket *ticket = nullptr;
 
+    // Rank once across the initial scan, freed capacity and the surge retry.
+    // Equal ranks retain shared-CPU packing or the original traversal order.
+    const ProdigyMachineTypeRanks ranks(this, rankTarget);
+    const bool sharedCPUs = applicationUsesSharedCPUs(plan.config);
+    auto comesBefore = [&](Machine *lhs, Machine *rhs) -> bool {
+      if (ranks.before(lhs, rhs)) return true;
+      if (!sharedCPUs || ranks.before(rhs, lhs)) return false;
+      auto lhsIt = deltasByMachine.find(lhs);
+      auto rhsIt = deltasByMachine.find(rhs);
+      return prodigySharedCPUSchedulingMachineComesBefore(
+          lhs,
+          lhsIt == deltasByMachine.end() ? nullptr : &lhsIt->second,
+          rhs,
+          rhsIt == deltasByMachine.end() ? nullptr : &rhsIt->second);
+    };
+
   restart:
 
     Vector<Machine *> orderedMachines = {};
@@ -3228,18 +3273,7 @@ private:
       }
     }
 
-    if (applicationUsesSharedCPUs(plan.config))
-    {
-      std::stable_sort(orderedMachines.begin(), orderedMachines.end(), [&](Machine *lhs, Machine *rhs) -> bool {
-        auto lhsIt = deltasByMachine.find(lhs);
-        auto rhsIt = deltasByMachine.find(rhs);
-        return prodigySharedCPUSchedulingMachineComesBefore(
-            lhs,
-            lhsIt == deltasByMachine.end() ? nullptr : &lhsIt->second,
-            rhs,
-            rhsIt == deltasByMachine.end() ? nullptr : &rhsIt->second);
-      });
-    }
+    std::stable_sort(orderedMachines.begin(), orderedMachines.end(), comesBefore);
 
     for (Machine *machine : orderedMachines)
     {
@@ -3275,18 +3309,7 @@ private:
       }
       freedMachines->clear();
 
-      if (applicationUsesSharedCPUs(plan.config))
-      {
-        std::stable_sort(extraMachines.begin(), extraMachines.end(), [&](Machine *lhs, Machine *rhs) -> bool {
-          auto lhsIt = deltasByMachine.find(lhs);
-          auto rhsIt = deltasByMachine.find(rhs);
-          return prodigySharedCPUSchedulingMachineComesBefore(
-              lhs,
-              lhsIt == deltasByMachine.end() ? nullptr : &lhsIt->second,
-              rhs,
-              rhsIt == deltasByMachine.end() ? nullptr : &rhsIt->second);
-        });
-      }
+      std::stable_sort(extraMachines.begin(), extraMachines.end(), comesBefore);
 
       for (Machine *machine : extraMachines)
       {
@@ -3308,7 +3331,7 @@ private:
 
     if (allowCompaction)
     {
-      for (Machine *machine : compact(deltasByMachine, planCompactionWork, scheduleSurgeOnReserved))
+      for (Machine *machine : compact(deltasByMachine, planCompactionWork, scheduleSurgeOnReserved, ranks))
       {
         co_yield std::make_pair(machine, ticket);
       }
@@ -4105,7 +4128,7 @@ private:
     const auto canRecoverOnOriginalHost = [&](ContainerView *container) {
       return container != nullptr && containers.contains(container) && container->isStateful &&
           container->lifetime == ApplicationLifetime::base && container->machine != nullptr &&
-          thisBrain->machines.contains(container->machine) &&
+          thisBrain->machines.contains(container->machine) && plan.machineTypes.allows(container->machine->slug) &&
           container->machine->state != MachineState::hardwareFailure &&
           container->machine->state != MachineState::decommissioning &&
           (container->state == ContainerState::healthy || container->state == ContainerState::scheduled ||
@@ -6805,7 +6828,7 @@ public:
     bytell_hash_set<Machine *> visited;
     bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
     bool surge = false;
-    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false);
+    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false, {}, nullptr, true, &target);
     while (available.hasValue() || available.advance())
     {
       auto [machine, ticket] = available.value();
@@ -8111,15 +8134,31 @@ public:
     if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
   }
 
-  // The first machine where this member fits at the plan's grant.
-  Machine *relocationDestination(ContainerView *source)
+  Vector<Machine *> relocationCandidates()
   {
     Vector<Machine *> machines;
     for (Machine *machine : thisBrain->machines)
-      if (machine && machine != source->machine) machines.push_back(machine);
-    std::sort(machines.begin(), machines.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
+      if (machine) machines.push_back(machine);
+    const ProdigyMachineTypeRanks ranks(this);
+    std::sort(machines.begin(), machines.end(), [&](Machine *a, Machine *b) {
+      if (ranks.before(a, b)) return true;
+      if (ranks.before(b, a)) return false;
+      return a->uuid < b->uuid;
+    });
+    return machines;
+  }
+
+  // The first machine where this member fits at the plan's grant.
+  Machine *relocationDestination(ContainerView *source)
+  {
+    return relocationDestination(source, relocationCandidates());
+  }
+
+  Machine *relocationDestination(ContainerView *source, const Vector<Machine *>& machines)
+  {
     for (Machine *machine : machines)
-      if (memberRelocationFits(source, machine, plan.config)) return machine;
+      if (machine != source->machine && thisBrain->machines.contains(machine) &&
+          memberRelocationFits(source, machine, plan.config)) return machine;
     return nullptr;
   }
 
@@ -8174,22 +8213,25 @@ public:
 
   // One member at a time leaves a drained machine. It serves on until its
   // replacement has taken over, and the next drain check moves the next one.
-  void relocateDrainedMembers(const Vector<ContainerView *>& members)
+  using DrainMember = std::pair<ContainerView *, uint128_t>;
+  void relocateDrainedMembers(const Vector<DrainMember>& members)
   {
     if (members.empty()) return;
-    const uint128_t machineUUID = members.front()->machine->uuid;
     const std::weak_ptr<uint8_t> alive = lifetime;
+    const auto machines = relocationCandidates();
+    uint128_t machineUUID = 0;
     String reason = {};
-    for (ContainerView *member : members)
+    for (const auto& [member, uuid] : members)
     {
-      if (!containers.contains(member)) continue;
+      if (!containers.contains(member) || member->uuid != uuid) continue;
+      machineUUID = member->machine->uuid;
       member->drainAwaitingCapacity = false;
       if (!statefulRefusalMovesMember()) reason.assign("the plan does not allow constructive member moves"_ctv);
       else if (thisBrain->memberRelocation(plan.config.deploymentID())) reason.assign("a member move is already open"_ctv);
       else if (state != DeploymentState::running) reason.assign("the store is not running"_ctv);
       else if (previous || next) reason.assign("another version is pending"_ctv);
       else if (failedVersionsHoldMembers()) reason.assign("a failed version still holds members"_ctv);
-      else if (Machine *destination = relocationDestination(member))
+      else if (Machine *destination = relocationDestination(member, machines))
       {
         clearMemberMoveCapacity();
         const bool prepared = thisBrain->prepareMemberRelocations(this, member, destination, plan.config, {});
@@ -8207,6 +8249,7 @@ public:
         break;
       }
     }
+    if (!machineUUID) return;
     if (reason.empty())
     {
       memberDrainHolds.erase(machineUUID);
@@ -8863,6 +8906,7 @@ public:
     {
       if (!names.insert(schema.schema).second) return false;
       if (schema.retiring) continue;
+      if (!plan.machineTypes.allows(schema.schema)) continue;
       if ((schema.lifetime == MachineLifetime::spot) != spot) continue;
       if (!spot && schema.lifetime != MachineLifetime::ondemand && schema.lifetime != MachineLifetime::reserved) return false;
       if (schema.region.empty() || (zonal && schema.zone.empty())) return false;
@@ -9198,7 +9242,7 @@ public:
     const auto config = statefulConstructionConfigForShardGroup(nShardGroups);
     bytell_hash_map<Machine *, MachineResourcesDelta> deltas;
     bool surge = false;
-    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false);
+    auto available = gatherMachinesForScheduling(nullptr, surge, deltas, false, false, {}, nullptr, true, &config);
     size_t count = 0;
     while (available.hasValue() || available.advance())
     {
@@ -15159,6 +15203,8 @@ public:
       return 0;
     }
 
+    if (!deployment->plan.machineTypes.allows(machine->slug)) return 0;
+
     const ApplicationConfig& config = (configOverride ? *configOverride : deployment->plan.config);
 
     if (deployment->committedEligibleMachineUUIDs.empty() == false &&
@@ -15376,7 +15422,7 @@ public:
 
   static bool machineSatisfiesExternalPlacementForDeployment(ApplicationDeployment *deployment, Machine *machine)
   {
-    if (!deployment || !machine) return false;
+    if (!deployment || !machine || !deployment->plan.machineTypes.allows(machine->slug)) return false;
     uint128_t ingressOwner = 0;
     if (registeredWormholePlacementRejection(deployment->plan, machine, ingressOwner)) return false;
 
@@ -16485,7 +16531,7 @@ public:
   {
     Vector<ContainerView *> containersToRedeploy;
     Vector<ContainerView *> skippedScheduledContainers;
-    Vector<ContainerView *> leaveByRelocation;
+    Vector<DrainMember> leaveByRelocation;
     Vector<ContainerView *> drainedContainers;
     bytell_hash_set<ContainerView *> seenContainers;
     String unproven = {};
@@ -16644,7 +16690,7 @@ public:
             if (failed == false && plan.isStateful && container->state != ContainerState::planned && isDecommissioning() == false &&
                 thisBrain->statefulMembersLeaveByRelocation(plan))
             {
-              leaveByRelocation.push_back(container);
+              leaveByRelocation.emplace_back(container, container->uuid);
               skippedScheduledContainers.push_back(container);
               break;
             }
@@ -16918,8 +16964,12 @@ public:
     }
     const std::weak_ptr<uint8_t> alive = lifetime;
     if (leaveByRelocation.empty()) memberDrainHolds.erase(machine->uuid);
-    relocateDrainedMembers(leaveByRelocation);
-    if (alive.expired()) co_return;
+    else
+    {
+      relocateDrainedMembers(leaveByRelocation);
+      if (alive.expired()) co_return;
+      std::erase_if(containersToRedeploy, [&](auto *member) { return !containers.contains(member); });
+    }
 
     if (failed)
     {
@@ -23295,6 +23345,11 @@ public:
       }
     }
     if (groups.empty()) return false;
+    // Rank only after checking duplicate UUIDs in the original UUID order.
+    const ProdigyMachineTypeRanks ranks(this, &target);
+    std::stable_sort(hosts.begin(), hosts.end(), [&](const PlacementHost& a, const PlacementHost& b) {
+      return ranks.before(a.machine, b.machine);
+    });
     std::sort(groups.begin(), groups.end());
     return true;
   }
@@ -23472,7 +23527,7 @@ public:
   // this store has to settle first. `rented` machines of `shape` count as
   // empty ones, to price a request.
   RoomVerdict planRoom(const ApplicationConfig& next, RoomMove& first, const ProdigyMachineDeployableCapacity *shape = nullptr,
-                       uint32_t rented = 0, std::optional<bool> allowed = {})
+                       uint32_t rented = 0, std::optional<bool> allowed = {}, const String& rentedType = {})
   {
     first = {};
     if (!thisBrain || !plan.isStateful) return RoomVerdict::none;
@@ -23540,6 +23595,8 @@ public:
       if (holdsGroup || onRack >= owner->maxReplicasPerRackForShardGroup(member->shardGroup)) return false;
       if (!host.machine)
       {
+        // A type allowed for the requester may not take another store's member.
+        if (!owner->plan.machineTypes.allows(rentedType)) return false;
         const RoomLeft left = roomLeft(host);
         if (owner != this && (!config.requiredIsaFeatures.empty() || owner->hasCommittedPlacementPolicy() ||
             !owner->plan.whiteholes.empty() || !owner->plan.wormholes.empty() || config.nicSpeedGbps ||
@@ -23669,11 +23726,11 @@ public:
   // Whether the step fits after moves of single members once this many
   // machines of the shape are rented. Usually one is enough.
   bool rentedMachinesMakeRoom(const ApplicationConfig& target, const ProdigyMachineDeployableCapacity& shape, uint32_t machineCount,
-                              std::optional<bool> allowed = {})
+                              std::optional<bool> allowed = {}, const String& rentedType = {})
   {
     RoomMove first = {};
     return machineCount && statefulStepGrows(target) && statefulRefusalMovesMember() && statefulScaleAdmissible(target) &&
-        planRoom(target, first, &shape, machineCount, allowed) == RoomVerdict::moves && first.member;
+        planRoom(target, first, &shape, machineCount, allowed, rentedType) == RoomVerdict::moves && first.member;
   }
 
   bool statefulStepGrows(const ApplicationConfig& target) const
@@ -24911,6 +24968,15 @@ public:
               (member->machine->state == MachineState::updatingOS || member->machine->state == MachineState::decommissioning);
         }))
       clearMemberMoveCapacity();
+    if (!plan.machineTypes.allowed.empty() && nUnplaced() && thisBrain && report.rolloutHold.size() <= 3980)
+    {
+      bool untyped = false;
+      for (const auto *machine : thisBrain->machines)
+        if (machine && machine->slug.empty()) { untyped = true; break; }
+      if (!report.rolloutHold.empty()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append("waiting for capacity on allowed machine types"_ctv);
+      if (untyped) report.rolloutHold.append(", untyped machines are excluded"_ctv);
+    }
     // Preserve every previously visible approval count when the 4096-byte
     // report cannot fit all the per-member details alongside existing holds.
     const auto holdSize = report.rolloutHold.size();
@@ -25170,6 +25236,39 @@ public:
     next = nullptr;
   }
 };
+
+inline ProdigyMachineTypeRanks::ProdigyMachineTypeRanks(const ApplicationDeployment *deployment, const ApplicationConfig *target)
+{
+  if (!thisBrain || !deployment) return;
+  const auto& policy = deployment->plan.machineTypes;
+  const auto& request = target ? *target : deployment->plan.config;
+  // One representative keeps the comparison transitive when members
+  // of one type report different totals. Pick it independently of iteration.
+  bytell_hash_map<String, const Machine *> types;
+  for (const Machine *machine : thisBrain->machines)
+  {
+    if (!machine) continue;
+    auto [it, inserted] = types.emplace(machine->slug, machine);
+    if (!inserted && machine->uuid < it->second->uuid) it->second = machine;
+  }
+  if (types.size() < 2) return;
+  for (const auto& [slug, machine] : types)
+  {
+    auto& value = ranks[slug];
+    value.preference = policy.preference(slug);
+    const uint64_t cores = machine->totalLogicalCores;
+    const uint64_t memory = machine->totalMemoryMB;
+    const uint64_t storage = machine->totalStorageMB;
+    if (!cores || !memory || !storage) continue;
+    // Without a data volume, preserve storage-rich machines for stores.
+    // Otherwise minimize the spread between shares, in millionths.
+    value.storagePerCore = request.storageMB ? 0 : storage * 1000000 / cores;
+    const uint64_t cpu = uint64_t(applicationRequestedCPUMillis(request)) * 1000000 / (cores * prodigyCPUUnitsPerCore);
+    const uint64_t ram = uint64_t(request.totalMemoryMB()) * 1000000 / memory;
+    const uint64_t disk = uint64_t(request.totalStorageMB()) * 1000000 / storage;
+    value.imbalance = std::max({cpu, ram, disk}) - std::min({cpu, ram, disk});
+  }
+}
 
 inline void BrainBase::rebindMissingScheduledContainerMeshIdentitiesForReplay(
     Machine *machine,
