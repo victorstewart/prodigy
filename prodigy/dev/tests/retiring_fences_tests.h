@@ -1,7 +1,138 @@
 #pragma once
 
+static void testRetiringWorkerResume(TestSuite& suite, const auto& prepareFresh, const auto& releaseFresh)
+{
+  // This selector runs without a control ring. Supply the accepted inventory
+  // epoch and simulate published departures at the topology boundary.
+  class RetirementBrain : public ResumableAddMachinesBrain {
+  public:
+    bool machineReportedItsContainers(const Machine *machine) const override
+    {
+      return machine && machine->runtimeReady && machine->inventoryAcceptedEpoch == masterAuthorityEpoch;
+    }
+  };
+  using Action = RetireMachineTypeAction;
+  String snapshot;
+  for (bool resume : {false, true})
+  {
+    RetirementBrain brain;
+    AutoProvisionBrainIaaS provider;
+    ApplicationDeployment deployment;
+    prepareFresh(brain, provider, deployment);
+    auto& state = brain.masterAuthorityRuntimeState;
+    if (resume)
+    {
+      ProdigyMasterAuthorityRuntimeState restored = {};
+      const bool loaded = BitseryEngine::deserializeSafe(snapshot, restored) &&
+                          restored.machineSchemas.size() == 2 && restored.machineSchemas.front().retiring;
+      suite.expect(loaded, "retiring_worker_mark_restores_on_fresh_master");
+      if (!loaded)
+      {
+        releaseFresh(brain);
+        return;
+      }
+      state = std::move(restored);
+      brain.commitMasterAuthorityStateChangeAsync({}, false);
+    }
+    else
+    {
+      auto alternative = state.machineSchemas.front();
+      alternative.schema = "staying-vm"_ctv;
+      state.machineSchemas.push_back(alternative);
+    }
+    brain.upsertManagedMachineSchemaConfig(state.machineSchemas.back());
+    const String target = state.machineSchemas.front().schema;
+    auto& topology = brain.authoritativeTopology;
+    topology.machines.front().cloud.schema = state.machineSchemas.back().schema;
+    for (uint128_t id : {0x622, 0x621})
+    {
+      auto& worker = topology.machines.emplace_back();
+      worker.uuid = id;
+      worker.source = ClusterMachineSource::adopted;
+      worker.cloud.schema = target;
+    }
+    auto machines = std::make_unique<Machine[]>(topology.machines.size());
+    for (size_t i = 0; i < topology.machines.size(); ++i)
+    {
+      const auto& entry = topology.machines[i];
+      auto& machine = machines[i];
+      machine.uuid = entry.uuid;
+      machine.isBrain = entry.isBrain;
+      machine.slug = entry.cloud.schema;
+      machine.state = MachineState::healthy;
+      machine.runtimeReady = true;
+      machine.inventoryAcceptedEpoch = brain.masterAuthorityEpoch;
+      brain.machines.insert(&machine);
+      brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    }
+    deployment.state = DeploymentState::running;
+    deployment.nTargetBase = 1;
+    deployment.nHealthyBase = 1;
+    ContainerView member = {};
+    member.uuid = 0x623;
+    member.machine = &machines[0];
+    member.deploymentID = deployment.plan.config.deploymentID();
+    member.applicationID = deployment.plan.config.applicationID;
+    member.state = ContainerState::healthy;
+    member.runtimeReady = true;
+    member.isStateful = true;
+    brain.containers.insert_or_assign(member.uuid, &member);
+
+    RetireMachineType reply = {};
+    String failure;
+    bool commit = false;
+    const auto plan = [&](Action action) {
+      reply = {};
+      reply.action = action;
+      reply.clusterUUID = brain.brainConfig.clusterUUID;
+      reply.schema = target;
+      failure.clear();
+      return brain.planMachineTypeRetirement(reply, commit, failure);
+    };
+    const auto depart = [&](Machine& machine) {
+      topology.machines.pop_back();
+      ++topology.version;
+      brain.machines.erase(&machine);
+      brain.machinesByUUID.erase(machine.uuid);
+    };
+    if (!resume)
+    {
+      suite.expect(plan(Action::begin) && commit && reply.machineUUID == 0x621 &&
+                       textContains(reply.plan, "Adopted machine stays at the provider"),
+                   "retiring_adopted_workers_begin_in_uuid_order");
+      brain.commitMasterAuthorityStateChangeAsync({});
+      BitseryEngine::serialize(snapshot, state);
+    }
+    else
+    {
+      suite.expect(!prodigyMachineReadyForScheduling(&machines[2]) && plan(Action::next) &&
+                       !commit && reply.machineUUID == 0x621,
+                   "retiring_fresh_master_resumes_first_adopted_worker");
+      // Process loss can be visible before the deployment count changes.
+      member.processLost = true;
+      depart(machines[2]);
+      suite.expect(!plan(Action::next) && !commit && !reply.machineUUID && state.machineSchemas.front().retiring &&
+                       textContains(failure, "a member is unhealthy"),
+                   "retiring_member_loss_blocks_second_worker");
+      member.processLost = false;
+      suite.expect(plan(Action::next) && !commit && reply.machineUUID == 0x622,
+                   "retiring_recovered_member_releases_second_worker");
+      depart(machines[1]);
+      suite.expect(plan(Action::next) && commit && reply.done && !state.machineSchemas.front().retiring &&
+                       !state.machineSchemas.front().budget && !provider.spinCalls && !provider.destroyCalls,
+                   "retiring_adopted_workers_finish_at_zero_budget_without_provider_calls");
+      suite.expect(plan(Action::next) && !commit && reply.done, "retiring_finished_worker_retry_is_idempotent");
+    }
+    brain.containers.clear();
+    brain.machinesByUUID.clear();
+    brain.machines.clear();
+    releaseFresh(brain);
+  }
+}
+
 static void testRetiringFences(TestSuite& suite, const auto& prepareFresh, const auto& releaseFresh)
 {
+  testRetiringWorkerResume(suite, prepareFresh, releaseFresh);
   ResumableAddMachinesBrain brain;
   AutoProvisionBrainIaaS provider;
   ApplicationDeployment deployment;
