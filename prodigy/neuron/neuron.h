@@ -10049,13 +10049,36 @@ public:
     return artifactIO.get();
   }
 
+  bool prepareStorageForBundleExec(String& failure) override
+  {
+    storageChecksPaused = true;
+    if (storageChecksRunning()) driveStorageCheck();
+    String mount = storageSteps.blockedMount();
+    if (mount.empty() && storageTelemetryIO) mount = storageTelemetryIO->blockedMount();
+    failure.clear();
+    if (!mount.empty())
+    {
+      failure.snprintf<"storage work has not returned on {}"_ctv>(mount);
+      return false;
+    }
+    return !storageChecksRunning();
+  }
+
+  void resumeStorageChecksAfterCancelledExec() override
+  {
+    storageChecksPaused = false;
+  }
+
   bool quiesceArtifactIOForBundleExec(void) override
   {
+    storageChecksPaused = true;
+    const bool storageReady = storageSteps.quiesceForExec();
+    if (storageChecksRunning()) driveStorageCheck();
     stopStorageTelemetry.store(true, std::memory_order_relaxed);
     const bool artifactsReady = !artifactIO || artifactIO->quiesceForExec();
     const bool storageTelemetryReady = !storageTelemetryIO || storageTelemetryIO->quiesceForExec();
     const bool ringsReady = !switchboard || switchboard->quiesceRingPreparationForExec();
-    return artifactsReady && storageTelemetryReady && ringsReady;
+    return storageReady && !storageChecksRunning() && artifactsReady && storageTelemetryReady && ringsReady;
   }
 
   // The successor adopts the connections when it reads what this image writes:
@@ -11061,6 +11084,7 @@ public:
 
   void cancelPreparedWorkerExec(const char *reason)
   {
+    resumeStorageChecksAfterCancelledExec();
     workerExecCarrierFD = -1;
     workerExecCarrierMemo.clear();
     workerExecSourceExecutableSHA256.clear();
@@ -11304,6 +11328,13 @@ public:
       {
         std::fprintf(stderr,
             "neuron rejected unbound live bundle transition; use the protected worker transition\n");
+        return;
+      }
+      String failure;
+      if (!prepareStorageForBundleExec(failure))
+      {
+        if (failure.empty()) queueBundleExecRetry();
+        else cancelPreparedWorkerExec(failure.c_str());
         return;
       }
       if (!workerExecInstall)

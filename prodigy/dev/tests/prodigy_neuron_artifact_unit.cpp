@@ -205,6 +205,7 @@ public:
 
 class TestNeuron final : public Neuron {
 public:
+  using Neuron::driveStorageCheck;
   using Neuron::ProcessPeerIdentity;
   using Neuron::WorkerExecEndpointProof;
   using Neuron::WorkerExecSnapshot;
@@ -285,6 +286,18 @@ public:
     return !bundleExecQuiescing && !acceptedWorkerBundleTransitionOperationID &&
         validatedWorkerBundleTransition.empty() && refusedWorkerBundlePreparation == binding &&
         !reportRefusedWorkerBundlePreparation(refusedWorkerBundlePreparation);
+  }
+
+  using Neuron::storageChecks;
+  using Neuron::storageChecksPaused;
+  using Neuron::internetBenchmarkClockMs;
+
+  bool refuseWorkerOnSilentStorageForTest()
+  {
+    validatedWorkerBundleTransition.operationID = acceptedWorkerBundleTransitionOperationID = 1;
+    transitionToNewBundle();
+    return !bundleExecQuiescing && !storageChecksPaused && !acceptedWorkerBundleTransitionOperationID &&
+        refusedWorkerBundlePreparation.operationID == 1;
   }
 
   void exerciseUnboundBundleTransitionForTest()
@@ -2923,6 +2936,48 @@ static void testContainerArtifactVerificationYieldsAndFencesLaunch(TestSuite& su
   thisNeuron = savedNeuron;
 }
 
+static void testStorageBundleHandoff(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  auto check = std::make_shared<ProdigyStorageCheckHandoff>();
+  check->result.path.assign("/fixture/disk-a"_ctv);
+  check->startedMs = neuron.internetBenchmarkClockMs();
+  neuron.storageChecks.push_back(check);
+  String failure;
+  suite.expect(!neuron.prepareStorageForBundleExec(failure) && failure.empty() && neuron.storageChecksPaused,
+               "bundle_exec_waits_for_running_check_without_starting_another");
+  check->startedMs -= prodigyStorageCheckSilentMs;
+  suite.expect(!neuron.prepareStorageForBundleExec(failure) && std::strstr(failure.c_str(), "/fixture/disk-a") &&
+                   neuron.refuseWorkerOnSilentStorageForTest(),
+               "bundle_exec_names_the_silent_mount_and_keeps_serving_and_checking");
+  check->ready.store(true);
+  suite.expect(neuron.prepareStorageForBundleExec(failure) && failure.empty() && neuron.storageChecksPaused,
+               "bundle_exec_can_proceed_as_soon_as_the_check_returns");
+  neuron.resumeStorageChecksAfterCancelledExec();
+
+  // A check can recover before the storage operation using that mount.
+  StorageGate gate;
+  bool finished = false;
+  neuron.storageSteps.submit({1}, {check->result.path}, [&](String *reason) { return gate.wait(reason); },
+      [&](bool ok, int, String) { finished = ok; });
+  runRingUntil(ring, [&] { return gate.entered.load(); }, 5000);
+  neuron.silentStorageMounts.push_back(check->result.path);
+  neuron.storageSteps.refresh(neuron.silentStorageMounts);
+  neuron.silentStorageMounts.clear();
+  neuron.storageSteps.refresh(neuron.silentStorageMounts);
+  suite.expect(!ring.timedOut && gate.entered.load() && !neuron.prepareStorageForBundleExec(failure) &&
+                   std::strstr(failure.c_str(), "/fixture/disk-a"),
+               "bundle_exec_names_the_set_aside_step_even_after_the_mount_answers");
+  neuron.resumeStorageChecksAfterCancelledExec();
+  gate.release = true;
+  runRingUntil(ring, [&] { return finished; }, 5000);
+  suite.expect(!ring.timedOut && neuron.prepareStorageForBundleExec(failure) && failure.empty(),
+               "bundle_exec_can_proceed_after_the_set_aside_step_returns");
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForBundleExec(); });
+  suite.expect(!ring.timedOut && neuron.storageChecksPaused, "bundle_exec_drains_storage_workers_with_checks_paused");
+}
+
 static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
 {
   ArtifactRing ring = {};
@@ -4021,6 +4076,8 @@ static void testInPlaceImageTurnOnSilentMount(TestSuite& suite)
   thisNeuron = saved;
 }
 
+#include "prodigy_hung_disk_fixture.h"
+
 static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
 {
   const char *sizes = std::getenv("PRODIGY_TEST_STORAGE_STALL_MB");
@@ -4136,7 +4193,7 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
       return grown;
     });
     // The same callers as Neuron runs them now: each returns to Ring at
-    // once and the step completes on the artifact worker while Ring keeps
+    // once and the step completes on the storage worker while Ring keeps
     // serving its 5 ms tick. callMs is how long the caller held Ring.
     auto onRing = [&](const char *name, const std::function<void()>& begin, const std::function<bool()>& done,
                       const std::function<bool()>& accepted) {
@@ -4166,7 +4223,7 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
     onRing("inplace-grow-async",
            [&] {
              grow.start([&] {
-               return ContainerManager::runStorageStepOnWorker(
+               return ContainerManager::runContainerDataStep(&live,
                    [&](String *stepFailure) { return ContainerManager::resizeContainerStorage(&live, grownMB, stepFailure); }, nullptr);
              });
            },
@@ -4905,6 +4962,7 @@ int main()
         "container-materialization-async",
         "container-start-ring",
         "hardware-inventory-retry",
+        "hung-disk",
         "isolated-core-defrag-live",
         "post-exec-digest-fault",
         "storage-steps",
@@ -4944,7 +5002,8 @@ int main()
     std::fprintf(stderr, "WORKER_EXEC_CARRIER failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "btrfs-image-install") == 0)
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only &&
+      (!std::strcmp(only, "btrfs-image-install") || !std::strcmp(only, "hung-disk")))
   {
     const char *root = std::getenv("PRODIGY_TEST_BTRFS_CONTAINERS_ROOT");
     const int fixture = root ? prodigyTestOpenBtrfsFixture(root) : -1;
@@ -4959,6 +5018,7 @@ int main()
     ScopedContainerStoreRoot storeRoots(btrfsString("store"), btrfsString("system-store"));
     if (ContainerStoreTestRoot::requireIsolated("btrfs image install") == false) return EXIT_FAILURE;
     TestSuite suite = {};
+    if (!std::strcmp(only, "hung-disk")) return testHungDisk(suite);
     testBtrfsImageInstall(suite);
     std::fprintf(stderr, "BTRFS_IMAGE_INSTALL passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 && suite.passed ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -4997,11 +5057,13 @@ int main()
       only != nullptr && strcmp(only, "storage-telemetry") == 0)
   {
     TestSuite suite = {};
+    testStorageBundleHandoff(suite);
     testStorageTelemetryAsyncFairnessAndSessionFence(suite);
     std::printf("STORAGE_TELEMETRY_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   TestSuite suite = {};
+  testStorageBundleHandoff(suite);
   testBoundedStorageCommands(suite);
   testFramesDeferredBehindRestart(suite);
   testLaunchWaitsForStoppingContainersCores(suite);

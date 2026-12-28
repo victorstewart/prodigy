@@ -1310,6 +1310,7 @@ target_compile_definitions(prodigy_pairing_by_name_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_container_control_handover_unit PUBLIC -O2)
 target_compile_definitions(prodigy_container_control_handover_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_artifact_unit PUBLIC -O2)
+target_link_options(prodigy_neuron_artifact_unit PRIVATE "-Wl,--wrap=fsync")
 target_compile_definitions(prodigy_neuron_artifact_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_runtime_fixes_unit PUBLIC -O2)
 target_compile_definitions(prodigy_neuron_runtime_fixes_unit PUBLIC PRODIGY_DEBUG=1)
@@ -2807,6 +2808,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit --xfs
    )
    set_tests_properties(prodigy_container_storage_xfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
+      NAME prodigy_hung_disk_fixture
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_hung_disk_fixture.sh $<TARGET_FILE:prodigy_neuron_artifact_unit>
+   )
+   set_tests_properties(prodigy_hung_disk_fixture PROPERTIES TIMEOUT 320 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
    add_test(
       NAME prodigy_container_image_install_btrfs_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh $<TARGET_FILE:prodigy_neuron_artifact_unit> --containers

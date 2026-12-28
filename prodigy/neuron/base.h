@@ -663,6 +663,11 @@ public:
     return nullptr;
   }
 
+  // Before withdrawing shared addresses or closing anything. False with
+  // no reason means a check is still running and the Ring must try again.
+  virtual bool prepareStorageForBundleExec(String&) { return true; }
+  virtual void resumeStorageChecksAfterCancelledExec() {}
+
   virtual bool quiesceArtifactIOForBundleExec(void)
   {
     return true;
