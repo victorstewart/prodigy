@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <utility>
 #include <prodigy/dev/tests/test_scratch.h>
+#include <prodigy/dev/tests/test_signal.h>
 
 class TestSuite {
 public:
@@ -1694,9 +1695,9 @@ static void testLateHardwareProbeReaping(TestSuite& suite)
     if (child < 0) return;
     prodigyReapHardwareCommandLater(child);
     const int64_t deadline = prodigyMonotonicNs() + 2'000'000'000;
-    while (::kill(child, 0) == 0 && prodigyMonotonicNs() < deadline) ::usleep(10'000);
+    while (prodigyTestKill(child, 0) == 0 && prodigyMonotonicNs() < deadline) ::usleep(10'000);
     // A zombie still answers signal zero.
-    const bool gone = ::kill(child, 0) < 0 && errno == ESRCH;
+    const bool gone = prodigyTestKill(child, 0) < 0 && errno == ESRCH;
     suite.expect(gone, run == 0 ? "late_probe_is_reaped" : "late_probe_reaper_restarts");
     if (!gone)
     {

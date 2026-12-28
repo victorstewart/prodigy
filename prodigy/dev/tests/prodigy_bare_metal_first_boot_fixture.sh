@@ -17,8 +17,9 @@ done
 # No fixture key is reachable from another host or even the host's loopback.
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 parent=$(readlink /proc/self/ns/net)
+parent_mount=$(readlink /proc/self/ns/mnt)
 exec unshare --user --map-root-user --mount --net --pid --fork --kill-child --mount-proc -- \
-   python3 - "$here" "$image" "$unit" "$parent" <<'PY'
+   python3 - "$here" "$image" "$unit" "$parent" "$parent_mount" <<'PY'
 import errno, json, os, select, shutil, signal, socket, subprocess as sp, sys, tempfile, time, uuid
 from pathlib import Path
 
@@ -28,6 +29,7 @@ def require(ok, reason):
         raise RuntimeError(reason)
 
 require(os.readlink('/proc/self/ns/net') != sys.argv[4], 'network boundary')
+require(os.readlink('/proc/self/ns/mnt') != sys.argv[5], 'mount boundary')
 require({name for _, name in socket.if_nameindex()} == {'lo'}, 'unexpected network device')
 os.umask(0o077)
 os.environ['LC_ALL'] = 'C'

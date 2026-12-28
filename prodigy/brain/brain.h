@@ -41850,7 +41850,7 @@ public:
         String subject = {}, detail = {};
         if (clocks.size() == 2)
         {
-          subject = "Clocks"_ctv;
+          subject.assign("Clocks"_ctv);
           detail.snprintf<"Clock: {} and {} differ by {itoa} s. Check their times and turn on time synchronisation"_ctv>(
               operatorMachineName(*clocks.front().machine), operatorMachineName(*clock.machine), seconds);
         }
