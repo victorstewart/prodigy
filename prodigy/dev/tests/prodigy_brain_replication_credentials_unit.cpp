@@ -71138,6 +71138,46 @@ static void testPrimaryBalancerHandoffJournalPath(TestSuite& suite)
                "primary_balancer_handoff_journal_path_is_canonical");
 }
 
+static void testPrimaryBalancerHandoffJournalBoot(TestSuite& suite)
+{
+  using Journal = ProdigyPrimaryBalancerHandoffJournal;
+  using Store = ProdigyRuntimeBPFJournalStore;
+  std::string scratch = prodigyTestScratchTemplate("primary-balancer-journal-XXXXXX");
+  if (!suite.require(::mkdtemp(scratch.data()) != nullptr, "primary_balancer_journal_scratch")) return;
+  String path = {}, failure = {}, recorded = {}, current = {};
+  path.assign((scratch + "/journal").c_str());
+  String bootPath(path);
+  bootPath.append(".boot"_ctv);
+  Journal journal = {};
+  journal.sourceBundleSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  journal.targetBundleSHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  journal.sourceObjectSHA256 = journal.sourceBundleSHA256;
+  journal.receipt.operationBindingSHA256 = journal.sourceBundleSHA256;
+  journal.receipt.targetObjectSHA256 = journal.targetBundleSHA256;
+  journal.receipt.operationID = 42;
+  journal.receipt.primaryIfindex = 1;
+  journal.receipt.predecessorPrimaryProgramID = 2;
+  journal.receipt.successorPrimaryProgramID = 3;
+  auto reloads = [&] {
+    Journal loaded = {};
+    return Journal::load(path, loaded, failure) == Journal::LoadResult::valid &&
+        loaded.receipt.operationID == journal.receipt.operationID;
+  };
+  suite.expect(journal.persist(path, failure) && Store::readBootID(bootPath, recorded) &&
+                   Store::currentBootID(current) && recorded == current && reloads(),
+               "primary_balancer_journal_recovers_this_boot");
+  suite.expect(ContainerStore::removeRuntimeFile(bootPath, &failure) && reloads(),
+               "primary_balancer_journal_recovers_without_boot_record");
+  Journal loaded = {};
+  suite.expect(ContainerStore::atomicWriteRuntimeFile(bootPath, "00000000-0000-0000-0000-000000000000"_ctv, &failure) &&
+                   Journal::load(path, loaded, failure) == Journal::LoadResult::absent &&
+                   ::access(path.c_str(), F_OK) != 0 && errno == ENOENT &&
+                   ::access(bootPath.c_str(), F_OK) != 0 && errno == ENOENT,
+               "primary_balancer_journal_retires_an_earlier_boot");
+  suite.expect(Store::remove(path, failure) && ::rmdir(scratch.c_str()) == 0,
+               "primary_balancer_journal_scratch_removed");
+}
+
 static void testNeuronWormholeRuntimeChecks(TestSuite& suite)
 {
   testNeuronOpenSwitchboardWormholesSyncsOwningRuntime(suite);
@@ -72671,6 +72711,7 @@ int main(void)
   {
     TestSuite suite = {};
     testPrimaryBalancerHandoffJournalPath(suite);
+    testPrimaryBalancerHandoffJournalBoot(suite);
     std::printf("PRIMARY_BALANCER_JOURNAL_PATH_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -74526,6 +74567,7 @@ int main(void)
   testNeuronContainerConnectHandlerPaths(suite);
   testNeuronDeliversMissedContainerState(suite);
   testPrimaryBalancerHandoffJournalPath(suite);
+  testPrimaryBalancerHandoffJournalBoot(suite);
   testNeuronRecvDispatchesPairingAndCredentialMessages(suite);
   runNeuronWormholeChecksIfIsolated(suite);
   testNeuronRecvAndSendSocketWrappers(suite);
