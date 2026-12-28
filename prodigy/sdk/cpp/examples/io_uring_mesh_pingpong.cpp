@@ -4,12 +4,14 @@
 
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,10 +41,13 @@ constexpr char meshAdvertiserName[] = "CppMeshPingPongAdvertiser";
 constexpr std::uint64_t statResourceActivity = 2;
 constexpr std::uint64_t statCredentialActivity = 3;
 
-enum class Event : std::uint8_t {
-  listenReadable = 1,
-  connectReady = 2,
-  sessionReadable = 3,
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+struct Event {
+  enum Kind { listenReadable, connectReady, sessionReadable, timer } kind;
+  // A cancelled socket's completion may arrive after its fd is reused.
+  std::uint64_t generation = 0;
 };
 
 bool isUnspecified(const U128& bytes)
@@ -160,11 +165,18 @@ struct State {
   bool advertiser = false;
   bool ready = false;
   bool succeeded = false;
-  bool connectInFlight = false;
+  std::uint64_t generation = 0;
+  int timerFD = -1;
+  Clock::time_point deadline {};
+  Clock::time_point attemptEnd {};
+  Clock::time_point retryAt {};
   int listenFD = -1;
   int sessionFD = -1;
   std::string readBuffer;
-  std::optional<SubscriptionPairing> subscription;
+  unsigned expectedRound = 0;
+  // Each pairing contains one address. Scan in activation order.
+  std::vector<SubscriptionPairing> subscriptions;
+  std::size_t next = 0;
   std::vector<AdvertisementPairing> advertisements;
   CredentialBundle credentials;
   std::uint64_t pairingEvents = 0;
@@ -177,15 +189,28 @@ struct State {
   {
   }
 
+  ~State()
+  {
+    if (timerFD >= 0)
+    {
+      (void)::close(timerFD);
+    }
+  }
+
   void closeSession(void)
   {
     if (sessionFD >= 0)
     {
+      if (!advertiser)
+      {
+        // Wake any outstanding reactor poll before dropping our descriptor.
+        (void)::shutdown(sessionFD, SHUT_RDWR);
+      }
       (void)::close(sessionFD);
+      ++generation;
       sessionFD = -1;
     }
 
-    connectInFlight = false;
     readBuffer.clear();
   }
 
@@ -204,13 +229,37 @@ struct State {
       return;
     }
 
+    for (std::size_t i = 0; i < subscriptions.size(); ++i)
+    {
+      const auto& held = subscriptions[i];
+      if (!sameSecret(held.secret, pairing.secret))
+      {
+        continue;
+      }
+      // Ignore replays and late revocations for a superseded address.
+      if (held == pairing || (!pairing.activate && !revokes(pairing, held)))
+      {
+        return;
+      }
+      if (sessionFD >= 0 && i + 1 == next)
+      {
+        closeSession();
+      }
+      subscriptions.erase(subscriptions.begin() + i);
+      if (i < next)
+      {
+        --next;
+      }
+      break;
+    }
     if (pairing.activate)
     {
-      subscription = pairing;
-    }
-    else if (subscription.has_value() && revokes(pairing, *subscription))
-    {
-      subscription.reset();
+      subscriptions.push_back(pairing);
+      if (deadline == Clock::time_point {})
+      {
+        deadline = Clock::now() + 45s;
+      }
+      retryAt = {};
     }
   }
 
@@ -390,45 +439,81 @@ Result armSessionReadable(Reactor<Event>& reactor, const State& state)
     return Result::argument;
   }
 
-  return reactor.onceReadable(state.sessionFD, Event::sessionReadable);
+  return reactor.onceReadable(state.sessionFD, {Event::sessionReadable, state.generation});
 }
 
-Result startSubscriberConnect(Reactor<Event>& reactor, State& state)
+Result schedule(Reactor<Event>& reactor, State& state, Clock::time_point when)
 {
-  if (state.subscription.has_value() == false)
+  if (state.timerFD < 0)
   {
-    return Result::argument;
+    state.timerFD = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (state.timerFD < 0 || reactor.onceReadable(state.timerFD, {Event::timer}) != Result::ok)
+    {
+      return Result::io;
+    }
   }
 
-  sockaddr_in6 remote {};
-  Result result = makeIPv6Address(state.subscription->address, state.subscription->port, remote);
-  if (result != Result::ok)
-  {
-    return result;
-  }
+  const auto delay = std::max(1ns, std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::min(when, state.deadline) - Clock::now()));
+  itimerspec timer {};
+  timer.it_value.tv_sec = delay / 1s;
+  timer.it_value.tv_nsec = (delay % 1s).count();
+  return ::timerfd_settime(state.timerFD, 0, &timer, nullptr) == 0 ? Result::ok : Result::io;
+}
 
-  const int socketFD = ::socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
-  if (socketFD < 0)
+Result dialNext(Reactor<Event>& reactor, State& state)
+{
+  if (Clock::now() >= state.deadline)
   {
     return Result::io;
   }
-
-  if (::connect(socketFD, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) == 0)
+  if (state.sessionFD >= 0)
   {
-    state.sessionFD = socketFD;
-    state.connectInFlight = false;
-    return reactor.emit(Event::connectReady);
+    if (Clock::now() < state.attemptEnd)
+    {
+      return Result::ok;
+    }
+    state.closeSession();
+  }
+  if (Clock::now() < state.retryAt)
+  {
+    return Result::ok;
+  }
+  if (state.retryAt != Clock::time_point {})
+  {
+    state.next = 0;
+    state.retryAt = {};
   }
 
-  if (errno != EINPROGRESS)
+  while (state.next < state.subscriptions.size() && Clock::now() < state.deadline)
   {
-    (void)::close(socketFD);
-    return Result::io;
+    const auto& pairing = state.subscriptions[state.next++];
+    sockaddr_in6 remote {};
+    if (makeIPv6Address(pairing.address, pairing.port, remote) != Result::ok)
+    {
+      continue;
+    }
+
+    state.sessionFD = ::socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
+    if (state.sessionFD < 0)
+    {
+      return Result::io;
+    }
+    state.attemptEnd = Clock::now() + 2s;
+    if (::connect(state.sessionFD, reinterpret_cast<const sockaddr *>(&remote), sizeof(remote)) != 0 &&
+        errno != EINPROGRESS)
+    {
+      state.closeSession();
+      continue;
+    }
+
+    // Check SO_ERROR ourselves so a refused connection only ends this attempt.
+    Result result = reactor.onceWritable(state.sessionFD, {Event::connectReady, state.generation});
+    return result == Result::ok ? schedule(reactor, state, state.attemptEnd) : result;
   }
 
-  state.sessionFD = socketFD;
-  state.connectInFlight = true;
-  return reactor.onceConnect(socketFD, Event::connectReady);
+  state.retryAt = state.subscriptions.empty() ? state.deadline : Clock::now() + 250ms;
+  return schedule(reactor, state, state.retryAt);
 }
 
 Result reconcile(
@@ -453,33 +538,13 @@ Result reconcile(
         return result;
       }
 
-      return reactor.onceReadable(state.listenFD, Event::listenReadable);
+      return reactor.onceReadable(state.listenFD, {Event::listenReadable});
     }
 
     return Result::ok;
   }
 
-  if (state.succeeded)
-  {
-    return Result::ok;
-  }
-
-  if (state.subscription.has_value() == false)
-  {
-    if (state.sessionFD >= 0 || state.connectInFlight)
-    {
-      state.closeSession();
-    }
-
-    return Result::ok;
-  }
-
-  if (state.sessionFD >= 0 || state.connectInFlight)
-  {
-    return Result::ok;
-  }
-
-  return startSubscriberConnect(reactor, state);
+  return state.succeeded || state.deadline == Clock::time_point {} ? Result::ok : dialNext(reactor, state);
 }
 
 Result handleAdvertiserReadable(
@@ -499,7 +564,7 @@ Result handleAdvertiserReadable(
     {
       if (errno == EAGAIN || errno == EWOULDBLOCK)
       {
-        return reactor.onceReadable(state.listenFD, Event::listenReadable);
+        return reactor.onceReadable(state.listenFD, {Event::listenReadable});
       }
 
       if (errno == EINTR || errno == ECONNABORTED)
@@ -517,10 +582,9 @@ Result handleAdvertiserReadable(
     }
 
     state.sessionFD = acceptedFD;
-    state.connectInFlight = false;
     state.readBuffer.clear();
 
-    Result result = reactor.onceReadable(state.listenFD, Event::listenReadable);
+    Result result = reactor.onceReadable(state.listenFD, {Event::listenReadable});
     if (result != Result::ok)
     {
       return result;
@@ -532,8 +596,14 @@ Result handleAdvertiserReadable(
 
 Result handleConnectReady(Reactor<Event>& reactor, State& state)
 {
-  state.connectInFlight = false;
-  Result result = sendLine(state.sessionFD, "ping", 1);
+  int error = 0;
+  socklen_t size = sizeof(error);
+  if (::getsockopt(state.sessionFD, SOL_SOCKET, SO_ERROR, &error, &size) != 0 || error != 0)
+  {
+    return Result::io;
+  }
+  state.expectedRound = 1;
+  Result result = sendLine(state.sessionFD, "ping", state.expectedRound);
   if (result != Result::ok)
   {
     return result;
@@ -575,6 +645,17 @@ Result handleSessionReadable(
     }
 
     state.readBuffer.append(buffer, buffer + bytesRead);
+    if (!state.advertiser)
+    {
+      // Only one ping is outstanding. Return to the reactor between reads
+      // so a busy peer cannot prevent a timeout or withdrawal.
+      const std::string expected = "pong " + std::to_string(state.expectedRound) + "\n";
+      if (!expected.starts_with(state.readBuffer))
+      {
+        return Result::protocol;
+      }
+      break;
+    }
   }
 
   while (true)
@@ -611,12 +692,7 @@ Result handleSessionReadable(
     }
     else
     {
-      if (parseLine(line, "pong %u", value) == false)
-      {
-        return Result::protocol;
-      }
-
-      if (value >= requiredRounds)
+      if (state.expectedRound == requiredRounds)
       {
         Result result = maybeSignalReady(neuron, state);
         state.succeeded = true;
@@ -624,7 +700,7 @@ Result handleSessionReadable(
         return result;
       }
 
-      Result result = sendLine(state.sessionFD, "ping", value + 1);
+      Result result = sendLine(state.sessionFD, "ping", ++state.expectedRound);
       if (result != Result::ok)
       {
         return result;
@@ -719,17 +795,30 @@ int main(int argc, char *argv[])
       continue;
     }
 
-    switch (std::get<Event>(event))
+    const Event app = std::get<Event>(event);
+    switch (app.kind)
     {
+      case Event::timer:
+      {
+        // A pairing update may have reprogrammed the timer since it fired.
+        std::uint64_t ticks;
+        (void)::read(state.timerFD, &ticks, sizeof(ticks));
+        result = reactor.onceReadable(state.timerFD, {Event::timer});
+        break;
+      }
       case Event::listenReadable:
         result = handleAdvertiserReadable(reactor, state);
         break;
       case Event::connectReady:
-        result = handleConnectReady(reactor, state);
-        break;
       case Event::sessionReadable:
-        result = handleSessionReadable(reactor, handle, state);
-        if (result == Result::io || (state.advertiser && result == Result::protocol))
+        if (app.generation != state.generation ||
+            (!state.advertiser && Clock::now() >= std::min(state.attemptEnd, state.deadline)))
+        {
+          break;
+        }
+        result = app.kind == Event::connectReady ? handleConnectReady(reactor, state)
+                                                 : handleSessionReadable(reactor, handle, state);
+        if (result == Result::io || result == Result::protocol)
         {
           // The session broke, not this process: an advertiser serves the
           // next subscriber, and a subscriber connects again.

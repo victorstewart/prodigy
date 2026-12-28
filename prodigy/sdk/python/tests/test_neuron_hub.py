@@ -1957,7 +1957,7 @@ def test_mesh_example_keeps_a_moved_pairing(params: prodigy.ContainerParameters)
    held = params.subscription_pairings[0]
    moved = dataclasses.replace(held, address=prodigy.U128(bytes(15) + b"\x09"))
    for track, table in (
-      (dispatch._track_subscription, dispatch._active_subscriptions),
+      (dispatch._track_subscription, dispatch.subscriptions),
       (dispatch._track_advertisement, dispatch._active_advertisements),
    ):
       track(dataclasses.replace(moved, activate=True))
@@ -1992,13 +1992,88 @@ async def test_mesh_example_retries_a_reset_connection(params: prodigy.Container
    pairing = dataclasses.replace(
       params.subscription_pairings[0],
       address=prodigy.U128(bytes(15) + b"\x01"),
+      activate=True,
+      peer_application_name=example.ADVERTISER_APPLICATION,
+      role=prodigy.ServiceRole.CLIENTS,
       port=server.sockets[0].getsockname()[1],
    )
+   dispatch = example.MeshDispatch()
+   dispatch._track_subscription(pairing)
    try:
-      assert await asyncio.wait_for(example.run_subscriber(pairing), 5) == example.Role.SUBSCRIBER
+      assert await asyncio.wait_for(example.run_subscriber(dispatch), 5) == example.Role.SUBSCRIBER
       assert connections == 2
    finally:
       server.close()
+
+
+async def test_mesh_subscriber_waits_for_first_pairing() -> None:
+   mesh = load_mesh_example()
+   mesh.SUBSCRIBER_TIMEOUT_SECONDS = 0.5
+   dispatch = mesh.MeshDispatch()
+   advertiser, completed = await mesh.start_advertiser_server(0, dispatch)
+   async with advertiser, asyncio.timeout(3):
+      pairing = dataclasses.replace(
+         demo_subscription_pairing(),
+         address=prodigy.U128(socket.inet_pton(socket.AF_INET6, "::1")),
+         peer_application_name=mesh.ADVERTISER_APPLICATION,
+         port=advertiser.sockets[0].getsockname()[1],
+      )
+      dispatch._track_advertisement(pairing)
+      asyncio.get_running_loop().call_later(0.75, dispatch._track_subscription, pairing)
+      assert await mesh.run_subscriber(dispatch) is mesh.Role.SUBSCRIBER
+      assert await completed is mesh.Role.ADVERTISER
+
+
+async def test_mesh_subscriber_deadline_survives_withdrawal() -> None:
+   mesh = load_mesh_example()
+   mesh.SUBSCRIBER_TIMEOUT_SECONDS = 0.05
+   dispatch = mesh.MeshDispatch()
+   pairing = dataclasses.replace(demo_subscription_pairing(), peer_application_name=mesh.ADVERTISER_APPLICATION)
+
+   def update() -> None:
+      dispatch._track_subscription(pairing)
+      dispatch._track_subscription(dataclasses.replace(pairing, activate=False))
+
+   asyncio.get_running_loop().call_soon(update)
+   async with asyncio.timeout(1):
+      try:
+         await mesh.run_subscriber(dispatch)
+      except TimeoutError:
+         return
+      raise AssertionError("subscriber succeeded after withdrawal")
+
+
+async def test_mesh_subscriber(withdraw: bool) -> None:
+   mesh = load_mesh_example()
+   dispatch = mesh.MeshDispatch()
+   loopback = prodigy.U128(socket.inet_pton(socket.AF_INET6, "::1"))
+   first = dataclasses.replace(demo_subscription_pairing(), address=loopback,
+                               peer_application_name=mesh.ADVERTISER_APPLICATION)
+   advertiser, completed = await mesh.start_advertiser_server(0, dispatch)
+   async with advertiser:
+      second = dataclasses.replace(first, secret=first.secret if withdraw else prodigy.U128(os.urandom(16)),
+                                   port=advertiser.sockets[0].getsockname()[1])
+      dispatch._track_advertisement(second)
+      attempts = 0
+
+      async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+         nonlocal attempts
+         attempts += 1
+         if withdraw:
+            dispatch._track_subscription(dataclasses.replace(first, activate=False))
+         dispatch._track_subscription(second)
+         try:
+            await reader.read()
+         finally:
+            writer.close()
+
+      async with await asyncio.start_server(silent, "::1", 0) as stalled:
+         first = dataclasses.replace(first, port=stalled.sockets[0].getsockname()[1])
+         dispatch._track_subscription(first)
+         async with asyncio.timeout(1 if withdraw else 4):
+            assert await mesh.run_subscriber(dispatch) is mesh.Role.SUBSCRIBER
+            assert await completed is mesh.Role.ADVERTISER
+         assert attempts == 1
 
 
 def main() -> None:
@@ -2007,6 +2082,10 @@ def main() -> None:
    test_container_parameters_rejections()
    test_malformed_fixtures()
    test_pairings(params)
+   asyncio.run(test_mesh_subscriber_waits_for_first_pairing())
+   asyncio.run(test_mesh_subscriber_deadline_survives_withdrawal())
+   asyncio.run(test_mesh_subscriber(False))
+   asyncio.run(test_mesh_subscriber(True))
    test_frame_helpers(params)
    test_single_holder(params)
    test_collection_limits()

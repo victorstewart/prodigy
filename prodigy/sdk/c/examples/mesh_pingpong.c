@@ -10,12 +10,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
   MESH_PINGPONG_EVENT_ACCEPT = 1u,
-  MESH_PINGPONG_EVENT_CONNECTED = 2u,
+  MESH_PINGPONG_EVENT_DIAL = 2u,
   MESH_PINGPONG_EVENT_STREAM_READABLE = 3u
 };
 
@@ -33,7 +36,15 @@ typedef struct mesh_pingpong_state {
   int listener_fd;
   int stream_fd;
   uint8_t listener_armed;
-  uint8_t connect_pending;
+  prodigy_pairing *targets;
+  size_t target_count;
+  size_t next_target;
+  int dial_fd;
+  int timer_fd;
+  int64_t deadline;
+  int64_t attempt_end;
+  unsigned expected_round;
+  size_t pong_bytes;
   uint8_t stream_armed;
   uint8_t ready_sent;
   uint64_t pairing_events;
@@ -177,7 +188,7 @@ static prodigy_result mesh_pingpong_send_line(int fd, const char *text)
     ssize_t written = send(fd, text + offset, size - offset, MSG_NOSIGNAL);
     if (written < 0)
     {
-      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+      if (errno == EINTR)
       {
         continue;
       }
@@ -306,11 +317,6 @@ static prodigy_result mesh_pingpong_start_connect(
     return PRODIGY_RESULT_ARGUMENT;
   }
 
-  if (state->stream_fd >= 0 || state->connect_pending != 0 || state->ready_sent != 0)
-  {
-    return PRODIGY_RESULT_OK;
-  }
-
   parameters = prodigy_neuron_hub_parameters(state->hub);
   if (parameters == NULL)
   {
@@ -349,19 +355,28 @@ static prodigy_result mesh_pingpong_start_connect(
     return PRODIGY_RESULT_IO;
   }
 
-  result = prodigy_io_uring_reactor_once_writable(
-      state->reactor,
-      fd,
-      MESH_PINGPONG_EVENT_CONNECTED);
-  if (result != PRODIGY_RESULT_OK)
-  {
-    close(fd);
-    return result;
-  }
-
   state->stream_fd = fd;
-  state->connect_pending = 1u;
   return PRODIGY_RESULT_OK;
+}
+
+static int64_t mesh_pingpong_now_ms(void)
+{
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static prodigy_result mesh_pingpong_wake_at(mesh_pingpong_state *state, int64_t when)
+{
+  struct itimerspec timer = {0};
+  if (when > state->deadline)
+  {
+    when = state->deadline;
+  }
+  timer.it_value.tv_sec = when / 1000;
+  timer.it_value.tv_nsec = (when % 1000) * 1000000;
+  return timerfd_settime(state->timer_fd, TFD_TIMER_ABSTIME, &timer, NULL) == 0
+      ? PRODIGY_RESULT_OK : PRODIGY_RESULT_IO;
 }
 
 static prodigy_result mesh_pingpong_handle_advertisement_pairing(
@@ -406,13 +421,61 @@ static prodigy_result mesh_pingpong_handle_subscription_pairing(
     return result;
   }
 
-  if (pairing->activate == 0 ||
-      prodigy_pairing_peer_is(pairing, mesh_pingpong_advertiser_name, PRODIGY_SERVICE_ROLE_CLIENTS) == 0)
+  if (state->timer_fd < 0 ||
+      !prodigy_pairing_peer_is(pairing, mesh_pingpong_advertiser_name, PRODIGY_SERVICE_ROLE_CLIENTS))
   {
     return PRODIGY_RESULT_OK;
   }
 
-  return mesh_pingpong_start_connect(state, pairing);
+  int cancelled = 0;
+  /* One IPv6 address per pairing. Keep the untried suffix in arrival order.
+   * Replays are harmless, and a changed endpoint gets a fresh attempt. */
+  for (size_t i = 0; i < state->target_count; ++i)
+  {
+    prodigy_pairing *old = &state->targets[i];
+    if (memcmp(&old->secret, &pairing->secret, sizeof(old->secret)) != 0)
+    {
+      continue;
+    }
+    const int same_address =
+        memcmp(&old->address, &pairing->address, sizeof(old->address)) == 0;
+    if (pairing->activate ? (same_address && old->port == pairing->port) : !same_address)
+    {
+      return PRODIGY_RESULT_OK;
+    }
+    if (state->stream_fd >= 0 && i + 1 == state->next_target)
+    {
+      cancelled = 1;
+      mesh_pingpong_close_fd(&state->stream_fd);
+    }
+    if (i < state->next_target)
+    {
+      state->next_target--;
+    }
+    state->target_count--;
+    memmove(old, old + 1, (state->target_count - i) * sizeof(*old));
+    break;
+  }
+  if (pairing->activate)
+  {
+    prodigy_pairing *targets = reallocarray(state->targets, state->target_count + 1, sizeof(*targets));
+    if (targets == NULL)
+    {
+      return PRODIGY_RESULT_MEMORY;
+    }
+    state->targets = targets;
+    targets[state->target_count++] = *pairing;
+    if (state->deadline == 0)
+    {
+      state->deadline = mesh_pingpong_now_ms() + 45000;
+    }
+  }
+
+  if (state->stream_fd < 0 && state->next_target < state->target_count)
+  {
+    return mesh_pingpong_wake_at(state, 1);
+  }
+  return cancelled ? mesh_pingpong_wake_at(state, mesh_pingpong_now_ms() + 250) : PRODIGY_RESULT_OK;
 }
 
 static void mesh_pingpong_begin_shutdown(void *context, prodigy_neuron_hub *hub)
@@ -559,20 +622,102 @@ static prodigy_result mesh_pingpong_handle_accept(mesh_pingpong_state *state)
   return mesh_pingpong_arm_stream(state);
 }
 
-static prodigy_result mesh_pingpong_handle_connected(mesh_pingpong_state *state)
+/* The reactor treats a failed writable watch as fatal. Watch the timer and
+ * socket together instead, so a failed or withdrawn dial is local to us.
+ * Closing the socket also removes it from this epoll set. */
+static prodigy_result mesh_pingpong_watch_dial(mesh_pingpong_state *state)
 {
-  if (state == NULL || state->stream_fd < 0)
-  {
-    return PRODIGY_RESULT_ARGUMENT;
-  }
+  return prodigy_io_uring_reactor_once_readable(state->reactor, state->dial_fd, MESH_PINGPONG_EVENT_DIAL);
+}
 
-  state->connect_pending = 0u;
-  if (mesh_pingpong_send_line(state->stream_fd, "ping 1\n") != PRODIGY_RESULT_OK)
+static prodigy_result mesh_pingpong_begin_dials(mesh_pingpong_state *state)
+{
+  struct epoll_event timer = {.events = EPOLLIN};
+  state->dial_fd = epoll_create1(EPOLL_CLOEXEC);
+  state->timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+  if (epoll_ctl(state->dial_fd, EPOLL_CTL_ADD, state->timer_fd, &timer) < 0)
   {
     return PRODIGY_RESULT_IO;
   }
+  return mesh_pingpong_watch_dial(state);
+}
 
-  return mesh_pingpong_arm_stream(state);
+static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state);
+
+static prodigy_result mesh_pingpong_handle_dial(mesh_pingpong_state *state)
+{
+  struct epoll_event event;
+  int count = epoll_wait(state->dial_fd, &event, 1, 0);
+  int64_t now = mesh_pingpong_now_ms();
+  if (count < 0 || now >= state->deadline)
+  {
+    return PRODIGY_RESULT_IO;
+  }
+  if (count == 0)
+  {
+    return mesh_pingpong_watch_dial(state);
+  }
+
+  if (state->stream_fd >= 0)
+  {
+    int error = 0;
+    socklen_t size = sizeof(error);
+    if (now < state->attempt_end && event.data.u32 == EPOLLIN)
+    {
+      prodigy_result result = mesh_pingpong_handle_stream(state);
+      if (state->timer_fd < 0)
+      {
+        return result;
+      }
+      if (result == PRODIGY_RESULT_OK)
+      {
+        return mesh_pingpong_watch_dial(state);
+      }
+    }
+    else if (now < state->attempt_end &&
+             getsockopt(state->stream_fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0 &&
+             mesh_pingpong_send_line(state->stream_fd, "ping 1\n") == PRODIGY_RESULT_OK)
+    {
+      state->expected_round = 1;
+      state->pong_bytes = 0;
+      /* Keep the original attempt timer running through the last pong. */
+      struct epoll_event readable = {.events = EPOLLIN, .data.u32 = EPOLLIN};
+      if (epoll_ctl(state->dial_fd, EPOLL_CTL_MOD, state->stream_fd, &readable) < 0)
+      {
+        return PRODIGY_RESULT_IO;
+      }
+      return mesh_pingpong_watch_dial(state);
+    }
+    mesh_pingpong_close_fd(&state->stream_fd);
+  }
+  else if (state->next_target == state->target_count)
+  {
+    state->next_target = 0;
+  }
+
+  while (state->next_target < state->target_count)
+  {
+    struct epoll_event socket_event = {.events = EPOLLOUT};
+    now = mesh_pingpong_now_ms();
+    if (now >= state->deadline)
+    {
+      return PRODIGY_RESULT_IO;
+    }
+    if (mesh_pingpong_start_connect(state, &state->targets[state->next_target++]) != PRODIGY_RESULT_OK)
+    {
+      continue;
+    }
+    state->attempt_end = now + 2000;
+    if (epoll_ctl(state->dial_fd, EPOLL_CTL_ADD, state->stream_fd, &socket_event) < 0 ||
+        mesh_pingpong_wake_at(state, state->attempt_end) != PRODIGY_RESULT_OK)
+    {
+      return PRODIGY_RESULT_IO;
+    }
+    return mesh_pingpong_watch_dial(state);
+  }
+
+  prodigy_result result = mesh_pingpong_wake_at(state, state->target_count ? now + 250 : state->deadline);
+  return result == PRODIGY_RESULT_OK ? mesh_pingpong_watch_dial(state) : result;
 }
 
 static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
@@ -592,7 +737,7 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
   {
     if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
     {
-      return mesh_pingpong_arm_stream(state);
+      return state->role == MESH_PINGPONG_ROLE_ADVERTISER ? mesh_pingpong_arm_stream(state) : PRODIGY_RESULT_OK;
     }
 
     return PRODIGY_RESULT_IO;
@@ -628,26 +773,39 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
     return mesh_pingpong_arm_stream(state);
   }
 
-  if (sscanf(buffer, "pong %u", &round) != 1)
+  /* A reply can span reads. Match only the round we just sent. */
+  char expected[32];
+  size_t length = snprintf(expected, sizeof(expected), "pong %u\n", state->expected_round);
+  if ((size_t)received > length - state->pong_bytes ||
+      memcmp(buffer, expected + state->pong_bytes, (size_t)received) != 0)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }
-
-  if (round >= mesh_pingpong_rounds)
+  state->pong_bytes += (size_t)received;
+  if (state->pong_bytes < length)
   {
+    return PRODIGY_RESULT_OK;
+  }
+  state->pong_bytes = 0;
+
+  if (state->expected_round == mesh_pingpong_rounds)
+  {
+    mesh_pingpong_close_fd(&state->stream_fd);
+    mesh_pingpong_close_fd(&state->timer_fd);
+    mesh_pingpong_close_fd(&state->dial_fd);
     return mesh_pingpong_signal_ready(state);
   }
 
   {
     char next_ping[32];
-    snprintf(next_ping, sizeof(next_ping), "ping %u\n", round + 1u);
+    snprintf(next_ping, sizeof(next_ping), "ping %u\n", ++state->expected_round);
     if (mesh_pingpong_send_line(state->stream_fd, next_ping) != PRODIGY_RESULT_OK)
     {
       return PRODIGY_RESULT_IO;
     }
   }
 
-  return mesh_pingpong_arm_stream(state);
+  return PRODIGY_RESULT_OK;
 }
 
 static prodigy_result mesh_pingpong_apply_initial_pairings(mesh_pingpong_state *state)
@@ -708,6 +866,8 @@ static int run(int argc, char **argv)
   memset(&callbacks, 0, sizeof(callbacks));
   memset(&event, 0, sizeof(event));
 
+  state.dial_fd = -1;
+  state.timer_fd = -1;
   state.listener_fd = -1;
   state.stream_fd = -1;
   state.callback_result = PRODIGY_RESULT_OK;
@@ -776,20 +936,15 @@ static int run(int argc, char **argv)
   {
     result = mesh_pingpong_signal_ready(&state);
   }
+  if (result == PRODIGY_RESULT_OK && state.role == MESH_PINGPONG_ROLE_SUBSCRIBER)
+  {
+    result = mesh_pingpong_begin_dials(&state);
+  }
   if (result == PRODIGY_RESULT_OK)
   {
     result = mesh_pingpong_apply_initial_pairings(&state);
   }
-  if (result != PRODIGY_RESULT_OK)
-  {
-    mesh_pingpong_close_fd(&state.listener_fd);
-    mesh_pingpong_close_fd(&state.stream_fd);
-    prodigy_io_uring_reactor_destroy(state.reactor);
-    prodigy_neuron_hub_destroy(state.hub);
-    return 1;
-  }
-
-  while ((result = prodigy_io_uring_reactor_next(state.reactor, &event)) == PRODIGY_RESULT_OK)
+  while (result == PRODIGY_RESULT_OK && (result = prodigy_io_uring_reactor_next(state.reactor, &event)) == PRODIGY_RESULT_OK)
   {
     if (state.callback_result != PRODIGY_RESULT_OK)
     {
@@ -806,9 +961,9 @@ static int run(int argc, char **argv)
             result = mesh_pingpong_handle_accept(&state);
             break;
           }
-        case MESH_PINGPONG_EVENT_CONNECTED:
+        case MESH_PINGPONG_EVENT_DIAL:
           {
-            result = mesh_pingpong_handle_connected(&state);
+            result = mesh_pingpong_handle_dial(&state);
             break;
           }
         case MESH_PINGPONG_EVENT_STREAM_READABLE:
@@ -850,6 +1005,9 @@ static int run(int argc, char **argv)
     }
   }
 
+  free(state.targets);
+  mesh_pingpong_close_fd(&state.timer_fd);
+  mesh_pingpong_close_fd(&state.dial_fd);
   mesh_pingpong_close_fd(&state.listener_fd);
   mesh_pingpong_close_fd(&state.stream_fd);
   prodigy_io_uring_reactor_destroy(state.reactor);
