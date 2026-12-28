@@ -1,6 +1,6 @@
 #include <prodigy/containerstore.h>
 #include <prodigy/container.inplace.update.h>
-#include <prodigy/artifact.io.h>
+#include <prodigy/neuron/storage.steps.h>
 #include <prodigy/container.device.map.h>
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/machine.hardware.types.h>
@@ -128,6 +128,7 @@ public:
   bytell_hash_map<uint128_t, Container *> containers;
 
   // Only the Ring plans storage and publishes changes in mount availability.
+  ProdigyStorageSteps storageSteps;
   Vector<String> silentStorageMounts;
   bool storageMountSilent(const String& path) const
   {

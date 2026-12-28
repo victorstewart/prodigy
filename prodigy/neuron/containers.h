@@ -6046,7 +6046,7 @@ public:
     bool capturing = (capturedStdout != nullptr);
     if (capturing)
     {
-      if (pipe(stdoutPipe) != 0)
+      if (pipe2(stdoutPipe, O_CLOEXEC) != 0)
       {
         if (failureReport)
         {
@@ -11087,7 +11087,7 @@ public:
     copy->plan = container->plan;
     const uint128_t uuid = container->plan.uuid;
     String failure;
-    const bool hydrated = co_await runStorageStepOnWorker(
+    const bool hydrated = co_await runContainerDataStep(container,
         [copy](String *stepFailure) { return hydrateObservedContainerStorageBackend(copy.get(), stepFailure); }, &failure);
     if (!turn.alive()) co_return;
     if (!hydrated)
@@ -11236,7 +11236,7 @@ public:
   // A UID-rotating replacement keeps its dataset's original subvolume beside
   // the converted one until the converted copy is proven live. A healthy
   // report from the container running on it is that proof: retire the
-  // original then, on the artifact worker under the storage turn.
+  // original then, on the storage worker under the storage turn.
   static void retireStorageOwnershipSourceAsync(Container *container)
   {
     if (container == nullptr || !container->storageUsesLoopFilesystem || !container->plan.isStateful ||
@@ -11246,7 +11246,7 @@ public:
     String root = container->storageRootPath;
     const uint128_t uuid = container->plan.uuid;
     String failure;
-    const bool retired = co_await runStorageStepOnWorker(
+    const bool retired = co_await runContainerDataStep(container,
         [root, uuid](String *stepFailure) mutable {
           const int storage = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
           if (storage < 0) return ProdigyStorageOwnership::fail(stepFailure, "storage root is unavailable");
@@ -11297,6 +11297,27 @@ public:
       retained.files.push_back(fd);
     }
     return verifyRetainedStorage(devices, retained, failureReport);
+  }
+
+  static ProdigyHostTask<bool> prepareGrantedContainerStorageAsync(Container *container, String *failure,
+                                                                   bool requireExisting, const RetainedStorage *retained = nullptr)
+  {
+    if (!container || !container->plan.config.storageMB) co_return true;
+    if (thisNeuron && !requireExisting)
+    {
+      Vector<String> mounts;
+      collectConfiguredContainerStorageMountPaths(mounts);
+      for (const String& mount : mounts) thisNeuron->planStorageMount(mount);
+    }
+    co_return co_await runContainerDataStep(container,
+        [container, requireExisting, retained](String *stepFailure) {
+          // A predecessor's data is not this launch's to give up.
+          if (!retained) noteStorageLaunch(container);
+          if (!requireExisting || retained) noteStatefulStorage(container);
+          if (!prepareGrantedContainerStorage(container, stepFailure, requireExisting, retained)) return false;
+          noteStatefulStorage(container);
+          return true;
+        }, failure);
   }
 
   static bool prepareGrantedContainerStorage(Container *container, String *failureReport = nullptr,
@@ -11546,12 +11567,12 @@ public:
   }
 
   // The warm proof re-reads the grant's extent map and waits on the member's
-  // dirty data, so it runs on the artifact worker. The caller holds the
+  // dirty data, so it runs on the storage worker. The caller holds the
   // container's storage turn; Ring does not change the fields it reads.
   static ProdigyHostTask<bool> verifyWarmRestartStorageOnWorker(Container *container, String *failureReport)
   {
     if (container == nullptr || container->plan.config.storageMB == 0) co_return true;
-    co_return co_await runStorageStepOnWorker(
+    co_return co_await runContainerDataStep(container,
         [container](String *stepFailure) { return verifyWarmRestartStorage(container, stepFailure); }, failureReport);
   }
 
@@ -11636,7 +11657,7 @@ public:
   }
 
   // The reservation walks the owner's data and may fallocate and fsync the
-  // grown grant, so it runs on the artifact worker against a copy of the
+  // grown grant, so it runs on the storage worker against a copy of the
   // owner's storage identity: Ring keeps the live Container, which a kill may
   // retire meanwhile.
   static ProdigyHostTask<bool> reserveReplacementStorageAsync(Container *owner, ContainerPlan successor, String *failure)
@@ -11650,8 +11671,8 @@ public:
     probe->storagePayloadPath = owner->storagePayloadPath;
     Container *copy = probe.get();
     const ContainerPlan *target = &successor;
-    co_return co_await runStorageStepOnWorker(
-        [copy, target](String *stepFailure) { return reserveReplacementStorage(copy, *target, stepFailure); }, failure);
+    co_return co_await runContainerDataStep(owner,
+        [copy, target](String *stepFailure) { return reserveReplacementStorage(copy, *target, stepFailure); }, failure, successor.uuid);
   }
 
   static bool resizeContainerStorage(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr,
@@ -12020,7 +12041,7 @@ public:
   static constexpr auto statefulCopyDecisionLifetime = std::chrono::seconds(10);
 
   // One look at the stateful storage of this machine. Ring fills in what it
-  // knows, the artifact worker reads the disks, and Ring decides at the end:
+  // knows, the storage worker reads the disks, and Ring decides at the end:
   // a disk that hangs then holds up neither control nor any container.
   struct StatefulCopyScan {
     Vector<String> mountPaths;
@@ -12200,7 +12221,7 @@ public:
     collectConfiguredContainerStorageMountPaths(scan->mountPaths);
     scan->remove = std::move(remove);
     scan->decidedAt = decidedAt;
-    if (!co_await runStorageStepOnWorker([scan](String *) { findStatefulStorage(*scan); return true; }, &unlisted)) co_return false;
+    if (!co_await runDataStep({}, scan->mountPaths, [scan](String *) { findStatefulStorage(*scan); return true; }, &unlisted)) co_return false;
     for (const auto& [uuid, images] : scan->found)
     {
       StatefulCopyScan::Holder& holder = scan->holders[uuid];
@@ -12208,7 +12229,7 @@ public:
       if (const auto member = thisNeuron->containers.find(uuid);
           member != thisNeuron->containers.end() && member->second && !member->second->pendingDestroy) holder.member = storageSnapshot(member->second);
     }
-    if (!co_await runStorageStepOnWorker([scan](String *) { readStatefulCopies(*scan); return true; }, &unlisted)) co_return false;
+    if (!co_await runDataStep({}, scan->mountPaths, [scan](String *) { readStatefulCopies(*scan); return true; }, &unlisted)) co_return false;
 
     // The disks took their time. A launch or a handoff may have begun.
     for (uint128_t uuid : scan->unrecorded)
@@ -12388,7 +12409,7 @@ public:
   static void teardownUnprovenStorage(std::shared_ptr<Container> snapshot, std::shared_ptr<StatefulCopyDeletion> deletion = {})
   {
     String failure;
-    if (!co_await runStorageStepOnWorker(
+    if (!co_await runContainerDataStep(snapshot.get(),
             [snapshot, deletion](String *stepFailure) {
               if (deletion)
               {
@@ -12426,7 +12447,7 @@ public:
   }
 
   // Unmounting, deleting the grant's subvolume or backing files and erasing
-  // its tree grow with the member's data, so they run on the artifact worker
+  // its tree grow with the member's data, so they run on the storage worker
   // after every earlier storage step of this container, on a snapshot taken
   // when the turn is granted. Whoever reuses the storage next (a successor's
   // handoff) waits for this container's turn to be idle first. Without a
@@ -12462,7 +12483,7 @@ public:
       co_return;
     }
     auto ran = std::make_shared<std::atomic<bool>>(false);
-    if (!co_await runStorageStepOnWorker(
+    if (!co_await runContainerDataStep(snapshot.get(),
             [snapshot, ran](String *) {
               ran->store(true);
               teardownContainerStorageNow(snapshot.get());
@@ -15135,9 +15156,50 @@ public:
     co_return true;
   }
 
-  // One filesystem step (fallocate/fsync of a grant, a subvolume delete, a
-  // directory scan) on the artifact worker; Ring resumes with its result and
-  // errno. External commands inside it are bounded by runExternalCommand.
+  // Ring owns the queue. Abandonable work owns a private snapshot.
+  static ProdigyHostTask<bool> runDataStep(Vector<uint128_t> ids, Vector<String> mounts,
+                                           std::function<bool(String *)> step, String *failure,
+                                           bool abandonable = false, std::function<void()> blocked = {})
+  {
+    if (!thisNeuron || !prodigyEnsureSigchldDefaultWaitable())
+    {
+      if (failure) failure->assign("container storage worker unavailable"_ctv);
+      co_return false;
+    }
+    struct Result {
+      bool ok;
+      int error;
+      String failure;
+    };
+    auto result = co_await ProdigyHostCompletion<Result>([&](auto complete) {
+      thisNeuron->storageSteps.submit(std::move(ids), std::move(mounts), std::move(step),
+          [complete](bool ok, int error, String reason) { complete(Result{ok, error, std::move(reason)}); },
+          abandonable, std::move(blocked));
+    });
+    if (failure) *failure = std::move(result.failure);
+    errno = result.error;
+    co_return result.ok;
+  }
+
+  static Vector<String> knownStorageMounts(const Container *container)
+  {
+    Vector<String> mounts;
+    if (container)
+      for (const auto& device : container->storageLoopDevices) mounts.push_back(device.mountPath);
+    return mounts;
+  }
+
+  static ProdigyHostTask<bool> runContainerDataStep(Container *owner, std::function<bool(String *)> step,
+                                                    String *failure, uint128_t successor = 0, std::function<void()> blocked = {})
+  {
+    auto mounts = knownStorageMounts(owner);
+    if (mounts.empty() && owner->plan.config.storageMB) collectConfiguredContainerStorageMountPaths(mounts);
+    Vector<uint128_t> ids = {owner->plan.uuid};
+    if (successor && successor != owner->plan.uuid) ids.push_back(successor);
+    co_return co_await runDataStep(std::move(ids), std::move(mounts), std::move(step), failure, false, std::move(blocked));
+  }
+
+  // Work confined to the container store and cgroups stays on the artifact worker.
   static ProdigyHostTask<bool> runStorageStepOnWorker(std::function<bool(String *)> step, String *failure)
   {
     NeuronBase *neuron = thisNeuron;
@@ -15421,25 +15483,8 @@ public:
 
     if (plan.config.storageMB > 0)
     {
-      // Start write checks even if the first allocation never finishes.
-      if (thisNeuron && !retained)
-      {
-        Vector<String> mounts;
-        collectConfiguredContainerStorageMountPaths(mounts);
-        for (const String& mount : mounts) thisNeuron->planStorageMount(mount);
-      }
-      // The full grant is fallocated and fsynced; that is disk-bound work.
       String storageFailure;
-      if (co_await runStorageStepOnWorker(
-              [container, retained](String *stepFailure) {
-                // A predecessor's data is not this launch's to give up.
-                if (retained == nullptr) noteStorageLaunch(container);
-                noteStatefulStorage(container);
-                if (!prepareGrantedContainerStorage(container, stepFailure, retained != nullptr, retained)) return false;
-                noteStatefulStorage(container);
-                return true;
-              },
-              &storageFailure) == false)
+      if (!co_await prepareGrantedContainerStorageAsync(container, &storageFailure, retained != nullptr, retained))
       {
         const int storageErrno = errno;
         if (failure)
@@ -16687,7 +16732,7 @@ public:
     }
     if (targetStorageMB != oldStorageMB)
     {
-      const bool grown = co_await runStorageStepOnWorker(
+      const bool grown = co_await runContainerDataStep(container,
           [container, targetStorageMB](String *stepFailure) { return resizeContainerStorage(container, targetStorageMB, stepFailure); },
           &failure);
       if (!turn.alive() || container->pendingDestroy) co_return;
@@ -19641,7 +19686,7 @@ public:
     if (prepared.growNeeded)
     {
       const uint32_t target = plan.config.storageMB;
-      prepared.grown = co_await runStorageStepOnWorker(
+      prepared.grown = co_await runContainerDataStep(container,
           [container, target](String *stepFailure) { return resizeContainerStorage(container, target, stepFailure); },
           &prepared.growReport);
       if (!storageTurn.alive()) co_return;
@@ -19652,7 +19697,7 @@ public:
       // startProcess proves storage after forgetting the old process.
       proof->pid = -1;
       if (prepared.grown) proof->plan.config.storageMB = std::max(proof->plan.config.storageMB, plan.config.storageMB);
-      prepared.verified = co_await runStorageStepOnWorker(
+      prepared.verified = co_await runContainerDataStep(container,
           [proof](String *stepFailure) { return verifyWarmRestartStorage(proof.get(), stepFailure); },
           &prepared.verifyReport);
       if (!storageTurn.alive()) co_return;
@@ -20066,14 +20111,7 @@ public:
 
     const uint32_t plannedStorageMB = container->plan.config.storageMB;
     String storageFailure = {};
-    if (co_await runStorageStepOnWorker(
-            [container](String *stepFailure) {
-              noteStorageLaunch(container);
-              if (!prepareGrantedContainerStorage(container, stepFailure, true)) return false;
-              noteStatefulStorage(container);
-              return true;
-            },
-            &storageFailure) == false)
+    if (!co_await prepareGrantedContainerStorageAsync(container, &storageFailure, true))
     {
       if (failureReport)
       {

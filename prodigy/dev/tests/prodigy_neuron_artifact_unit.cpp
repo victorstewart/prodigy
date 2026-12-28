@@ -6,6 +6,7 @@
 #include <networking/multiplexer.h>
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/neuron/storage.steps.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/test_selector.h>
 #include <prodigy/dev/tests/test_btrfs_fixture.h>
@@ -1084,6 +1085,151 @@ static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done, 
   ring.arm(guardMs);
   Ring::start();
   Ring::exit = false;
+}
+
+// A worker can't outlive its gate, even on the timeout path.
+struct StorageGate {
+  std::atomic<bool> entered = false, release = false;
+  bool wait(String *)
+  {
+    entered = true;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!release && std::chrono::steady_clock::now() < end) usleep(1000);
+    return release.load();
+  }
+};
+
+static void testStorageStepOrder(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv, b = "/b"_ctv;
+  StorageGate first;
+  std::vector<int> order;
+  unsigned blocked = 0;
+  ProdigyStorageSteps steps;
+  auto work = [](String *) { return true; };
+  auto done = [&](int id) {
+    return [&, id](bool ok, int, String) {
+      order.push_back(ok ? id : -id);
+      steps.reap(); // Never reclaim the worker from its own callback.
+    };
+  };
+  steps.submit({1}, {a}, [&](String *reason) { return first.wait(reason); }, done(1), false, [&] {
+    ++blocked;
+    steps.submit({5}, {b}, work, done(5));
+  });
+  steps.submit({7}, {a}, work, done(2), false, [&] { ++blocked; });
+  steps.submit({1}, {b}, work, done(3));
+  steps.submit({2, 4}, {a, b}, work, done(4), false, [&] { ++blocked; });
+  steps.submit({4}, {b}, work, done(6));
+  runRingUntil(ring, [&] {
+    if (!first.entered) return false;
+    if (!blocked) steps.refresh({a});
+    if (!first.release && !order.empty())
+    {
+      suite.expect(steps.setAside() && steps.blockedMount() == a && blocked == 3 &&
+                       order == std::vector<int>{5}, "storage_only_independent_healthy_work_passes");
+      steps.refresh({a});
+      first.release = true;
+    }
+    if (order.size() == 3 && steps.blockedMount() == a)
+    {
+      suite.expect(order == std::vector<int>{5, 1, 3} && blocked == 3, "storage_keeps_container_until_worker_returns");
+      steps.refresh({});
+    }
+    steps.reap();
+    return order.size() == 6 && steps.quiesceForExec();
+  }, 5000);
+  first.release = true;
+  suite.expect(!ring.timedOut && order == std::vector<int>{5, 1, 3, 2, 4, 6} && steps.blockedMount().empty(),
+               "storage_both_replacement_ids_wait_for_the_striped_step");
+}
+
+static void testStorageStepAbandonment(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv;
+  auto scan = std::make_shared<StorageGate>();
+  std::atomic<bool> queuedReadRan = false;
+  int refused = 0, published = 0;
+  ProdigyStorageSteps steps;
+  auto report = [&](bool ok, int error, String reason) {
+    if (ok) ++published;
+    else if (error == ETIMEDOUT && reason == a) ++refused;
+  };
+  steps.submit({}, {a}, [scan](String *reason) { return scan->wait(reason); }, report, true);
+  runRingUntil(ring, [&] {
+    if (!scan->entered) return false;
+    if (!scan->release)
+    {
+      steps.refresh({a});
+      steps.submit({}, {a}, [&](String *) { queuedReadRan = true; return true; }, report, true);
+      suite.expect(steps.setAside() && refused == 2 && !published, "storage_silent_reads_report_the_mount_once");
+      steps.refresh({});
+      scan->release = true;
+    }
+    steps.reap();
+    return !steps.setAside() && steps.quiesceForExec();
+  }, 5000);
+  scan->release = true;
+  suite.expect(!ring.timedOut && !queuedReadRan && refused == 2 && !published,
+               "storage_abandoned_scan_drops_late_publication");
+}
+
+static void testStorageStepLimit(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv, b = "/b"_ctv;
+  StorageGate gates[33];
+  unsigned started = 0, finished = 0, heldTicks = 0;
+  std::atomic<bool> passed = false;
+  bool drained = false;
+  auto threads = [] {
+    return std::distance(std::filesystem::directory_iterator("/proc/self/task"), std::filesystem::directory_iterator{});
+  };
+  const auto baseline = threads();
+  ProdigyStorageSteps steps;
+  runRingUntil(ring, [&] {
+    steps.reap();
+    if (started && !gates[started - 1].entered) return false;
+    if (started < 33)
+    {
+      if (started) steps.refresh({a});
+      steps.refresh({});
+      const unsigned index = started++;
+      steps.submit({index + 1}, {a}, [&, index](String *reason) { return gates[index].wait(reason); },
+                   [&](bool ok, int, String) { if (ok) ++finished; });
+      return false;
+    }
+    if (!heldTicks)
+    {
+      steps.refresh({a});
+      steps.submit({34}, {b}, [&](String *) { passed = true; return true; },
+                   [&](bool ok, int, String) { if (ok) ++finished; });
+    }
+    if (++heldTicks == 10)
+    {
+      suite.expect(!passed && !finished && steps.setAside(), "storage_keeps_worker_after_32_set_aside");
+      gates[0].release = true;
+    }
+    if (heldTicks >= 10 && passed && !gates[1].release)
+    {
+      suite.expect(!gates[32].release, "storage_resumes_when_one_worker_retires");
+      for (auto& gate : gates) gate.release = true;
+      steps.refresh({});
+    }
+    if (!drained) drained = finished == 34 && !steps.setAside() && threads() == baseline + 1;
+    return drained && steps.quiesceForExec() && threads() == baseline;
+  }, 8000);
+  for (auto& gate : gates) gate.release = true;
+  suite.expect(!ring.timedOut && finished == 34 && threads() == baseline, "storage_reaps_every_finished_worker");
+}
+
+static void testStorageSteps(TestSuite& suite)
+{
+  testStorageStepOrder(suite);
+  testStorageStepAbandonment(suite);
+  testStorageStepLimit(suite);
 }
 
 class ArtifactMaterializationTask final {
@@ -4475,9 +4621,17 @@ int main()
         "hardware-inventory-retry",
         "isolated-core-defrag-live",
         "post-exec-digest-fault",
+        "storage-steps",
         "storage-telemetry",
         "worker-exec-carrier"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "storage-steps") == 0)
+  {
+    TestSuite suite = {};
+    testStorageSteps(suite);
+    std::printf("STORAGE_STEPS passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "isolated-core-defrag-live") == 0)
   {
     TestSuite suite = {};
@@ -4624,6 +4778,7 @@ int main()
     }
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
+  testStorageSteps(suite);
   testAdoptedStorageDestroyedBeforeInventory(suite);
   testStatefulCopies(suite);
   testForgottenMembersGiveTheirDiskBack(suite);

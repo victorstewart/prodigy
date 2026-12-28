@@ -3558,6 +3558,7 @@ protected:
       }
       ++it;
     }
+    storageSteps.refresh(silentStorageMounts);
     if (!storageChecksPaused) startStorageCheckWorker();
     reportStorageFailure(nowMs);
     if (storageCheckWake == nullptr && Ring::getRingFD() > 0)
