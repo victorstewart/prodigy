@@ -11279,6 +11279,10 @@ private:
   {
     roomJudgedAtMs = nowMs;
     if (heldMemberBlocks(std::string_view("a vertical step or shard growth"))) return;
+    // A direct move or an in-place grant can bypass otherStoresChange. Notice
+    // recovery even then, so a later change does not inherit an expired wait.
+    for (const auto& [id, owner] : thisBrain->deployments)
+      if (owner && owner->unsettledSinceMs && owner->movesSettled()) owner->unsettledSinceMs = 0;
     bool ceilingFired = false;
     for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
     {
