@@ -178,8 +178,10 @@ int main(void)
     forgetRequests();
     brainWaits(1000, ProdigyMachineLeaveState::busy);
     output = setWith(brains + "," + off, "--wait=1");
-    expect(exitCode != 0 && has(output, "no machine was removed") && has(output, "still runs 2 containers: stand-in reason") && has(output, "--now") &&
-               asked().empty() && brainSaw(2, 1, 0, {}), "a_machine_that_does_not_empty_stays", output);
+    // One second expires before the next two-second poll. Only keep may follow.
+    expect(exitCode != 0 && has(output, "no machine was removed") && has(output, "not empty after 1 s") &&
+               has(output, "still runs 2 containers: stand-in reason") && has(output, "--now") &&
+               asked().empty() && brainSaw(1, 1, 0, {}), "a_machine_that_does_not_empty_stays", output);
     output = setWith(brains + "," + off, "--soon");
     expect(exitCode != 0 && has(output, "--accept-data-loss") && brainSaw(0, 0, 0, {}), "an_unknown_option_is_refused", output);
     {
