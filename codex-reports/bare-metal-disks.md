@@ -1,8 +1,8 @@
 # Bare-metal disk qualification
 
-**Result** — Partly done. The device-free inventory regressions passed. Real devices, first boot, the C++ suites and safe automatic retirement during upgrades remain unproven. Do not provision from these results.
+**Result** — Partly done. All 25 disk-image checks, 10 inventory checks and six C++ programs passed. LVM and first boot remain unverified. Do not provision from these results.
 
-**Branch** — prodigy `codex/bare-metal-disks`, base `c0ae978018bbf71f2e90c3b99bc114060bdcdbd5`, last code commit `94d22a90`.
+**Branch** — prodigy `codex/bare-metal-disks`, base `c0ae978018bbf71f2e90c3b99bc114060bdcdbd5`, last code commit `aad9aeb3`.
 
 ## Changes and origins
 
@@ -73,7 +73,7 @@ PASS bare_metal_inventory_unequal_segments
 status 0
 ```
 
-`sh prodigy/dev/tests/prodigy_bare_metal_disk_inventory_unit.sh` printed the same ten PASS lines and exited 0. The Neuron test was written first. The only before/after check possible here for that change was a source check.
+`sh prodigy/dev/tests/prodigy_bare_metal_disk_inventory_unit.sh` printed the same ten PASS lines and exited 0. The Neuron test was written first. The first check was a source comparison. The Linux reproduction follows below.
 
 ```
 $ git grep -nF 'result.error != EROFS || it->worked || result.managedVolume' -- prodigy/neuron/storage.check.h; echo "guard search status $?"
@@ -85,9 +85,9 @@ guard search status 0
 
 ## Not run
 
-Another session owned the Mac's only Linux guest. The Linux disk image baseline, kernel inventory, loop/LVM test including narrower stripes, interruption and missing-disk recovery, and all six C++ suites (Neuron runtime fixes, machine hardware, remote bootstrap, Brain replication credentials, provider rack and HTTP adapter) were not run. No comparison to 89807bc for those suites. No evidence on this run of guest device-mapper, XFS, quota or loop support, so no guest kernel change. No before/after C++ runtime proof of EROFS.
+The LVM fixture stopped at its prerequisite check. Loop and Btrfs are present, but device-mapper, XFS and loadable modules are absent. The guest also lacks lvcreate, mkfs.xfs and the mapper control device. Although `container run --help` lists `-k, --kernel <path>`, the required launcher checks the pinned kernel digest and the runner specifies one instance file. A different boot kernel is unavailable in that turn. No kernel or instance changes. Real striped extensions on unequal disks, interruption recovery and missing-disk startup behavior still need a compatible disposable guest.
 
-KVM is unavailable on this Mac and no VM may be nested. Run the new fixture only on Linux amd64 with a regular Ubuntu 26.04 cloud image (GPT partition 1 physically last, ext4), the built bootstrap unit, readable 4M OVMF firmware, user namespaces and KVM. Its arguments are the image and unit path. Set `PRODIGY_FIRST_BOOT_OVMF` to the firmware directory if necessary. The image needs the boothook tools at first boot. For installation provide any missing LVM, XFS, Btrfs and fdisk packages and dependencies in `PRODIGY_FIRST_BOOT_DEBS`. Private serial logs stay in the run's own directory under `.run` for diagnosis. No image or guest was started.
+KVM is unavailable on this Mac and no VM may be nested. Run the new fixture only on Linux amd64 with a regular Ubuntu 26.04 cloud image (GPT partition 1 physically last, ext4), the built bootstrap unit, readable 4M OVMF firmware, user namespaces and KVM. Its arguments are the image and unit path. Set `PRODIGY_FIRST_BOOT_OVMF` to the firmware directory if necessary. The image needs the boothook tools at first boot. For installation provide any missing LVM, XFS, Btrfs and fdisk packages and dependencies in `PRODIGY_FIRST_BOOT_DEBS`. Private serial logs stay in the run's own directory under `.run` for diagnosis. No KVM guest was started.
 
 ## Step 5 independent findings and recommendations
 
@@ -104,6 +104,169 @@ Two fresh readers examined the original `git diff 89807bc c0ae978` independently
 - **Performance unknown.** `remote.bootstrap.h:2235,2248` and `neuron/storage.check.h:18,40–48`. A 4 KiB write every 10 s averages about 410 bytes/s per written mount. A fixed offset need not touch every stripe. Flush contention and tail latency require measurement. Compare 64, 128 and 256 KiB stripes with representative mixed reads and durable writes, with and without the probe. Record throughput and p99 and p99.9 read and flush latency before changing the default.
 
 No other bugs seen outside these findings.
+
+## Linux qualification
+
+The Linux base and original branch were c0ae9780 and 955a52e0. The image test in 2e711f11 (2026-12-27) misread the offset filesystem with dumpe2fs 1.47.4. Both revisions failed the same two checks. 89807bc predates this test. In an isolated copy, added diagnostics to the GPT and DOS cases before each assertion. Both partition sizes, filesystem sizes and retained contents were correct. The block count variable was empty. The test was wrong. aad9aeb3 reads the same superblock with the existing debugfs tool and retains the exact count, partition and content checks. The two focused cases and all 25 final checks passed.
+
+```sh
+bash prodigy/dev/tests/prodigy_bare_metal_disk_unit.sh
+python3 tools/verify-docs.py
+sed -n '/void prodigyAppendBareMetalStorageCommand(/,/)SH"_ctv/p' prodigy/remote.bootstrap.h | sed '1,/R"SH(/d;/^)SH"/,$d' > "$B/installer.sh"
+dash -n "$B/installer.sh"
+bash prodigy/dev/tests/prodigy_bare_metal_disk_inventory_unit.sh
+dash prodigy/dev/tests/prodigy_bare_metal_disk_inventory_unit.sh
+```
+
+Identical initial image results at base and branch, first and second labels below. The debug run used `dumpe2fs -h`, `e2fsck -fn` and `debugfs -R 'cat /kept'` with the fixture's offset, followed by `cmp`. Both layouts gave the same diagnostic.
+
+```text
+b6base image exit=1
+b6 image exit=1
+FAIL bare_metal_system_disk_gpt_shrinks_to_48_gib
+FAIL bare_metal_system_disk_dos_shrinks_to_48_gib
+sectors=100663296 blocks=
+dumpe2fs: Unable to resolve '-h'
+The filesystem on /dev/vdt is now 12581888 (4k) blocks long.
+post-check exit=0
+cmp exit=0
+b6 diag exit=1
+b6 sizes exit=0
+b6 fixed-image exit=0
+PASS bare_metal_system_disk_gpt_asks_for_one_restart
+PASS bare_metal_system_disk_gpt_shrinks_to_48_gib
+PASS bare_metal_system_disk_gpt_reports_and_ends_the_shutdown
+PASS bare_metal_system_disk_gpt_runs_once
+PASS bare_metal_system_disk_dos_asks_for_one_restart
+PASS bare_metal_system_disk_dos_shrinks_to_48_gib
+PASS bare_metal_system_disk_dos_reports_and_ends_the_shutdown
+PASS bare_metal_system_disk_dos_runs_once
+PASS bare_metal_system_disk_leaves_a_busy_system_alone
+PASS bare_metal_system_disk_keeps_the_partition_when_e2fsck_fails
+PASS bare_metal_system_disk_keeps_the_partition_when_resize2fs_fails
+PASS bare_metal_system_disk_needs_ext4
+PASS bare_metal_system_disk_needs_112_gib
+PASS bare_metal_system_disk_needs_to_be_the_last_partition
+PASS bare_metal_system_disk_needs_a_nearly_empty_system
+PASS bare_metal_system_disk_leaves_a_slower_system_disk
+PASS bare_metal_system_disk_ignores_slower_disks
+PASS bare_metal_system_disk_starts_normally_when_a_restart_is_refused
+PASS bare_metal_system_disk_starts_normally_when_the_restart_does_not_come
+PASS bare_metal_layout_levels_two_equal_disks
+PASS bare_metal_layout_uses_one_disk
+PASS bare_metal_layout_keeps_32_gib_for_images
+PASS bare_metal_layout_stripes_unequal_disks_as_wide_as_it_can
+PASS bare_metal_layout_keeps_images_off_the_fastest_disks
+PASS bare_metal_layout_ignores_a_slow_disk_without_room
+```
+
+The first two syntax checks exited 127 (`dash: command not found`). The guest package mirror was unavailable. Built dash 0.5.13.5 inside the guest after verifying the source archive against the Debian source manifest. `./configure --prefix=/root/build/dash-tools/usr; make -j6` exited 0. Both extracted scripts then passed `dash -n` with no output. The new inventory test ran with the original bootstrap header as well. Its eight expected base failures and two successful controls matched the earlier simulation above. The branch passed under both Bash and dash. Documentation output was identical on both revisions.
+
+```text
+b6base docs exit=0
+b6 docs exit=0
+PASS: 41 documentation pages; local links, anchors, JSON and shell examples; README 389 words
+b6 base-syntax exit=0
+b6 syntax exit=0
+b6base inventory exit=1
+FAIL bare_metal_inventory_groups (2: changed)
+FAIL bare_metal_inventory_duplicate (2: changed)
+FAIL bare_metal_inventory_volumes (2: changed)
+FAIL bare_metal_inventory_unrelated (2: changed)
+FAIL bare_metal_inventory_supply (2: changed)
+FAIL bare_metal_inventory_stripes (2: changed)
+FAIL bare_metal_inventory_content (2: changed)
+FAIL bare_metal_inventory_untagged (2: changed)
+PASS bare_metal_inventory_formatted
+PASS bare_metal_inventory_unequal_segments
+b6 inventory exit=0
+b6 posix exit=0
+PASS bare_metal_inventory_groups
+PASS bare_metal_inventory_duplicate
+PASS bare_metal_inventory_volumes
+PASS bare_metal_inventory_unrelated
+PASS bare_metal_inventory_supply
+PASS bare_metal_inventory_stripes
+PASS bare_metal_inventory_content
+PASS bare_metal_inventory_untagged
+PASS bare_metal_inventory_formatted
+PASS bare_metal_inventory_unequal_segments
+```
+
+### Guest storage capabilities
+
+```sh
+grep device-mapper /proc/misc
+grep -w xfs /proc/filesystems
+zgrep -E 'BLK_DEV_DM|XFS_FS|BTRFS_FS|BLK_DEV_LOOP' /proc/config.gz
+zgrep -E 'CONFIG_(MD|BLK_DEV_DM|XFS_FS|XFS_QUOTA|BTRFS_FS|BLK_DEV_LOOP|MODULES)[ =]' /proc/config.gz
+bash prodigy/dev/tests/prodigy_bare_metal_disk_fixture.sh
+```
+
+```text
+b6 dm exit=1
+b6 xfs exit=1
+b6 configfs exit=0
+CONFIG_BLK_DEV_LOOP=y
+CONFIG_BLK_DEV_LOOP_MIN_COUNT=8
+# CONFIG_XFS_FS is not set
+CONFIG_BTRFS_FS=y
+CONFIG_BTRFS_FS_POSIX_ACL=y
+# CONFIG_BTRFS_FS_RUN_SANITY_TESTS is not set
+# CONFIG_VXFS_FS is not set
+b6 kernel exit=0
+# CONFIG_MODULES is not set
+CONFIG_BLK_DEV_LOOP=y
+# CONFIG_MD is not set
+# CONFIG_XFS_FS is not set
+CONFIG_BTRFS_FS=y
+b6 lvm exit=77
+SKIP: the bare metal disk fixture needs root, LVM and device-mapper inside a disposable Linux boundary
+```
+
+### C++ runs
+
+On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. Each revision used a separate source archive under `$B/src` and a separate build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
+
+```sh
+export CC=clang CXX=clang++ CMAKE_BUILD_PARALLEL_LEVEL=6 CARGO_BUILD_JOBS=6 MAKEFLAGS=-j6 DEPOS_LINUX_ISOLATION=host
+cmake -S "$B/src/prodigy/dev" -B "$B/build" -GNinja \
+  -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics \
+  -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$B/lb" -DDEPOS_ROOT="$B/depos-root" \
+  -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$B/release-depofiles" \
+  -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release -DPROJECT_ENABLE_TESTS=ON \
+  -DPRODIGY_DEV_BASICS_SOURCE_MODE=LOCAL
+# In each test namespace, from "$B/build", with the unit name in $unit.
+# A suffix after ".unit" or "_unit" gives PRODIGY_TEST_ONLY. Otherwise it was unset.
+bash "$B/src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$B/build/$unit"
+```
+
+```sh
+# b6base before and after transplanting the new assertions
+ninja -C "$B/build" -j6 -k0 prodigy_neuron_runtime_fixes_unit
+# b6
+ninja -C "$B/build" -j6 -k0 prodigy_neuron_runtime_fixes_unit prodigy_machine_hardware_unit prodigy_remote_bootstrap_unit prodigy_provider_rack_unit prodigy_vultr_http_unit prodigy_pingpong_container_artifact
+ninja -C "$B/build" -j6 -k0 prodigy_brain_replication_credentials_unit
+```
+
+All configurations and builds exited 0. Basics a3d0fa0b. The hardware unit used an isolated virtual Ethernet pair. Replication compiled alone. `nm -C` showed malloc and mi_malloc at one address in each executable. The old prefix is the branch test on the base, omitting the new volume classifier and third result field because the old probe only knew path and error. The base failed precisely the two installed-volume expectations. All six final programs exited 0. No other failure called for comparison with 89807bc. No speed measurements, provider calls or real-device changes.
+
+```text
+b6base prodigy_neuron_runtime_fixes_unit exit=0
+passed=239 failed=0
+b6base old-prodigy_neuron_runtime_fixes_unit exit=1
+FAIL: only the installed logical volumes must be writable from the first check
+FAIL: only the installed logical volumes must be writable from the first check
+passed=267 failed=2
+b6 prodigy_neuron_runtime_fixes_unit exit=0
+passed=269 failed=0
+b6 prodigy_machine_hardware_unit exit=0
+b6 prodigy_remote_bootstrap_unit exit=0
+b6 prodigy_provider_rack_unit exit=0
+b6 prodigy_vultr_http_unit exit=0
+b6 prodigy_brain_replication_credentials_unit exit=0
+```
 
 ## Second reading
 
