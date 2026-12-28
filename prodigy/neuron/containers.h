@@ -12675,7 +12675,7 @@ public:
       images.push_back(std::move(backing));
     }
     if (images.empty() ? !recorded : !beforeChange()) return false;
-    for (const String& image : images)
+    for (String& image : images)
       if (::unlink(image.c_str()) != 0) return false;
     // An attempt cut short may have deleted every image before.
     if (recorded && !std::all_of(stateful.images.begin(), stateful.images.end(), storageImageGone)) return false;
