@@ -1565,25 +1565,25 @@ static inline bool mothershipResolveTlsVaultMode(TlsVaultFactoryUpsertRequest& r
   return false;
 }
 
-// "fleetAddress": "ipv6" or "ipv4" asks for a client address that is the same
-// in every cluster of the fleet. It names the fleet's shared prefix itself, so
-// it needs no routablePrefixUUID, which would differ between clusters.
+// "ipv6" and "ipv4" ask for an address shared by every cluster of the
+// fleet. "cluster" asks for a different IPv6 address in each cluster.
 static inline bool mothershipParseWormholeFleetAddress(
     const simdjson::dom::element& value,
     Wormhole& wormhole,
     String *failure = nullptr)
 {
   std::string_view family = {};
-  if (value.get(family) != simdjson::SUCCESS || (family != "ipv6" && family != "ipv4"))
+  if (value.get(family) != simdjson::SUCCESS || (family != "ipv6" && family != "ipv4" && family != "cluster"))
   {
-    if (failure) failure->assign("wormhole.fleetAddress requires \"ipv6\" or \"ipv4\""_ctv);
+    if (failure) failure->assign("wormhole.fleetAddress requires \"ipv6\", \"ipv4\" or \"cluster\""_ctv);
     return false;
   }
-  wormhole.routablePrefixUUID = family == "ipv6" ? prodigyFleetSharedIPv6UUID : prodigyFleetSharedIPv4UUID;
+  if (family == "cluster") wormhole.routablePrefixUUID = prodigyFleetOwnIPv6UUID;
+  else wormhole.routablePrefixUUID = family == "ipv6" ? prodigyFleetSharedIPv6UUID : prodigyFleetSharedIPv4UUID;
   return true;
 }
 
-// "fleetAddressIndex": which of the application's shared addresses, for one
+// "fleetAddressIndex": which of the application's fleet addresses, for one
 // that needs several, as for two names on one port. 0 when it is left out.
 static inline bool mothershipParseWormholeFleetAddressIndex(
     const simdjson::dom::element& value,
@@ -1611,12 +1611,15 @@ static inline bool mothershipFinishWormholeFleetAddress(
     String *failure = nullptr)
 {
   const char *problem = nullptr;
+  const bool own = prodigyFleetOwnPrefixUUID(wormhole.routablePrefixUUID);
   if (!fleetAddressWasSet) problem = "wormhole.fleetAddressIndex requires wormhole.fleetAddress";
   else if (routablePrefixUUIDWasSet) problem = "wormhole.fleetAddress and wormhole.routablePrefixUUID are mutually exclusive";
   else if (sourceWasSet && wormhole.source != ExternalAddressSource::registeredRoutablePrefix)
     problem = "wormhole.fleetAddress requires source=registeredRoutablePrefix, or no source";
   else if (wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0)
     problem = "wormhole.fleetAddress and wormhole.dns.bindingName are mutually exclusive";
+  else if (addressWasSet && own)
+    problem = "wormhole.fleetAddress \"cluster\" and wormhole.externalAddress are mutually exclusive";
   else if (addressWasSet && wormhole.externalAddress.is6 != prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID))
     problem = "wormhole.externalAddress is not of the family wormhole.fleetAddress names";
   else if (addressWasSet && index)
@@ -1626,7 +1629,9 @@ static inline bool mothershipFinishWormholeFleetAddress(
     if (failure) failure->assign(problem);
     return false;
   }
-  wormhole.routablePrefixUUID = prodigyFleetSharedAddressUUID(prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID), index.value_or(0));
+  const uint32_t offset = index.value_or(0);
+  wormhole.routablePrefixUUID = own ? prodigyFleetOwnAddressUUID(offset) :
+      prodigyFleetSharedAddressUUID(prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID), offset);
   wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
   return true;
 }

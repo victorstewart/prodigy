@@ -9473,11 +9473,12 @@ static inline bool wormholesShareTarget(const Wormhole& lhs, const Wormhole& rhs
 
 // A port may have one IPv4 and one IPv6 wormhole: the container's replies tell
 // them apart by their family. A plan gives the family by the address, or by the
-// shared fleet prefix that the address will come from.
+// fleet prefix that the address will come from.
 static inline bool wormholeFamiliesDiffer(const Wormhole& lhs, const Wormhole& rhs)
 {
   auto family = [](const Wormhole& wormhole) -> uint8_t {
     if (!wormhole.externalAddress.isNull()) return wormhole.externalAddress.is6 ? 6 : 4;
+    if (prodigyFleetOwnPrefixUUID(wormhole.routablePrefixUUID)) return 6;
     if (!prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID)) return 0;
     return prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID) ? 6 : 4;
   };
