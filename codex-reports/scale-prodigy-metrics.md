@@ -166,6 +166,14 @@ SNAPSHOT_CHARGE containers=10000 captured=10000 deployments=1000 plans=1000 mach
 exit=0
 ```
 
+### Replication test coverage
+
+The final replication program exited 0 with three Neuron wormhole checks skipped. The PID wrapper creates a private init inside the test's network namespace. The guard compares against that init and prints the message below. The outer runner separately verified that the test namespace differed from the guest parent. The dedicated XDP attachment fixture is outside this task's test list.
+
+```text
+SKIP: neuron wormhole checks refused (running in the host network namespace); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them
+```
+
 ## Second reading
 
 A fresh reviewer found a refusal between ticks can restore the same healthy predecessor without a visible transition. The update has cleared before ownership returns since d4a35d8a (2026-12-08). The scan added in 2142fe61 (2026-12-27) missed that case. 1e6635ad flags restored ownership explicitly and extends the refusal test. `git diff --check 2142fe61 HEAD` exited 0, no output.
