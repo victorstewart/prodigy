@@ -129,6 +129,14 @@ PASS: retire_requires_confirmed_removal
 PASS: retire_wait_for_replacements_is_bounded
 ```
 
+### Replication test coverage
+
+The final replication program exited 0 with three Neuron wormhole checks skipped. The PID wrapper creates a private init inside the test's network namespace. The guard compares against that init and prints the message below. The outer runner separately verified that the test namespace differed from the guest parent. The dedicated XDP attachment fixture is outside this task's test list.
+
+```text
+SKIP: neuron wormhole checks refused (running in the host network namespace); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them
+```
+
 ## Second reading
 
 The independent review found a gap between checking and sending a drain or removal in 4b92575a (2026-12-27). a844d744 routes these through the master with a conditional check of the retiring worker, reusing the existing drain and membership owners. It also permits a rented worker capacity check. Execution remains blocked for rented targets and a type containing a Brain still fails the check for lack of a safe replacement sequence.
