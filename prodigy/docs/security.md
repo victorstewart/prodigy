@@ -65,17 +65,16 @@ A newer Mothership can store items that an older one does not know. The older on
 
 Secrets are passed to `op` on standard input, never as arguments.
 
-### Rehearse the restore
+#### Rehearse the restore
 
-On the real Mothership, run `mothership fleetStatus`. Wait until every cluster's `toldGeneration` equals `rosterGeneration`. Record the fleet UUID and roster generation.
+On the real Mothership, run `mothership fleetStatus`. Wait until every cluster's `toldGeneration` equals `rosterGeneration`. Record the fleet UUID and roster generation. Wait for this agreement before starting because any Mothership command can continue unfinished fleet work, even from the rehearsal folder.
 
 **Change nothing from the rehearsal folder.** Mothership copies a change to the vault. The real Mothership's next copy would then be refused because the two differ.
 
 1. Open a separate terminal. Run `export PRODIGY_MOTHERSHIP_TIDESDB_PATH="$(mktemp -d)"` and check that it names a new empty folder that only you can read. Stop if the folder was not created.
-2. Run `mothership configureSecretStore <vault>` with the existing vault name. Expect `createdVault=0`. If it says `createdVault=1`, the name was wrong. Stop here and clean up.
-3. Run `mothership restoreSecretStore`. Expect `success=1` and an `item=fleet/…` line. Restore checks the signing key itself.
-4. Run `mothership fleetStatus`. Every cluster should have `answered=1`. Compare `fleetUUID` and `rosterGeneration` with the values from the real Mothership.
-5. In that same terminal, run `mothership stop`, delete only the rehearsal folder and close the terminal.
+2. Run `mothership attachSecretStore <vault>` with the existing vault name. Expect `success=1`, an `item=fleet/` line and `reachable` equal to `clusters`. The command checks the signing key. If the name is wrong, it reports that there is no such vault and stops without creating one.
+3. Run `mothership fleetStatus`. Every cluster should have `answered=1`. Compare `fleetUUID` and `rosterGeneration` with the values from the real Mothership.
+4. In that same terminal, run `mothership stop`, delete only the rehearsal folder and close the terminal.
 
 ## Application credentials
 
