@@ -387,6 +387,12 @@ struct AwsInventoryIdentity
   enum class Termination : uint8_t { none, shuttingDown, terminated };
   String instanceID, instanceType, availabilityZone, launchToken;
   Termination termination = Termination::none;
+
+  bool matchesSweep(const Vector<String>& skipCloudIDs) const
+  {
+    return termination != Termination::terminated &&
+           !prodigyCloudIDSkipped(skipCloudIDs, std::string_view(reinterpret_cast<const char *>(instanceID.data()), instanceID.size()));
+  }
 };
 
 struct AwsInstanceInventory
@@ -1803,7 +1809,8 @@ private:
   ProdigyHostTask<bool> describeInstances(CoroutineStack *coro, const String& filterBody, Vector<String>& instanceBlocks, String& failure,
                                            AwsInstanceInventory *inventory = nullptr, String *errorCode = nullptr,
                                            long *httpCode = nullptr,
-                                           MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max())
+                                           MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max(),
+                                           const Vector<String> *sweepExclusions = nullptr, bool *foundMachine = nullptr)
   {
     instanceBlocks.clear();
     String body = {};
@@ -1818,6 +1825,11 @@ private:
     {
       if (inventory)
       {
+        // An incomplete inventory cannot authorize deletion, but a matching
+        // instance on an earlier page still rules out abandoning a purchase.
+        if (foundMachine && sweepExclusions)
+          for (const auto& instance : inventory->identities)
+            if (instance.matchesSweep(*sweepExclusions)) *foundMachine = true;
         instanceBlocks.clear();
         inventory->identities.clear();
         if (failure.empty()) failure.assign("aws inventory request failed"_ctv);
@@ -4213,7 +4225,7 @@ private:
       String code = {};
       long httpCode = 0;
       // A verification poll outlives throttling; the first scan must succeed.
-      const bool listed = co_await describeInstances(coro, filters, blocks, error, &inventory, &code, &httpCode, deadline);
+      const bool listed = co_await describeInstances(coro, filters, blocks, error, &inventory, &code, &httpCode, deadline, &skipCloudIDs, foundMachine);
       if (!listed && (poll == 0 || !awsIsTransientDescribeFailure(httpCode, code))) co_return false;
 
       bool pending = !listed;
@@ -4221,10 +4233,7 @@ private:
       for (const AwsInventoryIdentity& instance : inventory.identities)
       {
         const String& id = instance.instanceID;
-        if (instance.termination == AwsInventoryIdentity::Termination::terminated ||
-            prodigyCloudIDSkipped(skipCloudIDs, std::string_view(reinterpret_cast<const char *>(id.data()), id.size())) ||
-            refused.contains(id))
-          continue;
+        if (!instance.matchesSweep(skipCloudIDs) || refused.contains(id)) continue;
         if (foundMachine) *foundMachine = true;
         pending = true;
         if (poll == 0 && instance.termination == AwsInventoryIdentity::Termination::none)

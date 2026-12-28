@@ -1568,14 +1568,14 @@ static void testAwsClusterSweepWaitsForShuttingDown(TestSuite& suite)
   CoroutineStack stack = {};
   String failure = {};
   uint32_t destroyed = UINT32_MAX;
-  bool completed = false;
-  mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure);
+  bool completed = false, foundMachine = false;
+  mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure, {}, &foundMachine);
   suite.expect(!completed && provider.count("TerminateInstances") == 0 && destroyed == 0 &&
                    stack.hasSuspendedCoroutines() && delay.scheduled == 1,
                "aws_cluster_sweep_waits_for_shutting_down_instances");
   provider.script("DescribeInstances", String(awsEmptyInventory));
   for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
-  suite.expect(completed && failure.empty() && !stack.hasSuspendedCoroutines() && destroyed == 0,
+  suite.expect(completed && foundMachine && failure.empty() && !stack.hasSuspendedCoroutines() && destroyed == 0,
                "aws_cluster_sweep_finishes_once_shutting_down_instances_are_gone");
   bool scoped = provider.bodies.size() == 3;
   for (const String& body : provider.bodies)
@@ -1613,6 +1613,22 @@ static void testAwsClusterSweepInventory(TestSuite& suite)
     suite.expect(completed && failure.empty() && !stack.hasSuspendedCoroutines() && destroyed == 1 &&
                      provider.count("TerminateInstances") == 1 && delay.scheduled == 1,
                  "aws_cluster_sweep_excluded_shutdown_does_not_block_completion");
+  }
+
+  for (bool excluded : {false, true})
+  {
+    ScriptedAws provider;
+    configureAws(provider);
+    provider.script("DescribeInstances", awsClusterInventory(excluded ? "i-skip" : "i-live", "running", "second"));
+    provider.script("DescribeInstances", awsError("AccessDenied"), 403);
+    CoroutineStack stack;
+    String failure;
+    uint32_t destroyed = 0;
+    bool completed = false, foundMachine = false;
+    mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure, {"i-skip"_ctv}, &foundMachine);
+    suite.expect(!completed && !failure.empty() && !destroyed && foundMachine == !excluded &&
+                     provider.count("DescribeInstances") == 2 && !provider.count("TerminateInstances"),
+                 "aws_failed_second_page_preserves_only_non_excluded_sightings");
   }
 
   for (bool verification : {false, true})

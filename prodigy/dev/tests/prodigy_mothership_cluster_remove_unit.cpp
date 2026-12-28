@@ -199,6 +199,7 @@ public:
   Vector<uint32_t> sweepFindsByCall = {};
   uint32_t sweepAlwaysFinds = 0;
   bool failList = false;
+  bool alreadyShuttingDown = false;
   uint128_t sweptUUID = 0;
   Vector<uint32_t> namedMachinesByCall = {};
 
@@ -329,6 +330,7 @@ public:
     sweepRequestedByCall.push_back(sweepClusterTag);
     sweepExclusionsByCall.push_back(skipCloudIDs);
     fullOrder.push_back("destroy"_ctv);
+    if (foundMachine && alreadyShuttingDown && !destroyCreatedCalls) *foundMachine = true;
     if (failList)
     {
       ++destroyCreatedCalls;
@@ -1670,6 +1672,18 @@ int main(void)
       suite.expect(late.sweepRequestedByCall[i] && !late.namedMachinesByCall[i] &&
                        equalStrings(late.sweepExclusionsByCall[i], {"adopted"}),
                    "open_purchase_excludes_adopted_machine_every_round");
+
+    FakeRemoveHooks ending;
+    ending.alreadyShuttingDown = true;
+    suite.expect(mothershipRemoveClusterRuntime(cluster, ending, summary, &failure) &&
+                     summary.convergedBySweep && !summary.destroyedCreatedCloudMachines && summary.openPurchaseWarning.empty(),
+                 "open_purchase_confirms_disappearance_without_another_delete");
+    FakeRemoveHooks partial;
+    partial.alreadyShuttingDown = true;
+    partial.failList = true;
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, partial, summary, &failure, nullptr, true) &&
+                     stringContains(failure, "provider list failed") && summary.openPurchaseWarning.empty(),
+                 "open_purchase_incomplete_inventory_after_sighting_keeps_record_even_with_override");
 
     for (bool overrideRemoval : {false, true})
     {

@@ -1466,9 +1466,11 @@ static inline bool mothershipRemoveOpenSeedPurchase(const MothershipProdigyClust
   tag.assignItoh(cluster.clusterUUID);
   bool foundMachine = false;
   const bool swept = mothershipSweepClusterMachines(cluster, hooks, {}, excluded, summary, &error, &foundMachine);
-  if (swept && summary.destroyedCreatedCloudMachines) return true;
-  if (!swept && (foundMachine || summary.destroyedCreatedCloudMachines))
+  // AWS can confirm an instance already shutting down disappeared without
+  // issuing another termination request or counting a deletion.
+  if (foundMachine || summary.destroyedCreatedCloudMachines)
   {
+    if (swept) return true;
     if (failure) failure->snprintf<"seed cleanup failed for tag {}, keeping the cluster record ({})"_ctv>(tag, error);
     return false;
   }
