@@ -141,6 +141,144 @@ static prodigy_neuron_hub *create_hub(int neuron_fd)
   return hub;
 }
 
+/* Run the example with the fixture hub and two local subscription pairings. */
+static prodigy_neuron_hub *mesh_hub;
+#define prodigy_neuron_hub_create_from_process(callbacks, context, argc, argv) mesh_hub
+#define main mesh_example_main
+#include "examples/mesh_pingpong.c"
+#undef main
+#undef prodigy_neuron_hub_create_from_process
+
+static void *run_mesh_subscriber(void *result)
+{
+  *(int *)result = mesh_example_main(0, NULL);
+  return NULL;
+}
+
+static void test_mesh_first_pairing(void)
+{
+  int neuron[2];
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, neuron) == 0, "mesh socketpair failed");
+  mesh_pingpong_state state = {.hub = create_hub(neuron[0]), .reactor = prodigy_io_uring_reactor_create(),
+                               .role = MESH_PINGPONG_ROLE_SUBSCRIBER, .stream_fd = -1};
+  expect_true(mesh_pingpong_begin_dials(&state) == PRODIGY_RESULT_OK, "mesh begin failed");
+  prodigy_pairing pair = {.activate = 1, .role = PRODIGY_SERVICE_ROLE_CLIENTS};
+  expect_true(mesh_pingpong_handle_subscription_pairing(&state, &pair) == PRODIGY_RESULT_OK &&
+              state.deadline == 0, "unrelated pairing started deadline");
+  pair.peer_application_name_length = sizeof(mesh_pingpong_advertiser_name) - 1;
+  strcpy(pair.peer_application_name, mesh_pingpong_advertiser_name);
+  const int64_t start = mesh_pingpong_now_ms();
+  expect_true(mesh_pingpong_handle_subscription_pairing(&state, &pair) == PRODIGY_RESULT_OK &&
+              state.deadline >= start + 45000, "first pairing did not start deadline");
+  state.deadline = start + 1000;
+  pair.port++;
+  expect_true(mesh_pingpong_handle_subscription_pairing(&state, &pair) == PRODIGY_RESULT_OK &&
+              state.deadline == start + 1000, "replacement reset deadline");
+  free(state.targets);
+  prodigy_io_uring_reactor_destroy(state.reactor);
+  prodigy_neuron_hub_destroy(state.hub);
+  close(state.dial_fd);
+  close(state.timer_fd);
+  close(neuron[0]);
+  close(neuron[1]);
+}
+
+enum mesh_failure { MESH_DIAL_TIMEOUT, MESH_SILENT, MESH_CLOSED, MESH_WRONG_REPLY, MESH_WRONG_ROUND };
+
+static void test_mesh_retry(enum mesh_failure failure)
+{
+  int neuron[2];
+  int listeners[2];
+  struct sockaddr_in6 address = {.sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT};
+  socklen_t size = sizeof(address);
+  int first = -1;
+  pthread_t thread;
+  int result = -1;
+
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, neuron) == 0, "mesh socketpair failed");
+  mesh_hub = create_hub(neuron[0]);
+  prodigy_container_parameters *parameters = (prodigy_container_parameters *)prodigy_neuron_hub_parameters(mesh_hub);
+  parameters->own_service_count = 0;
+  parameters->private6.address.is_ipv6 = 1;
+  memcpy(parameters->private6.address.bytes, &in6addr_loopback, sizeof(in6addr_loopback));
+  free(parameters->subscription_pairings);
+  parameters->subscription_pairings = calloc(2, sizeof(prodigy_pairing));
+  expect_true(parameters->subscription_pairings != NULL, "mesh pairing allocation failed");
+  parameters->subscription_pairing_count = 2;
+
+  for (int i = 0; i < 2; ++i)
+  {
+    address.sin6_port = 0;
+    listeners[i] = socket(AF_INET6, SOCK_STREAM, 0);
+    expect_true(listeners[i] >= 0 && bind(listeners[i], (struct sockaddr *)&address, size) == 0 &&
+                getsockname(listeners[i], (struct sockaddr *)&address, &size) == 0 &&
+                listen(listeners[i], 0) == 0, "mesh listen failed");
+    if (i == 0 && failure == MESH_DIAL_TIMEOUT)
+    {
+      /* Linux queues one connection even with backlog zero. Leave it there
+       * so the first dial gets no SYN-ACK. */
+      first = socket(AF_INET6, SOCK_STREAM, 0);
+      expect_true(connect(first, (struct sockaddr *)&address, size) == 0, "fill first listener failed");
+    }
+    prodigy_pairing *pair = &parameters->subscription_pairings[i];
+    pair->activate = 1;
+    pair->role = PRODIGY_SERVICE_ROLE_CLIENTS;
+    pair->port = ntohs(address.sin6_port);
+    pair->secret.bytes[0] = (uint8_t)(i + 1);
+    memcpy(pair->address.bytes, &in6addr_loopback, sizeof(in6addr_loopback));
+    pair->peer_application_name_length = sizeof(mesh_pingpong_advertiser_name) - 1;
+    strcpy(pair->peer_application_name, mesh_pingpong_advertiser_name);
+  }
+
+  struct pollfd second = {.fd = listeners[1], .events = POLLIN};
+  expect_true(pthread_create(&thread, NULL, run_mesh_subscriber, &result) == 0, "mesh thread failed");
+  uint8_t ping[7];
+  if (failure != MESH_DIAL_TIMEOUT)
+  {
+    struct pollfd incoming = {.fd = listeners[0], .events = POLLIN};
+    expect_true(poll(&incoming, 1, 3000) == 1, "missing first dial");
+    first = accept(listeners[0], NULL, NULL);
+    read_all(first, ping, sizeof(ping));
+    expect_true(memcmp(ping, "ping 1\n", sizeof(ping)) == 0, "first ping missing");
+    if (failure == MESH_CLOSED)
+    {
+      shutdown(first, SHUT_WR);
+    }
+    else if (failure == MESH_WRONG_REPLY || failure == MESH_WRONG_ROUND)
+    {
+      const char *reply = failure == MESH_WRONG_REPLY ? "oops 1\n" : "pong 3\n";
+      write_all(first, (const uint8_t *)reply, strlen(reply));
+    }
+  }
+  if (failure == MESH_DIAL_TIMEOUT || failure == MESH_SILENT)
+  {
+    expect_true(poll(&second, 1, 1500) == 0, "skipped first dial or timed out early");
+  }
+  const int wait_ms = failure == MESH_WRONG_REPLY || failure == MESH_WRONG_ROUND ? 1000 : 3000;
+  expect_true(poll(&second, 1, wait_ms) == 1, "subscriber did not try second pairing");
+  int peer = accept(listeners[1], NULL, NULL);
+  for (unsigned round = 1; round <= mesh_pingpong_rounds; ++round)
+  {
+    read_all(peer, ping, sizeof(ping));
+    expect_true(memcmp(ping, "ping ", 5) == 0 && ping[5] == '0' + round && ping[6] == '\n',
+                "replacement ping missing");
+    ping[1] = 'o';
+    write_all(peer, ping, sizeof(ping));
+  }
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, "mesh runtimeReady missing");
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, "first pairing statistic missing");
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_STATISTICS, "second pairing statistic missing");
+  expect_frame(neuron[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, "replacement did not reach ready");
+  write_fixture(neuron[1], "frame.stop.empty.bin");
+  expect_true(pthread_join(thread, NULL) == 0 && result == 0, "mesh subscriber failed");
+  close(peer);
+  close(first);
+  close(listeners[0]);
+  close(listeners[1]);
+  close(neuron[0]);
+  close(neuron[1]);
+}
+
 /* More watches than the 64-entry ring holds are armed without an error, and
  * completed watch slots are reused. */
 static void test_watch_slots(void)
@@ -994,6 +1132,12 @@ static void test_cousin_progress(void)
 int main(void)
 {
   test_watch_slots();
+  test_mesh_first_pairing();
+  test_mesh_retry(MESH_SILENT);
+  test_mesh_retry(MESH_CLOSED);
+  test_mesh_retry(MESH_WRONG_REPLY);
+  test_mesh_retry(MESH_WRONG_ROUND);
+  test_mesh_retry(MESH_DIAL_TIMEOUT);
   test_neuron_stream();
   test_disconnected_frames_follow_replay();
   test_lost_stream_without_listener_is_an_error();
