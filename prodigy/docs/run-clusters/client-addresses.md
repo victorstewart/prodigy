@@ -113,8 +113,11 @@ holds:
 - The fleet lists it as serving. A joining or draining cluster does not.
 - A machine of it can announce over BGP.
 - An application answers here at a shared address.
-- All of those applications are healthy, those that other clusters serve are
-  here too, and no cluster in reach still holds writes for this one.
+- All of those applications are healthy and each store they use has a serving
+  majority in every shard group that may hold data. The applications that
+  other clusters serve are here too, and no cluster in reach still holds
+  writes for this one. A loss of a store majority for less than 15 seconds
+  moves no clients.
 
 When the last condition fails, the cluster leaves clients to another one, but
 only if that one is in reach, ready and announcing. Otherwise it serves with

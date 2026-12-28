@@ -331,6 +331,147 @@ static void recovers(void)
   f.machine.neuron.fslot = -1;
 }
 
+static void stores(void)
+{
+  Fixture f;
+  f.links.tag = 1;
+  f.links.setRoster(2);
+  f.links.connected[2] = true;
+  f.deploy();
+  f.brain.nBrains = 3;
+  const Vector<std::pair<uint8_t, ProdigyFleetClientReport>> peer = {{2, peerReport(true, true, true)}};
+  ProdigyFleetClientControl& control = f.brain.fleetClients.control;
+  auto serving = [&] { return control.advertises() && control.reason() == ProdigyFleetClientReason::ready; };
+  auto withdrew = [&] {
+    ProdigyFleetStatus status = {};
+    f.brain.fleetClients.fillStatus(status);
+    return !control.advertises() && status.sharedReason.equals(
+        "a store that an application at a shared address uses has lost the majority of a shard group"_ctv);
+  };
+
+  constexpr uint16_t storeID = Fixture::applicationID + 1;
+  f.deployment.plan.subscriptions.emplace_back(MeshServices::generateStatefulService(storeID, MeshStatefulRole::clients),
+      ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+  ApplicationDeployment store;
+  store.plan.config.applicationID = storeID;
+  store.plan.config.versionID = 1;
+  store.plan.isStateful = true;
+  store.state = DeploymentState::deploying;
+  store.nShardGroups = 1;
+  f.brain.deploymentsByApp[storeID] = &store;
+  Machine machines[3] = {};
+  ContainerView members[3] = {};
+  auto connect = [&](Machine& machine, uint16_t slot) {
+    machine.fragment = slot;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.neuron.connected = machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = slot;
+    f.brain.machines.insert(&machine);
+  };
+  connect(f.machine, 1);
+  for (uint16_t i = 0; i < 3; ++i)
+  {
+    machines[i].uuid = 12 + i;
+    connect(machines[i], 2 + i);
+    ContainerView& member = members[i];
+    member.uuid = 22 + i;
+    member.deploymentID = store.plan.config.deploymentID();
+    member.shardGroup = 0;
+    member.isStateful = true;
+    member.machine = &machines[i];
+    member.state = ContainerState::scheduled;
+    store.containers.insert(&member);
+  }
+
+  f.run(16000); // Settle before the other cluster announces.
+  f.run(20000, peer);
+  expect(serving(), "a_first_rollout_has_no_store_data_to_lose");
+  store.state = DeploymentState::running;
+  for (ContainerView& member : members)
+  {
+    member.state = ContainerState::healthy;
+    member.runtimeReady = true;
+  }
+  members[0].processLost = true;
+  f.run(20000, peer);
+  expect(serving(), "a_store_with_two_of_three_members_keeps_serving");
+  machines[1].state = MachineState::updatingOS;
+  f.run(20000, peer);
+  expect(serving(), "a_store_machine_draining_for_an_os_update_still_serves");
+  machines[1].state = MachineState::healthy;
+
+  // No other machine can be heard. The lone Brain cannot distinguish
+  // their loss from a break in its own network.
+  f.brain.nBrains = 1;
+  for (Machine& machine : machines)
+  {
+    machine.neuron.connected = false;
+    machine.state = MachineState::hardwareFailure;
+  }
+  f.machine.neuron.connected = false;
+  f.run(20000, peer);
+  expect(serving(), "a_lone_brain_cut_off_from_its_machines_does_not_give_up_the_store");
+  f.brain.nBrains = 3;
+  f.machine.neuron.connected = true;
+  for (Machine& machine : machines)
+  {
+    machine.neuron.connected = true;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+  }
+  machines[1].runtimeReady = false;
+  f.run(20000, peer);
+  expect(withdrew() && f.links.last.applications.size() == 1 && f.links.last.applications[0].healthy,
+         "losing_a_second_store_machine_withdraws_without_changing_frontend_health");
+
+  machines[1].runtimeReady = true;
+  members[0].processLost = false;
+  f.run(120000, peer);
+  expect(serving(), "a_restored_store_serves_again_before_the_master_changes");
+
+  // Before recounting, the recovered members prove group zero exists.
+  // Only the durable growth record tells the new master about group one.
+  store.nShardGroups = 0;
+  f.brain.shardGrowthRuntimeState.push_back(ProdigyShardGrowth {store.plan.config.deploymentID(), 1});
+  auto takeover = [&] {
+    ++f.brain.masterAuthorityEpoch;
+    f.brain.recoveringPersistedNeuronInventory = true;
+    f.brain.persistedMachineInventoryUploaded.clear();
+    f.brain.persistedMachineInventoryUploaded.insert(f.machine.uuid);
+    f.brain.persistedMachineInventoryUploaded.insert(machines[0].uuid);
+    f.run(1000);
+    ProdigyFleetAnnouncing announcing = {};
+    announcing.sharedPrefixes.push_back(f.shared()->subnet);
+    f.brain.fleetClients.machineAnnounces(f.machine.uuid, std::move(announcing));
+  };
+  takeover();
+  f.run(19000, peer);
+  expect(control.advertises() && !control.decided(), "a_new_master_waits_for_the_store_despite_a_healthy_frontend");
+  f.brain.persistedMachineInventoryUploaded.insert(machines[1].uuid);
+  f.run(1000, peer);
+  expect(serving(), "a_store_reporting_after_twenty_seconds_keeps_the_clients_here");
+  f.run(30000, peer);
+  expect(serving(), "a_group_still_being_added_needs_no_majority_before_the_recount");
+
+  f.brain.shardGrowthRuntimeState.clear();
+  takeover();
+  f.run(44000, peer);
+  expect(serving(), "the_store_grace_starts_after_the_new_masters_inventory_wait");
+  f.run(1000, peer);
+  expect(withdrew(), "the_former_masters_healthy_store_members_do_not_count_until_they_report");
+
+  f.brain.recoveringPersistedNeuronInventory = false;
+  f.brain.deploymentsByApp.erase(storeID);
+  store.containers.clear();
+  for (Machine *machine : f.brain.machines)
+  {
+    machine->neuron.connected = false;
+    machine->neuron.fslot = -1;
+  }
+  f.brain.machines.clear();
+}
+
 static void records(void)
 {
   Fixture f;
@@ -655,6 +796,7 @@ int main(void)
   machinesReport();
   peersCount();
   recovers();
+  stores();
   records();
   leaving();
   certificates();

@@ -318,13 +318,15 @@ inline bool BrainFleetClients::knowsEnough(int64_t nowMs)
   // At once only if the list has no gap at all.
   return brain.copiesLackedAtPromotion.empty() && announcesShared() &&
          std::all_of(applications.begin(), applications.end(), [](const ProdigyFleetClientLocalApplication& application) {
-           return !application.shared || application.healthy;
+           return !application.shared || (application.healthy && application.storesServe);
          });
 }
 
 inline void BrainFleetClients::collectApplications(void)
 {
   applications.clear();
+  // A lone Brain that lost its own network cannot judge the stores.
+  const bool cutOff = brain.loneBrainMayBeCutOff();
   for (const auto& [applicationID, head] : brain.deploymentsByApp)
   {
     if (head == nullptr) continue;
@@ -337,6 +339,18 @@ inline void BrainFleetClients::collectApplications(void)
     {
       if (!usesSharedAddress(deployment->plan)) continue;
       application.shared = true;
+      if (!cutOff && application.storesServe)
+      {
+        for (const Subscription& subscription : deployment->plan.subscriptions)
+        {
+          const auto store = brain.deploymentsByApp.find(uint16_t(subscription.service >> 48));
+          if (store == brain.deploymentsByApp.end() || !store->second || !store->second->plan.isStateful) continue;
+          application.storesServe = store->second->statefulGroupsServe([this](const ContainerView *member) {
+            return answersHere(member) && Brain::relocationMachineServes(member->machine, true);
+          });
+          if (!application.storesServe) break;
+        }
+      }
       for (const Wormhole& wormhole : deployment->plan.wormholes)
       {
         const Wormhole::QuicCidKeyState& state = wormhole.quicCidKeyState;
