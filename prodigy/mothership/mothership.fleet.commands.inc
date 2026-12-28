@@ -187,7 +187,6 @@
     const ProdigyFleetCluster *current = record.roster.findUUID(cluster.clusterUUID);
     basics_log("%s success=1 cluster=%s tag=%u state=%s rosterGeneration=%llu clustersNotTold=%u\n", operation, name.c_str(), unsigned(cluster.tag),
                current ? prodigyFleetClusterStateName(current->state) : "removed", (unsigned long long)record.roster.generation, waiting);
-    warnFleetKeyNotCopied();
   }
 
   void runCreateFleet(int argc, char *argv[])
