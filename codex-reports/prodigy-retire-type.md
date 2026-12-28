@@ -137,6 +137,42 @@ The final replication program exited 0 with three Neuron wormhole checks skipped
 SKIP: neuron wormhole checks refused (running in the host network namespace); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them
 ```
 
+### Follow-up on the skipped checks
+
+On Prodigy `d89df4f6`, the dedicated runner completed the checks skipped by the general replication program. The Mac's pinned Apple guest ran Linux 7.1.3-appledev on aarch64, Clang 22.1.6, six CPUs and 24 GiB. The outer runner verified a separate network and mount namespace, mounted a private BPF filesystem and entered a PID namespace and delegated scope. The repository runner then created its own private namespaces and test interface. The two allocator symbols shared an address.
+
+```text
+$ cmake -S "$src/prodigy/dev" -B "$build" -GNinja -DPRODIGY_DEV_BASICS_SOURCE_MODE=LOCAL -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$top/lb" -DPROJECT_ENABLE_TESTS=ON -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DDEPOS_ROOT="$DEPOS_ROOT" -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$top/release" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+-- Configuring done (48.9s)
+$ ninja -C "$build" -j6 -k0 prodigy_brain_replication_credentials_unit
+build rc=0
+$ PRODIGY_DEV_ALLOW_BPF_ATTACH=1 bash "$src/prodigy/dev/tests/prodigy_brain_neuron_wormholes_isolated_unit.sh" "$build/prodigy_brain_replication_credentials_unit"
+NEURON_WORMHOLES_RESULT passed=76 failed=0
+exit=0
+```
+
+### Retirement regression controls
+
+I used two independent scratch reversals on `d89df4f6`, retaining the tip tests and the enum names needed to compile those tests. The first undoes the admission changes in `a844d744` and the second the rental-search change in `d377298b`, both from 2026-12-27. Both selectors passed on the fixed branch in the original run above.
+
+```text
+$ ninja -C "$build" -j6 prodigy_mothership_pricing_unit
+exit=0
+$ PRODIGY_TEST_ONLY=list-machine-purchases bash "$src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$build/prodigy_mothership_pricing_unit"
+FAIL: retirement_step_names_one_worker
+FAIL: retirement_step_names_one_worker
+SUMMARY: failed=2
+exit=1
+$ ninja -C "$build" -j6 prodigy_deployments_unit
+exit=0
+$ PRODIGY_TEST_ONLY=retire-placement bash "$src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$build/prodigy_deployments_unit"
+FAIL: retire_proves_one_unavoidable_rental_without_enumerating_equivalent_hosts
+retire_placement passed=107 failed=1
+exit=1
+```
+
+The first result covers request validation for both drain and remove. It does not simulate a cancellation during admission. The requested million-run topic fuzzing step was declined and did not run.
+
 ## Second reading
 
 The independent review found a gap between checking and sending a drain or removal in 4b92575a (2026-12-27). a844d744 routes these through the master with a conditional check of the retiring worker, reusing the existing drain and membership owners. It also permits a rented worker capacity check. Execution remains blocked for rented targets and a type containing a Brain still fails the check for lack of a safe replacement sequence.
