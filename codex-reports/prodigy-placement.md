@@ -32,7 +32,7 @@ Whitespace check exited 0. Coverage includes admission, deployment, single-type 
 
 The plan's digest is part of a version reservation (`reserveDeploymentVersionID`). A deployment ID binds a retained plan, image and storage identity (`deploymentIDAdmissionAllowed`). The separate committed placement policy is an immutable UUID eligibility list for a specific stateless successor. None provides a mutable, replicated type policy for an existing release. Silently replacing a plan under the same ID would invalidate recovery evidence. Recommend a separately versioned, acknowledged policy change bound to an existing deployment and its release digest. Pending that decision, there is no general live update. Release comparison normalizes resource floors and version metadata but cannot prove equivalence across arbitrary runtime plan rewrites.
 
-No unrelated defects identified. No deployment plan files changed.
+The unrelated timestamp race in prodigy_deployments_unit.cpp is covered below. No deployment plan files changed.
 
 ## Linux verification
 
@@ -144,3 +144,5 @@ An independent review found three issues.
 - Pre-existing since 9084b8f5 (2026-12-26), drain callbacks could invalidate the next view or consume a wait before it was set. Fixed in 1bd31498 by recording identities before callbacks, checking lifetime and membership and setting the wait before the call. Added a synchronous callback regression.
 
 Repeated the three local checks above on 1bd31498 with the same output and exit 0.
+
+An independent review of the Linux corrections matched all three source blobs, checked the earlier release normalization and flagged the outdated statement that no unrelated defects were found. Corrected that statement to include the log race.
