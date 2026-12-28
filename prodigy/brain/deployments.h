@@ -23809,9 +23809,10 @@ public:
     struct Eligibility {
       bool ready = false;
       const ContainerView *requiredSource = nullptr;
+      std::optional<ProdigyMachineTypeRanks> ranks;
     };
     bytell_hash_map<const ApplicationDeployment *, Eligibility> settled;
-    auto movesNow = [&](ApplicationDeployment *owner) {
+    auto movesNow = [&](ApplicationDeployment *owner) -> Eligibility& {
       auto [it, inserted] = settled.emplace(owner, Eligibility{});
       if (inserted)
       {
@@ -23832,6 +23833,10 @@ public:
       machines.push_back(machine);
     }
     std::sort(machines.begin(), machines.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
+    // Pricing probes only ask whether the proposed shape makes room. Order
+    // real destinations by the displaced store's policy when choosing a move.
+    const bool rankTypes = !rented && std::any_of(machines.begin(), machines.end(),
+        [&](const Machine *machine) { return !machine->slug.equals(machines.front()->slug); });
     Vector<RoomHost> hosts;
     for (Machine *machine : machines) hosts.push_back({machine, nullptr});
     for (uint32_t index = 0; index < rented; ++index) hosts.push_back({nullptr, shape});
@@ -23900,7 +23905,11 @@ public:
       Vector<RoomHost *> destinations;
       for (RoomHost& host : hosts)
         if (&host != &*blocked && roomForStep(host, next)) destinations.push_back(&host);
-      std::stable_sort(destinations.begin(), destinations.end(), [](auto a, auto b) { return roomShare(*a) > roomShare(*b); });
+      auto moreRoom = [](const RoomHost *a, const RoomHost *b) {
+        const double left = roomShare(*a), right = roomShare(*b);
+        return left != right ? left > right : a < b; // hosts are in UUID order
+      };
+      if (!rankTypes) std::sort(destinations.begin(), destinations.end(), moreRoom);
 
       RoomMove best = {};
       RoomHost *bestHost = nullptr;
@@ -23910,8 +23919,17 @@ public:
         const auto found = thisBrain->deployments.find(id);
         if (found == thisBrain->deployments.end() || !found->second) continue;
         ApplicationDeployment *owner = found->second;
-        const auto eligibility = movesNow(owner);
+        auto& eligibility = movesNow(owner);
         if (!eligibility.ready) continue;
+        if (rankTypes)
+        {
+          if (!eligibility.ranks) eligibility.ranks.emplace(owner, owner == this ? &next : nullptr);
+          std::sort(destinations.begin(), destinations.end(), [&](auto *a, auto *b) {
+            if (eligibility.ranks->before(a->machine, b->machine)) return true;
+            if (eligibility.ranks->before(b->machine, a->machine)) return false;
+            return moreRoom(a, b);
+          });
+        }
         for (ContainerView *member : indexed)
         {
           if (!member || member->machine != blocked->machine || !owner->containers.contains(member) || moved.contains(member)) continue;
@@ -23920,14 +23938,15 @@ public:
           if (((!lasts || owner != this) && memberMarkedWithin(owner->membersMovedForRoom, member->uuid, nowMs,
                   lasts ? refusedMoveIntervalMs : coreMoveIntervalMs)) || !thisBrain->memberMayRelocate(owner, member)) continue;
           size_t tried = 0;
+          Machine *firstFit = nullptr;
           for (RoomHost *host : destinations)
           {
-            if (tried == widest) break;
+            if (tried == widest || (firstFit && eligibility.ranks->before(firstFit, host->machine))) break;
             if (std::any_of(owner->roomMovesRefused.begin(), owner->roomMovesRefused.end(), [&](const RoomAttempt& mark) {
                   return mark.source == member->uuid && (!mark.destination || (host->machine && mark.destination == host->machine->uuid));
                 })) continue;
             if (!takes(*host, owner, member)) continue;
-            ++tried;
+            if (!rankTypes) ++tried;
             RoomHost from = *blocked, to = *host;
             shift(from, owner, -1);
             shift(to, owner, 1);
@@ -23935,7 +23954,12 @@ public:
             const bool relieved = roomForStep(from, next);
             const double share = std::min(roomShare(from), roomShare(to));
             if (lasts && relieved && share < least) continue;
-            // The best balance; among equals the copy that is quickest to seed.
+            if (rankTypes)
+            {
+              firstFit = host->machine;
+              ++tried;
+            }
+            // Among equally ranked destinations, balance first, then seed size.
             const std::tuple score {relieved, int64_t(share * 16), -int64_t(member->runtime_storageMB) - member->runtime_memoryMB};
             if (bestHost && score <= bestScore) continue;
             best = {owner, member, host->machine};

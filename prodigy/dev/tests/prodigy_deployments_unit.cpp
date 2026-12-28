@@ -6837,6 +6837,32 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    // Only the neighbour may move. Its destination order belongs to its
+    // own plan, even when another store asked for room.
+    Crowd f(suite, 1);
+    f.deployment.plan.moveConstructively = false;
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    auto picks = [&](Machine& expected) {
+      ApplicationDeployment::RoomMove move = {};
+      return f.deployment.planRoom(next, move) == ApplicationDeployment::RoomVerdict::moves &&
+          move.owner == &f.others[0] && move.destination == &expected;
+    };
+    suite.expect(f.ready && picks(f.machines[3]), "room_move_preserves_single_type_order");
+    f.machines[4].slug = "type-b"_ctv;
+    MachineConfig type = {};
+    type.slug = f.machines[4].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(type.slug, type);
+    f.deployment.plan.machineTypes.preferred.push_back(f.machines[3].slug);
+    f.others[0].plan.machineTypes.preferred.push_back(type.slug);
+    suite.expect(picks(f.machines[4]), "room_move_uses_the_displaced_stores_preferred_type");
+    f.machines[4].memoryMB_available = 0;
+    suite.expect(picks(f.machines[3]), "room_move_falls_back_when_the_preferred_type_is_full");
+  }
+
+  {
     // Aborting a seed leaves the same healthy source in its original place.
     Crowd f(suite, 1);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory, 3600));
