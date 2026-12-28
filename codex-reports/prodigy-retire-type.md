@@ -134,3 +134,5 @@ PASS: retire_wait_for_replacements_is_bounded
 The independent review found a gap between checking and sending a drain or removal in 4b92575a (2026-12-27). a844d744 routes these through the master with a conditional check of the retiring worker, reusing the existing drain and membership owners. It also permits a rented worker capacity check. Execution remains blocked for rented targets and a type containing a Brain still fails the check for lack of a safe replacement sequence.
 
 The search in 23eb7c52 (2026-12-27) could spend its entire budget enumerating interchangeable free hosts. d377298b proves a lower bound for one unavoidable rental and includes a twelve-member regression. More complex cases can still be inconclusive. Repeated the documentation and gate commands above with identical output. `git diff --check 32186daf HEAD` exited 0.
+
+An independent review of the Linux follow-up matched the restored-master test to its built source hash, checked focused and complete replication results and confirmed the simulated boundaries in the report. No further changes requested.
