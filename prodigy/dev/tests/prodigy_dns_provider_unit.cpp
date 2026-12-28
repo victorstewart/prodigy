@@ -4,7 +4,10 @@
 #include <prodigy/dns.providers.h>
 
 #include <cstdio>
+#include <initializer_list>
+#include <string>
 #include <string_view>
+#include <type_traits>
 
 class TestSuite
 {
@@ -83,7 +86,14 @@ protected:
    {
       CapturedRequest captured = {};
       captured.method = method;
-      captured.url = target.path;
+      captured.url.snprintf<"{}://{}{}"_ctv>(target.scheme, target.authority, target.path);
+      bool first = true;
+      for (const auto& part : target.query)
+      {
+         captured.url.append(first ? '?' : '&');
+         captured.url.snprintf_add<"{}={}"_ctv>(part.name, part.value);
+         first = false;
+      }
       captured.body = requestBody ? *requestBody : String();
       const uint64_t index = requests.size();
       requests.push_back(captured);
@@ -111,6 +121,8 @@ enum class Op
 {
    upsert,
    remove,
+   addValue,
+   removeValues,
    presentTXT,
    cleanupTXT
 };
@@ -125,6 +137,10 @@ static bool run(Provider& provider, Op op, const ProdigyDNSRecordBinding& record
             return provider.upsert(coro, record, credential, failure);
          case Op::remove:
             return provider.remove(coro, record, credential, failure);
+         case Op::addValue:
+            return provider.addValue(coro, record, credential, failure);
+         case Op::removeValues:
+            return provider.removeValues(coro, record, credential, failure);
          case Op::presentTXT:
             return provider.presentTXT(coro, record, credential, failure);
          case Op::cleanupTXT:
@@ -406,6 +422,141 @@ static void testUpsertTTL(TestSuite& suite)
                 "dns_provider_cloudflare_proxied_ttl_is_not_rewritten");
 }
 
+// Keep the wire examples independent of the providers' serializers. The two
+// row APIs address a single id, while the other three replace a whole set.
+template <class Provider>
+static void testValues(TestSuite& suite, const char *name, const char *zone)
+{
+   using Method = MultiCurlClient::Method;
+   using Values = std::initializer_list<const char *>;
+   constexpr bool cloudflare = std::is_same_v<Provider, RecordingHTTPProvider<CloudflareDNSProvider>>;
+   constexpr bool vultr = std::is_same_v<Provider, RecordingHTTPProvider<VultrDNSProvider>>;
+   constexpr bool azure = std::is_same_v<Provider, RecordingHTTPProvider<AzureDNSProvider>>;
+   constexpr bool aws = std::is_same_v<Provider, RecordingRoute53Provider>;
+   constexpr bool rows = cloudflare || vultr;
+
+   ApiCredential credential = {};
+   if constexpr (aws) credential.material = "fixture:fixture"_ctv;
+   else credential.material = "fixture"_ctv;
+   credential.metadata["project"_ctv] = "proj"_ctv;
+   credential.metadata["subscriptionID"_ctv] = "sub"_ctv;
+   credential.metadata["resourceGroup"_ctv] = "group"_ctv;
+   const std::string base = cloudflare ? "/client/v4/zones/zone-123/dns_records" :
+      vultr ? "/v2/domains/example.com/records" :
+      azure ? "/subscriptions/sub/resourceGroups/group/providers/Microsoft.Network/dnsZones/example.com/" :
+      aws ? "/2013-04-01/hostedzone/Z123/rrset" : "/dns/v1/projects/proj/managedZones/prod-zone/";
+   auto exact = [](const String& text, const std::string& expected) {
+      return std::string_view(reinterpret_cast<const char *>(text.data()), size_t(text.size())) == expected;
+   };
+   auto exercise = [&](const char *label, const std::string& type, Op op, Values wanted, Values live, Values remaining, int ttl = 60) {
+      const bool txt = type == "TXT";
+      const std::string relative = txt ? "_acme-challenge.api" : "api";
+      const std::string domain = relative + ".example.com";
+      const std::string fqdn = domain + ".";
+      const std::string resource = azure ? base + type + "/" + relative + "?api-version=2018-05-01" : base;
+      const std::string lookup = cloudflare ? base + "?type=" + type + "&name=" + domain :
+         vultr ? base + "?per_page=500" : azure ? resource :
+         aws ? base + "?name=" + fqdn + "&type=" + type + "&maxitems=1" : base + "rrsets?name=" + fqdn + "&type=" + type;
+      const std::string field = cloudflare ? "content" : "data";
+      auto row = [&](const std::string& value, int seconds) {
+         return "{\"type\":\"" + type + "\",\"name\":\"" + (cloudflare ? domain : relative) + "\",\"" + field +
+                "\":\"" + value + "\",\"ttl\":" + std::to_string(seconds) + "}";
+      };
+      auto recordSet = [&](Values values, int seconds) {
+         std::string entries;
+         int id = 0;
+         for (std::string value : values)
+         {
+            if (!aws && !entries.empty()) entries += ",";
+            if (rows)
+               entries += "{\"id\":\"rec-" + std::to_string(++id) + "\"," + row(value, seconds).substr(1);
+            else if (aws)
+               entries += "<ResourceRecord><Value>" + (txt ? "&quot;" + value + "&quot;" : value) + "</Value></ResourceRecord>";
+            else if (azure)
+               entries += txt ? "{\"value\":[\"" + value + "\"]}" :
+                  (type == "A" ? "{\"ipv4Address\":\"" : "{\"ipv6Address\":\"") + value + "\"}";
+            else
+               entries += txt ? "\"\\\"" + value + "\\\"\"" : "\"" + value + "\"";
+         }
+         const std::string duration = std::to_string(seconds);
+         if (rows) return (cloudflare ? "{\"success\":true,\"result\":[" : "{\"records\":[") + entries + "]}";
+         if (aws) return "<ResourceRecordSet><Name>" + fqdn + "</Name><Type>" + type + "</Type><TTL>" + duration +
+                          "</TTL><ResourceRecords>" + entries + "</ResourceRecords></ResourceRecordSet>";
+         if (azure) return "{\"properties\":{\"TTL\":" + duration + ",\"" + type + "Records\":[" + entries + "]}}";
+         return "{\"name\":\"" + fqdn + "\",\"type\":\"" + type + "\",\"ttl\":" + duration + ",\"rrdatas\":[" + entries + "]}";
+      };
+
+      auto record = txtRecord(name, zone);
+      record.name = String(fqdn.c_str());
+      record.type = String(type.c_str());
+      record.values.clear();
+      for (const char *value : wanted) record.values.emplace_back().assign(value);
+      Provider provider = {};
+      const std::string old = recordSet(live, ttl);
+      const std::string list = rows || azure ? old : aws ? "<ResourceRecordSets>" + old + "</ResourceRecordSets>" :
+         "{\"rrsets\":[" + old + "]}";
+      provider.responses.emplace_back().assign(list.c_str());
+      for (size_t i = 0; i < wanted.size(); ++i)
+         provider.responses.emplace_back().assign(aws ? "<ok/>" : "{\"success\":true}");
+      String failure;
+      bool ok = run(provider, op, record, credential, failure);
+      const auto& requests = provider.requests;
+      const std::string origin = requests.empty() ? std::string() : [&] {
+         const String& url = requests.front().url;
+         std::string full(reinterpret_cast<const char *>(url.data()), url.size());
+         return full.substr(0, full.find('/', sizeof("https://") - 1));
+      }();
+      auto matches = [&](size_t index, Method method, const std::string& url, const std::string& body) {
+         return index < requests.size() && requests[index].method == method &&
+                exact(requests[index].url, origin + url) && exact(requests[index].body, body);
+      };
+      ok &= matches(0, Method::get, lookup, "");
+      // Empty expected output denotes a read-only operation in these examples.
+      if (!remaining.size()) ok &= requests.size() == 1;
+      else if (rows && (op == Op::removeValues || op == Op::cleanupTXT))
+      {
+         // In these responses the first row is the sibling that must stay.
+         const bool two = live.size() == 3;
+         auto erased = [&](size_t index, const char *suffix) { return matches(index, Method::delete_, base + suffix, ""); };
+         ok &= two ? requests.size() == 3 && ((erased(1, "/rec-2") && erased(2, "/rec-3")) ||
+                                             (erased(1, "/rec-3") && erased(2, "/rec-2"))) :
+                     requests.size() == 2 && erased(1, "/rec-2");
+      }
+      else
+      {
+         ok &= requests.size() == 2;
+         const std::string updated = recordSet(remaining, 60);
+         if (rows && ttl != 60)
+            ok &= matches(1, Method::patch, base + "/rec-2", vultr ? "{\"ttl\":60}" : row(*wanted.begin(), 60));
+         else if (rows)
+            ok &= matches(1, Method::post, base, row(*wanted.begin(), 60));
+         else if (azure)
+            ok &= matches(1, Method::put, resource, updated);
+         else if (aws)
+            ok &= matches(1, Method::post, base,
+                          "<ChangeResourceRecordSetsRequest xmlns=\"" + origin + "/doc/2013-04-01/\">"
+                          "<ChangeBatch><Changes><Change><Action>UPSERT</Action>" + updated +
+                          "</Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>");
+         else
+            ok &= matches(1, Method::post, base + "changes", "{\"deletions\":[" + old + "],\"additions\":[" + updated + "]}");
+      }
+      suite.expect(ok, (std::string("dns_provider_") + name + "_" + label).c_str());
+   };
+
+   constexpr auto a = "2001:db8::1", b = "2001:db8::2", c = "2001:db8::3", expanded = "2001:0DB8:0:0:0:0:0:2";
+   exercise("second_aaaa_keeps_first", "AAAA", Op::addValue, {b}, {a}, {a, b});
+   exercise("remove_aaaa_keeps_sibling", "AAAA", Op::removeValues, {b}, {a, expanded}, {a});
+   exercise("remove_multiple_aaaa", "AAAA", Op::removeValues, {b, c}, {a, b, c}, {a});
+   exercise("batch_ignores_missing", "AAAA", Op::removeValues, {c, b}, {a, b}, {a});
+   exercise("remove_missing_succeeds", "AAAA", Op::removeValues, {c}, {a, b}, {});
+   exercise("equivalent_aaaa_is_present", "AAAA", Op::addValue, {b}, {a, expanded}, {});
+   exercise("correct_own_ttl", "AAAA", Op::addValue, {b}, {a, b}, {a, b}, 300);
+   exercise("second_a_keeps_first", "A", Op::addValue, {"192.0.2.2"}, {"192.0.2.1"}, {"192.0.2.1", "192.0.2.2"});
+   exercise("txt_present_bytes", "TXT", Op::presentTXT, {"token-1"}, {"other"}, {"other", "token-1"});
+   exercise("txt_cleanup_bytes", "TXT", Op::cleanupTXT, {"token-1"}, {"other", "token-1"}, {"other"});
+   exercise("txt_existing_ttl_unchanged", "TXT", Op::presentTXT, {"token-1"}, {"token-1"}, {}, 300);
+}
+
 int main(void)
 {
    TestSuite suite;
@@ -415,5 +566,10 @@ int main(void)
    testZoneAndBearerChecks(suite);
    testVultrReadsEveryPage(suite);
    testUpsertTTL(suite);
+   testValues<RecordingHTTPProvider<CloudflareDNSProvider>>(suite, "cloudflare", "zone-123");
+   testValues<RecordingHTTPProvider<VultrDNSProvider>>(suite, "vultr-dns", "example.com");
+   testValues<RecordingHTTPProvider<AzureDNSProvider>>(suite, "azure-dns", "example.com");
+   testValues<RecordingHTTPProvider<GcpCloudDNSProvider>>(suite, "gcp-cloud-dns", "prod-zone");
+   testValues<RecordingRoute53Provider>(suite, "route53", "/hostedzone/Z123");
    return suite.failed == 0 ? 0 : 1;
 }

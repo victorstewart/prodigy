@@ -149,6 +149,25 @@ public:
   // This stream's Neuron runs the Brain's own bundle, so it answers
   // machineLoad and applicationMetrics.
   bool answersMonitoring = false;
+
+  // Delivery can make a clock look slow. Keep the least delayed report
+  // in each minute, including negative offsets for a clock that runs behind.
+  int64_t clockAheadMs = 0, previousClockAheadMs = 0;
+  int64_t clockMinuteStartMs = 0, lastClockSampleMs = -1;
+
+  void observeClock(int64_t aheadMs, int64_t nowMs)
+  {
+    const int64_t elapsed = nowMs - clockMinuteStartMs;
+    if (lastClockSampleMs < 0 || elapsed >= 60'000)
+    {
+      previousClockAheadMs = lastClockSampleMs >= 0 && elapsed < 120'000 ? clockAheadMs : INT64_MIN;
+      clockMinuteStartMs = nowMs - nowMs % 60'000;
+      clockAheadMs = aheadMs;
+    }
+    else clockAheadMs = std::max(clockAheadMs, aheadMs);
+    lastClockSampleMs = nowMs;
+  }
+
   uint64_t transportPeerProjectionAuthorityEpoch = 0;
   uint128_t transportPeerProjectionNonce = 0;
   uint64_t transportPeerProjectionGeneration = 0;
@@ -167,6 +186,8 @@ public:
     transportCredentialLifecycleCapable = false;
     transportPeerProjectionIOGeneration = 0;
     answersMonitoring = false;
+    clockAheadMs = previousClockAheadMs = clockMinuteStartMs = 0;
+    lastClockSampleMs = -1;
     transportPeerProjectionAuthorityEpoch = 0;
     transportPeerProjectionNonce = 0;
     transportPeerProjectionGeneration = 0;

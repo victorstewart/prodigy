@@ -2024,6 +2024,11 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
   {
     response.failure.assign("usage invalid"_ctv);
   }
+  else if (request.subnet.usage == ExternalSubnetUsage::fleetOwn || prodigyFleetOwnPrefixUUID(request.subnet.uuid) ||
+           request.subnet.name.equals("fleet-own-ipv6"_ctv))
+  {
+    response.failure.assign("the cluster client prefix follows from the fleet roster"_ctv);
+  }
   else if (request.subnet.usage == ExternalSubnetUsage::fleetShared || prodigyFleetSharedPrefixUUID(request.subnet.uuid))
   {
     response.failure.assign("the shared prefixes of a fleet follow from its roster and are not registered"_ctv);
@@ -2204,7 +2209,7 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
 
       for (const DistributableExternalSubnet& existing : brainConfig.distributableExternalSubnets)
       {
-        if (response.failure.empty() == false || existing.name.equals(request.subnet.name))
+        if (!response.failure.empty() || existing.name.equals(request.subnet.name) || existing.usage == ExternalSubnetUsage::fleetOwn)
         {
           continue;
         }
@@ -2403,6 +2408,10 @@ inline void Brain::handleUnregisterRoutableSubnet(Mothership *stream, uint8_t *a
       replyToRoutableSubnetUnregistration(std::move(reply), std::move(response), masterAuthorityEpoch,
                                           masterAuthorityRuntimeState.generation);
       return;
+    }
+    else if (match->usage == ExternalSubnetUsage::fleetOwn)
+    {
+      response.failure.assign("the cluster client prefix follows from the fleet roster"_ctv);
     }
     else if (match->usage == ExternalSubnetUsage::fleetShared && fleetClients.control.inFleet())
     {

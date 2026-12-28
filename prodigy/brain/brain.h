@@ -14,6 +14,7 @@
 #include <macros/time.h>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <string>
@@ -63,6 +64,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/machine.hardware.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/fleet.applications.h>
+#include <prodigy/fleet.release.h>
 #include <prodigy/routable.address.helpers.h>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/brain/timing.knobs.h>
@@ -73,6 +75,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
 #include <prodigy/brain/mothership.management.runtime.h>
+#include <prodigy/brain/fleet.issues.h>
 #include <prodigy/brain/fleet.state.h>
 #include <prodigy/brain/fleet.wake.h>
 #include <prodigy/operator.monitoring.h>
@@ -2055,6 +2058,19 @@ public:
 
   IPPrefix fleetReservedSubnet(void) const override { return fleet.control.reservedSubnet(); }
 
+  bool admitsUnprefixedWormhole(const Wormhole& wormhole) const
+  {
+    bool allowed = false;
+    for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
+    {
+      if (!distributableExternalSubnetContainsAddress(subnet, wormhole.externalAddress)) continue;
+      // A covering operator prefix cannot allocate a cluster address either.
+      if (subnet.usage == ExternalSubnetUsage::fleetOwn) return false;
+      if (distributableExternalSubnetAllowsWormholes(subnet)) allowed = true;
+    }
+    return allowed;
+  }
+
   // The fleet's applications (prodigy/brain/fleet.releases.brain.h). A Brain
   // that has nowhere to store them, as in the unit tests, has none.
   std::shared_ptr<ProdigyFleetBrainReleases> fleetReleases;
@@ -2066,6 +2082,7 @@ public:
   void pullFleetReleases(Mothership *stream, const String& serialized);
   // Why a plan may not be deployed by whoever sent it. Empty when it may.
   String fleetAdmissionRefusal(const DeploymentPlan& plan, const Mothership *stream) const;
+  String fleetMaterialRefusal(ProdigyFleetEntryKind kind, uint16_t applicationID, const Mothership *stream) const;
   // The clusters that share the application now, which a later release than the
   // plan's may have changed.
   DeploymentFleet currentFleet(const DeploymentPlan& plan) const override;
@@ -2845,7 +2862,8 @@ public:
   enum class PendingDNSOperationKind : uint8_t
   {
     lease,
-    challenge
+    challenge,
+    retiredFleetValues
   };
   class PendingDNSOperation
   {
@@ -5567,13 +5585,24 @@ public:
     }
   }
 
-  bool dnsRecordLeaseOperationPending(const RoutableResourceLease& lease,
-                                      ProdigyBrainDNSOperationCoordinator::Action action) const
+  using DNSAction = ProdigyBrainDNSOperationCoordinator::Action;
+
+  std::optional<DNSAction> dnsRecordLeaseAction(const RoutableResourceLease& lease) const
+  {
+    if (lease.registeredPrefixUUID != prodigyFleetOwnIPv6UUID)
+      return lease.dnsDeletePending ? DNSAction::remove : DNSAction::upsert;
+    if (lease.dnsDeletePending) return DNSAction::removeValues;
+    const auto value = fleetClients.ownValue();
+    if (value == BrainFleetClients::OwnValue::wait) return std::nullopt;
+    return value == BrainFleetClients::OwnValue::present ? DNSAction::addValue : DNSAction::removeValues;
+  }
+
+  bool dnsRecordLeaseOperationPending(const RoutableResourceLease& lease, std::optional<DNSAction> action = std::nullopt) const
   {
     for (const auto& [owner, pending] : pendingDNSOperations)
     {
       (void)owner;
-      if (pending.kind == PendingDNSOperationKind::lease && pending.action == action && pending.lease == lease)
+      if (pending.kind == PendingDNSOperationKind::lease && (!action || pending.action == *action) && pending.lease == lease)
       {
         return true;
       }
@@ -5898,8 +5927,15 @@ public:
       return true;
     }
 
-    const ProdigyFleetSharedDNS retirement =
-        lease.dnsDeletePending ? fleetClients.retirement(lease, Time::msSinceBoot()) : ProdigyFleetSharedDNS::remove;
+    const auto action = dnsRecordLeaseAction(lease);
+    if (!action)
+    {
+      if (!controlID) return true;
+      failure.assign("waiting for the fleet roster"_ctv);
+      return false;
+    }
+    const ProdigyFleetSharedDNS retirement = *action == DNSAction::remove ?
+        fleetClients.retirement(lease, Time::msSinceBoot()) : ProdigyFleetSharedDNS::remove;
     if (retirement == ProdigyFleetSharedDNS::forget)
     {
       // Other clusters keep the record. Only this cluster's claim ends.
@@ -5929,6 +5965,45 @@ public:
       return false;
     }
 
+    if (dnsRecordLeaseOperationPending(lease, action))
+    {
+      if (!controlID) return true;
+      failure.assign("DNS operation is already pending; retry the control request"_ctv);
+      return false;
+    }
+    return submitDNSLeaseOperation(lease, binding, *action, PendingDNSOperationKind::lease, controlID, failure);
+  }
+
+  // Tags of removed clusters are never reused. The application and index
+  // stay in the low bytes even if this cluster has a different tag.
+  bool removeRetiredFleetValues(const RoutableResourceLease& lease, const ProdigyFleetRoster& roster, String& failure)
+  {
+    ProdigyDNSRecordBinding binding;
+    if (!prodigyBuildDNSRecordBinding(lease, binding, &failure)) return false;
+    if (!lease.address.is6)
+    {
+      failure.assign("a cluster address must be IPv6"_ctv);
+      return false;
+    }
+    binding.values.clear();
+    IPAddress address = lease.address;
+    for (unsigned tag = 1; tag <= UINT8_MAX; ++tag)
+    {
+      if (!roster.retired(uint8_t(tag))) continue;
+      address.v6[5] = uint8_t(tag);
+      if (!ClusterMachine::renderIPAddressLiteral(address, binding.values.emplace_back()))
+      {
+        failure.assign("could not render a retired cluster address"_ctv);
+        return false;
+      }
+    }
+    return binding.values.empty() || submitDNSLeaseOperation(lease, binding, DNSAction::removeValues,
+                                                             PendingDNSOperationKind::retiredFleetValues, 0, failure);
+  }
+
+  bool submitDNSLeaseOperation(const RoutableResourceLease& lease, const ProdigyDNSRecordBinding& binding, DNSAction action,
+                               PendingDNSOperationKind kind, uint64_t controlID, String& failure)
+  {
     const ApiCredential *credential = findDNSCredential(lease.owner.applicationID, lease.dnsCredentialName);
     if (credential == nullptr)
     {
@@ -5948,18 +6023,6 @@ public:
       return false;
     }
 
-    const ProdigyBrainDNSOperationCoordinator::Action action = lease.dnsDeletePending ?
-                                                                   ProdigyBrainDNSOperationCoordinator::Action::remove :
-                                                                   ProdigyBrainDNSOperationCoordinator::Action::upsert;
-    if (dnsRecordLeaseOperationPending(lease, action))
-    {
-      if (controlID == 0)
-      {
-        return true;
-      }
-      failure.assign("DNS operation is already pending; retry the control request"_ctv);
-      return false;
-    }
     if (dnsOperations.canEnqueue() == false)
     {
       failure.assign("DNS operation queue is full; authoritative intent remains pending"_ctv);
@@ -5968,7 +6031,7 @@ public:
 
     const uint64_t owner = mintDNSOperationOwner();
     PendingDNSOperation pending;
-    pending.kind = PendingDNSOperationKind::lease;
+    pending.kind = kind;
     pending.action = action;
     pending.controlID = controlID;
     ownDNSRecordLease(pending.lease, lease);
@@ -8273,10 +8336,7 @@ public:
       }
 
       if (dnsRecordLeaseApplied(lease) ||
-          dnsRecordLeaseOperationPending(lease,
-                                         lease.dnsDeletePending ?
-                                             ProdigyBrainDNSOperationCoordinator::Action::remove :
-                                             ProdigyBrainDNSOperationCoordinator::Action::upsert))
+          dnsRecordLeaseOperationPending(lease, dnsRecordLeaseAction(lease)))
       {
         applied += dnsRecordLeaseApplied(lease) ? 1 : 0;
         continue;
@@ -27871,10 +27931,7 @@ public:
     {
       if (lease.kind == RoutableResourceLeaseKind::dnsRecord &&
           (lease.dnsDeletePending || dnsRecordLeaseApplied(lease) == false) &&
-          dnsRecordLeaseOperationPending(lease,
-                                         lease.dnsDeletePending ?
-                                             ProdigyBrainDNSOperationCoordinator::Action::remove :
-                                             ProdigyBrainDNSOperationCoordinator::Action::upsert) == false)
+          dnsRecordLeaseOperationPending(lease, dnsRecordLeaseAction(lease)) == false)
       {
         return true;
       }
@@ -28726,6 +28783,11 @@ public:
       failure.assign("this Brain is no longer the master"_ctv);
     }
 
+    if (pending.kind == PendingDNSOperationKind::retiredFleetValues)
+    {
+      if (!success) fleetClients.retiredValuesFailed(failure);
+      return;
+    }
     if (pending.kind == PendingDNSOperationKind::challenge)
     {
       AcmeDNS01ChallengeResponse response;
@@ -28825,7 +28887,10 @@ public:
     }
     if (terminalSuccess)
     {
-      if (action == ProdigyBrainDNSOperationCoordinator::Action::upsert && current->dnsDeletePending == false)
+      // The roster can change while an address is being written, even
+      // changing back while the opposite operation waits behind this one.
+      if (!current->dnsDeletePending && (action == DNSAction::upsert ||
+          (action == dnsRecordLeaseAction(*current) && !dnsRecordLeaseOperationPending(*current))))
       {
         if (dnsRecordLeaseApplied(*current) == false)
         {
@@ -28834,7 +28899,7 @@ public:
           appliedDNSRecordLeases.push_back(std::move(applied));
         }
       }
-      else if (action == ProdigyBrainDNSOperationCoordinator::Action::remove && current->dnsDeletePending)
+      else if ((action == DNSAction::remove || action == DNSAction::removeValues) && current->dnsDeletePending)
       {
         const RoutableResourceLease addressLease = dnsBindingAddressLease(*current);
         const RoutableResourceLease deleted = *current;
@@ -41414,12 +41479,22 @@ public:
       return String();
     };
     const String unknownBefore = open("Disk wear"_ctv);
+    struct Clock { int64_t aheadMs; Machine *machine; };
+    std::vector<Clock> clocks;
+    const int64_t nowMs = Time::msSinceBoot();
     bool wearUnread = false;
     std::vector<std::string> unknownWear; // machines, each with the drives that do not tell theirs
     for (Machine *machine : machines)
     {
       if (machine == nullptr || machine->uuid == 0) continue;
       const String name = operatorMachineName(*machine);
+      const NeuronView& neuron = machine->neuron;
+      if (neuron.lastClockSampleMs >= 0 && nowMs - neuron.lastClockSampleMs <= 300'000)
+      {
+        const int64_t ahead = nowMs - neuron.clockMinuteStartMs < 60'000 ?
+            std::max(neuron.clockAheadMs, neuron.previousClockAheadMs) : neuron.clockAheadMs;
+        clocks.push_back({ahead, machine});
+      }
       if (machine->state == MachineState::hardwareFailure || machine->hardwareFailureReport.size() > 0)
         add(Kind::machineHardware, 0, 0, name, machine->hardwareFailureReport.size() ? machine->hardwareFailureReport : String("Hardware failure"_ctv));
       // Subjects of their own: what comes later must still open an issue.
@@ -41451,6 +41526,34 @@ public:
         String detail = {};
         detail.snprintf<"OS update not started, trying again: {}"_ctv>(machine->osUpdateRefusal);
         add(Kind::machineUnavailable, 0, 0, name, detail);
+      }
+    }
+    if (clocks.size() >= 2)
+    {
+      std::sort(clocks.begin(), clocks.end(), [](const Clock& a, const Clock& b) { return a.aheadMs < b.aheadMs; });
+      const size_t middle = clocks.size() / 2;
+      // With just a pair, compare the faster one to the slower one without assigning blame.
+      const int64_t reference = clocks.size() == 2 ? clocks.front().aheadMs :
+          std::midpoint(clocks[(clocks.size() - 1) / 2].aheadMs, clocks[middle].aheadMs);
+      for (const Clock& clock : clocks)
+      {
+        const uint64_t difference = uint64_t(std::max(reference, clock.aheadMs)) - uint64_t(std::min(reference, clock.aheadMs));
+        if (difference <= 5'000) continue;
+        const uint64_t seconds = (difference + 500) / 1000;
+        String subject = {}, detail = {};
+        if (clocks.size() == 2)
+        {
+          subject = "Clocks"_ctv;
+          detail.snprintf<"Clock: {} and {} differ by {itoa} s. Check their times and turn on time synchronisation"_ctv>(
+              operatorMachineName(*clocks.front().machine), operatorMachineName(*clock.machine), seconds);
+        }
+        else
+        {
+          subject.snprintf<"{} clock"_ctv>(operatorMachineName(*clock.machine));
+          detail.snprintf<"Clock: {itoa} s {} the other machines. Correct its time and turn on time synchronisation"_ctv>(
+              seconds, clock.aheadMs > reference ? String("ahead of"_ctv) : String("behind"_ctv));
+        }
+        add(Kind::machineHardware, 0, 5 * 60 * 1000, subject, detail);
       }
     }
     // One issue for the cluster: its machines mostly have the same drives.
@@ -41493,6 +41596,12 @@ public:
         detail.snprintf<"{itoa} of {itoa} containers healthy"_ctv>(healthy, wanted);
         add(Kind::applicationDegraded, applicationID, 2 * 60 * 1000, name, detail);
       }
+    }
+    if (fleet.control.member())
+    {
+      ProdigyFleetStatus status = {};
+      fleet.control.status(status);
+      prodigyFleetIssues(*this, status, conditions);
     }
     Vector<FleetGrowthShortage> shortages;
     fleetGrowth->shortages(shortages);
@@ -42071,7 +42180,7 @@ public:
     std::memcpy(address.v6, config.address.data(), 16);
     for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
       if (subnet.ingressScope == RoutableIngressScope::switchboardFleet && subnet.usage != ExternalSubnetUsage::fleetShared &&
-          subnet.subnet.containsAddress(address)) return true;
+          subnet.usage != ExternalSubnetUsage::fleetOwn && subnet.subnet.containsAddress(address)) return true;
     return false;
   }
 
@@ -65003,8 +65112,7 @@ public:
         continue;
       }
       if (lease.kind == RoutableResourceLeaseKind::dnsRecord &&
-          (lease.dnsDeletePending || dnsRecordLeaseOperationPending(lease, ProdigyBrainDNSOperationCoordinator::Action::upsert) ||
-           dnsRecordLeaseOperationPending(lease, ProdigyBrainDNSOperationCoordinator::Action::remove)))
+          (lease.dnsDeletePending || dnsRecordLeaseOperationPending(lease)))
       {
         return false;
       }
@@ -69949,6 +70057,13 @@ public:
           {
             response.failure.assign("mode invalid"_ctv);
           }
+          else if (const String refusal = request.mode == prodigyTlsVaultImportAtOnce ? String() :
+                       fleetMaterialRefusal(ProdigyFleetEntryKind::authority, request.applicationID, mothership);
+                   !refusal.empty())
+          {
+            response.applicationID = request.applicationID;
+            response.failure = refusal;
+          }
           else if (tlsVaultFactoryPending(request.applicationID))
           {
             response.applicationID = request.applicationID;
@@ -70167,6 +70282,12 @@ public:
           else if (request.applicationID == 0)
           {
             response.failure.assign("applicationID required"_ctv);
+          }
+          else if (const String refusal = fleetMaterialRefusal(ProdigyFleetEntryKind::credentials, request.applicationID, mothership);
+                   !refusal.empty())
+          {
+            response.applicationID = request.applicationID;
+            response.failure = refusal;
           }
           else if (pendingApiCredentialApplications.contains(request.applicationID))
           {
@@ -71075,17 +71196,7 @@ public:
               continue;
             }
 
-            bool foundMatchingSubnet = false;
-            for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
-            {
-              if (distributableExternalSubnetContainsAddress(subnet, wormhole.externalAddress) && distributableExternalSubnetAllowsWormholes(subnet))
-              {
-                foundMatchingSubnet = true;
-                break;
-              }
-            }
-
-            if (foundMatchingSubnet == false)
+            if (!admitsUnprefixedWormhole(wormhole))
             {
               if (wormhole.externalAddress.is6)
               {
@@ -74921,6 +75032,8 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
           Message::extractArg<ArgumentNature::fixed>(args, sampleTimeMs);
+          if (neuron->machine && sampleTimeMs > 0)
+            neuron->machine->neuron.observeClock(sampleTimeMs - Time::now<TimeResolution::ms>(), Time::msSinceBoot());
 
           auto containerIt = containers.find(containerUUID);
           if (containerIt == containers.end())

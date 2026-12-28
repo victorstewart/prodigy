@@ -41,6 +41,9 @@
 #include <prodigy/neuron.hub.h>
 #include <prodigy/dev/tests/fleet_probe_store.h>
 
+#include <prodigy/quic.cid.generator.h>
+
+#include <array>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -164,6 +167,9 @@ private:
   std::map<uint128_t, ProdigyPairingFrame> peers; // that this container dials
   std::map<uint32_t, uint128_t> served;           // the front: who answered last for a group
   std::atomic<uint32_t> datagrams = 0;
+  using ConnectionID = std::array<uint8_t, QUIC_CID_LEN>;
+  std::set<ConnectionID> quicIDs;
+  uint32_t nonceCursor = 1; // only the ring thread issues IDs
 
   static const char *roleName(uint8_t role)
   {
@@ -310,8 +316,79 @@ private:
     return forward(request) + " front=" + std::to_string(cluster) + "/" + name + "\n";
   }
 
+  // The phone keeps its ID when the front gets a new key.
+  void wormholesRefresh(const Vector<Wormhole>& wormholes) override
+  {
+    for (const Wormhole& wormhole : wormholes)
+    {
+      if (!wormhole.isQuic) continue;
+      if (!wormhole.hasQuicCidKeyState || !wormhole.externalAddress.is6 || !hub->parameters.private6.network.is6)
+      {
+        say("quic missing key or IPv6 address");
+        _exit(EXIT_FAILURE);
+      }
+      sockaddr_in6 destination = {};
+      destination.sin6_family = AF_INET6;
+      destination.sin6_port = htons(wormhole.externalPort);
+      std::memcpy(&destination.sin6_addr, wormhole.externalAddress.v6, sizeof(destination.sin6_addr));
+
+      uint8_t containerID[5];
+      std::memcpy(containerID, hub->parameters.private6.network.v6 + 11, sizeof(containerID));
+      const auto& state = wormhole.quicCidKeyState;
+      uint8_t key[16];
+      wormholeQuicCidExtractKeyBytes(state.keyMaterialByIndex[state.activeKeyIndex & 1], key);
+      ProdigyQuicCidEncryptor encryptor;
+      ProdigyQuicCID cid = {};
+      if (encryptor.setKey(key))
+        cid = prodigyGenerateQuicCID(encryptor, containerID, &nonceCursor,
+                                     reinterpret_cast<const sockaddr *>(&destination));
+      ConnectionID id;
+      if (cid.id_len != id.size())
+      {
+        say("quic failed to issue connection ID");
+        _exit(EXIT_FAILURE);
+      }
+      std::memcpy(id.data(), cid.id, id.size());
+      {
+        std::lock_guard lock(mutex);
+        quicIDs.insert(id);
+      }
+      std::string text;
+      for (uint8_t byte : id)
+      {
+        constexpr char digits[] = "0123456789abcdef";
+        text += digits[byte >> 4];
+        text += digits[byte & 15];
+      }
+      say("quic front=" + name + " cid=" + text);
+    }
+  }
+
+  void serveQuic(int fd)
+  {
+    const std::string tag = std::to_string(cluster);
+    const std::string reply = "quic cluster=" + tag + " front=" + tag + "/" + name;
+    for (;;)
+    {
+      // Only the short header and the destination ID matter to this probe.
+      uint8_t header[1 + QUIC_CID_LEN];
+      sockaddr_storage source = {};
+      socklen_t length = sizeof(source);
+      const ssize_t bytes = ::recvfrom(fd, header, sizeof(header), 0, reinterpret_cast<sockaddr *>(&source), &length);
+      if (bytes != ssize_t(sizeof(header)) || header[0] != 0x40) continue;
+      ConnectionID id;
+      std::memcpy(id.data(), header + 1, id.size());
+      {
+        std::lock_guard lock(mutex);
+        if (!quicIDs.contains(id)) continue;
+      }
+      (void)::sendto(fd, reply.data(), reply.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr *>(&source), length);
+    }
+  }
+
   void serveFront(void)
   {
+    wormholesRefresh(hub->parameters.wormholes);
     std::set<std::tuple<uint16_t, int, int>> open;
     for (const Wormhole& wormhole : hub->parameters.wormholes)
     {
@@ -326,6 +403,7 @@ private:
           while (receiveLine(accepted, request) && sendAll(accepted, clientReply(request))) {}
           ::close(accepted);
         });
+      else if (wormhole.isQuic) std::thread(&FleetProbe::serveQuic, this, fd).detach();
       else std::thread(&FleetProbe::serveDatagrams, this, fd).detach();
     }
   }

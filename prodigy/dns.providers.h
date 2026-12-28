@@ -50,6 +50,28 @@ public:
     co_return co_await provider->remove(coro, record, credential, failure);
   }
 
+  ProdigyHostTask<bool> addValue(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    ProdigyDNSProvider *provider = resolve(record.provider);
+    if (provider == nullptr)
+    {
+      failure.assign("DNS provider is not configured"_ctv);
+      co_return false;
+    }
+    co_return co_await provider->addValue(coro, record, credential, failure);
+  }
+
+  ProdigyHostTask<bool> removeValues(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    ProdigyDNSProvider *provider = resolve(record.provider);
+    if (provider == nullptr)
+    {
+      failure.assign("DNS provider is not configured"_ctv);
+      co_return false;
+    }
+    co_return co_await provider->removeValues(coro, record, credential, failure);
+  }
+
   ProdigyHostTask<bool> presentTXT(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
     ProdigyDNSProvider *provider = resolve(record.provider);

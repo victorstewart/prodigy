@@ -150,9 +150,11 @@ class Cluster:
                 return index
         raise Failure(f'{self.name} reports no master')
 
-    def runs(self, application):
+    def runs(self, application, reports=None):
         """The machines that run a copy of this application."""
-        return {index for index, block in self.machine_reports().items()
+        if reports is None:
+            reports = self.machine_reports()
+        return {index for index, block in reports.items()
                 if application in re.search(r'^\s*placement .*? applications=(\S*)', block, re.M).group(1).split(',')}
 
 
@@ -232,6 +234,55 @@ class Client(threading.Thread):
         return None if digest in reached or len(doubtful) > 18 else 'it holds other writes than those that were sent'
 
 
+class Phone(threading.Thread):
+    """Keep the same socket and the home front's connection ID across every move."""
+
+    def __init__(self, home, evidence):
+        super().__init__(daemon=True)
+        logs = home.mothership('containerLogs', home.name, FRONT, 262144, timeout=30)
+        ids = re.findall(r'fleet-probe quic front=([0-9a-fA-F]+) cid=([0-9a-fA-F]{32})\b', logs)
+        if not ids:
+            raise Failure('no home front reported a QUIC connection ID')
+        name, cid = ids[-1]
+        self.request = b'\x40' + bytes.fromhex(cid) + b'read'
+        self.expected = f'quic cluster={home.tag} front={home.tag}/{name}'
+        self.log = evidence / 'phone.jsonl'
+        self.answers = []
+        self.wrong = None
+        self.stopping = threading.Event()
+        self.started = time.monotonic()
+
+    def run(self):
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as connection, self.log.open('w') as log:
+                connection.connect((CLIENTS[0], CLIENTS[1] + 1))
+                connection.settimeout(0.2)
+                while not self.stopping.is_set():
+                    started = time.monotonic()
+                    try:
+                        connection.send(self.request)
+                        reply = connection.recv(512).decode('ascii', errors='replace').strip()
+                        if reply == self.expected:
+                            self.answers.append((started, time.monotonic()))
+                        else:
+                            self.wrong = reply
+                    except OSError as error:
+                        reply = f'error {error}'
+                    elapsed = time.monotonic() - started
+                    print(json.dumps({'at': time.time(), 'seconds': round(elapsed, 4), 'reply': reply}), file=log, flush=True)
+                    self.stopping.wait(max(0, 0.2 - elapsed))
+        except OSError as error:
+            self.wrong = str(error)
+
+    def stop(self):
+        self.stopping.set()
+        self.join()
+
+    def longest_gap(self):
+        times = [self.started, *(ended for _, ended in self.answers), time.monotonic()]
+        return max(b - a for a, b in zip(times, times[1:]))
+
+
 class Fleet:
     def __init__(self, mothership):
         self.mothership, self.clusters = mothership, {}
@@ -283,6 +334,9 @@ class Qualification:
     def create(self):
         for name in CONNECTIONS:
             self.fleet.clusters[name] = Cluster(self.mothership, name, 3, 3)
+        self.connect()
+
+    def connect(self):
         for name, cluster in self.fleet.clusters.items():
             self.within(90, f'{name} is healthy', cluster.healthy)
         self.mothership('connectTestClusters', AGGREGATE, *self.fleet.clusters)
@@ -305,7 +359,7 @@ class Qualification:
     def deploy(self, name, plan, target='fleet', timeout=240):
         path = self.evidence / f'{name}.json'
         path.write_text(json.dumps(plan, indent=2))
-        self.mothership('deploy', target, f'@{path}', self.image, f'--wait={timeout}', timeout=timeout + 30)
+        return self.mothership('deploy', target, f'@{path}', self.image, f'--wait={timeout}', timeout=timeout + 30)
 
     def store_plan(self, grows):
         plan = json.loads(self.shell('prodigy_dev_fleet_probe_store_plan', STORE, self.architecture, CORES - RESERVED_CORES))
@@ -340,6 +394,25 @@ class Qualification:
                 return f'holds cluster={tag} ' in client.recv(4096).decode()
         for kind, transport in ((socket.SOCK_STREAM, 'TCP'), (socket.SOCK_DGRAM, 'UDP')):
             self.within(seconds, f'an IPv4 client is answered in {name} over {transport}', lambda: answered(kind))
+
+    def own_address(self, cluster):
+        """Index zero puts the application ID in the last word of the cluster's /96."""
+        address = f"{cluster.slice.removesuffix('::/48')}:ffff:0:1:0:{self.front_id:x}"
+
+        def answered(kind):
+            with socket.socket(socket.AF_INET6, kind) as client:
+                client.settimeout(2)
+                client.connect((address, CLIENTS[1] + 2))
+                client.sendall(b'read 0\n')
+                if kind == socket.SOCK_STREAM:
+                    with client.makefile('rb') as stream:
+                        reply = stream.readline(4096)
+                else:
+                    reply = client.recv(4096)
+                return (reply.startswith(f'holds cluster={cluster.tag} '.encode()) and
+                        f' front={cluster.tag}/'.encode() in reply)
+        for kind, transport in ((socket.SOCK_STREAM, 'TCP'), (socket.SOCK_DGRAM, 'UDP')):
+            self.within(30, f'{cluster.name} answers at {address} over {transport}', lambda: answered(kind))
 
     def undisturbed(self, started, seconds, name):
         """No client waited longer than this for an answer since then."""
@@ -391,12 +464,17 @@ class Qualification:
         self.within(30, 'every machine of home announces its slice', lambda: home.announces(home.slice) == home.machines)
         self.deploy('store', self.store_plan(grows=False))
         self.within(60, 'the store goes on in the fleet with its data', lambda: home.stores() == before)
-        self.deploy('front', json.loads(self.shell('prodigy_dev_fleet_probe_front_plan', FRONT, STORE, self.architecture, *CLIENTS, CLIENTS4[0])))
+        output = self.deploy('front', json.loads(self.shell('prodigy_dev_fleet_probe_front_plan', FRONT, STORE, self.architecture, *CLIENTS, CLIENTS4[0])))
+        assigned = re.search(r'deploy assigned applicationID=(\d+)', output)
+        if not assigned:
+            raise Failure('the front deployment did not report its application ID')
+        self.front_id = int(assigned.group(1))
         self.within(60, 'every machine of home announces the shared prefix', lambda: home.announces(SHARED) == home.machines)
         self.within(30, 'and the shared IPv4 prefix', lambda: home.announces(SHARED4) == home.machines)
         self.write_to(0)
         self.served_by('home')
         self.ipv4_served_by('home')
+        self.own_address(home)
 
     def join(self):
         """Two clusters join, copy what there is and then serve."""
@@ -416,6 +494,8 @@ class Qualification:
             self.within(90, f'every machine of {name} announces the shared prefix', lambda c=clusters[name]: c.announces(SHARED) == c.machines)
         self.served_by('east')
         self.ipv4_served_by('east')
+        for cluster in clusters.values():
+            self.own_address(cluster)
         self.undisturbed(started, 5, 'two clusters joined')
         self.expect(all(cluster.router()['refused'] == {} for cluster in clusters.values()), 'no site announces what its provider would refuse')
 
@@ -482,11 +562,33 @@ class Qualification:
         self.served_by('east', 120)
         home.internet(preference=1)
         self.served_by('home', 60)
-        started = time.monotonic()
-        self.mothership('drainFleetCluster', 'home')
-        self.within(30, 'home stops taking clients', lambda: home.announces(SHARED) == 0 and home.announces(SHARED4) == 0)
-        self.served_by('east')
-        self.ipv4_served_by('east')
+        phone = Phone(home, self.evidence)
+
+        def same_front(when):
+            since = time.monotonic()
+            self.within(5, f'the same home front answers the phone {when}',
+                        lambda: bool(phone.answers) and phone.answers[-1][0] >= since, every=0.1)
+
+        phone.start()
+        try:
+            same_front('at home')
+            home.internet()
+            self.served_by('east')
+            same_front('through east')
+            home.internet(preference=1)
+            self.served_by('home')
+            same_front('back at home')
+            started = time.monotonic()
+            self.mothership('drainFleetCluster', 'home')
+            self.within(30, 'home stops taking clients', lambda: home.announces(SHARED) == 0 and home.announces(SHARED4) == 0)
+            self.served_by('east')
+            self.ipv4_served_by('east')
+            same_front('through east after the drain')
+        finally:
+            phone.stop()
+        gap = phone.longest_gap()
+        self.expect(phone.wrong is None and bool(phone.answers) and gap <= 5,
+                    f'the phone kept its home front for {len(phone.answers)} answers, longest gap {gap:.2f} s of 5 s')
         self.mothership('removeFleetCluster', 'home', timeout=300)
         self.within(60, 'the fleet goes on without home', lambda: 'home' not in self.fleet.status() and self.fleet.connected(('east', 'west')))
         self.keep(home)
@@ -526,6 +628,14 @@ class Qualification:
             shutil.copy(self.mothership.state / 'daemon' / 'daemon.log', self.evidence / 'mothership-daemon.log')
 
 
+def prepare_probe():
+    # Building the probe's images mounts things. A mount namespace of its own keeps those out of everybody else's.
+    if os.environ.get('PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS') != '1':
+        os.environ['PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS'] = '1'
+        os.execvp('unshare', ['unshare', '--mount', sys.executable, *sys.argv])
+    (REPOSITORY / '.run').mkdir(exist_ok=True)
+
+
 def main():
     if len(sys.argv) not in (3, 4) or os.geteuid() != 0:
         raise SystemExit(__doc__)
@@ -535,11 +645,7 @@ def main():
     last = sys.argv[3] if len(sys.argv) == 4 else PHASES[-1]
     if last not in PHASES:
         raise SystemExit(f'phases: {" ".join(PHASES)}')
-    # Building the probe's images mounts things. A mount namespace of its own keeps those out of everybody else's.
-    if os.environ.get('PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS') != '1':
-        os.environ['PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS'] = '1'
-        os.execvp('unshare', ['unshare', '--mount', sys.executable, *sys.argv])
-    (REPOSITORY / '.run').mkdir(exist_ok=True)
+    prepare_probe()
     evidence = pathlib.Path(tempfile.mkdtemp(prefix='prodigy-fleet-qualification.', dir=REPOSITORY / '.run'))
     print(f'FLEET_QUALIFICATION_EVIDENCE={evidence}', flush=True)
     run = Qualification(evidence, Mothership(mothership, evidence), prodigy)

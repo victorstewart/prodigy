@@ -72,14 +72,12 @@ static inline bool prodigyResolveRegisteredWormholePlacement(
       continue;
     }
 
-    const DistributableExternalSubnet *prefix = nullptr;
-    for (const auto& registered : registeredPrefixes)
-    {
-      if (!wormhole.routablePrefixUUID || registered.uuid != wormhole.routablePrefixUUID) continue;
-      if (prefix) return reject("registered routable prefix identity has multiple owners"_ctv);
-      prefix = &registered;
-    }
+    // Measurement sees the plan's indexed UUID before address resolution.
+    const DistributableExternalSubnet *prefix = findRegisteredRoutablePrefix(registeredPrefixes, wormhole.routablePrefixUUID);
     if (!prefix) return reject("registered routable prefix is missing"_ctv);
+    for (const auto& registered : registeredPrefixes)
+      if (&registered != prefix && registered.uuid == prefix->uuid)
+        return reject("registered routable prefix identity has multiple owners"_ctv);
     if (prefix->ingressScope != RoutableIngressScope::singleMachine) continue;
     if (!prefix->machineUUID) return reject("registered routable prefix single-machine ingress has no machine owner"_ctv);
     if (placement.owner && placement.owner != prefix->machineUUID)
@@ -6405,6 +6403,41 @@ public:
   bool statefulStoreStale(const ContainerView *member) const
   {
     return thisBrain != nullptr && thisBrain->singleHolderReseedFenced(member);
+  }
+
+  // A new master may not have counted the groups yet. A predecessor can
+  // still hold the data while the next version rolls out.
+  template <typename Serves>
+  bool statefulGroupsServe(Serves&& serves) const
+  {
+    uint32_t groups = 0;
+    for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
+    {
+      if (!version->plan.isStateful) continue;
+      groups = std::max({groups, uint32_t(version->nShardGroups), version->recoveredStatefulShardGroupCount(),
+                         thisBrain->desiredStatefulShardGroupCount(version->plan.config.deploymentID())});
+    }
+    for (uint32_t group = 0; group < groups; ++group)
+    {
+      bool needed = false;
+      for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
+      {
+        if (!version->shardGroupMayHoldData(group)) continue;
+        // Before the groups are counted only the growth record names the
+        // group that is still being added to this version.
+        const auto *growth = thisBrain->shardGrowth(version->plan.config.deploymentID());
+        if (growth && growth->shardGroup == group) continue;
+        needed = true;
+        break;
+      }
+      if (!needed) continue;
+      uint32_t serving = 0;
+      forEachStatefulGroupMember(group, [&](const ContainerView *member) {
+        if (!member->recoveryHeld && !statefulMemberReplaced(member) && !statefulStoreStale(member) && serves(member)) ++serving;
+      });
+      if (serving * 2 <= statefulShardGroupReplicaCount) return false;
+    }
+    return true;
   }
 
   // Empty unless taking `goingDown` out of service would leave its group

@@ -77,5 +77,5 @@ Remove the cluster and tear down the fake machines:
 - Test clusters use the virtual-datacenter provider embedded in Mothership; no provider script is installed beside the binary.
 - `clusterReport` is the live machine/application status view for the cluster.
 - Use `setTestClusterMachineCount` to resize a test cluster; it only mutates `machineCount` and still rejects shapes below `nBrains`.
-- Use `removeTestClusterMachine <cluster> <machineUUID>` to take one machine out of the running cluster, a Brain or the current master included. Take the UUID from `clusterReport`. Repeat an interrupted command to finish it.
+- Use `removeTestClusterMachine <cluster> <machineUUID> [--wait=seconds]` to take one machine out of the running cluster, a Brain or the current master included. Take the UUID from `clusterReport`. By default removal starts immediately. Add `--wait=600` to allow ten minutes to move work elsewhere. If emptying fails or times out, the machine stays in the cluster. Repeat an interrupted command to finish it.
 - Test harnesses are external clients: they may ask Mothership to create, inspect, resize, fault, and remove clusters, but must not provision or repair virtual-datacenter infrastructure directly.

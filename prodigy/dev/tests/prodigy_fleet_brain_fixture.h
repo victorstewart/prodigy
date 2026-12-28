@@ -10,6 +10,8 @@
 
 #include <chrono>
 #include <map>
+#include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -18,6 +20,54 @@ public:
 
   uint32_t upserts = 0;
   uint32_t removes = 0;
+
+  // A single AAAA record, shared by the clusters. Suspend a write to let
+  // the roster change while the provider still has the old intent.
+  std::set<std::string> values;
+  uint32_t additions = 0;
+  std::vector<std::set<std::string>> withdrawals;
+  bool holdAddition = false;
+  bool failWithdrawal = false;
+  CoroutineStack *pending = nullptr;
+
+  static std::string text(const String& value)
+  {
+    return {reinterpret_cast<const char *>(value.data()), size_t(value.size())};
+  }
+
+  ProdigyHostTask<bool> addValue(CoroutineStack *stack, const ProdigyDNSRecordBinding& record,
+                                const ApiCredential&, String& failure) override
+  {
+    ++additions;
+    if (holdAddition)
+    {
+      holdAddition = false;
+      pending = stack;
+      co_await ProdigyHostSuspend(*stack);
+      pending = nullptr;
+    }
+    failure.clear();
+    if (record.values.size() != 1 || !record.type.equal("AAAA"_ctv)) co_return false;
+    values.insert(text(record.values[0]));
+    co_return true;
+  }
+
+  ProdigyHostTask<bool> removeValues(CoroutineStack *, const ProdigyDNSRecordBinding& record,
+                                    const ApiCredential&, String& failure) override
+  {
+    auto& batch = withdrawals.emplace_back();
+    for (const String& value : record.values) batch.insert(text(value));
+    if (failWithdrawal)
+    {
+      failWithdrawal = false;
+      failure.assign("injected DNS failure"_ctv);
+      co_return false;
+    }
+    failure.clear();
+    if (batch.empty() || !record.type.equal("AAAA"_ctv)) co_return false;
+    for (const auto& value : batch) values.erase(value);
+    co_return true;
+  }
 
   bool supportsProvider(const String& provider) const override
   {

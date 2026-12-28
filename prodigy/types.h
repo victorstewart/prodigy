@@ -1005,7 +1005,9 @@ enum class ExternalSubnetUsage : uint8_t {
   // A client prefix that every cluster of a fleet shares. Each Brain derives
   // it from the fleet's roster (prodigy/fleet.client.h). It serves wormholes,
   // and a machine announces it only while fleetRouting says so.
-  fleetShared = 4
+  fleetShared = 4,
+  // Derived from the cluster slice. The slice already covers it on BGP.
+  fleetOwn = 5
 };
 
 enum class RoutableIngressScope : uint8_t {
@@ -9473,11 +9475,12 @@ static inline bool wormholesShareTarget(const Wormhole& lhs, const Wormhole& rhs
 
 // A port may have one IPv4 and one IPv6 wormhole: the container's replies tell
 // them apart by their family. A plan gives the family by the address, or by the
-// shared fleet prefix that the address will come from.
+// fleet prefix that the address will come from.
 static inline bool wormholeFamiliesDiffer(const Wormhole& lhs, const Wormhole& rhs)
 {
   auto family = [](const Wormhole& wormhole) -> uint8_t {
     if (!wormhole.externalAddress.isNull()) return wormhole.externalAddress.is6 ? 6 : 4;
+    if (prodigyFleetOwnPrefixUUID(wormhole.routablePrefixUUID)) return 6;
     if (!prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID)) return 0;
     return prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID) ? 6 : 4;
   };
@@ -9800,7 +9803,7 @@ static inline bool distributableExternalSubnetCanAllocateAddresses(const Distrib
 static inline bool distributableExternalSubnetAllowsWormholes(const DistributableExternalSubnet& subnet)
 {
   return subnet.usage == ExternalSubnetUsage::wormholes || subnet.usage == ExternalSubnetUsage::both ||
-      subnet.usage == ExternalSubnetUsage::fleetShared;
+      subnet.usage == ExternalSubnetUsage::fleetShared || subnet.usage == ExternalSubnetUsage::fleetOwn;
 }
 
 static inline bool distributableExternalSubnetAllowsWhiteholes(const DistributableExternalSubnet& subnet)
@@ -9819,7 +9822,7 @@ static inline bool interClusterRoutableSubnetValid(const DistributableExternalSu
 static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
   return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
-      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared;
+      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared || usage == ExternalSubnetUsage::fleetOwn;
 }
 
 // Any machine of the fleet can receive the replies to a whitehole on a fleet

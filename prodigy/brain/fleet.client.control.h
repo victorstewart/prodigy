@@ -87,6 +87,7 @@ inline void BrainFleetClients::fleetTick(int64_t nowMs)
   if (!control.inFleet() && !leftovers())
   {
     if (control.tick(nowMs) && resendRouting) resendRouting();
+    if (lastOwnValue != OwnValue::absent || nowMs >= nextOwnReviewMs) reviewDNS(nowMs);
     return;
   }
   control.setPeersTried(links->fleetPeersTried());
@@ -121,6 +122,10 @@ inline void BrainFleetClients::reset(void)
   rosterGeneration = 0;
   prefixProblem.clear();
   nextDNSReviewMs = 0;
+  lastOwnValue = OwnValue::wait;
+  nextOwnReviewMs = nextRetiredReviewMs = retiredReviewMs = 0;
+  retiredGeneration = 0;
+  retiredLeasesLeft = 0;
   saidReason = ProdigyFleetClientReason::notInFleet;
 }
 
@@ -139,7 +144,7 @@ inline void BrainFleetClients::reconcilePrefixes(void)
     next.push_back(std::move(owned));
   }
   String problem;
-  const bool changed = prodigyReconcileFleetSharedSubnets(control.inFleet() ? links->fleetRoster() : nullptr, next, leased, prefixesUsable, problem);
+  const bool changed = prodigyReconcileFleetSharedSubnets(control.inFleet() ? links->fleetRoster() : nullptr, next, leased, prefixesUsable, problem, rosterTag);
   if (!problem.equals(prefixProblem))
   {
     prefixProblem.assign(problem);
@@ -159,11 +164,11 @@ inline void BrainFleetClients::reconcilePrefixes(void)
   });
 }
 
-// Shared entries that outlive the fleet while addresses in them are in use.
+// Fleet entries that outlive the fleet while addresses in them are in use.
 inline bool BrainFleetClients::leftovers(void) const
 {
   for (const DistributableExternalSubnet& subnet : brain.brainConfig.distributableExternalSubnets)
-    if (subnet.usage == ExternalSubnetUsage::fleetShared) return true;
+    if (subnet.usage == ExternalSubnetUsage::fleetShared || subnet.usage == ExternalSubnetUsage::fleetOwn) return true;
   return false;
 }
 
@@ -261,6 +266,31 @@ inline void BrainFleetClients::refreshQuicKeys(void)
 // has to run in all of them.
 inline bool BrainFleetClients::admits(const DeploymentPlan& plan, String& failure) const
 {
+  // Resolved wormholes have only A or AAAA records. Each cluster adds its
+  // own value, while other addresses require exclusive use of the record.
+  auto conflict = [&] {
+    failure.assign("the DNS name moves between fleetAddress \"cluster\" and another address; use a new name"_ctv);
+    return false;
+  };
+  for (const Wormhole& wormhole : plan.wormholes)
+  {
+    if (!wormhole.hasDNSConfig) continue;
+    const bool own = prodigyFleetOwnPrefixUUID(wormhole.routablePrefixUUID);
+    if (own)
+    {
+      for (const Wormhole& other : plan.wormholes)
+        if (other.hasDNSConfig && other.externalAddress.is6 == wormhole.externalAddress.is6 &&
+            (!prodigyFleetOwnPrefixUUID(other.routablePrefixUUID) || !other.externalAddress.equals(wormhole.externalAddress)) &&
+            routableResourceDNSPartEquals(other.dns.name, wormhole.dns.name, true)) return conflict();
+    }
+    String type = {};
+    if (!wormholeDNSRecordType(wormhole, type, &failure)) return false;
+    // A pending removal still owns the name until the provider confirms it.
+    for (const RoutableResourceLease& lease : brain.routableResourceLeaseRuntimeState)
+      if (lease.kind == RoutableResourceLeaseKind::dnsRecord && prodigyFleetOwnPrefixUUID(lease.registeredPrefixUUID) != own &&
+          routableResourceDNSPartEquals(lease.dnsType, type, false) &&
+          routableResourceDNSPartEquals(lease.dnsName, wormhole.dns.name, true)) return conflict();
+  }
   if (plan.fleet.scope == DeploymentFleetScope::every || !usesSharedAddress(plan)) return true;
   failure.assign(prodigyFleetSharedAddressNeedsEveryCluster);
   return false;
@@ -318,13 +348,15 @@ inline bool BrainFleetClients::knowsEnough(int64_t nowMs)
   // At once only if the list has no gap at all.
   return brain.copiesLackedAtPromotion.empty() && announcesShared() &&
          std::all_of(applications.begin(), applications.end(), [](const ProdigyFleetClientLocalApplication& application) {
-           return !application.shared || application.healthy;
+           return !application.shared || (application.healthy && application.storesServe);
          });
 }
 
 inline void BrainFleetClients::collectApplications(void)
 {
   applications.clear();
+  // A lone Brain that lost its own network cannot judge the stores.
+  const bool cutOff = brain.loneBrainMayBeCutOff();
   for (const auto& [applicationID, head] : brain.deploymentsByApp)
   {
     if (head == nullptr) continue;
@@ -337,6 +369,18 @@ inline void BrainFleetClients::collectApplications(void)
     {
       if (!usesSharedAddress(deployment->plan)) continue;
       application.shared = true;
+      if (!cutOff && application.storesServe)
+      {
+        for (const Subscription& subscription : deployment->plan.subscriptions)
+        {
+          const auto store = brain.deploymentsByApp.find(uint16_t(subscription.service >> 48));
+          if (store == brain.deploymentsByApp.end() || !store->second || !store->second->plan.isStateful) continue;
+          application.storesServe = store->second->statefulGroupsServe([this](const ContainerView *member) {
+            return answersHere(member) && Brain::relocationMachineServes(member->machine, true);
+          });
+          if (!application.storesServe) break;
+        }
+      }
       for (const Wormhole& wormhole : deployment->plan.wormholes)
       {
         const Wormhole::QuicCidKeyState& state = wormhole.quicCidKeyState;
@@ -421,18 +465,49 @@ inline ProdigyFleetSharedDNS BrainFleetClients::retirement(const RoutableResourc
   return control.retireDNS(lease.owner.applicationID, nowMs);
 }
 
+inline BrainFleetClients::OwnValue BrainFleetClients::ownValue(void) const
+{
+  if (!rosterGiven || !master || masterEpoch != brain.masterAuthorityEpoch) return OwnValue::wait;
+  const auto *roster = links->fleetRoster();
+  const auto *here = roster ? roster->find(rosterTag) : nullptr;
+  return here && here->state == ProdigyFleetClusterState::serving && brain.environmentBGPEnabled() ?
+      OwnValue::present : OwnValue::absent;
+}
+
+inline void BrainFleetClients::retiredValuesFailed(String& failure)
+{
+  basics_log("dns retired fleet values failed failure=%s\n", failure.c_str());
+  const int64_t retry = std::max<int64_t>(retiredReviewMs, Time::msSinceBoot()) + hourMs;
+  nextRetiredReviewMs = std::min(nextRetiredReviewMs, retry);
+}
+
 inline void BrainFleetClients::reviewDNS(int64_t nowMs)
 {
   Vector<uint16_t> applicationIDs;
   control.takeDNSReassertions(nowMs, applicationIDs);
   bool review = false;
-  if (!applicationIDs.empty())
+  const OwnValue desired = ownValue();
+  const bool refreshOwn = desired != lastOwnValue || nowMs >= nextOwnReviewMs;
+  if (refreshOwn)
+  {
+    lastOwnValue = desired;
+    // Pick a minute once per term. Reassert hourly even if a simultaneous
+    // replacement of a whole record set silently lost this cluster's value.
+    if (!nextOwnReviewMs)
+      nextOwnReviewMs = nowMs + (1 + Random::generateNumberWithNBits<32, uint32_t>() % 60) * 60'000;
+    else if (nowMs >= nextOwnReviewMs) nextOwnReviewMs = nowMs + hourMs;
+    // A new master may have no applied leases at all.
+    review = std::any_of(brain.routableResourceLeaseRuntimeState.begin(), brain.routableResourceLeaseRuntimeState.end(),
+        [](const auto& lease) { return lease.kind == RoutableResourceLeaseKind::dnsRecord && lease.registeredPrefixUUID == prodigyFleetOwnIPv6UUID; });
+  }
+  if (refreshOwn || !applicationIDs.empty())
   {
     auto& applied = brain.appliedDNSRecordLeases;
     for (auto it = applied.begin(); it != applied.end();)
     {
-      const bool again = sharedPrefix(it->registeredPrefixUUID) != nullptr &&
-          std::find(applicationIDs.begin(), applicationIDs.end(), it->owner.applicationID) != applicationIDs.end();
+      const bool again = (refreshOwn && it->registeredPrefixUUID == prodigyFleetOwnIPv6UUID) ||
+          (sharedPrefix(it->registeredPrefixUUID) != nullptr &&
+           std::find(applicationIDs.begin(), applicationIDs.end(), it->owner.applicationID) != applicationIDs.end());
       review = review || again;
       it = again ? applied.erase(it) : it + 1;
     }
@@ -446,4 +521,31 @@ inline void BrainFleetClients::reviewDNS(int64_t nowMs)
                           retirement(lease, nowMs) != ProdigyFleetSharedDNS::wait);
   }
   if (review) brain.reconcileAuthoritativeDNSState();
+
+  if (!control.inFleet())
+  {
+    retiredGeneration = retiredLeasesLeft = 0;
+    return;
+  }
+  const auto& leases = brain.routableResourceLeaseRuntimeState;
+  const auto *roster = links->fleetRoster();
+  if (!roster) return;
+  if (retiredGeneration != rosterGeneration || nowMs >= nextRetiredReviewMs)
+  {
+    retiredGeneration = rosterGeneration;
+    retiredReviewMs = nowMs;
+    nextRetiredReviewMs = nowMs + 24 * hourMs;
+    retiredLeasesLeft = std::any_of(roster->retiredTags.begin(), roster->retiredTags.end(),
+                                    [](uint8_t byte) { return byte != 0; }) ? leases.size() : 0;
+  }
+  // An asynchronous provider can fill the queue. Resume at the next
+  // unsent lease on a later tick, even if the list has since shrunk.
+  retiredLeasesLeft = std::min<size_t>(retiredLeasesLeft, leases.size());
+  while (retiredLeasesLeft && brain.dnsOperations.canEnqueue())
+  {
+    const auto& lease = leases[--retiredLeasesLeft];
+    if (lease.kind != RoutableResourceLeaseKind::dnsRecord || lease.registeredPrefixUUID != prodigyFleetOwnIPv6UUID) continue;
+    String failure;
+    if (!brain.removeRetiredFleetValues(lease, *roster, failure)) retiredValuesFailed(failure);
+  }
 }

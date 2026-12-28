@@ -88,6 +88,7 @@ int main(void)
     expect(exitCode == 0 && has(output, "created=1") && has(output, "configureSecretStore"), "the_fleet_is_created", output);
     output = run("addFleetCluster one");
     expect(exitCode == 0 && has(output, "success=1 cluster=one tag=1 state=serving") && has(output, "clustersNotTold=0"), "a_cluster_is_added", output);
+    expect(!has(output, "only this Mothership has the key"), "a_fleet_change_does_not_repeat_the_backup_warning", output);
     expect(has(output, "until its /48 is routed"), "a_slice_that_nothing_advertises_is_mentioned", output);
     {
       std::lock_guard guard(one.mutex);
@@ -116,6 +117,8 @@ int main(void)
     output = run("fleetStatus");
     expect(exitCode == 0 && has(output, "clusters=2 applications=2") && has(output, "slice=2602:fac0:2::/48 state=joining removing=0 pathMTU=1450") &&
                has(output, "bytesBehind=4096 oldestWaitingMs=90000"), "status_shows_clusters_and_streams", output);
+
+    expect(has(output, "advertisingSlice=1 advertisingShared=0 sharedReason=\"not serving\"\n"), "status_explains_shared_advertising", output);
 
     output = run("reserveApplicationID two '{\"applicationName\":\"Gamma\"}'");
     expect(exitCode == 0, "an_application_is_reserved", output);

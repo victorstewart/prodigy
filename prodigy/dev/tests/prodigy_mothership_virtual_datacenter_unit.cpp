@@ -82,6 +82,12 @@ public:
     return true;
   }
 
+  bool emptyMember(const ClusterMachine& machine, const ClusterTopology& topology, String& failure) override
+  {
+    bool effect = false;
+    return step(failure, effect) && calls == 3 && machine.uuid == 0xa2 && member(machine.uuid) && topology.version == live.version;
+  }
+
   bool removeMember(const ClusterMachine& machine, ClusterTopology& topology, String& failure) override
   {
     bool effect = false;
@@ -141,12 +147,13 @@ static TestMachineRemovalWorld testMachineRemovalWorld()
 
 static void testTestClusterMachineRemoval(TestSuite& suite)
 {
-  auto run = [](TestMachineRemovalWorld& world, String& failure, uint128_t uuid = 0xa2) -> bool {
+  auto run = [](TestMachineRemovalWorld& world, String& failure, uint128_t uuid = 0xa2,
+                MothershipMachineLeaveMode mode = MothershipMachineLeaveMode::now) -> bool {
     MothershipTestMachineSlot slot = {};
     ClusterTopology topology = {};
     failure.clear();
     world.calls = 0;
-    return mothershipRemoveTestClusterMachine(uuid, world, slot, topology, failure);
+    return mothershipRemoveTestClusterMachine(uuid, mode, world, slot, topology, failure);
   };
   auto finished = [](const TestMachineRemovalWorld& world) -> bool {
     return !world.member(0xa2) && world.live.machines.size() == 4 && world.ended && !world.endedWhileMember &&
@@ -178,6 +185,33 @@ static void testTestClusterMachineRemoval(TestSuite& suite)
   suite.expect(resumes, "test_machine_removal_repeat_finishes_an_interrupted_command");
   suite.expect(neverEarly, "test_machine_removal_never_ends_a_member");
   suite.expect(once, "test_machine_removal_asks_the_cluster_once");
+
+  MothershipMachineLeaveOptions options = {};
+  suite.expect(mothershipParseTestMachineRemovalOptions(0, nullptr, options) && options.mode == MothershipMachineLeaveMode::now,
+               "test_machine_removal_defaults_to_immediate");
+  char wait[] = "--wait=600";
+  char *arguments[] = {wait, wait};
+  suite.expect(mothershipParseTestMachineRemovalOptions(1, arguments, options) &&
+                   options.mode == MothershipMachineLeaveMode::whenEmpty && options.waitSeconds == 600,
+               "test_machine_removal_accepts_wait_seconds");
+
+  TestMachineRemovalWorld waiting = testMachineRemovalWorld();
+  waiting.stopAt = 3;
+  suite.expect(!run(waiting, failure, 0xa2, options.mode) && failure.equals("interrupted"_ctv) &&
+                   waiting.calls == 3 && waiting.member(0xa2) && waiting.removals == 0 && !waiting.ended && waiting.stored.machines.size() == 5,
+               "test_machine_removal_keeps_a_machine_that_cannot_be_emptied");
+  waiting.stopAt = 0;
+  suite.expect(run(waiting, failure, 0xa2, options.mode) && waiting.calls == steps + 1 && finished(waiting) && waiting.removals == 1,
+               "test_machine_removal_wait_empties_before_removing");
+  suite.expect(run(waiting, failure, 0xa2, options.mode) && waiting.calls == 3 && finished(waiting) && waiting.removals == 1,
+               "test_machine_removal_wait_skips_an_absent_member");
+
+  suite.expect(!mothershipParseTestMachineRemovalOptions(2, arguments, options), "test_machine_removal_refuses_two_options");
+  for (std::string invalid : {"--now", "--accept-data-loss", "--wait", "--wait=", "--wait=0", "--wait=86401", "--wait=1s"})
+  {
+    char *argument = invalid.data();
+    suite.expect(!mothershipParseTestMachineRemovalOptions(1, &argument, options), "test_machine_removal_refuses_invalid_option");
+  }
 
   TestMachineRemovalWorld refused = testMachineRemovalWorld();
   refused.refuse = true;

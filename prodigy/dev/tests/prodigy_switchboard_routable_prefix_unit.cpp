@@ -90,6 +90,14 @@ int main(void)
       0x00, 0x00, 0x00, 0x00};
   suite.expect(memcmp(keys6[0].addr, expectedIPv6, sizeof(expectedIPv6)) == 0, "switchboard_routable_prefix_ipv6_masks_host_bits");
 
+  auto own = makeSubnet("fleet-own-ipv6", "2001:db8:7:ffff:0:1::/96");
+  own.usage = ExternalSubnetUsage::fleetOwn;
+  subnets.push_back(own);
+  switchboardBuildOwnedRoutablePrefixKeys(subnets, keys4, keys6);
+  suite.expect(keys6.size() == 2 && std::any_of(keys6.begin(), keys6.end(), [&](const auto& key) {
+                 return key.prefixlen == 96 && std::memcmp(key.addr, own.subnet.network.v6, sizeof(key.addr)) == 0;
+               }), "switchboard_owns_the_cluster_address_prefix");
+
   Vector<DistributableExternalSubnet> mixedSubnets;
   mixedSubnets.push_back(makeSubnet("mixed-v4", "203.0.113.128/20"));
   mixedSubnets.push_back(makeSubnet("mixed-v6", "2001:db8:abcd:1234:5678:9abc::1/72"));
