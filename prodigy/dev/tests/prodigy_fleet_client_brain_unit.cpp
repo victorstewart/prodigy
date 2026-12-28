@@ -60,7 +60,9 @@ static void joiningServes(void)
   f.links.tag = 1;
   f.links.setRoster(1);
   f.run(2000);
-  expect(f.shared() != nullptr && f.brain.brainConfig.distributableExternalSubnets.size() == 2 && f.brain.fleetClients.problem().empty(),
+  expect(f.shared() != nullptr && f.brain.brainConfig.distributableExternalSubnets.size() == 3 &&
+             findRegisteredRoutablePrefix(f.brain.brainConfig.distributableExternalSubnets, prodigyFleetOwnIPv6UUID) &&
+             f.brain.fleetClients.problem().empty(),
          "joining_registers_both_shared_prefixes");
   expect(!f.brain.fleetClients.control.advertises() && f.brain.fleetClients.control.reason() == ProdigyFleetClientReason::nothingHealthy,
          "without_an_application_there_is_nothing_to_serve");

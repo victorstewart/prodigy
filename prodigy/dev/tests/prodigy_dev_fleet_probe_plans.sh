@@ -29,6 +29,7 @@ prodigy_dev_fleet_probe_store_plan() {
 # Takes clients at ADDRESS, one of the fleet's shared IPv6 prefix, on PORT, TCP
 # and UDP, in every cluster. With IPV4_ADDRESS, one of the shared IPv4 prefix, it
 # takes them there on the same port too. The phone uses the next IPv6 port.
+# Each cluster also answers TCP and UDP at its own IPv6 address on PORT+2.
 prodigy_dev_fleet_probe_front_plan() {
   jq -n --arg name "$1" --arg service "\${service:$2/clients}" --arg architecture "$3" --arg address "$4" --argjson port "$5" --arg ipv4 "${6-}" '
     {name:$name,
@@ -41,7 +42,10 @@ prodigy_dev_fleet_probe_front_plan() {
                 {name:("fleet-probe-" + ($layer | ascii_downcase) + "-" + $family),fleetAddress:$family,
                  externalAddress:$external,externalPort:$port,containerPort:$port,layer4:$layer,isQuic:false}] +
                 [{name:"fleet-probe-quic-ipv6",fleetAddress:"ipv6",externalAddress:$address,
-                  externalPort:($port+1),containerPort:($port+1),layer4:"UDP",isQuic:true}]),
+                  externalPort:($port+1),containerPort:($port+1),layer4:"UDP",isQuic:true}] +
+                [("TCP","UDP") as $layer |
+                 {name:("fleet-probe-" + ($layer | ascii_downcase) + "-cluster"),fleetAddress:"cluster",
+                  externalPort:($port+2),containerPort:($port+2),layer4:$layer,isQuic:false}]),
      fleet:{clusters:"every"},
      canaryCount:0,canariesMustLiveForMinutes:1,moveConstructively:true,requiresDatacenterUniqueTag:false}'
 }

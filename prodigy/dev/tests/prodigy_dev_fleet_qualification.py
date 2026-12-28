@@ -359,7 +359,7 @@ class Qualification:
     def deploy(self, name, plan, target='fleet', timeout=240):
         path = self.evidence / f'{name}.json'
         path.write_text(json.dumps(plan, indent=2))
-        self.mothership('deploy', target, f'@{path}', self.image, f'--wait={timeout}', timeout=timeout + 30)
+        return self.mothership('deploy', target, f'@{path}', self.image, f'--wait={timeout}', timeout=timeout + 30)
 
     def store_plan(self, grows):
         plan = json.loads(self.shell('prodigy_dev_fleet_probe_store_plan', STORE, self.architecture, CORES - RESERVED_CORES))
@@ -394,6 +394,25 @@ class Qualification:
                 return f'holds cluster={tag} ' in client.recv(4096).decode()
         for kind, transport in ((socket.SOCK_STREAM, 'TCP'), (socket.SOCK_DGRAM, 'UDP')):
             self.within(seconds, f'an IPv4 client is answered in {name} over {transport}', lambda: answered(kind))
+
+    def own_address(self, cluster):
+        """Index zero puts the application ID in the last word of the cluster's /96."""
+        address = f"{cluster.slice.removesuffix('::/48')}:ffff:0:1:0:{self.front_id:x}"
+
+        def answered(kind):
+            with socket.socket(socket.AF_INET6, kind) as client:
+                client.settimeout(2)
+                client.connect((address, CLIENTS[1] + 2))
+                client.sendall(b'read 0\n')
+                if kind == socket.SOCK_STREAM:
+                    with client.makefile('rb') as stream:
+                        reply = stream.readline(4096)
+                else:
+                    reply = client.recv(4096)
+                return (reply.startswith(f'holds cluster={cluster.tag} '.encode()) and
+                        f' front={cluster.tag}/'.encode() in reply)
+        for kind, transport in ((socket.SOCK_STREAM, 'TCP'), (socket.SOCK_DGRAM, 'UDP')):
+            self.within(30, f'{cluster.name} answers at {address} over {transport}', lambda: answered(kind))
 
     def undisturbed(self, started, seconds, name):
         """No client waited longer than this for an answer since then."""
@@ -445,12 +464,17 @@ class Qualification:
         self.within(30, 'every machine of home announces its slice', lambda: home.announces(home.slice) == home.machines)
         self.deploy('store', self.store_plan(grows=False))
         self.within(60, 'the store goes on in the fleet with its data', lambda: home.stores() == before)
-        self.deploy('front', json.loads(self.shell('prodigy_dev_fleet_probe_front_plan', FRONT, STORE, self.architecture, *CLIENTS, CLIENTS4[0])))
+        output = self.deploy('front', json.loads(self.shell('prodigy_dev_fleet_probe_front_plan', FRONT, STORE, self.architecture, *CLIENTS, CLIENTS4[0])))
+        assigned = re.search(r'deploy assigned applicationID=(\d+)', output)
+        if not assigned:
+            raise Failure('the front deployment did not report its application ID')
+        self.front_id = int(assigned.group(1))
         self.within(60, 'every machine of home announces the shared prefix', lambda: home.announces(SHARED) == home.machines)
         self.within(30, 'and the shared IPv4 prefix', lambda: home.announces(SHARED4) == home.machines)
         self.write_to(0)
         self.served_by('home')
         self.ipv4_served_by('home')
+        self.own_address(home)
 
     def join(self):
         """Two clusters join, copy what there is and then serve."""
@@ -470,6 +494,8 @@ class Qualification:
             self.within(90, f'every machine of {name} announces the shared prefix', lambda c=clusters[name]: c.announces(SHARED) == c.machines)
         self.served_by('east')
         self.ipv4_served_by('east')
+        for cluster in clusters.values():
+            self.own_address(cluster)
         self.undisturbed(started, 5, 'two clusters joined')
         self.expect(all(cluster.router()['refused'] == {} for cluster in clusters.values()), 'no site announces what its provider would refuse')
 

@@ -445,7 +445,7 @@ public:
         if (interClusterRoutableSubnetValid(subnet) && !prefixPresent(interCluster, subnet.subnet))
           interCluster.push_back(subnet.subnet);
       }
-      else if (externalSubnetUsageIsValid(subnet.usage) && !prefixPresent(desired, subnet.subnet))
+      else if (subnet.usage != ExternalSubnetUsage::fleetOwn && externalSubnetUsageIsValid(subnet.usage) && !prefixPresent(desired, subnet.subnet))
       {
         desired.push_back(subnet.subnet);
         if (subnet.usage == ExternalSubnetUsage::fleetShared) fleetShared.push_back(subnet.subnet);

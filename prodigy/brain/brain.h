@@ -2058,6 +2058,19 @@ public:
 
   IPPrefix fleetReservedSubnet(void) const override { return fleet.control.reservedSubnet(); }
 
+  bool admitsUnprefixedWormhole(const Wormhole& wormhole) const
+  {
+    bool allowed = false;
+    for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
+    {
+      if (!distributableExternalSubnetContainsAddress(subnet, wormhole.externalAddress)) continue;
+      // A covering operator prefix cannot allocate a cluster address either.
+      if (subnet.usage == ExternalSubnetUsage::fleetOwn) return false;
+      if (distributableExternalSubnetAllowsWormholes(subnet)) allowed = true;
+    }
+    return allowed;
+  }
+
   // The fleet's applications (prodigy/brain/fleet.releases.brain.h). A Brain
   // that has nowhere to store them, as in the unit tests, has none.
   std::shared_ptr<ProdigyFleetBrainReleases> fleetReleases;
@@ -42119,7 +42132,7 @@ public:
     std::memcpy(address.v6, config.address.data(), 16);
     for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
       if (subnet.ingressScope == RoutableIngressScope::switchboardFleet && subnet.usage != ExternalSubnetUsage::fleetShared &&
-          subnet.subnet.containsAddress(address)) return true;
+          subnet.usage != ExternalSubnetUsage::fleetOwn && subnet.subnet.containsAddress(address)) return true;
     return false;
   }
 
@@ -71136,17 +71149,7 @@ public:
               continue;
             }
 
-            bool foundMatchingSubnet = false;
-            for (const DistributableExternalSubnet& subnet : brainConfig.distributableExternalSubnets)
-            {
-              if (distributableExternalSubnetContainsAddress(subnet, wormhole.externalAddress) && distributableExternalSubnetAllowsWormholes(subnet))
-              {
-                foundMatchingSubnet = true;
-                break;
-              }
-            }
-
-            if (foundMatchingSubnet == false)
+            if (!admitsUnprefixedWormhole(wormhole))
             {
               if (wormhole.externalAddress.is6)
               {

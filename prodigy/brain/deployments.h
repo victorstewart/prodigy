@@ -72,14 +72,12 @@ static inline bool prodigyResolveRegisteredWormholePlacement(
       continue;
     }
 
-    const DistributableExternalSubnet *prefix = nullptr;
-    for (const auto& registered : registeredPrefixes)
-    {
-      if (!wormhole.routablePrefixUUID || registered.uuid != wormhole.routablePrefixUUID) continue;
-      if (prefix) return reject("registered routable prefix identity has multiple owners"_ctv);
-      prefix = &registered;
-    }
+    // Measurement sees the plan's indexed UUID before address resolution.
+    const DistributableExternalSubnet *prefix = findRegisteredRoutablePrefix(registeredPrefixes, wormhole.routablePrefixUUID);
     if (!prefix) return reject("registered routable prefix is missing"_ctv);
+    for (const auto& registered : registeredPrefixes)
+      if (&registered != prefix && registered.uuid == prefix->uuid)
+        return reject("registered routable prefix identity has multiple owners"_ctv);
     if (prefix->ingressScope != RoutableIngressScope::singleMachine) continue;
     if (!prefix->machineUUID) return reject("registered routable prefix single-machine ingress has no machine owner"_ctv);
     if (placement.owner && placement.owner != prefix->machineUUID)

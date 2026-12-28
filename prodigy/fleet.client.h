@@ -48,6 +48,15 @@ static inline DistributableExternalSubnet prodigyFleetSharedSubnet(const IPPrefi
   return subnet;
 }
 
+static inline DistributableExternalSubnet prodigyFleetOwnSubnetEntry(const IPPrefix& prefix)
+{
+  DistributableExternalSubnet subnet = prodigyFleetSharedSubnet(prefix);
+  subnet.uuid = prodigyFleetOwnIPv6UUID;
+  subnet.name.assign("fleet-own-ipv6"_ctv);
+  subnet.usage = ExternalSubnetUsage::fleetOwn;
+  return subnet;
+}
+
 // The shared client prefixes of a fleet: its tag 0 slice, and its IPv4 prefix
 // if it has one.
 static inline void prodigyFleetSharedPrefixes(const ProdigyFleetRoster& roster, Vector<IPPrefix>& prefixes)
@@ -78,7 +87,7 @@ static inline bool prodigyFleetPlanUsesSharedAddress(const DeploymentPlan& plan,
   return false;
 }
 
-// Brings the shared entries of a cluster's routable prefixes in step with the
+// Brings the fleet entries of a cluster's routable prefixes in step with the
 // roster; null for a cluster in no fleet. Returns whether `subnets` changed.
 //
 // `leased` says whether an address of an entry is in use. An entry in use stays
@@ -90,17 +99,26 @@ static inline bool prodigyFleetPlanUsesSharedAddress(const DeploymentPlan& plan,
 // what keeps one out.
 template <typename Leased>
 static inline bool prodigyReconcileFleetSharedSubnets(const ProdigyFleetRoster *roster, Vector<DistributableExternalSubnet>& subnets,
-                                                      Leased&& leased, bool& usable, String& problem)
+                                                      Leased&& leased, bool& usable, String& problem, uint8_t tag = 0)
 {
   usable = false;
   problem.clear();
   Vector<IPPrefix> wanted;
   if (roster) prodigyFleetSharedPrefixes(*roster, wanted);
+  IPPrefix own = {};
+  const bool wantOwn = roster && prodigyFleetOwnSubnet(roster->aggregate, tag, own);
+  bool haveOwn = false;
   bool changed = false;
   for (auto it = subnets.begin(); it != subnets.end();)
   {
-    const bool stays = it->usage != ExternalSubnetUsage::fleetShared || leased(it->uuid) ||
-        std::any_of(wanted.begin(), wanted.end(), [&](const IPPrefix& prefix) { return prefix.equals(it->subnet); });
+    bool stays = true;
+    if (it->usage == ExternalSubnetUsage::fleetOwn)
+    {
+      stays = (wantOwn && it->subnet.equals(own)) || leased(it->uuid);
+      haveOwn = haveOwn || stays;
+    }
+    else if (it->usage == ExternalSubnetUsage::fleetShared)
+      stays = leased(it->uuid) || std::any_of(wanted.begin(), wanted.end(), [&](const IPPrefix& prefix) { return prefix.equals(it->subnet); });
     changed = changed || !stays;
     it = stays ? it + 1 : subnets.erase(it);
   }
@@ -111,6 +129,7 @@ static inline bool prodigyReconcileFleetSharedSubnets(const ProdigyFleetRoster *
     const DistributableExternalSubnet *other = nullptr;
     for (DistributableExternalSubnet& existing : subnets)
     {
+      if (existing.usage == ExternalSubnetUsage::fleetOwn) continue;
       if (existing.subnet.equals(prefix)) same = &existing;
       else if (existing.uuid == shared.uuid || existing.name.equals(shared.name) || ipPrefixesOverlap(existing.subnet, prefix)) other = &existing;
     }
@@ -137,6 +156,13 @@ static inline bool prodigyReconcileFleetSharedSubnets(const ProdigyFleetRoster *
       changed = true;
     }
     usable = true;
+  }
+  // This entry lies inside the advertised slice. It does not make a shared
+  // prefix usable and it can overlap an operator's prefix.
+  if (wantOwn && !haveOwn)
+  {
+    subnets.push_back(prodigyFleetOwnSubnetEntry(own));
+    changed = true;
   }
   return changed;
 }

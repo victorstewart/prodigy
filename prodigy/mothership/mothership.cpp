@@ -621,6 +621,8 @@ static const char *externalSubnetUsageName(ExternalSubnetUsage usage)
       return "interCluster";
     case ExternalSubnetUsage::fleetShared:
       return "fleetShared";
+    case ExternalSubnetUsage::fleetOwn:
+      return "fleetOwn";
     case ExternalSubnetUsage::both:
       {
         return "both";

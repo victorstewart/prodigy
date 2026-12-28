@@ -725,6 +725,26 @@ static void entries(void)
   inUse = false;
   expect(reconcile(nullptr, subnets) && subnets.size() == 1 && subnets[0].uuid == 7, "and_drops_it_afterwards");
 
+  // An operator can register the whole slice. The cluster entry inside
+  // it lives until the last lease goes, independently of the shared ones.
+  IPPrefix direct = {};
+  prodigyFleetSlice(roster.aggregate, 1, own.subnet);
+  prodigyFleetOwnSubnet(roster.aggregate, 1, direct);
+  Vector<DistributableExternalSubnet> all = {own};
+  auto withTag = [&](const ProdigyFleetRoster *with) {
+    return prodigyReconcileFleetSharedSubnets(with, all,
+        [&](uint128_t uuid) { return inUse && uuid == prodigyFleetOwnIPv6UUID; }, usable, problem, 1);
+  };
+  const bool joined = withTag(&roster);
+  const auto *entry = findRegisteredRoutablePrefix(all, prodigyFleetOwnAddressUUID(2));
+  expect(joined && entry && entry->subnet.equals(direct) && entry->uuid == prodigyFleetOwnIPv6UUID &&
+             entry->name.equals("fleet-own-ipv6"_ctv) && usable && problem.empty() && !withTag(&roster),
+         "own_entry_ignores_an_operators_prefix");
+  inUse = true;
+  const bool kept = withTag(nullptr) && !usable && all.size() == 2 && findRegisteredRoutablePrefix(all, prodigyFleetOwnIPv6UUID);
+  inUse = false;
+  expect(kept && withTag(nullptr) && all.size() == 1 && all.front().uuid == own.uuid, "own_entry_comes_and_goes_with_the_roster");
+
   // A cluster that had the prefix before it joined.
   DistributableExternalSubnet before;
   before.uuid = 9;

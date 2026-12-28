@@ -408,12 +408,29 @@ static void sharesAnAddress(void)
     failure.clear();
     return deploy(station, reachedAt(fleet, address), &failure) == Outcome::refused && failure.equals(prodigyFleetSharedAddressNeedsEveryCluster) && station.publishes == before;
   };
-  expect(refuses(R"({"clusters":["c1","c2"]})", shared) && station.disk.empty(), "a_shared_address_needs_every_cluster");
+  const char *two = R"({"clusters":["c1","c2"]})";
+  const char *every = R"({"clusters":"every"})";
+  expect(refuses(two, shared) && station.disk.empty(), "a_shared_address_needs_every_cluster");
   expect(refuses(R"({"clusters":{"count":3}})", shared), "a_number_of_clusters_is_not_every_cluster");
   expect(refuses(R"({"clusters":["c1"]})", literal), "a_shared_address_is_known_by_its_value");
-  expect(deploy(station, reachedAt(R"({"clusters":"every"})", shared)) == Outcome::finished, "every_cluster_may_share_it");
-  expect(refuses(R"({"clusters":["c1","c2"]})", shared) && world[3].stops == 0, "a_later_release_cannot_leave_a_cluster_and_keep_the_address");
-  expect(deploy(station, reachedAt(R"({"clusters":["c1","c2"]})", own)) == Outcome::finished, "it_can_once_the_address_is_given_up");
+  expect(deploy(station, reachedAt(every, shared)) == Outcome::finished, "every_cluster_may_share_it");
+  expect(refuses(two, shared) && world[3].stops == 0, "a_later_release_cannot_leave_a_cluster_and_keep_the_address");
+  expect(deploy(station, reachedAt(two, own)) == Outcome::finished, "it_can_once_the_address_is_given_up");
+
+  auto direct = [](Wormhole& wormhole) {
+    wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+    wormhole.routablePrefixUUID = prodigyFleetOwnAddressUUID(2);
+  };
+  World mixed(3);
+  Station rollout(mixed);
+  mixed.mothership.roster.aggregate = world.mothership.roster.aggregate;
+  // Without the prefix an older cluster reports no room at measurement.
+  mixed[3].fits = 0;
+  expect(deploy(rollout, reachedAt(every, direct)) == Outcome::refused && rollout.heard("cluster c3 cannot run it: no room") &&
+             rollout.publishes == 0 && rollout.disk.empty(),
+         "an_older_cluster_refuses_the_address_before_any_cluster_changes");
+  expect(deploy(rollout, reachedAt(two, direct)) == Outcome::finished && mixed[3].admissions == 0,
+         "a_cluster_address_does_not_need_every_cluster");
 }
 
 int main(void)

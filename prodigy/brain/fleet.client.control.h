@@ -139,7 +139,7 @@ inline void BrainFleetClients::reconcilePrefixes(void)
     next.push_back(std::move(owned));
   }
   String problem;
-  const bool changed = prodigyReconcileFleetSharedSubnets(control.inFleet() ? links->fleetRoster() : nullptr, next, leased, prefixesUsable, problem);
+  const bool changed = prodigyReconcileFleetSharedSubnets(control.inFleet() ? links->fleetRoster() : nullptr, next, leased, prefixesUsable, problem, rosterTag);
   if (!problem.equals(prefixProblem))
   {
     prefixProblem.assign(problem);
@@ -159,11 +159,11 @@ inline void BrainFleetClients::reconcilePrefixes(void)
   });
 }
 
-// Shared entries that outlive the fleet while addresses in them are in use.
+// Fleet entries that outlive the fleet while addresses in them are in use.
 inline bool BrainFleetClients::leftovers(void) const
 {
   for (const DistributableExternalSubnet& subnet : brain.brainConfig.distributableExternalSubnets)
-    if (subnet.usage == ExternalSubnetUsage::fleetShared) return true;
+    if (subnet.usage == ExternalSubnetUsage::fleetShared || subnet.usage == ExternalSubnetUsage::fleetOwn) return true;
   return false;
 }
 
