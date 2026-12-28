@@ -16049,6 +16049,14 @@ public:
     return most;
   }
 
+  // People can set a target only when the plan has a horizontal scaler
+  // to carry it through failover. The metric filter uses the same rule.
+  uint32_t scaledPeoplePerCopy(void) const
+  {
+    if (isStateful || config.type == ApplicationType::task || horizontalScalers.empty()) return 0;
+    return usersPerCopy();
+  }
+
   // The most total copies (base plus surge) a stateless plan may scale to,
   // or zero for no maximum.
   uint32_t horizontalMaximum(void) const

@@ -3569,6 +3569,18 @@ static void testMetricHistoryKeepsWhatScalersRead(TestSuite& suite)
                "metric_history_leaves_out_empty_histogram_buckets");
   suite.expect(kept(unknown, "application.link_preview.requests"), "metric_history_keeps_every_key_of_an_unknown_deployment");
 
+  // A people limit adds an implicit input to a horizontal scaler.
+  const uint64_t people = plan(41'005, {{String("custom.depth"), 300}});
+  DeploymentPlan& limits = brain.deploymentPlans.find(people)->second;
+  Wormhole port = {};
+  port.userCapacity.maximum = 100;
+  limits.wormholes.push_back(port);
+  suite.expect(kept(people, "runtime.users.connected", 0) && kept(people, "runtime.users.connected") &&
+                   !kept(frontend, "runtime.users.connected"),
+               "metric_history_keeps_the_implicit_people_scaler_input_including_zero");
+  limits.horizontalScalers.clear();
+  suite.expect(!kept(people, "runtime.users.connected"), "metric_history_ignores_people_without_horizontal_scaling");
+
   constexpr int64_t minute = 60'000;
   suite.expect(brain.metricRetentionMsFor(frontend) == 30 * minute && brain.metricRetentionMsFor(database) == 80 * minute &&
                    brain.metricRetentionMsFor(slow) == 360 * minute && brain.metricRetentionMsFor(unknown) == 30 * minute,

@@ -72556,6 +72556,16 @@ static void testIngressLoadReportsStayInMemory(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
   IngressWeightsFixture f = {};
+  // The plan reads the people count implicitly. Even a named metric must
+  // stay out of history when consumed as steering load on this copy's port.
+  f.port.userCapacity.maximum = 100;
+  f.deployment.plan.wormholes.push_back(f.port);
+  for (const char *name : {"runtime.ingress.load.udp.8443", "runtime.ingress.load.tcp.8443"})
+  {
+    HorizontalScaler scaler = {};
+    scaler.name = String(name);
+    f.deployment.plan.horizontalScalers.push_back(scaler);
+  }
   f.report(f.replica, 420, 0);
   Vector<ProdigyMetricSample> samples = {};
   f.brain.metrics.exportSamples(samples);
@@ -72650,6 +72660,11 @@ static void testIngressWeightsReachANewStreamBeforeTheWormholes(TestSuite& suite
 {
   ScopedRing scopedRing = {};
   IngressWeightsFixture f = {};
+  const auto connect = [](Machine& machine, uint64_t version) {
+    ++machine.neuron.ioGeneration;
+    machine.neuron.reportedBinaryVersion = version;
+    machine.neuron.reportedBinaryVersionIOGeneration = machine.neuron.ioGeneration;
+  };
   const auto replay = [&](Machine& machine) {
     f.clearBuffers();
     for (ContainerView *container : {&f.replica, &f.sibling})
@@ -72661,22 +72676,35 @@ static void testIngressWeightsReachANewStreamBeforeTheWormholes(TestSuite& suite
     String order = {};
     forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
       if (NeuronTopic(queued->topic) == NeuronTopic::resetSwitchboardState) order.append("R"_ctv);
+      if (NeuronTopic(queued->topic) == NeuronTopic::switchboardReplay)
+      {
+        uint8_t *args = queued->args;
+        uint8_t step = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, step);
+        if (SwitchboardReplayStep(step) == SwitchboardReplayStep::beginComplete) order.append("B"_ctv);
+        else if (SwitchboardReplayStep(step) == SwitchboardReplayStep::end) order.append("E"_ctv);
+        else order.append("?"_ctv);
+      }
       if (NeuronTopic(queued->topic) == NeuronTopic::switchboardIngressWeights) order.append("W"_ctv);
       if (NeuronTopic(queued->topic) == NeuronTopic::openSwitchboardWormholes) order.append("O"_ctv);
     });
     return order;
   };
-  suite.expect(replay(f.router).equals("ROO"_ctv), "ingress_weights_replay_without_a_table_stays_as_it_was");
+  connect(f.router, ProdigyIngressWeightsMinimumVersion);
+  suite.expect(replay(f.router).equals("BOOE"_ctv), "ingress_weights_replay_without_a_table_stays_as_it_was");
   f.router.neuron.ioGeneration += 1;
   f.report(f.replica, 700, 0);
   f.report(f.sibling, 100, 0);
   f.drive(0);
   f.router.neuron.reportedBinaryVersionIOGeneration = f.router.neuron.ioGeneration;
-  suite.expect(replay(f.router).equals("RWOO"_ctv), "ingress_weights_replay_gives_the_first_rings_their_weights");
+  suite.expect(replay(f.router).equals("BWOOE"_ctv), "ingress_weights_replay_gives_the_first_rings_their_weights");
   // A version that another connection reported says nothing about this one.
   f.router.neuron.ioGeneration += 1;
   suite.expect(replay(f.router).equals("ROO"_ctv), "ingress_weights_wait_for_the_version_of_this_stream");
-  suite.expect(replay(f.lost).equals("ROO"_ctv), "ingress_weights_never_reach_an_older_neuron");
+  connect(f.lost, ProdigyIngressWeightsMinimumVersion - 1);
+  suite.expect(replay(f.lost).equals("BOOE"_ctv), "ingress_weights_never_reach_an_older_neuron");
+  connect(f.lost, ProdigySwitchboardReplayMinimumVersion - 1);
+  suite.expect(replay(f.lost).equals("ROO"_ctv), "ingress_weights_keep_the_reset_on_legacy_streams");
 }
 
 static void testIngressWeightsWaitForANewMastersReports(TestSuite& suite)

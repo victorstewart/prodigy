@@ -1883,7 +1883,7 @@ private:
 
   void armPeopleTimer(void)
   {
-    if (peopleTimerArmed || scaledPeoplePerCopy() == 0) return;
+    if (peopleTimerArmed || plan.scaledPeoplePerCopy() == 0) return;
     peopleTimer.setTimeoutSeconds(peoplePeriodSeconds);
     peopleTimer.dispatcher = this;
     peopleTimer.flags = uint64_t(DeploymentTimeoutFlags::connectedPeople);
@@ -12534,15 +12534,6 @@ public:
     return std::max<int64_t>(statelessPromotionWindowMs() / int64_t(ProdigyStatelessAutoscaleSurgeBuckets), 1);
   }
 
-  // The people that one copy may hold, or zero if people do not scale this
-  // deployment: without horizontal scalers its targets would not survive a
-  // failover.
-  uint32_t scaledPeoplePerCopy(void) const
-  {
-    if (plan.isStateful || plan.config.type == ApplicationType::task || plan.horizontalScalers.empty()) return 0;
-    return plan.usersPerCopy();
-  }
-
   // A copy that missed three reports in a row says nothing about now.
   constexpr static int64_t peopleFreshMs = 35'000;
 
@@ -12554,7 +12545,7 @@ public:
     fresh = false;
     int64_t measuredAtMs = 0;
     float people = 0;
-    const uint32_t perCopy = scaledPeoplePerCopy();
+    const uint32_t perCopy = plan.scaledPeoplePerCopy();
     // The Brain takes samples up to 10 s ahead of its own clock.
     if (perCopy == 0 || thisBrain == nullptr ||
         thisBrain->metrics.latestMeasured(copy.deploymentID, copy.uuid, ProdigyMetrics::runtimeUsersConnectedKey(),
@@ -12578,7 +12569,7 @@ public:
   ConnectedPeople connectedPeople(int64_t nowMs) const
   {
     ConnectedPeople all = {};
-    const bool countsPeople = scaledPeoplePerCopy() != 0;
+    const bool countsPeople = plan.scaledPeoplePerCopy() != 0;
     auto read = [&](const ApplicationDeployment& version) {
       // A handover lets the scheduler proceed, even before a first people
       // report or for a plan that scales only on latency.
@@ -12620,7 +12611,7 @@ public:
   {
     if (people.reported == false) return false;
     const uint64_t copies = uint64_t(nTargetBase) + nTargetSurge;
-    uint64_t wanted = ProdigyUserCapacity::grownTo(people.count, scaledPeoplePerCopy(), copies);
+    uint64_t wanted = ProdigyUserCapacity::grownTo(people.count, plan.scaledPeoplePerCopy(), copies);
     // However wrong a report is, one look at most doubles the serving copies.
     wanted = std::min(wanted, std::max<uint64_t>(copies, uint64_t(people.serving) * 2));
     const uint32_t maximum = plan.horizontalMaximum();
@@ -12666,7 +12657,7 @@ public:
     const ConnectedPeople people = connectedPeople(nowMs);
     if ((people.reported || people.handingOver) && (baseDown || surgeDown))
     {
-      const bool fits = !people.reported || ProdigyUserCapacity::oneCanGo(people.count, scaledPeoplePerCopy(),
+      const bool fits = !people.reported || ProdigyUserCapacity::oneCanGo(people.count, plan.scaledPeoplePerCopy(),
           std::min<uint64_t>(uint64_t(nTargetBase) + nTargetSurge, people.serving));
       if (!fits || people.leaving || !people.fresh) baseDown = surgeDown = false;
       downscaleCooling |= fits && (people.leaving || !people.fresh);
@@ -25696,6 +25687,7 @@ inline MetricsUse BrainBase::metricUse(uint64_t deploymentID, uint64_t metricKey
 {
   const DeploymentPlan *plan = deploymentPlan(deploymentID);
   if (plan == nullptr) return MetricsUse::all;
+  if (metricKey == ProdigyMetrics::runtimeUsersConnectedKey() && plan->scaledPeoplePerCopy()) return MetricsUse::all;
   MetricsUse use = MetricsUse::none;
   const auto read = [&](const auto& scalers) {
     for (const Scaler& scaler : scalers) use = std::max(use, metricsUseByScaler(metricKeyFromName(scaler.name), metricKey));
