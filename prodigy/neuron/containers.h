@@ -10138,12 +10138,34 @@ public:
     }
   }
 
-  static bool collectEligibleStorageDevicePlans(const String& containerName, uint32_t targetStorageMB, Vector<ProdigyContainerStorageDevicePlan>& devices)
+  static bool answeringStorageMounts(Vector<String>& mounts, String *failure)
+  {
+    Vector<String> configured;
+    collectConfiguredContainerStorageMountPaths(configured);
+    mounts.clear();
+    for (const auto& mount : configured)
+      if (!thisNeuron->storageMountSilent(mount)) mounts.push_back(mount);
+    if (!mounts.empty() || configured.empty()) return true;
+    if (failure)
+    {
+      failure->assign("no storage disk of this machine answers"_ctv);
+      for (const auto& mount : configured)
+      {
+        failure->append(" "_ctv);
+        failure->append(mount);
+      }
+    }
+    return false;
+  }
+
+  static bool collectEligibleStorageDevicePlans(const String& containerName, uint32_t targetStorageMB, Vector<ProdigyContainerStorageDevicePlan>& devices,
+                                                const Vector<String> *mounts = nullptr)
   {
     devices.clear();
 
-    Vector<String> configuredMountPaths;
-    collectConfiguredContainerStorageMountPaths(configuredMountPaths);
+    Vector<String> inventory;
+    if (!mounts) collectConfiguredContainerStorageMountPaths(inventory);
+    const auto& configuredMountPaths = mounts ? *mounts : inventory;
     if (configuredMountPaths.size() == 0)
     {
       return true;
@@ -10274,22 +10296,9 @@ public:
           isAbandonedContainerCreateArtifact(artifactRoot, &markerFailure);
     }
 
-    String storageRoot = {};
-    prodigyContainerStorageRootPathForName(name, storageRoot);
-    bool storageMissing = lstat(storageRoot.c_str(), &identity) != 0 && errno == ENOENT;
-
-    // Check every configured backing location, including one which is not
-    // currently eligible for a new allocation.  An inaccessible retained
-    // backend is still an owner; fresh creation must not overwrite it.
-    Vector<String> configuredMountPaths = {};
-    collectConfiguredContainerStorageMountPaths(configuredMountPaths);
-    for (const String& mountPath : configuredMountPaths)
-    {
-      String backingPath = {};
-      prodigyContainerStorageBackingFilePathForMount(mountPath, name, backingPath);
-      storageMissing &= lstat(backingPath.c_str(), &identity) != 0 && errno == ENOENT;
-    }
-    proof.storageMissing = storageMissing;
+    // Every grant records an owner under /containers before creating
+    // images. A mounted grant's root is itself on a data disk.
+    proof.storageMissing = storageNamesMissing(plan.uuid);
 
     return proof;
   }
@@ -11264,6 +11273,8 @@ public:
   // A replacement suspends across shutdown and artifact preparation. Pin the
   // actual inodes through both waits, including the rename to the new UUID.
   struct RetainedStorage {
+    Vector<String> mounts;
+    uint128_t sourceUUID = 0;
     std::vector<int> files;
     int32_t runAsID = ProdigyStorageOwnership::Owners::unknown; // the predecessor's
     RetainedStorage() = default;
@@ -11656,23 +11667,99 @@ public:
     return target <= owner->plan.config.storageMB || resizeContainerStorage(owner, target, failureReport, true);
   }
 
-  // The reservation walks the owner's data and may fallocate and fsync the
-  // grown grant, so it runs on the storage worker against a copy of the
-  // owner's storage identity: Ring keeps the live Container, which a kill may
-  // retire meanwhile.
-  static ProdigyHostTask<bool> reserveReplacementStorageAsync(Container *owner, ContainerPlan successor, String *failure)
+  struct ReplacementStorage {
+    RetainedStorage retained;
+    String legacySource;
+    struct stat legacyIdentity = {};
+    bool renameLoopArtifacts = false;
+    bool crashBackoff = false;
+    bool quotaDevices = false;
+  };
+
+  // Even the /proc comparison may reach a mounted grant. Inspect the
+  // running process on the worker, then check its PID again on Ring.
+  static bool selectLiveReplacementStorage(Container *old, const ContainerPlan& plan,
+                                            ReplacementStorage& storage, String *failure)
   {
-    std::unique_ptr<Container> probe = std::make_unique<Container>();
+    auto fail = [&](const char *message) { failure->assign(message); return false; };
+    String originalRoot;
+    if (!ContainerStoreRoot::containersEntry(old->name, originalRoot, "legacy storage comparison", "/rootfs/storage"))
+      return fail("cannot identify predecessor storage before replacement");
+    String liveRoot;
+    liveRoot.snprintf<"/proc/{itoa}/root/storage"_ctv>(uint64_t(old->pid));
+    struct stat live = {}, original = {};
+    if (stat(liveRoot.c_str(), &live) != 0 || lstat(originalRoot.c_str(), &original) != 0)
+      return fail("cannot identify predecessor storage before replacement");
+    if (live.st_dev == original.st_dev && live.st_ino == original.st_ino)
+    {
+      std::error_code error;
+      const bool empty = std::filesystem::is_empty(prodigyFilesystemPathFromString(originalRoot), error);
+      if (error || !S_ISDIR(original.st_mode)) return fail("predecessor legacy storage cannot be inspected");
+      if (!empty)
+      {
+        if (!plan.config.storageMB || storage.quotaDevices)
+          return fail("legacy storage handoff requires the existing no-device backend");
+        storage.legacySource.assign(originalRoot);
+        storage.legacyIdentity = original;
+      }
+    }
+    else if (!old->storageUsesLoopFilesystem)
+    {
+      String directRoot;
+      prodigyContainerStorageRootPathForName(old->name, directRoot);
+      struct stat direct = {};
+      if (lstat(directRoot.c_str(), &direct) == 0 && S_ISDIR(direct.st_mode) &&
+          direct.st_dev == live.st_dev && direct.st_ino == live.st_ino)
+      {
+        if (!plan.config.storageMB || storage.quotaDevices)
+          return fail("direct storage handoff requires the existing no-device backend");
+        // An empty live directory may receive its first entry before stop.
+        storage.legacySource.assign(directRoot);
+        storage.legacyIdentity = direct;
+      }
+    }
+    return true;
+  }
+
+  // Select, pin and reserve against one snapshot. The live owner may be
+  // retired while the worker checks the grant or waits for dirty data.
+  static ProdigyHostTask<bool> reserveReplacementStorageAsync(Container *owner, ContainerPlan successor, String *failure,
+                                                              ReplacementStorage *selection = nullptr)
+  {
+    auto probe = std::make_unique<Container>();
     probe->name = owner->name;
+    probe->pid = owner->pid;
     probe->plan = owner->plan;
     probe->storageUsesLoopFilesystem = owner->storageUsesLoopFilesystem;
     probe->storageLoopDevices = owner->storageLoopDevices;
     probe->storageRootPath = owner->storageRootPath;
     probe->storagePayloadPath = owner->storagePayloadPath;
+    Vector<String> configured;
+    if (selection)
+    {
+      selection->retained.sourceUUID = owner->plan.uuid;
+      selection->retained.mounts = knownStorageMounts(owner);
+      selection->retained.runAsID = owner->plan.config.runAsID;
+      if (selection->crashBackoff) collectConfiguredContainerStorageMountPaths(configured);
+    }
     Container *copy = probe.get();
     const ContainerPlan *target = &successor;
     co_return co_await runContainerDataStep(owner,
-        [copy, target](String *stepFailure) { return reserveReplacementStorage(copy, *target, stepFailure); }, failure, successor.uuid);
+        [copy, target, selection, &configured](String *stepFailure) {
+          if (selection && copy->plan.config.storageMB)
+          {
+            if (selection->crashBackoff)
+            {
+              if (!selectObservedCrashBackoffStorage(copy, *target, selection->legacySource, selection->legacyIdentity,
+                                                      selection->renameLoopArtifacts, stepFailure, &configured,
+                                                      selection->quotaDevices)) return false;
+            }
+            else if (!selectLiveReplacementStorage(copy, *target, *selection, stepFailure)) return false;
+          }
+          if (selection && copy->storageUsesLoopFilesystem &&
+              !pinRetainedStorage(copy->storageLoopDevices, selection->retained, stepFailure)) return false;
+          return reserveReplacementStorage(copy, *target, stepFailure);
+        }, failure, successor.uuid);
   }
 
   static bool resizeContainerStorage(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr,
@@ -11959,6 +12046,26 @@ public:
         storage.uuid != uuid) return false;
     for (size_t end = 0; (end = text.find('\n')) != text.npos; text.remove_prefix(end + 1)) storage.images.emplace_back(text.substr(0, end));
     return text.empty();
+  }
+
+  // A storage root may itself be a mounted grant. Look for its name from
+  // the parent on the container store, never by stat'ing the mount.
+  static bool storageNamesMissing(uint128_t uuid)
+  {
+    struct stat identity = {};
+    if (!uuid || lstat(statefulStoragePath(uuid).c_str(), &identity) == 0 || errno != ENOENT ||
+        lstat(storageTeardownRecordPath(uuid).c_str(), &identity) == 0 || errno != ENOENT) return false;
+    DIR *entries = opendir(ContainerStoreRoot::containersPath("storage").c_str());
+    if (!entries) return errno == ENOENT;
+    String name;
+    name.assignItoa(uuid);
+    const char *target = name.c_str();
+    errno = 0;
+    struct dirent *entry;
+    while ((entry = readdir(entries)) && strcmp(entry->d_name, target) != 0) {}
+    const bool missing = !entry && errno == 0;
+    closedir(entries);
+    return missing;
   }
 
   static bool writeStatefulStorage(const StatefulStorage& storage)
@@ -12617,7 +12724,8 @@ public:
                           "storage move and rollback failed; retained paths require recovery");
   }
 
-  static bool renameContainerStorageArtifacts(uint128_t oldUUID, uint128_t newUUID, String *failureReport = nullptr)
+  static bool renameContainerStorageArtifacts(uint128_t oldUUID, uint128_t newUUID, String *failureReport = nullptr,
+                                              const Vector<String> *mounts = nullptr)
   {
     String oldName;
     String newName;
@@ -12632,8 +12740,9 @@ public:
     if (pathExists(oldRootPath))
       paths.emplace_back(prodigyFilesystemPathFromString(oldRootPath), prodigyFilesystemPathFromString(newRootPath));
 
-    Vector<String> configuredMountPaths;
-    collectConfiguredContainerStorageMountPaths(configuredMountPaths);
+    Vector<String> inventory;
+    if (!mounts) collectConfiguredContainerStorageMountPaths(inventory);
+    const auto& configuredMountPaths = mounts ? *mounts : inventory;
     for (const String& mountPath : configuredMountPaths)
     {
       String oldBackingPath;
@@ -14112,7 +14221,9 @@ public:
       String& directPayload,
       struct stat& directIdentity,
       bool& renameLoopArtifacts,
-      String *failureReport = nullptr)
+      String *failureReport = nullptr,
+      const Vector<String> *capturedMounts = nullptr,
+      std::optional<bool> quotaDevices = std::nullopt)
   {
     auto fail = [&](const char *message) {
       if (failureReport) failureReport->assign(message);
@@ -14142,8 +14253,9 @@ public:
       if (lstat(storageRoot.c_str(), &root) != 0 || !S_ISDIR(root.st_mode) ||
           lstat(storagePayload.c_str(), &payload) != 0 || !S_ISDIR(payload.st_mode))
         return fail("observed crash-backoff loop storage is unavailable");
-      Vector<String> configuredMountPaths;
-      collectConfiguredContainerStorageMountPaths(configuredMountPaths);
+      Vector<String> inventory;
+      if (!capturedMounts) collectConfiguredContainerStorageMountPaths(inventory);
+      const auto& configuredMountPaths = capturedMounts ? *capturedMounts : inventory;
       for (const Container::StorageLoopDevice& device : predecessor->storageLoopDevices)
       {
         bool configured = false;
@@ -14167,11 +14279,14 @@ public:
     if (predecessor->storagePayloadPath.equals(expectedRoot) == false ||
         lstat(directPath.c_str(), &directIdentity) != 0 || !S_ISDIR(directIdentity.st_mode))
       return fail("observed crash-backoff direct storage payload is unavailable or non-canonical");
-    String successorName;
-    successorName.assignItoa(successor.uuid);
-    Vector<ProdigyContainerStorageDevicePlan> devices;
-    if (successor.config.storageMB == 0 ||
-        collectEligibleStorageDevicePlans(successorName, successor.config.storageMB, devices) == false || !devices.empty())
+    if (!quotaDevices.has_value())
+    {
+      String successorName;
+      successorName.assignItoa(successor.uuid);
+      Vector<ProdigyContainerStorageDevicePlan> devices;
+      quotaDevices = !collectEligibleStorageDevicePlans(successorName, successor.config.storageMB, devices) || !devices.empty();
+    }
+    if (!successor.config.storageMB || *quotaDevices)
       return fail("observed crash-backoff direct storage requires the existing no-device backend");
     directPayload.assign(predecessor->storagePayloadPath);
     return true;
@@ -18347,25 +18462,49 @@ public:
       reportSpinContainerFailure(plan, "a simple-quota Btrfs /containers and positive filesystemMB are required"_ctv);
       co_return;
     }
+    auto launchCurrent = [uuid = plan.uuid, launchAdmissionGeneration]() -> bool {
+      return thisNeuron == nullptr || thisNeuron->pendingContainerLaunchIsCurrent(uuid, launchAdmissionGeneration);
+    };
+    ReplacementStorage selection;
+    RetainedStorage& retained = selection.retained;
     if (plan.config.storageMB > 0)
     {
       String successorName;
       successorName.assignItoa(plan.uuid);
-      Vector<ProdigyContainerStorageDevicePlan> quotaDevices;
-      if (collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, quotaDevices) == false ||
-          quotaDevices.empty())
+      for (;;)
       {
-        String quotaFailure;
-        (void)refuseUnquotedContainerStorage(&quotaFailure);
-        reportSpinContainerFailure(plan, quotaFailure);
-        co_return;
+        Vector<String> mounts;
+        String failure;
+        if (!answeringStorageMounts(mounts, &failure))
+        {
+          reportSpinContainerFailure(plan, failure);
+          co_return;
+        }
+        // This read owns no container turn. A late answer must not
+        // hold up the retry or the grant on the remaining mounts.
+        auto eligible = std::make_shared<bool>(false);
+        const bool inspected = co_await runDataStep({}, mounts,
+            [successorName, target = plan.config.storageMB, eligible, mounts](String *) {
+              Vector<ProdigyContainerStorageDevicePlan> devices;
+              if (!collectEligibleStorageDevicePlans(successorName, target, devices, &mounts)) return false;
+              *eligible = !devices.empty();
+              return true;
+            }, &failure, true);
+        const bool abandoned = !inspected && errno == ETIMEDOUT && !failure.empty();
+        if (!launchCurrent()) co_return;
+        if (abandoned) continue;
+        if (!inspected || !*eligible)
+        {
+          if (failure.empty()) (void)refuseUnquotedContainerStorage(&failure);
+          reportSpinContainerFailure(plan, failure);
+          co_return;
+        }
+        selection.quotaDevices = *eligible;
+        break;
       }
     }
 
-    // Verify the intended artifact before stopping any predecessor. A missing
-    // or rejected successor must never retire the application's data owner.
     String stagedLegacyPayload;
-    RetainedStorage retained;
     if (replaceContainerUUID > 0)
     {
       auto it = thisNeuron->containers.find(replaceContainerUUID);
@@ -18386,118 +18525,18 @@ public:
                              (unsigned long long)replaceContainerUUID, (unsigned long long)plan.uuid,
                              unsigned(old->plan.config.storageMB), unsigned(plan.config.storageMB), int(hasStorage));
 #endif
-        String legacySource;
-        struct stat legacyIdentity = {};
-        bool renameLoopArtifacts = false;
-        if (hasStorage && crashBackoffPredecessor)
-        {
-          if (selectObservedCrashBackoffStorage(old, plan, legacySource, legacyIdentity,
-                                                renameLoopArtifacts, &replacementFailure) == false)
-          {
-            reportSpinContainerFailure(plan, replacementFailure);
-            co_return;
-          }
-        }
-        if (hasStorage && livePredecessor)
-        {
-          String originalRoot;
-          (void)ContainerStoreRoot::containersEntry(old->name, originalRoot, "legacy storage comparison", "/rootfs/storage");
-          String liveRoot;
-          liveRoot.snprintf<"/proc/{itoa}/root/storage"_ctv>(uint64_t(old->pid));
-          struct stat live = {}, original = {};
-          const int liveResult = stat(liveRoot.c_str(), &live);
-          const int originalResult = lstat(originalRoot.c_str(), &original);
-#if PRODIGY_DEBUG
-          appendContainerTrace(old, "legacy-root-compare replacement=%llu liveResult=%d originalResult=%d liveDev=%llu liveInode=%llu originalDev=%llu originalInode=%llu\n",
-                               (unsigned long long)replaceContainerUUID, liveResult, originalResult,
-                               (unsigned long long)live.st_dev, (unsigned long long)live.st_ino,
-                               (unsigned long long)original.st_dev, (unsigned long long)original.st_ino);
-#endif
-          if (liveResult != 0 || originalResult != 0)
-          {
-            reportSpinContainerFailure(plan, "cannot identify predecessor storage before replacement"_ctv);
-            co_return;
-          }
-          if (live.st_dev == original.st_dev && live.st_ino == original.st_ino)
-          {
-#if PRODIGY_DEBUG
-            appendContainerTrace(old, "legacy-selection replacement=%llu successor=%llu storageMB=%u dev=%llu inode=%llu rootDev=%llu rootInode=%llu\n",
-                                 (unsigned long long)replaceContainerUUID, (unsigned long long)plan.uuid,
-                                 unsigned(plan.config.storageMB), (unsigned long long)live.st_dev,
-                                 (unsigned long long)live.st_ino, (unsigned long long)original.st_dev,
-                                 (unsigned long long)original.st_ino);
-#endif
-            std::error_code error;
-            bool empty = std::filesystem::is_empty(prodigyFilesystemPathFromString(originalRoot), error);
-            if (error || !S_ISDIR(original.st_mode))
-            {
-              reportSpinContainerFailure(plan, "predecessor legacy storage cannot be inspected"_ctv);
-              co_return;
-            }
-            if (!empty)
-            {
-              String successorName;
-              successorName.assignItoa(plan.uuid);
-              Vector<ProdigyContainerStorageDevicePlan> devices;
-              if (plan.config.storageMB == 0 ||
-                  collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, devices) == false || !devices.empty())
-              {
-                reportSpinContainerFailure(plan, "legacy storage handoff requires the existing no-device backend"_ctv);
-                co_return;
-              }
-              legacySource.assign(originalRoot);
-              legacyIdentity = original;
-            }
-          }
-          else if (!old->storageUsesLoopFilesystem)
-          {
-            // A direct backend also contains predecessor-owned descendants.
-            // Renaming it and chowning only its root cannot transfer a private
-            // database directory to the successor's different execution ID.
-            String directRoot;
-            prodigyContainerStorageRootPathForName(old->name, directRoot);
-            struct stat direct = {};
-            if (lstat(directRoot.c_str(), &direct) == 0 &&
-                S_ISDIR(direct.st_mode) && direct.st_dev == live.st_dev && direct.st_ino == live.st_ino)
-            {
-              String successorName;
-              successorName.assignItoa(plan.uuid);
-              Vector<ProdigyContainerStorageDevicePlan> devices;
-              if (plan.config.storageMB == 0 ||
-                  collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, devices) == false || !devices.empty())
-              {
-                reportSpinContainerFailure(plan, "direct storage handoff requires the existing no-device backend"_ctv);
-                co_return;
-              }
-              // Select even an empty live directory: the predecessor can write
-              // its first entry before stop. Capture only after it is quiescent.
-              // The original remains available throughout successor creation.
-              legacySource.assign(directRoot);
-              legacyIdentity = direct;
-            }
-          }
-        }
-        if (old->storageUsesLoopFilesystem && !pinRetainedStorage(old->storageLoopDevices, retained, &replacementFailure))
-        {
-          reportSpinContainerFailure(plan, replacementFailure);
-          co_return;
-        }
-        retained.runAsID = old->plan.config.runAsID;
-        // Verifying and growing the grant waits on the member's dirty data,
-        // so it runs on the artifact worker. Ring keeps serving meanwhile and
-        // may retire the predecessor: find it again before relying on it.
-        if (!co_await reserveReplacementStorageAsync(old, plan, &replacementFailure))
-        {
-          reportSpinContainerFailure(plan, replacementFailure);
-          co_return;
-        }
-        if (thisNeuron != nullptr &&
-            thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
-          co_return;
+        const auto& legacySource = selection.legacySource;
+        const auto& legacyIdentity = selection.legacyIdentity;
+        selection.crashBackoff = crashBackoffPredecessor;
+        const std::weak_ptr<uint8_t> predecessorLifetime = old->storageLifetime;
+        const pid_t predecessorPID = old->pid;
+        const bool reserved = co_await reserveReplacementStorageAsync(old, plan, &replacementFailure, &selection);
+        if (!launchCurrent()) co_return;
         {
           auto again = thisNeuron->containers.find(replaceContainerUUID);
           String changed;
-          if (again == thisNeuron->containers.end() || again->second != old ||
+          if (predecessorLifetime.expired() || again == thisNeuron->containers.end() || again->second != old ||
+              old->pendingDestroy || old->pid != predecessorPID ||
               (livePredecessor ? !replacementPredecessorReady(old, plan, &changed)
                                : !crashBackoffReplacementPredecessorReady(old, plan, &changed)))
           {
@@ -18505,7 +18544,27 @@ public:
             co_return;
           }
         }
+        if (!reserved)
+        {
+          reportSpinContainerFailure(plan, replacementFailure);
+          co_return;
+        }
         old->deleteStorageOnCleanUp = false;
+        auto stillClaimed = [&] {
+          const auto current = thisNeuron->containers.find(replaceContainerUUID);
+          if (predecessorLifetime.expired() || current == thisNeuron->containers.end() ||
+              current->second != old || old->pendingDestroy || old->pid != predecessorPID)
+          {
+            if (launchCurrent()) reportSpinContainerFailure(plan, "replacement predecessor retired during its storage handoff"_ctv);
+            return false;
+          }
+          if (launchCurrent()) return true;
+          // A superseded launch must still retire the predecessor it
+          // stopped, without sending an acknowledgement on a new stream.
+          old->pendingKillAckToBrain = false;
+          destroyContainer(old);
+          return false;
+        };
         if (crashBackoffPredecessor)
         {
           if (claimCrashBackoffReplacementPredecessor(old, plan, &replacementFailure) == false)
@@ -18521,16 +18580,7 @@ public:
           old->stop();
           co_await coro->suspend();
           coro->finish();
-          if (thisNeuron != nullptr &&
-              thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
-          {
-            // The predecessor was already stopped for an obsolete command.
-            // Retire it without acknowledging or reporting that command on a
-            // replacement Brain stream; its next inventory owns reconciliation.
-            old->pendingKillAckToBrain = false;
-            destroyContainer(old);
-            co_return;
-          }
+          if (!stillClaimed()) co_return;
         }
 
         // An isolated or background child can outlive the main process and
@@ -18551,28 +18601,24 @@ public:
             co_await coro->suspendAtIndex(suspendIndex);
           }
           coro->finish();
-          if (thisNeuron != nullptr &&
-              thisNeuron->pendingContainerLaunchIsCurrent(plan.uuid, launchAdmissionGeneration) == false)
-          {
-            old->pendingKillAckToBrain = false;
-            destroyContainer(old);
-            co_return;
-          }
+          if (!stillClaimed()) co_return;
         }
 
         String handoffFailure;
-        bool staged = cgroupDrained && (retained.files.empty() ||
-                      verifyRetainedStorage(old->storageLoopDevices, retained, &handoffFailure));
+        bool staged = cgroupDrained;
+        if (staged && !retained.files.empty())
+        {
+          staged = co_await runDataStep({retained.sourceUUID, plan.uuid}, retained.mounts,
+              [devices = old->storageLoopDevices, &retained](String *failure) mutable {
+                return verifyRetainedStorage(devices, retained, failure);
+              }, &handoffFailure);
+          if (!stillClaimed()) co_return;
+        }
         if (staged && legacySource.size() > 0)
         {
-          std::weak_ptr<uint8_t> predecessorLifetime = old->storageLifetime;
           staged = co_await stageQuiescedLegacyStorageOnWorker(old, plan, legacySource, legacyIdentity,
                                                                stagedLegacyPayload, &handoffFailure);
-          if (predecessorLifetime.expired())
-          {
-            reportSpinContainerFailure(plan, "replacement predecessor retired during its storage handoff"_ctv);
-            co_return;
-          }
+          if (!stillClaimed()) co_return;
         }
         if (cgroupDrained == false)
         {
@@ -18589,22 +18635,40 @@ public:
         old->pendingKillAckToBrain = true;
         StorageTurn predecessorStorage(old);
         destroyContainer(old);
-        // The predecessor's storage teardown runs on the artifact worker.
+        // The predecessor's storage teardown runs on the storage worker.
         // Its grant must be unmounted before the successor takes it over.
         if (co_await acquireStorageTurn(predecessorStorage)) predecessorStorage.release();
+        auto handoffCurrent = [&] {
+          if (!launchCurrent()) return false;
+          const auto current = thisNeuron->containers.find(replaceContainerUUID);
+          if ((current != thisNeuron->containers.end() &&
+               (predecessorLifetime.expired() || current->second != old || !current->second->pendingDestroy)) ||
+              thisNeuron->isPendingContainerLaunch(replaceContainerUUID))
+          {
+            reportSpinContainerFailure(plan, "replacement storage has another owner"_ctv);
+            return false;
+          }
+          return true;
+        };
+        if (!handoffCurrent()) co_return;
         if (!staged)
         {
           reportSpinContainerFailure(plan, handoffFailure);
           co_return;
         }
-        if (crashBackoffPredecessor && hasStorage && legacySource.size() == 0 && renameLoopArtifacts == false)
+        if (crashBackoffPredecessor && hasStorage && legacySource.size() == 0 && !selection.renameLoopArtifacts)
         {
           reportSpinContainerFailure(plan, "observed crash-backoff storage backend was not selected"_ctv);
           co_return;
         }
         if (hasStorage && legacySource.size() == 0)
         {
-          if (!renameContainerStorageArtifacts(replaceContainerUUID, plan.uuid, &handoffFailure))
+          const bool renamed = co_await runDataStep({retained.sourceUUID, plan.uuid}, retained.mounts,
+              [source = retained.sourceUUID, target = plan.uuid, mounts = retained.mounts](String *failure) {
+                return renameContainerStorageArtifacts(source, target, failure, &mounts);
+              }, &handoffFailure);
+          if (!handoffCurrent()) co_return;
+          if (!renamed)
           {
             reportSpinContainerFailure(plan, handoffFailure);
             co_return;
@@ -18682,9 +18746,6 @@ public:
     }
 
     String failureReport;
-    auto launchCurrent = [uuid = plan.uuid, launchAdmissionGeneration]() -> bool {
-      return thisNeuron == nullptr || thisNeuron->pendingContainerLaunchIsCurrent(uuid, launchAdmissionGeneration);
-    };
     const std::weak_ptr<uint8_t> startLifetime = container->storageLifetime;
     const bool started = co_await startContainerAsync(container, false, &failureReport, launchCurrent);
     // Deleted while the start was suspended (Neuron teardown): nothing left to touch.
