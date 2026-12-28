@@ -234,6 +234,55 @@ class Client(threading.Thread):
         return None if digest in reached or len(doubtful) > 18 else 'it holds other writes than those that were sent'
 
 
+class Phone(threading.Thread):
+    """Keep the same socket and the home front's connection ID across every move."""
+
+    def __init__(self, home, evidence):
+        super().__init__(daemon=True)
+        logs = home.mothership('containerLogs', home.name, FRONT, 262144, timeout=30)
+        ids = re.findall(r'fleet-probe quic front=([0-9a-fA-F]+) cid=([0-9a-fA-F]{32})\b', logs)
+        if not ids:
+            raise Failure('no home front reported a QUIC connection ID')
+        name, cid = ids[-1]
+        self.request = b'\x40' + bytes.fromhex(cid) + b'read'
+        self.expected = f'quic cluster={home.tag} front={home.tag}/{name}'
+        self.log = evidence / 'phone.jsonl'
+        self.answers = []
+        self.wrong = None
+        self.stopping = threading.Event()
+        self.started = time.monotonic()
+
+    def run(self):
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as connection, self.log.open('w') as log:
+                connection.connect((CLIENTS[0], CLIENTS[1] + 1))
+                connection.settimeout(0.2)
+                while not self.stopping.is_set():
+                    started = time.monotonic()
+                    try:
+                        connection.send(self.request)
+                        reply = connection.recv(512).decode('ascii', errors='replace').strip()
+                        if reply == self.expected:
+                            self.answers.append(time.monotonic())
+                        else:
+                            self.wrong = reply
+                    except OSError as error:
+                        reply = f'error {error}'
+                    elapsed = time.monotonic() - started
+                    print(json.dumps({'at': time.time(), 'seconds': round(elapsed, 4), 'reply': reply}), file=log, flush=True)
+                    self.stopping.wait(max(0, 0.2 - elapsed))
+        except OSError as error:
+            self.wrong = str(error)
+
+    def stop(self):
+        self.stopping.set()
+        self.join()
+
+    def longest_gap(self):
+        times = [self.started, *self.answers, time.monotonic()]
+        return max(b - a for a, b in zip(times, times[1:]))
+
+
 class Fleet:
     def __init__(self, mothership):
         self.mothership, self.clusters = mothership, {}
@@ -487,11 +536,33 @@ class Qualification:
         self.served_by('east', 120)
         home.internet(preference=1)
         self.served_by('home', 60)
-        started = time.monotonic()
-        self.mothership('drainFleetCluster', 'home')
-        self.within(30, 'home stops taking clients', lambda: home.announces(SHARED) == 0 and home.announces(SHARED4) == 0)
-        self.served_by('east')
-        self.ipv4_served_by('east')
+        phone = Phone(home, self.evidence)
+
+        def same_front(when):
+            since = time.monotonic()
+            self.within(5, f'the same home front answers the phone {when}',
+                        lambda: len(phone.answers) >= 3 and phone.answers[-3] >= since, every=0.1)
+
+        phone.start()
+        try:
+            same_front('at home')
+            home.internet()
+            self.served_by('east')
+            same_front('through east')
+            home.internet(preference=1)
+            self.served_by('home')
+            same_front('back at home')
+            started = time.monotonic()
+            self.mothership('drainFleetCluster', 'home')
+            self.within(30, 'home stops taking clients', lambda: home.announces(SHARED) == 0 and home.announces(SHARED4) == 0)
+            self.served_by('east')
+            self.ipv4_served_by('east')
+            same_front('through east after the drain')
+        finally:
+            phone.stop()
+        gap = phone.longest_gap()
+        self.expect(phone.wrong is None and bool(phone.answers) and gap <= 5,
+                    f'the phone kept its home front for {len(phone.answers)} answers, longest gap {gap:.2f} s of 5 s')
         self.mothership('removeFleetCluster', 'home', timeout=300)
         self.within(60, 'the fleet goes on without home', lambda: 'home' not in self.fleet.status() and self.fleet.connected(('east', 'west')))
         self.keep(home)
