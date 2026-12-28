@@ -8713,7 +8713,21 @@ static void exerciseQuietQuicPhones(TestSuite& suite, bool ipv6, PhoneTables tab
     for (uint32_t index = 0; !full && index <= WORMHOLE_QUIC_FLOW_DECLARED_ENTRIES; ++index)
     {
       key.flow.dst = 0x0b000000u + index;
-      full = bpf_map_update_elem(fd, &key, &other, BPF_ANY) != 0;
+      // A burst can exhaust temporary allocation space before the map is full.
+      for (unsigned retries = 0; bpf_map_update_elem(fd, &key, &other, BPF_ANY) != 0; ++retries)
+      {
+        if (errno == E2BIG)
+        {
+          full = true;
+          break;
+        }
+        if (errno != ENOMEM || retries == 1'000)
+        {
+          expectNamed(false, "the_quic_table_can_be_filled");
+          return;
+        }
+        ::usleep(1'000);
+      }
     }
   });
   expectNamed(full && connects(50'005) && lookupProgramMapElement(egress, "wh_quic"_ctv, rowKey(50'005), phone) == false && serverSends(50'005),
