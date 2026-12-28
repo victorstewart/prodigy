@@ -133,12 +133,27 @@ class Cluster:
         report = self.report()
         return len(re.findall(r'^\s*Machine: state=healthy ', report, re.M)) == self.machines
 
+    def machine_reports(self):
+        """What the report says of each machine, by the machine's index."""
+        nodes = json.loads((self.workspace / 'test-cluster-manifest.json').read_text())['nodes']
+        found = {}
+        for block in re.split(r'^\s*Machine: ', self.report(), flags=re.M)[1:]:
+            # The report lists the machines in any order.
+            address = re.search(r' sshAddress=(\S+)', block).group(1)
+            found[next(node['index'] for node in nodes if address in (node['ipv4'], node['private6']))] = block
+        return found
+
     def master(self):
         """The index of the machine whose Brain leads."""
-        for index, block in enumerate(re.split(r'^\s*Machine: ', self.report(), flags=re.M)[1:]):
+        for index, block in self.machine_reports().items():
             if 'activeMaster=1' in block or 'currentMaster=1' in block:
-                return index + 1
+                return index
         raise Failure(f'{self.name} reports no master')
+
+    def runs(self, application):
+        """The machines that run a copy of this application."""
+        return {index for index, block in self.machine_reports().items()
+                if application in re.search(r'^\s*placement .*? applications=(\S*)', block, re.M).group(1).split(',')}
 
 
 def mix(value):
@@ -422,11 +437,15 @@ class Qualification:
         """The machine whose Brain leads the busiest cluster crashes."""
         east, started = self.fleet.clusters['east'], time.monotonic()
         index, before = east.master(), east.router_log()
+        remaining = east.runs(FRONT) - {index}
         self.mothership('faultTestCluster', 'east', 'crash', index, 20000, 0, 0, 0, timeout=90)
         self.within(30, 'the links return with the new master', self.fleet.connected)
+        # It returns with nothing, and takes the shared prefix up only once the new master has decided.
+        self.within(90, 'the crashed machine announces again', lambda: all(east.announces(prefix) == east.machines for prefix in (east.slice, SHARED)))
         withdrawn = [line for line in east.router_log()[len(before):].splitlines() if line.split(' ')[1] == 'withdraw']
-        self.expect(not withdrawn, 'a new master withdraws no prefix')
-        self.within(90, 'the crashed machine announces again', lambda: east.announces(east.slice) == east.machines)
+        # Without a copy that answers, the site must send its clients elsewhere.
+        if remaining:
+            self.expect(not withdrawn, 'a new master withdraws no prefix')
         self.undisturbed(started, 15, 'a machine crashed')
 
     def site(self):

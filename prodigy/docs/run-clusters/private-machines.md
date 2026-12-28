@@ -1,6 +1,6 @@
 # Run on private or existing cloud machines
 
-Use a `deploymentMode: "remote"` cluster to adopt machines that already exist. This is separate from the disposable `deploymentMode: "test"` cluster: the test path creates its own virtual datacenter and never adopts a local host or a remote machine. `deploymentMode: "local"` has local-membership semantics and is not the private-machine path.
+Use a `deploymentMode: "remote"` cluster to adopt machines that already exist. This is separate from the disposable `deploymentMode: "test"` cluster: the test path creates its own virtual datacenter and never adopts a local host or a remote machine. For machines without a cloud provider, use `deploymentMode: "local"` and list them in `machines`; its [membership commands](../reference/cli.md#machines-removed-from-a-cluster-that-lists-its-machines) differ. Prodigy never runs directly on the machine that runs Mothership; there it runs only inside an isolated test cluster.
 
 The canonical inventory shape is the checked-in [adopted AWS machine template](../../dev/tests/manual/aws/create_cluster.remote.machines.aws.template.json). Its `machines[]` entry is the provider-neutral part of the remote inventory: it records whether the machine is a Brain, its SSH endpoint, its private and public addresses, and its ownership mode. The AWS-specific `cloud` object identifies the existing provider machine. Use the matching [AWS manual flow](../../dev/tests/manual/aws/README.md) for the current managed and adopted AWS prerequisites.
 
@@ -55,6 +55,7 @@ Leave out `provider` and `providerCredentialName`, and list every machine by its
 - `bgp` is optional. It announces the cluster's addresses to your own router; see [machines you own](client-addresses.md#machines-you-own). `providerManagedBGP` is refused, because no provider is there to manage it.
 - DNS and certificates have a provider and a credential of their own. Set `dnsProvider`, `dnsProviderCredentialName` and `acme` as in any other cluster; see [DNS providers](../dns-providers.md).
 - Such a cluster refuses `machineSchemas`, `providerScope`, `providerCredentialName` and `propagateProviderCredentialToProdigy`, since each of them only concerns buying machines. Its environment is `owned`.
+- With `nBrains` 1, the only Brain cannot tell a dead machine from its own lost network by itself. It gives a silent machine up while it hears another one, or after its gateway answered for five minutes all the same. When it hears nobody, it keeps every machine, and every [single writer](../reference/configuration.md) on them, and waits. A Brain that restarts meanwhile also starts nothing new until such a machine is back or you remove it. Three Brains have none of these limits.
 - It is a full member of a [fleet](fleet.md): it joins, serves, holds copies and leaves like a cluster in a cloud.
 
 ### When it runs out of room
@@ -94,3 +95,17 @@ mothership setClusterMachines homelab @machines.json
 ## Before you create a cluster
 
 The template is a source-backed starting point, not an externally validated private-machine runbook. Fill its `REPLACE_*` values, pin every SSH host key, and review the provider-specific prerequisites before creating a remote cluster. Mothership then owns installation, bootstrap, configuration, deployment, reporting, and removal; do not use the local disposable test launcher to install or mutate the adopted hosts.
+
+## When a machine gets another address
+
+A lease can end, and a new router can hand every machine another address. The cluster follows this by itself, also when the machines swap addresses or move to another subnet:
+
+- A Brain at a new address proves its credential to the other Brains and rejoins them. If the others moved too, the Brains find each other at the link-local IPv6 addresses of their network interfaces.
+- The machine's Neuron reports its new addresses. The master records them for the whole cluster and sends every machine the new routes for container traffic. The cluster can only follow an address that it saw on the machine. So if a machine moved to another subnet while an older Prodigy version ran the cluster, remove it from the cluster, wipe it, and add it again at its new address. `confirmMachineGone` settles the removal if Mothership cannot reach the old address.
+- Mothership takes the new addresses from the cluster, also for the machines you declared. It knows a declared machine by its pinned SSH host key. If no Brain answers at its recorded address, Mothership tries the link-local addresses too.
+
+This needs a cluster whose `internalTransportProfile` is `aegis-x25519-v1`. With the default, `tls`, the Brains cannot find each other again if most of them move at once.
+
+It also works only between machines on one network, without a router in between. Prodigy refuses a Brain that calls from an unrecorded address on another network, because the recorded address is what keeps a removed Brain out. So if you move a machine to another network, remove it from the cluster and add it again there. Machines with a public SSH address, machines behind a forwarded SSH port, and machines of a cloud provider are not looked for at link-local addresses.
+
+Give two machines different SSH host keys. A machine that was cloned from another one with its host key cannot be told apart from it. When such a machine moves, Mothership refuses to change the membership until you declare the address that the cluster has recorded. When you remove such a machine, wipe it by hand and run `confirmMachineGone`, because Mothership could otherwise wipe the other one.

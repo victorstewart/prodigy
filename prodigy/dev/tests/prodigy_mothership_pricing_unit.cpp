@@ -454,13 +454,26 @@ static void testAwsAttributeTexts(TestSuite& suite)
                "pricing_aws_memory_text_refuses_other_commas");
 }
 
+struct MothershipTestRegion {
+  const char *region;
+  const char *country;
+};
+
+static void expectRegionCountry(TestSuite& suite, const char *provider, const MothershipTestRegion& expected, bool (*resolve)(const String&, String&))
+{
+  String key = {};
+  String display = {};
+  const bool known = resolve(String(expected.region), key);
+  mothershipCountryDisplayFromKey(key, display);
+  String name = {};
+  name.snprintf<"pricing_{}_region_country_{}"_ctv>(String(provider), String(expected.region));
+  suite.expect(known && mothershipTextEqualsCString(display, expected.country) && mothershipCountryMatchesRequested(String(expected.country), key.c_str()), name.c_str());
+}
+
 // The regions and geographies that AWS documents for an ordinary account.
 static void testAwsRegionCountries(TestSuite& suite)
 {
-  constexpr static struct {
-    const char *region;
-    const char *country;
-  } regions[] = {
+  constexpr static MothershipTestRegion regions[] = {
       {"us-east-1",      "United States"       },
       {"us-east-2",      "United States"       },
       {"us-west-1",      "United States"       },
@@ -496,16 +509,126 @@ static void testAwsRegionCountries(TestSuite& suite)
       {"me-central-1",   "United Arab Emirates"},
       {"sa-east-1",      "Brazil"              }
   };
-  for (const auto& [region, country] : regions)
-  {
-    String key = {};
-    String display = {};
-    const bool known = mothershipResolveAwsRegionCountry(String(region), key);
-    mothershipCountryDisplayFromKey(key, display);
-    String name = {};
-    name.snprintf<"pricing_aws_region_country_{}"_ctv>(String(region));
-    suite.expect(known && mothershipTextEqualsCString(display, country) && mothershipCountryMatchesRequested(String(country), key.c_str()), name.c_str());
-  }
+  for (const MothershipTestRegion& region : regions) expectRegionCountry(suite, "aws", region, mothershipResolveAwsRegionCountry);
+}
+
+// Every region in https://docs.cloud.google.com/compute/docs/regions-zones
+static void testGcpRegionCountries(TestSuite& suite)
+{
+  constexpr static MothershipTestRegion regions[] = {
+      {"africa-south1",           "South Africa"  },
+      {"asia-east1",              "Taiwan"        },
+      {"asia-east2",              "Hong Kong"     },
+      {"asia-northeast1",         "Japan"         },
+      {"asia-northeast2",         "Japan"         },
+      {"asia-northeast3",         "South Korea"   },
+      {"asia-south1",             "India"         },
+      {"asia-south2",             "India"         },
+      {"asia-southeast1",         "Singapore"     },
+      {"asia-southeast2",         "Indonesia"     },
+      {"asia-southeast3",         "Thailand"      },
+      {"australia-southeast1",    "Australia"     },
+      {"australia-southeast2",    "Australia"     },
+      {"europe-central2",         "Poland"        },
+      {"europe-north1",           "Finland"       },
+      {"europe-north2",           "Sweden"        },
+      {"europe-southwest1",       "Spain"         },
+      {"europe-west1",            "Belgium"       },
+      {"europe-west10",           "Germany"       },
+      {"europe-west12",           "Italy"         },
+      {"europe-west2",            "United Kingdom"},
+      {"europe-west3",            "Germany"       },
+      {"europe-west4",            "Netherlands"   },
+      {"europe-west6",            "Switzerland"   },
+      {"europe-west8",            "Italy"         },
+      {"europe-west9",            "France"        },
+      {"me-central1",             "Qatar"         },
+      {"me-central2",             "Saudi Arabia"  },
+      {"me-west1",                "Israel"        },
+      {"northamerica-northeast1", "Canada"        },
+      {"northamerica-northeast2", "Canada"        },
+      {"northamerica-south1",     "Mexico"        },
+      {"southamerica-east1",      "Brazil"        },
+      {"southamerica-west1",      "Chile"         },
+      {"us-central1",             "United States" },
+      {"us-east1",                "United States" },
+      {"us-east4",                "United States" },
+      {"us-east5",                "United States" },
+      {"us-south1",               "United States" },
+      {"us-west1",                "United States" },
+      {"us-west2",                "United States" },
+      {"us-west3",                "United States" },
+      {"us-west4",                "United States" }
+  };
+  for (const MothershipTestRegion& region : regions) expectRegionCountry(suite, "gcp", region, mothershipResolveGcpRegionCountry);
+}
+
+// Every region in https://learn.microsoft.com/en-us/azure/reliability/regions-list
+static void testAzureRegionCountries(TestSuite& suite)
+{
+  constexpr static MothershipTestRegion regions[] = {
+      {"australiacentral",   "Australia"           },
+      {"australiacentral2",  "Australia"           },
+      {"australiaeast",      "Australia"           },
+      {"australiasoutheast", "Australia"           },
+      {"austriaeast",        "Austria"             },
+      {"belgiumcentral",     "Belgium"             },
+      {"brazilsouth",        "Brazil"              },
+      {"brazilsoutheast",    "Brazil"              },
+      {"canadacentral",      "Canada"              },
+      {"canadaeast",         "Canada"              },
+      {"centralindia",       "India"               },
+      {"centralus",          "United States"       },
+      {"chilecentral",       "Chile"               },
+      {"denmarkeast",        "Denmark"             },
+      {"eastasia",           "Hong Kong"           },
+      {"eastus",             "United States"       },
+      {"eastus2",            "United States"       },
+      {"francecentral",      "France"              },
+      {"francesouth",        "France"              },
+      {"germanynorth",       "Germany"             },
+      {"germanywestcentral", "Germany"             },
+      {"indiasouthcentral",  "India"               },
+      {"indonesiacentral",   "Indonesia"           },
+      {"israelcentral",      "Israel"              },
+      {"italynorth",         "Italy"               },
+      {"japaneast",          "Japan"               },
+      {"japanwest",          "Japan"               },
+      {"koreacentral",       "South Korea"         },
+      {"koreasouth",         "South Korea"         },
+      {"malaysiawest",       "Malaysia"            },
+      {"mexicocentral",      "Mexico"              },
+      {"newzealandnorth",    "New Zealand"         },
+      {"northcentralus",     "United States"       },
+      {"northeurope",        "Ireland"             },
+      {"norwayeast",         "Norway"              },
+      {"norwaywest",         "Norway"              },
+      {"polandcentral",      "Poland"              },
+      {"qatarcentral",       "Qatar"               },
+      {"saudiarabiaeast",    "Saudi Arabia"        },
+      {"southafricanorth",   "South Africa"        },
+      {"southafricawest",    "South Africa"        },
+      {"southcentralus",     "United States"       },
+      {"southindia",         "India"               },
+      {"southeastasia",      "Singapore"           },
+      {"southeastasia3",     "Malaysia"            },
+      {"spaincentral",       "Spain"               },
+      {"swedencentral",      "Sweden"              },
+      {"switzerlandnorth",   "Switzerland"         },
+      {"switzerlandwest",    "Switzerland"         },
+      {"taiwannorth",        "Taiwan"              },
+      {"uaecentral",         "United Arab Emirates"},
+      {"uaenorth",           "United Arab Emirates"},
+      {"uksouth",            "United Kingdom"      },
+      {"ukwest",             "United Kingdom"      },
+      {"westcentralus",      "United States"       },
+      {"westeurope",         "Netherlands"         },
+      {"westindia",          "India"               },
+      {"westus",             "United States"       },
+      {"westus2",            "United States"       },
+      {"westus3",            "United States"       }
+  };
+  for (const MothershipTestRegion& region : regions) expectRegionCountry(suite, "azure", region, mothershipResolveAzureLocationCountry);
 }
 
 // Azure's public price list for eastus.
@@ -1324,6 +1447,8 @@ int main(void)
   testPricingArchitecture(suite);
   testAwsAttributeTexts(suite);
   testAwsRegionCountries(suite);
+  testGcpRegionCountries(suite);
+  testAzureRegionCountries(suite);
   testAzureDiskTierPrices(suite);
   testGcpOffers(suite);
   testGcpTrafficPrices(suite);

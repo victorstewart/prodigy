@@ -622,8 +622,7 @@ static prodigy_result mesh_pingpong_handle_stream(mesh_pingpong_state *state)
 
     if (round >= mesh_pingpong_rounds)
     {
-      prodigy_result result = mesh_pingpong_signal_ready(state);
-      return (result == PRODIGY_RESULT_OK) ? mesh_pingpong_accept_next(state) : result;
+      return mesh_pingpong_accept_next(state);
     }
 
     return mesh_pingpong_arm_stream(state);
@@ -770,6 +769,12 @@ static int run(int argc, char **argv)
   if (result == PRODIGY_RESULT_OK)
   {
     result = prodigy_io_uring_neuron_runtime_ready(&state.neuron);
+  }
+  /* The advertiser serves from here on. It may have no subscriber yet, and a
+   * subscriber that finished its exchange does not dial a new advertiser. */
+  if (result == PRODIGY_RESULT_OK && state.role == MESH_PINGPONG_ROLE_ADVERTISER)
+  {
+    result = mesh_pingpong_signal_ready(&state);
   }
   if (result == PRODIGY_RESULT_OK)
   {

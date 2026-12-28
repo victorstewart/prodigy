@@ -584,6 +584,269 @@ static void testTransparentHugepagePolicy(TestSuite& suite)
   }
 }
 
+static void testMovedMachineAddresses(TestSuite& suite)
+{
+  const auto address = [](const char *text) { return IPAddress(text, std::strchr(text, ':') != nullptr); };
+  const auto nic = [&](const char *name, const char *mac, std::initializer_list<std::pair<const char *, uint8_t>> addresses) {
+    MachineNicHardwareProfile profile = {};
+    profile.name.assign(name);
+    profile.mac.assign(mac);
+    for (const auto& [text, prefix] : addresses)
+    {
+      MachineNicSubnetHardwareProfile entry = {};
+      entry.address = entry.subnet.network = address(text);
+      entry.subnet.cidr = prefix;
+      entry.subnet = entry.subnet.canonicalized();
+      profile.subnets.push_back(entry);
+    }
+    return profile;
+  };
+  const auto inventory = [](std::initializer_list<MachineNicHardwareProfile> nics) {
+    MachineHardwareProfile hardware = {};
+    hardware.inventoryComplete = true;
+    for (const MachineNicHardwareProfile& entry : nics) hardware.network.nics.push_back(entry);
+    return hardware;
+  };
+  const auto machineAt = [](const MachineHardwareProfile& hardware, std::initializer_list<const char *> recorded) {
+    ClusterMachine machine = {};
+    machine.uuid = 0x51;
+    machine.hardware = hardware;
+    for (const char *text : recorded)
+    {
+      ClusterMachinePeerAddress peer = {};
+      peer.address.assign(text);
+      peer.cidr = 24;
+      peer.gateway.assign("10.0.0.1"_ctv);
+      machine.peerAddresses.push_back(peer);
+      machine.addresses.privateAddresses.push_back(ClusterMachineAddress {peer.address, peer.cidr, peer.gateway});
+    }
+    machine.ssh.address.assign(*recorded.begin());
+    return machine;
+  };
+  const auto recorded = [](ClusterMachine& machine) {
+    std::string text(machine.ssh.address.c_str());
+    for (auto& entry : machine.peerAddresses) text += std::string(" ") + entry.address.c_str() + "/" + std::to_string(entry.cidr) + (entry.gateway.empty() ? "" : "+");
+    for (auto& entry : machine.addresses.privateAddresses) text += std::string(" ") + entry.address.c_str();
+    return text;
+  };
+  const auto follow = [&](ClusterMachine machine, const MachineHardwareProfile& live) {
+    String report = {};
+    const bool moved = prodigyFollowMovedMachineAddresses(machine, live, report);
+    return moved ? recorded(machine) : std::string(report.empty() ? "unmoved" : "inconsistent");
+  };
+  const char *mac0 = "02:00:00:00:00:01", *mac1 = "02:00:00:00:00:02";
+  const auto before = inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"fe80::5", 64}})});
+
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), inventory({nic("eth0", mac0, {{"10.0.0.9", 24}, {"fe80::5", 64}})})) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9",
+               "moved_address_in_the_same_subnet_keeps_its_gateway");
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), inventory({nic("eth0", mac0, {{"192.168.4.9", 22}})})) == "192.168.4.9 192.168.4.9/22 192.168.4.9",
+               "moved_address_in_another_subnet_drops_the_old_gateway");
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), inventory({nic("enp3s0", mac0, {{"10.0.0.9", 24}})})) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9",
+               "moved_address_follows_a_renamed_nic");
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), inventory({nic("eth0", mac0, {{"192.168.4.9", 24}, {"10.0.0.9", 24}, {"192.168.5.9", 24}})})) ==
+                   "10.0.0.9 10.0.0.9/24+ 10.0.0.9",
+               "moved_address_prefers_its_own_subnet");
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"10.0.0.9", 24}})})) == "unmoved", "held_address_stays_recorded");
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), inventory({nic("eth0", mac0, {{"203.0.113.9", 24}, {"fe80::9", 64}, {"fd00::9", 64}})})) == "unmoved",
+               "public_link_local_and_other_family_addresses_are_no_successors");
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), inventory({nic("eth1", mac1, {{"10.0.0.9", 24}})})) == "unmoved", "address_does_not_follow_to_another_nic");
+  suite.expect(follow(machineAt(before, {"10.77.0.5"}), inventory({nic("eth0", mac0, {{"10.0.0.9", 24}})})) == "unmoved", "address_that_no_inventory_saw_stays_recorded");
+  auto incomplete = inventory({nic("eth0", mac0, {{"10.0.0.9", 24}})});
+  incomplete.inventoryComplete = false;
+  suite.expect(follow(machineAt(before, {"10.0.0.5"}), incomplete) == "unmoved", "incomplete_inventory_moves_no_address");
+  const auto two = inventory({nic("eth0", mac0, {{"10.0.0.5", 24}}), nic("eth1", mac1, {{"10.1.0.5", 24}})});
+  suite.expect(follow(machineAt(two, {"10.0.0.5", "10.1.0.5"}), inventory({nic("eth0", mac0, {{"10.0.0.5", 24}}), nic("eth1", mac1, {{"10.1.0.9", 24}})})) ==
+                   "10.0.0.5 10.0.0.5/24+ 10.1.0.9/24+ 10.0.0.5 10.1.0.9",
+               "only_the_moved_address_of_two_changes");
+
+  // Both addresses overlap for a while, so the new one is no longer new when
+  // the old one goes.
+  const auto both = inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"10.0.0.9", 24}})});
+  const auto after = inventory({nic("eth0", mac0, {{"10.0.0.9", 24}})});
+  suite.expect(follow(machineAt(both, {"10.0.0.5"}), after) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9", "address_held_beside_the_old_one_succeeds_it");
+  suite.expect(follow(machineAt(both, {"10.0.0.5"}), inventory({nic("eth0", mac0, {{"10.0.0.9", 24}, {"10.0.0.12", 24}})})) == "10.0.0.12 10.0.0.12/24+ 10.0.0.12",
+               "new_address_goes_before_one_held_beside_the_old");
+  Vector<ClusterMachine> members = {};
+  members.push_back(machineAt(both, {"10.0.0.5"}));
+  members.push_back(machineAt(after, {"10.0.0.9"}));
+  members[1].uuid = 0x52;
+  String report = {};
+  suite.expect(prodigyFollowMovedMachineAddresses(members[0], after, report, &members) == false && report.empty(), "address_of_another_member_is_no_successor");
+
+  // A lease is away for a moment on a NIC that holds a second, static address.
+  {
+    const auto shared = inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"192.168.50.5", 24}})});
+    for (const char *returned : {"10.0.0.5", "10.0.0.9", "172.16.3.9"})
+    {
+      ClusterMachine machine = machineAt(shared, {"10.0.0.5"});
+      const auto alone = inventory({nic("eth0", mac0, {{"192.168.50.5", 24}})});
+      const std::string away = follow(machine, alone);
+      machine.hardware = prodigyInventoryWithLostRecordedAddresses(machine, alone);
+      const std::string back = follow(machine, inventory({nic("eth0", mac0, {{returned, 24}, {"192.168.50.5", 24}})}));
+      suite.expect(away == "unmoved" && back == (std::strcmp(returned, "10.0.0.5") == 0 ? std::string("unmoved") : returned + std::string(" ") + returned + "/24" + (returned[1] == '0' ? "+ " : " ") + returned),
+                   "lease_that_is_away_does_not_move_the_record_to_another_subnet");
+    }
+    const auto unique = inventory({nic("eth0", mac0, {{"fd00:1::5", 64}, {"fd00:2::5", 64}})});
+    suite.expect(follow(machineAt(unique, {"fd00:1::5"}), inventory({nic("eth0", mac0, {{"fd00:2::5", 64}})})) == "fd00:2::5 fd00:2::5/64 fd00:2::5", "renumbered_ipv6_prefix_is_followed_to_the_other_one");
+  }
+
+  // A VLAN, a bridge and a bond have the MAC of the NIC below them.
+  {
+    const auto withVLAN = [&](const char *address, bool vlanAddress, const char *name = "eth0") {
+      return inventory({nic(name, mac0, {{address, 24}, {"fe80::5", 64}}), vlanAddress ? nic("eth0.20", mac0, {{"192.168.20.5", 24}, {"fe80::5", 64}}) : nic("eth0.20", mac0, {{"fe80::5", 64}})});
+    };
+    for (const bool vlanAddress : {true, false})
+      suite.expect(follow(machineAt(withVLAN("10.0.0.5", vlanAddress), {"10.0.0.5"}), withVLAN("10.0.0.9", vlanAddress)) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9", "moved_address_does_not_go_to_a_vlan_interface");
+    suite.expect(follow(machineAt(withVLAN("10.0.0.5", false), {"10.0.0.5"}), withVLAN("10.0.0.9", false, "enp3s0")) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9", "renamed_nic_is_the_one_with_a_private_address");
+    suite.expect(follow(machineAt(withVLAN("10.0.0.5", false), {"10.0.0.5"}), withVLAN("10.0.0.9", true, "enp3s0")) == "unmoved", "one_of_two_nics_with_a_mac_is_not_guessed");
+
+    // Renamed, and up before its lease: the VLAN interface isn't it.
+    {
+      ClusterMachine machine = machineAt(withVLAN("10.0.0.5", true), {"10.0.0.5"});
+      const auto leaseless = inventory({nic("enp3s0", mac0, {{"fe80::5", 64}}), nic("enp3s0.20", mac0, {{"192.168.20.5", 24}, {"fe80::5", 64}})});
+      const std::string away = follow(machine, leaseless);
+      machine.hardware = prodigyInventoryWithLostRecordedAddresses(machine, leaseless);
+      const std::string back = follow(machine, inventory({nic("enp3s0", mac0, {{"172.16.3.9", 24}, {"fe80::5", 64}}), nic("enp3s0.20", mac0, {{"192.168.20.5", 24}, {"fe80::5", 64}})}));
+      suite.expect(away == "unmoved" && back == "172.16.3.9 172.16.3.9/24 172.16.3.9", "renamed_nic_without_a_lease_is_not_its_vlan_interface");
+    }
+
+    // The NIC became a port of a bridge, which has its MAC or one of its own.
+    for (const char *mac : {mac0, mac1})
+    {
+      ClusterMachine machine = machineAt(before, {"10.0.0.5"});
+      const auto bridge = [&](const char *address) { return inventory({nic("eth0", mac0, {}), address ? nic("br0", mac, {{address, 24}, {"fe80::5", 64}}) : nic("br0", mac, {{"fe80::5", 64}})}); };
+      const std::string away = follow(machine, bridge(nullptr));
+      machine.hardware = prodigyInventoryWithLostRecordedAddresses(machine, bridge(nullptr));
+      suite.expect(away == "unmoved" && follow(machine, bridge("10.0.0.9")) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9" && follow(machine, bridge("192.168.4.9")) == "unmoved",
+                   "address_in_its_subnet_is_followed_to_a_bridge");
+    }
+
+    const auto bond = [&](bool lease) {
+      return inventory({nic("eth0", mac0, {}), lease ? nic("bond0", mac0, {{"10.0.0.5", 24}, {"fe80::5", 64}}) : nic("bond0", mac0, {{"fe80::5", 64}})});
+    };
+    ClusterMachine machine = machineAt(bond(true), {"10.0.0.5"});
+    Vector<IPAddress> dialed = {};
+    prodigyCollectMachineLinkLocalAddresses(prodigyInventoryWithLostRecordedAddresses(machine, bond(false)), dialed);
+    suite.expect(dialed.size() == 1 && dialed[0].equals(address("fe80::5")), "lost_address_stays_on_the_bond_with_its_link_local_address");
+  }
+
+  // An older master stored the inventory without following the address.
+  suite.expect(follow(machineAt(after, {"10.0.0.5"}), after) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9", "only_address_in_the_subnet_succeeds_an_unseen_one");
+  const auto crowded = inventory({nic("eth0", mac0, {{"10.0.0.9", 24}, {"10.0.0.12", 24}})});
+  suite.expect(follow(machineAt(crowded, {"10.0.0.5"}), crowded) == "unmoved", "one_of_two_addresses_in_the_subnet_is_not_guessed");
+  const auto elsewhere = inventory({nic("eth0", mac0, {{"192.168.4.9", 24}})});
+  suite.expect(follow(machineAt(elsewhere, {"10.0.0.5"}), elsewhere) == "unmoved", "unseen_address_does_not_follow_to_another_subnet");
+
+  // The machine rebooted without its lease, which comes later.
+  {
+    ClusterMachine machine = machineAt(before, {"10.0.0.5"});
+    machine.hardware.network.nics[0].subnets[0].internetReachable = true;
+    const auto leaseless = inventory({nic("eth0", mac0, {{"fe80::5", 64}})});
+    const std::string kept = follow(machine, leaseless);
+    machine.hardware = prodigyInventoryWithLostRecordedAddresses(machine, leaseless);
+    const MachineNicSubnetHardwareProfile *lost = prodigyFindNicAddress(machine.hardware.network.nics[0], address("10.0.0.5"));
+    suite.expect(kept == "unmoved" && lost != nullptr && lost->internetReachable == false && machine.hardware == prodigyInventoryWithLostRecordedAddresses(machine, leaseless),
+                 "stored_inventory_keeps_a_lost_recorded_address");
+    suite.expect(follow(machine, inventory({nic("eth0", mac0, {{"10.0.0.9", 24}, {"fe80::5", 64}})})) == "10.0.0.9 10.0.0.9/24+ 10.0.0.9", "address_that_was_away_for_a_moment_is_followed");
+    machine = machineAt(before, {"10.0.0.5"});
+    suite.expect(prodigyInventoryWithLostRecordedAddresses(machine, before) == before, "held_recorded_address_is_stored_once");
+  }
+
+  auto hardware = before;
+  hardware.network.nics[0].subnets[0].internetReachable = true;
+  hardware.network.nics[0].subnets[0].gateway = address("10.0.0.1");
+  hardware.network.internet.sourceAddress = address("10.0.0.5");
+  const auto held = [&](std::initializer_list<std::pair<const char *, uint8_t>> addresses) {
+    Vector<ProdigyInterfaceAddress> entries = {};
+    for (const auto& [text, prefix] : addresses)
+    {
+      ProdigyInterfaceAddress entry = {};
+      entry.interface.assign("eth0"_ctv);
+      entry.address = address(text);
+      entry.prefix = prefix;
+      entries.push_back(entry);
+    }
+    return entries;
+  };
+  suite.expect(prodigyRefreshInventoryAddresses(hardware, held({{"10.0.0.5", 24}, {"fe80::5", 64}, {"2001:db8::5", 64}})) == false, "unchanged_addresses_refresh_nothing");
+  const auto unchanged = hardware;
+  suite.expect(prodigyRefreshInventoryAddresses(hardware, held({{"fe80::5", 64}})) == false && prodigyRefreshInventoryAddresses(hardware, held({})) == false && hardware == unchanged,
+               "address_away_for_a_moment_stays_listed");
+  {
+    auto prefixed = hardware;
+    bool newPrefix6 = false;
+    (void)prodigyRefreshInventoryAddresses(prefixed, held({{"10.0.0.9", 24}, {"fe80::9", 64}}), &newPrefix6);
+    const bool ipv4Only = newPrefix6 == false;
+    (void)prodigyRefreshInventoryAddresses(prefixed, held({{"10.0.0.9", 24}, {"fd00::9", 64}}), &newPrefix6);
+    const bool first = newPrefix6;
+    newPrefix6 = false;
+    (void)prodigyRefreshInventoryAddresses(prefixed, held({{"10.0.0.9", 24}, {"fd00::12", 64}}), &newPrefix6);
+    suite.expect(ipv4Only && first && newPrefix6 == false, "only_a_new_ipv6_prefix_asks_for_the_routes");
+  }
+  // The router restarts: every dynamic address is away, and they come back one
+  // by one, the same or others.
+  {
+    auto home = inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"192.168.50.5", 24}, {"fe80::5", 64}, {"2001:db8:1::5", 64}})});
+    for (const uint32_t index : {0u, 3u}) home.network.nics[0].subnets[index].internetReachable = true;
+    home.network.internet.sourceAddress = address("10.0.0.5");
+    auto away = home;
+    suite.expect(prodigyRefreshInventoryAddresses(away, held({{"192.168.50.5", 24}, {"fe80::5", 64}})) == false && prodigyRefreshInventoryAddresses(away, held({{"fe80::5", 64}})) == false &&
+                     prodigyRefreshInventoryAddresses(away, held({{"10.0.0.5", 24}, {"192.168.50.5", 24}, {"fe80::5", 64}})) == false && away == home,
+                 "addresses_that_come_back_one_by_one_were_never_unlisted");
+    bool newPrefix6 = false;
+    const bool renumbered = prodigyRefreshInventoryAddresses(away, held({{"10.0.0.5", 24}, {"192.168.50.5", 24}, {"fe80::5", 64}, {"2001:db8:2::5", 64}}), &newPrefix6);
+    const MachineNicSubnetHardwareProfile *renewed = prodigyFindNicAddress(away.network.nics[0], address("2001:db8:2::5"));
+    suite.expect(renumbered && newPrefix6 && renewed != nullptr && renewed->internetReachable && prodigyFindNicAddress(away.network.nics[0], address("2001:db8:1::5")) == nullptr,
+                 "another_public_prefix_takes_the_place_of_the_old_one");
+    for (const char *lease : {"10.0.0.9", "172.16.3.9"})
+    {
+      auto moved = home;
+      const bool leased = prodigyRefreshInventoryAddresses(moved, held({{lease, 24}, {"192.168.50.5", 24}, {"fe80::5", 64}, {"2001:db8:1::5", 64}}));
+      const MachineNicSubnetHardwareProfile *next = prodigyFindNicAddress(moved.network.nics[0], address(lease));
+      suite.expect(leased && next != nullptr && next->internetReachable && prodigyFindNicAddress(moved.network.nics[0], address("10.0.0.5")) == nullptr &&
+                       moved.network.internet.sourceAddress.equals(address(lease)),
+                   "another_lease_takes_the_place_of_the_old_one");
+    }
+    // Both leases overlapped, so the new one is already listed.
+    auto overlapped = inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"10.0.0.9", 24}})});
+    overlapped.network.nics[0].subnets[0].internetReachable = true;
+    suite.expect(prodigyRefreshInventoryAddresses(overlapped, held({{"10.0.0.9", 24}})) && prodigyFindNicAddress(overlapped.network.nics[0], address("10.0.0.5")) == nullptr,
+                 "old_lease_goes_when_the_new_one_is_listed");
+  }
+  const bool refreshed = prodigyRefreshInventoryAddresses(hardware, held({{"10.0.0.9", 24}, {"fe80::5", 64}}));
+  const MachineNicSubnetHardwareProfile *entry = prodigyFindNicAddress(hardware.network.nics[0], address("10.0.0.9"));
+  suite.expect(refreshed && entry != nullptr && entry->internetReachable && entry->gateway.equals(address("10.0.0.1")) && entry->subnet.equals(before.network.nics[0].subnets[0].subnet) &&
+                   prodigyFindNicAddress(hardware.network.nics[0], address("10.0.0.5")) == nullptr && hardware.network.internet.sourceAddress.equals(address("10.0.0.9")),
+               "refreshed_inventory_carries_the_new_address");
+
+  // The site gateway needs exactly one public address that reaches the Internet.
+  auto gateway = inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"2001:db8:1::5", 64}})});
+  gateway.network.nics[0].up = true;
+  gateway.network.nics[0].busAddress.assign("0000:01:00.0"_ctv);
+  gateway.network.nics[0].subnets[1].internetReachable = true;
+  gateway.network.internet.sourceAddress = address("2001:db8:1::5");
+  const bool rehomed = prodigyRefreshInventoryAddresses(gateway, held({{"10.0.0.5", 24}, {"fd00::7", 64}, {"2001:db8:2::7", 64}, {"2001:db8:2::8", 64}}));
+  const IPAddress *worker = prodigyFleetPublicWorkerIPv6(gateway);
+  suite.expect(rehomed && worker != nullptr && worker->equals(address("2001:db8:2::7")) && gateway.network.internet.sourceAddress.equals(*worker),
+               "one_new_public_address_reaches_the_internet");
+
+  Machine machine = {};
+  auto capable = before;
+  capable.cpu.logicalCores = 8;
+  capable.memory.totalMB = 16'384;
+  prodigyApplyHardwareProfileToMachine(machine, capable);
+  machine.memoryMB_available -= 1024;
+  const int32_t heldMemory = machine.memoryMB_available;
+  (void)prodigyRefreshInventoryAddresses(capable, held({{"10.0.0.9", 24}}));
+  prodigyApplyHardwareProfileToMachine(machine, capable);
+  suite.expect(machine.memoryMB_available == heldMemory && prodigyFindNicAddress(machine.hardware.network.nics[0], address("10.0.0.9")) != nullptr,
+               "new_addresses_preserve_live_accounting");
+
+  Vector<IPAddress> linkLocal = {};
+  prodigyCollectMachineLinkLocalAddresses(inventory({nic("eth0", mac0, {{"10.0.0.5", 24}, {"fe80::5", 64}}), nic("eth1", mac1, {{"203.0.113.5", 24}, {"fe80::6", 64}})}), linkLocal);
+  suite.expect(linkLocal.size() == 1 && linkLocal[0].equals(address("fe80::5")), "only_private_nics_offer_their_link_local_address");
+}
+
 static void testInternetBenchmarkMachineRecord(TestSuite& suite)
 {
   MachineHardwareProfile unmeasured = internetBenchmarkTestHardware();
@@ -602,7 +865,7 @@ static void testInternetBenchmarkMachineRecord(TestSuite& suite)
   measured.network.internet.latencyMs = 12;
   measured.network.internet.downloadMbps = 940;
   measured.network.internet.uploadMbps = 880;
-  suite.expect(prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine.hardware, measured), "internet_benchmark_record_detects_benchmark_only_refresh");
+  suite.expect(prodigyMachineHardwareDiffersOnlyInNetwork(machine.hardware, measured), "internet_benchmark_record_detects_benchmark_only_refresh");
   prodigyApplyHardwareProfileToMachine(machine, measured);
   suite.expect(machine.hardware.network.internet.downloadMbps == 940, "internet_benchmark_record_applies_refresh");
   suite.expect(machine.memoryMB_available == heldMemory && machine.storageMB_available == heldStorage,
@@ -1376,6 +1639,66 @@ static void testNvidiaInventoryCreatesUnifiedMemoryDevice(TestSuite& suite)
   fs::remove_all(directory, ignored);
 }
 
+static void testUnansweredProbeKeepsInventoryIncomplete(TestSuite& suite)
+{
+  namespace fs = std::filesystem;
+  std::string directory = prodigyTestScratchTemplate("prodigy-slow-inventory-XXXXXX");
+  const bool created = ::mkdtemp(directory.data()) != nullptr;
+  suite.expect(created, "slow_inventory_fixture_created");
+  if (created == false) return;
+  const auto write = [&](const char *name, const std::string& text) {
+    const std::string path = directory + "/" + name;
+    std::ofstream(path) << text;
+    fs::permissions(path, fs::perms::owner_all);
+  };
+  write(".profile", "PATH=" + directory + ":$PATH\nexport PATH\n");
+  write("ip", "#!/bin/sh\n"
+              "case \"$*\" in\n"
+              "*link*) echo '[{\"ifname\":\"eth0\",\"flags\":[\"UP\"],\"address\":\"02:00:00:00:00:01\"}]';;\n"
+              "*address*) echo '[{\"ifname\":\"eth0\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"192.0.2.10\",\"prefixlen\":24}]}]';;\n"
+              "*) exit 2;;\n"
+              "esac\n");
+  write("nvidia-smi", "#!/bin/sh\nexit 9\n");
+  write("lspci", "#!/bin/sh\nexit 1\n");
+
+  // The machine offers some storage even without what lsblk would list.
+  ScopedEnvironmentValue home("HOME", directory.c_str());
+  ScopedEnvironmentValue devMode("PRODIGY_DEV_MODE", "1");
+  ScopedEnvironmentValue devStorage("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", directory.c_str());
+  ProdigyMachineHardwareCollectorOptions options = {};
+  options.collectOptionalBenchmarks = false;
+
+  MachineHardwareProfile hardware = {};
+  write("lsblk", "#!/bin/sh\nexec sleep 30\n");
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete == false && stringContains(hardware.inventoryFailure, "no answer from lsblk (inventory)"),
+               "inventory_with_an_unanswered_disk_probe_is_incomplete");
+
+  options.acceptUnansweredProbes = true;
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete, "inventory_with_an_unanswered_disk_probe_can_be_accepted");
+
+  options.acceptUnansweredProbes = false;
+  write("lsblk", "#!/bin/sh\nexit 1\n");
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete, "inventory_accepts_a_disk_probe_that_refuses");
+  suite.expect(prodigyUnansweredToolRun(hardware.captures, "nvidia-smi"_ctv) == nullptr, "gpu_probe_that_refuses_is_an_answer");
+
+  // A driver that first has to initialize a few GPUs.
+  write("nvidia-smi", "#!/bin/sh\nsleep 6\necho '00000000:41:00.0, NVIDIA A10, 23028'\n");
+  write("nvidia-modprobe", "#!/bin/sh\nexit 0\n");
+  prodigyCollectMachineHardwareProfile(hardware, options);
+  suite.expect(hardware.inventoryComplete && hardware.gpus.empty() &&
+                   prodigyUnansweredToolRun(hardware.captures, "nvidia-smi"_ctv) != nullptr,
+               "slow_gpu_probe_does_not_hold_up_the_inventory_and_is_noted");
+  options.gpuProbeTimeoutSeconds = 30;
+  prodigyCollectGpuInventory(hardware.gpus, options);
+  suite.expect(hardware.gpus.size() == 1, "slow_gpu_probe_answers_within_its_second_limit");
+
+  std::error_code ignored;
+  fs::remove_all(directory, ignored);
+}
+
 int main(int argc, char *argv[])
 {
   if (argc > 1 && std::strcmp(argv[1], ProdigyDiskWearReader::mode) == 0) return diskWearTestDrive(argc, argv);
@@ -1390,9 +1713,11 @@ int main(int argc, char *argv[])
   testDiskWearProcess(suite);
   testDiskWearForecast(suite);
   testDiskWearMachineRecord(suite);
+  testMovedMachineAddresses(suite);
   testTransparentHugepagePolicy(suite);
   testLspciGpuInventory(suite);
   testNvidiaInventoryCreatesUnifiedMemoryDevice(suite);
+  testUnansweredProbeKeepsInventoryIncomplete(suite);
 
   {
     String output = {};
@@ -1683,7 +2008,7 @@ int main(int argc, char *argv[])
     Vector<ProdigyLsblkRow> rows = {};
     suite.expect(
         prodigyParseLsblkJSON(
-            "{\"blockdevices\":[{\"name\":\"nvme0n1\",\"kname\":\"nvme0n1\",\"path\":\"/dev/nvme0n1\",\"type\":\"disk\",\"size\":21474836480,\"model\":\"Amazon Elastic Block Store\",\"serial\":\"vol0123\",\"wwn\":\"eui.abc\",\"rota\":0,\"tran\":\"nvme\",\"log-sec\":512,\"phy-sec\":4096,\"mountpoints\":[null],\"children\":[{\"name\":\"nvme0n1p1\",\"path\":\"/dev/nvme0n1p1\",\"type\":\"part\",\"size\":21473787904,\"mountpoints\":[\"/\"]}]}]}"_ctv,
+            "{\"blockdevices\":[{\"name\":\"nvme0n1\",\"kname\":\"nvme0n1\",\"path\":\"/dev/nvme0n1\",\"type\":\"disk\",\"size\":21474836480,\"model\":\"Amazon Elastic Block Store\",\"serial\":\"vol0123\",\"wwn\":\"eui.abc\",\"rota\":false,\"tran\":\"nvme\",\"log-sec\":512,\"phy-sec\":4096,\"mountpoints\":[null],\"children\":[{\"name\":\"nvme0n1p1\",\"path\":\"/dev/nvme0n1p1\",\"type\":\"part\",\"size\":21473787904,\"mountpoints\":[\"/\"]}]}]}"_ctv,
             rows),
         "parse_lsblk_json");
     suite.expect(rows.size() == 2, "parse_lsblk_json_rows");
@@ -1695,6 +2020,37 @@ int main(int argc, char *argv[])
     suite.expect(rows[0].physicalSectorBytes == 4096, "parse_lsblk_json_phy_sec");
     suite.expect(prodigyParseDiskBus(rows[0].transport, rows[0].name) == MachineDiskBus::pcie, "parse_disk_bus_pcie");
     suite.expect(prodigyParseDiskKind(rows[0]) == MachineDiskKind::nvme, "parse_disk_kind_nvme");
+  }
+
+  {
+    Vector<ProdigyLsblkRow> rows = {};
+    suite.expect(
+        prodigyParseLsblkJSON(
+            "{\"blockdevices\":[{\"name\":\"sda\",\"type\":\"disk\",\"size\":8001563222016,\"rota\":true,\"tran\":\"sata\"},"
+            "{\"name\":\"sdb\",\"type\":\"disk\",\"size\":960197124096,\"rota\":false,\"tran\":\"sata\"}]}"_ctv,
+            rows) && rows.size() == 2,
+        "parse_lsblk_json_rotational_rows");
+    suite.expect(rows.size() == 2 && prodigyParseDiskKind(rows[0]) == MachineDiskKind::hdd &&
+                     prodigyParseDiskKind(rows[1]) == MachineDiskKind::ssd,
+                 "parse_disk_kind_tells_hdd_from_ssd");
+  }
+
+  {
+    // A data disk whose first partition is swap still offers its data mount.
+    Vector<ProdigyLsblkRow> rows = {};
+    Vector<MachineDiskHardwareProfile> disks = {};
+    suite.expect(
+        prodigyParseLsblkJSON(
+            "{\"blockdevices\":[{\"name\":\"sda\",\"type\":\"disk\",\"size\":960197124096,\"mountpoints\":[null],\"children\":["
+            "{\"name\":\"sda1\",\"type\":\"part\",\"size\":8589934592,\"mountpoints\":[\"[SWAP]\"]},"
+            "{\"name\":\"sda2\",\"type\":\"part\",\"size\":951606140928,\"mountpoints\":[\"/srv/data\"]}]},"
+            "{\"name\":\"sdb\",\"type\":\"disk\",\"size\":8589934592,\"mountpoints\":[\"[SWAP]\"]}]}"_ctv,
+            rows),
+        "parse_lsblk_json_swap_rows");
+    prodigyBuildDisksFromLsblkRows(rows, disks);
+    Vector<String> mounts = {};
+    prodigyCollectUniqueContainerStorageMountPaths(disks, mounts);
+    suite.expect(mounts.size() == 1 && mounts[0] == "/srv/data"_ctv, "swap_is_no_container_storage_mount");
   }
 
   {
@@ -1724,6 +2080,30 @@ int main(int argc, char *argv[])
     suite.expect(disks.size() >= 1 && disks[0].mountPath == "/tmp"_ctv, "dev_storage_mounts_first_path");
     suite.expect(disks.size() >= 2 && disks[1].mountPath == "/var/tmp"_ctv, "dev_storage_mounts_second_path");
     suite.expect(disks.size() >= 1 && disks[0].benchmark.failure == "dev injected storage mount"_ctv, "dev_storage_mounts_mark_benchmark");
+
+    // The disk of the machine that runs the test cluster is not storage of its machines.
+    auto storageFilesystems = [](Vector<MachineDiskHardwareProfile> seen) {
+      const size_t before = seen.size();
+      uint64_t devices = 0;
+      prodigyAppendContainerStorageFilesystems(seen, [&](const String&, uint64_t& sizeMB, uint64_t& device) {
+        sizeMB = 1024;
+        device = ++devices;
+        return true;
+      });
+      String paths = {};
+      for (size_t index = before; index < seen.size(); ++index)
+      {
+        paths.append(seen[index].mountPath);
+        paths.append(" "_ctv);
+      }
+      return paths;
+    };
+    MachineDiskHardwareProfile inherited = {};
+    inherited.mountPath = "/inherited"_ctv;
+    disks.push_back(inherited);
+    suite.expect(storageFilesystems(disks) == "/containers /tmp /var/tmp "_ctv, "dev_storage_mounts_are_the_only_storage");
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", "", 1);
+    suite.expect(storageFilesystems(disks) == "/containers /inherited /tmp /var/tmp "_ctv, "storage_mounts_come_from_the_disks_without_a_list");
 
     if (savedDevMode != nullptr)
     {

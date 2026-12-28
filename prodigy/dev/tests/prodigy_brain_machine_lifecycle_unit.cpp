@@ -175,6 +175,36 @@ static void testRebootDoesNotWaitForDestroy(TestSuite& suite)
                "brain_lifecycle_lanes_report_each_result_once");
 }
 
+static void testWaitingRebootRunsOnlyWhileDue(TestSuite& suite)
+{
+  using Action = ProdigyBrainMachineLifecycleCoordinator::Action;
+  DeferredLifecycleIaaS provider;
+  CompletionRecorder recorder;
+  uint128_t recovered = 32;
+  ProdigyBrainMachineLifecycleCoordinator coordinator({&recorder, CompletionRecorder::completed});
+  coordinator.configureRebootGate({&recovered, [](void *context, uint128_t uuid, const String&) {
+    return uuid != *static_cast<uint128_t *>(context);
+  }});
+  bool accepted = true;
+  for (uint128_t uuid : {31, 32, 33, 33})
+  {
+    String cloudID;
+    cloudID.snprintf<"cloud-{itoa}"_ctv>(uint32_t(uuid));
+    accepted = accepted && coordinator.enqueue(provider, Action::hardReboot, uuid, cloudID);
+  }
+  suite.expect(accepted && provider.started.size() == 1 && coordinator.queuedOperations() == 2,
+               "brain_lifecycle_waiting_reboot_serves_a_repeated_request");
+  // The second machine came back while the first one's reboot ran.
+  suite.expect(provider.complete() && provider.started.size() == 2 && provider.started[1] == "cloud-33"_ctv,
+               "brain_lifecycle_skips_a_reboot_that_is_no_longer_due");
+  suite.expect(provider.complete() && recorder.cloudIDs.size() == 2 && recorder.cloudIDs[1] == "cloud-33"_ctv &&
+                   coordinator.hasActiveOperation() == false,
+               "brain_lifecycle_reboots_each_machine_that_is_due_once");
+  suite.expect(coordinator.enqueue(provider, Action::destroy, recovered, "cloud-32"_ctv) && provider.started.size() == 3 &&
+                   provider.complete(),
+               "brain_lifecycle_reboot_gate_leaves_destroys_alone");
+}
+
 static void testQueueBound(TestSuite& suite)
 {
   DeferredLifecycleIaaS provider;
@@ -213,6 +243,7 @@ int main(void)
   TestSuite suite;
   testSerializedOwnedIdentity(suite);
   testRebootDoesNotWaitForDestroy(suite);
+  testWaitingRebootRunsOnlyWhileDue(suite);
   testQueueBound(suite);
   return suite.failed == 0 ? 0 : 1;
 }

@@ -181,11 +181,14 @@ private:
   bool neuronAcceptsPairingHandover = false;
   bool pairingHandoverDeclared = false;
   bool pairingHandoverDeclarationSent = false;
+  // The current stream takes no more writes, but may still hold frames.
+  bool neuronWritesLost = false;
   ProdigyFleetContainerNotice fleetNotice;
   bool fleetToldOnThisConnection = false;
 
-  void forgetNeuronCapabilities(void)
+  void forgetNeuronConnection(void)
   {
+    neuronWritesLost = false;
     fleetToldOnThisConnection = false;
     neuronAcceptsPairingHandover = false;
     pairingHandoverDeclarationSent = false;
@@ -254,19 +257,26 @@ private:
     return queuePackedFrame(topic, payload);
   }
 
-  template <typename MetricPairs>
-  bool queueStatisticsFrame(const MetricPairs& metricPairs)
+  // Sends every (key, value) that eachPair passes on, in order. The Neuron
+  // closes the stream on a frame with more than maxMetricPairsPerFrame pairs.
+  template <typename EachPair>
+  void queueStatisticsFrames(EachPair&& eachPair)
   {
     String payload;
-    ProdigyWire::Writer writer(payload);
-
-    for (const auto& metric : metricPairs)
-    {
-      writer.u64(uint64_t(metric.first));
-      writer.u64(uint64_t(metric.second));
-    }
-
-    return queuePackedFrame(ContainerTopic::statistics, payload);
+    uint32_t nPairs = 0;
+    eachPair([&](uint64_t key, uint64_t value) {
+      if (nPairs == ProdigyIngressValidation::maxMetricPairsPerFrame)
+      {
+        (void)queuePackedFrame(ContainerTopic::statistics, payload);
+        payload.clear();
+        nPairs = 0;
+      }
+      ProdigyWire::Writer writer(payload);
+      writer.u64(key);
+      writer.u64(value);
+      ++nPairs;
+    });
+    (void)queuePackedFrame(ContainerTopic::statistics, payload);
   }
 
   static void writeNeuronStage(const char *stage)
@@ -347,7 +357,7 @@ private:
     neuronInstalled = false;
     readySentOnCurrentNeuron = false;
     runtimeReadySentOnCurrentNeuron = false;
-    forgetNeuronCapabilities();
+    forgetNeuronConnection();
     installNeuronIfReady();
   }
 
@@ -470,6 +480,12 @@ public:
       basics_log("NeuronHub::queueSendToNeuron requires fixed-file neuron fd=%d fslot=%d isFixed=%d\n",
                  neuron.fd, neuron.fslot, int(neuron.isFixedFile));
       std::abort();
+    }
+
+    if (neuronWritesLost)
+    {
+      neuron.wBuffer.clear();
+      return;
     }
 
     Ring::queueSend(&neuron);
@@ -710,15 +726,7 @@ public:
 
   void pushStatisticsToNeuron(void)
   {
-    String payload;
-    ProdigyWire::Writer writer(payload);
-
-    statistics.consumeEach([&](uint64_t key, uint64_t value) {
-      writer.u64(key);
-      writer.u64(value);
-    });
-
-    (void)queuePackedFrame(ContainerTopic::statistics, payload);
+    queueStatisticsFrames([&](auto&& add) { statistics.consumeEach(add); });
   }
 
   void takeNeuronUnixPairHalf(int fd)
@@ -734,7 +742,7 @@ public:
     neuronInstalled = false;
     readySentOnCurrentNeuron = false;
     runtimeReadySentOnCurrentNeuron = false;
-    forgetNeuronCapabilities();
+    forgetNeuronConnection();
     installNeuronIfReady();
   }
 
@@ -869,7 +877,9 @@ public:
   template <typename MetricPairs>
   void publishStatistics(const MetricPairs& metricPairs)
   {
-    (void)queueStatisticsFrame(metricPairs);
+    queueStatisticsFrames([&](auto&& add) {
+      for (const auto& metric : metricPairs) add(uint64_t(metric.first), uint64_t(metric.second));
+    });
   }
 
   // ContainerTopic::recoveryProgress: a forward-only recovery value. While it
@@ -1262,6 +1272,13 @@ public:
       neuron.wBuffer.noteSendCompleted();
       // Failed sends can leave a partial frame at head. Drop it before reconnect.
       neuron.wBuffer.clear();
+      if (neuron.pendingRecv && (result == -EPIPE || result == -ECONNRESET || result == -ENOTCONN))
+      {
+        // The Neuron can send frames right before it closes, and it does not
+        // send them again. The receive ends the stream once it has them all.
+        neuronWritesLost = true;
+        return;
+      }
       socketFailed(&neuron);
       return;
     }
@@ -1302,7 +1319,7 @@ public:
     listenerAcceptPending = false;
     if (fslot >= 0)
     {
-      if (Ring::socketIsClosing(&neuron))
+      if (Ring::socketIsClosing(&neuron) || neuronWritesLost)
       {
         if (pendingAcceptedNeuronSlot >= 0)
         {
@@ -1340,7 +1357,7 @@ public:
     neuron.fslot = -1;
     neuron.isFixedFile = false;
     neuronInstalled = false;
-    forgetNeuronCapabilities();
+    forgetNeuronConnection();
 
     if (pendingAcceptedNeuronSlot >= 0)
     {

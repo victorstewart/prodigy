@@ -27,7 +27,7 @@ Start here:
 1. [`examples/aegis_roundtrip.c`](./examples/aegis_roundtrip.c)
    Small standalone paired-service example using `prodigy_aegis_session`, deterministic TFO bytes, and one encrypt/decrypt cycle.
 2. [`examples/mesh_pingpong.c`](./examples/mesh_pingpong.c)
-   Current control-plane reference example on `prodigy_io_uring_reactor.h` that loads startup state, sends runtimeReady (the advertiser after it starts listening, the subscriber before it waits for a pairing), reacts to live pairings (dialling only the advertiser's `clients` service, matched by name and role), counts `resourceDelta` requests (it declares no resize adoption, so the Neuron applies each grant itself), ACKs `credentialsRefresh`, and only signals ready after the IPv6 mesh exchange succeeds. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
+   Current control-plane reference example on `prodigy_io_uring_reactor.h` that loads startup state, sends runtimeReady (the advertiser after it starts listening, the subscriber before it waits for a pairing), reacts to live pairings (dialling only the advertiser's `clients` service, matched by name and role), counts `resourceDelta` requests (it declares no resize adoption, so the Neuron applies each grant itself), ACKs `credentialsRefresh`, and signals ready: the advertiser once it listens, the subscriber after the IPv6 mesh exchange succeeds. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
 
 Installed-package boundary:
 

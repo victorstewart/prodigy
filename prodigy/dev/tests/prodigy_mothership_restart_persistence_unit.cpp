@@ -989,6 +989,18 @@ int main(void)
   suite.expect(wrongModeTestExitCode == EXIT_FAILURE, "set_test_cluster_machine_count_wrong_mode_exit_failure");
   suite.expect(stringContains(wrongModeTestOutput, "setTestClusterMachineCount requires deploymentMode=test"), "set_test_cluster_machine_count_wrong_mode_reason");
 
+  String wrongModeRemovalOutput = {};
+  int wrongModeRemovalExitCode = -1;
+  bool ranWrongModeRemoval = runMothershipCommand(
+      mothershipBinary,
+      dbRoot,
+      {"removeTestClusterMachine", "restart-local", "0x10000000000000000000000000000001"},
+      wrongModeRemovalOutput,
+      wrongModeRemovalExitCode);
+  suite.expect(ranWrongModeRemoval, "run_remove_test_cluster_machine_wrong_mode");
+  suite.expect(wrongModeRemovalExitCode == EXIT_FAILURE, "remove_test_cluster_machine_wrong_mode_exit_failure");
+  suite.expect(stringContains(wrongModeRemovalOutput, "removeTestClusterMachine requires deploymentMode=test"), "remove_test_cluster_machine_wrong_mode_reason");
+
   String missingMachineCountOutput = {};
   int missingMachineCountExitCode = -1;
   bool ranMissingMachineCount = runMothershipCommand(

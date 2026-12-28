@@ -75,12 +75,16 @@ int main(void)
   MothershipDaemon::installClient(PRODIGY_TEST_BINARY_DIR "/mothership");
   {
     // 127.0.0.13 is a machine that is off.
-    ScopedControlSSHD sshd({"127.0.0.11", "127.0.0.12", "127.0.0.15", "127.0.0.14", "127.0.0.16"}, note.c_str(), "127.0.0.14");
+    ScopedControlSSHD sshd({"127.0.0.11", "127.0.0.12", "127.0.0.15", "127.0.0.14", "127.0.0.16"}, note.c_str(), "127.0.0.14", true);
     expect(sshd.ready(), "machines_are_reachable", std::string(sshd.failure.c_str()));
     if (!sshd.ready()) return 1;
     StandInBrain brain(scratch + "/one.sock");
-    const std::string hostKey(reinterpret_cast<const char *>(sshd.hostPublicKeyOpenSSH.data()), size_t(sshd.hostPublicKeyOpenSSH.size()));
-    auto listed = [&](const char *address, bool isBrain = true) { return machine(address, sshd.port, hostKey, isBrain); };
+    // Every machine has a host key of its own, the one that is off as well.
+    sshd.machineHostKeys["127.0.0.13"] = sshd.hostPublicKeyOpenSSH;
+    auto listed = [&](const char *address, bool isBrain = true) {
+      const String& hostKey = sshd.machineHostKeys.at(address);
+      return machine(address, sshd.port, std::string(reinterpret_cast<const char *>(hostKey.data()), size_t(hostKey.size())), isBrain);
+    };
     const std::string first = listed("127.0.0.11"), off = listed("127.0.0.13", false), worker = listed("127.0.0.14", false);
     const std::string brains = first + "," + listed("127.0.0.12") + "," + listed("127.0.0.15");
     const std::string operatorKey = ",\"bootstrapSshPrivateKeyPath\":\"" + std::string(prodigyTestClientSSHPrivateKeyPath().c_str()) + "\"";
@@ -119,7 +123,7 @@ int main(void)
       member.ssh.address.assign(address);
       member.ssh.port = sshd.port;
       member.ssh.user = "root"_ctv;
-      member.ssh.hostPublicKeyOpenSSH = sshd.hostPublicKeyOpenSSH;
+      member.ssh.hostPublicKeyOpenSSH = sshd.machineHostKeys.at(address);
       prodigyAppendUniqueClusterMachineAddress(member.addresses.privateAddresses, String(address), 8);
       member.ownership.mode = ClusterMachineOwnershipMode::wholeMachine;
     }
