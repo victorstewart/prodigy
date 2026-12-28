@@ -4881,6 +4881,7 @@ protected:
 
   void queueDueStorageMetricScan(uint64_t sampleTimeNs)
   {
+    if (storageSteps.dispatchPaused()) return;
     if (storageTelemetryInFlight || stopStorageTelemetry.load(std::memory_order_relaxed) || brain == nullptr || !streamIsActive(brain)) return;
 
     Container *selected = nullptr;
@@ -10051,8 +10052,12 @@ public:
 
   bool prepareStorageForBundleExec(String& failure) override
   {
-    storageChecksPaused = true;
-    if (storageChecksRunning()) driveStorageCheck();
+    // No new grant or walk may start after the last successful probe.
+    // Keep probing a running worker until it finishes or a mount goes silent.
+    storageSteps.pauseDispatch(true);
+    if (storageTelemetryIO) storageTelemetryIO->pauseDispatch(true);
+    storageChecksPaused = !storageSteps.running() && (!storageTelemetryIO || !storageTelemetryIO->running());
+    if (storageChecksPaused && storageChecksRunning()) driveStorageCheck();
     String mount = storageSteps.blockedMount();
     if (mount.empty() && storageTelemetryIO) mount = storageTelemetryIO->blockedMount();
     failure.clear();
@@ -10061,12 +10066,14 @@ public:
       failure.snprintf<"storage work has not returned on {}"_ctv>(mount);
       return false;
     }
-    return !storageChecksRunning();
+    return storageChecksPaused && !storageChecksRunning();
   }
 
   void resumeStorageChecksAfterCancelledExec() override
   {
     storageChecksPaused = false;
+    storageSteps.pauseDispatch(false);
+    if (storageTelemetryIO) storageTelemetryIO->pauseDispatch(false);
   }
 
   bool quiesceArtifactIOForBundleExec(void) override
@@ -11326,6 +11333,7 @@ public:
     {
       if (acceptedWorkerBundleTransitionOperationID == 0)
       {
+        resumeStorageChecksAfterCancelledExec();
         std::fprintf(stderr,
             "neuron rejected unbound live bundle transition; use the protected worker transition\n");
         return;

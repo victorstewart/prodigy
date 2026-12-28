@@ -41,6 +41,7 @@ class ProdigyStorageSteps {
   std::list<std::unique_ptr<ProdigyArtifactIO>> retired;
   bool pumping = false;
   bool stopping = false;
+  bool paused = false;
 
   String obstruction(const Step& step) const
   {
@@ -129,7 +130,7 @@ class ProdigyStorageSteps {
       }
     }
 
-    if (waiting.empty() || (active.step && silent.empty())) return false;
+    if (paused || waiting.empty() || (active.step && silent.empty())) return false;
     std::set<uint128_t> held;
     if (!active.step)
       for (const auto& worker : aside)
@@ -200,6 +201,17 @@ public:
     reap();
     pump();
   }
+
+  // Pause dispatch before the last health check. A step already running
+  // can still be set aside, and cancellation restores the waiting list.
+  void pauseDispatch(bool pause)
+  {
+    paused = pause;
+    if (!pause) pump();
+  }
+
+  bool dispatchPaused() const { return paused; }
+  bool running() const { return active.step != nullptr; }
 
   bool setAside() const { return !aside.empty(); }
 

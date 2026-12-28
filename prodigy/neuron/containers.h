@@ -19678,6 +19678,15 @@ public:
     return [&turn] { turn.reset(); };
   }
 
+  static ProdigyHostTask<bool> acquireInPlaceStorageTurn(StorageTurn& storage, ProdigyArtifactIO::ImageLease& image)
+  {
+    if (tryAcquireStorageTurn(storage)) co_return true;
+    // An earlier resize may own the storage turn indefinitely. There is
+    // no queued update step yet to report its blocked mount.
+    image.reset();
+    co_return co_await acquireStorageTurn(storage);
+  }
+
   static void updateContainerInPlace(uint128_t uuid, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
   {
     const uint64_t requestedDeploymentID = plan.config.deploymentID();
@@ -19984,7 +19993,7 @@ public:
     // owner, so the new binary and a rollback start against the same grant
     // and share one proof.
     StorageTurn storageTurn(container);
-    if (!co_await acquireStorageTurn(storageTurn)) co_return;
+    if (!co_await acquireInPlaceStorageTurn(storageTurn, retirement->turn)) co_return;
     struct PreparedStorage {
       bool growNeeded = false;
       bool grown = true;

@@ -2962,6 +2962,11 @@ static void testStorageBundleHandoff(TestSuite& suite)
   neuron.storageSteps.submit({1}, {check->result.path}, [&](String *reason) { return gate.wait(reason); },
       [&](bool ok, int, String) { finished = ok; });
   runRingUntil(ring, [&] { return gate.entered.load(); }, 5000);
+  suite.expect(!neuron.prepareStorageForBundleExec(failure) && failure.empty() && !neuron.storageChecksPaused,
+               "bundle_exec_still_probes_an_active_storage_step");
+  bool queued = false;
+  neuron.storageSteps.submit({2}, {}, [](String *) { return true; },
+      [&](bool ok, int, String) { queued = ok; });
   neuron.silentStorageMounts.push_back(check->result.path);
   neuron.storageSteps.refresh(neuron.silentStorageMounts);
   neuron.silentStorageMounts.clear();
@@ -2969,7 +2974,10 @@ static void testStorageBundleHandoff(TestSuite& suite)
   suite.expect(!ring.timedOut && gate.entered.load() && !neuron.prepareStorageForBundleExec(failure) &&
                    std::strstr(failure.c_str(), "/fixture/disk-a"),
                "bundle_exec_names_the_set_aside_step_even_after_the_mount_answers");
+  suite.expect(!neuron.storageSteps.running() && !queued, "bundle_exec_holds_new_work_before_sealing");
   neuron.resumeStorageChecksAfterCancelledExec();
+  runRingUntil(ring, [&] { return queued; }, 5000);
+  suite.expect(queued && !finished, "bundle_exec_cancellation_resumes_healthy_storage");
   gate.release = true;
   runRingUntil(ring, [&] { return finished; }, 5000);
   suite.expect(!ring.timedOut && neuron.prepareStorageForBundleExec(failure) && failure.empty(),
@@ -4064,7 +4072,15 @@ static void testInPlaceImageTurnOnSilentMount(TestSuite& suite)
     });
     runRingUntil(ring, [&] { return two.completed; });
     suite.expect(two.result && second && !one.completed, "second_update_finishes_storage_before_first_disk_returns");
-    second.reset();
+    Container member = {};
+    ContainerManager::StorageTurn resize(&member), update(&member);
+    suite.expect(ContainerManager::tryAcquireStorageTurn(resize), "resize_holds_turn_before_update");
+    StorageStepTask waiting;
+    waiting.start([&] { return ContainerManager::acquireInPlaceStorageTurn(update, second); });
+    suite.expect(!waiting.completed && !second, "inplace_update_releases_image_while_waiting_for_resize");
+    resize.release();
+    suite.expect(waiting.result && update.alive(), "inplace_update_resumes_after_resize");
+    update.release();
     gate.release = true;
     neuron.storageSteps.refresh({});
     runRingUntil(ring, [&] { return one.completed && neuron.storageSteps.quiesceForExec(); });
