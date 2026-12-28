@@ -1087,6 +1087,140 @@ static void testMachineGoneCli(TestSuite& suite)
   suite.expect(!prodigyConfirmMachineGoneResponseValid(request, response), "machine_gone_response_names_the_same_machine");
 }
 
+static void testMachineRetirementCli(TestSuite& suite)
+{
+  static_assert(uint16_t(MothershipTopic::retireMachineType) == 99);
+  for (const auto action : {RetireMachineTypeAction::drain, RetireMachineTypeAction::remove})
+  {
+    RetireMachineType step = {};
+    step.clusterUUID = 1;
+    step.schema.assign("small"_ctv);
+    step.action = action;
+    suite.expect(!prodigyRetireMachineTypeRequestValid(step), "retirement_step_requires_a_worker");
+    step.machineUUID = 7;
+    suite.expect(prodigyRetireMachineTypeRequestValid(step), "retirement_step_names_one_worker");
+    step.action = RetireMachineTypeAction::begin;
+    suite.expect(!prodigyRetireMachineTypeRequestValid(step), "retirement_begin_cannot_choose_a_worker");
+  }
+  using Action = RetireMachineTypeAction;
+  char cluster[] = "cluster", schema[] = "small", check[] = "--check", cancel[] = "--cancel", wait[] = "--wait=5";
+  char now[] = "--now", unsafe[] = "--accept-data-loss", zero[] = "--wait=0";
+  char *args[] = {cluster, schema, check, wait};
+  MothershipRetireOptions options = {};
+  suite.expect(mothershipParseRetireOptions(4, args, options) && options.action == Action::check && options.waitSeconds == 5,
+               "retire_parses_check_with_wait");
+  for (char *arg : {now, unsafe, zero})
+  {
+    args[2] = arg;
+    suite.expect(!mothershipParseRetireOptions(3, args, options), "retire_forbids_unsafe_options");
+  }
+  args[2] = cancel;
+  suite.expect(!mothershipParseRetireOptions(4, args, options) && mothershipParseRetireOptions(3, args, options) &&
+               options.action == Action::cancel, "retire_cancel_stands_alone");
+
+  enum class Scenario { normal, changed, down, refused, timeout, unconfirmed };
+  std::string calls;
+  String failure = {};
+  int64_t clock = 0;
+  auto run = [&](Action action, Scenario scenario = Scenario::normal) {
+    calls.clear();
+    failure.clear();
+    clock = 0;
+    int step = 0, drains = 0;
+    auto ask = [&](MothershipTopic topic, const auto& request, auto& response, String&) {
+      response = request;
+      response.success = true;
+      using Request = std::decay_t<decltype(request)>;
+      if constexpr (std::is_same_v<Request, RetireMachineType>)
+      {
+        if (topic != MothershipTopic::retireMachineType || !prodigyRetireMachineTypeRequestValid(request)) return false;
+        if (request.action == Action::cancel)
+        {
+          calls += 'C';
+          response.done = true;
+        }
+        else if (request.action == Action::check)
+        {
+          calls += 'P';
+          response.plan.assign("plan"_ctv);
+          response.machineUUID = 7;
+        }
+        else if (request.action == Action::begin)
+        {
+          calls += 'B';
+          response.machineUUID = 7;
+        }
+        else
+        {
+          calls += 'N';
+          ++step;
+          if (step == 1)
+          {
+            auto& growth = response.growth.emplace_back();
+            growth.clusterUUID = request.clusterUUID;
+            growth.schema.assign("large"_ctv);
+            growth.count = 3;
+          }
+          else if (step == 2 || scenario == Scenario::timeout) response.waiting = true;
+          else if (step == 3 || step == 4) response.machineUUID = step == 4 && scenario == Scenario::changed ? 8 : 7;
+          else response.done = true;
+        }
+      }
+      else if constexpr (std::is_same_v<Request, GrowMachines>)
+      {
+        if (topic != MothershipTopic::growMachines || request.count != 3 || !(request.schema == "large"_ctv)) return false;
+        calls += 'G';
+        response.ordered = 3;
+        response.operationID = 1;
+      }
+      else
+      {
+        if (topic != MothershipTopic::drainMachines || request.action != ProdigyMachineLeaveAction::drain ||
+            request.machines.size() != 1 || request.machines[0].machineUUID != 7) return false;
+        calls += 'D';
+        if (scenario == Scenario::refused)
+        {
+          response.success = false;
+          response.failure.assign("unsafe"_ctv);
+          response.machines.clear();
+        }
+        else if (scenario == Scenario::down) response.machines[0].state = ProdigyMachineLeaveState::down;
+        else if (++drains == 2) response.machines[0].state = ProdigyMachineLeaveState::empty;
+      }
+      return true;
+    };
+    auto membership = [&](const AddMachines& request, AddMachines& response, String&) {
+      response.hasTopology = true;
+      if (request.removedMachines.empty())
+      {
+        calls += 'T';
+        auto& machine = response.topology.machines.emplace_back();
+        machine.uuid = 7;
+        machine.rackUUID = 42;
+        machine.cloud.schema.assign(schema);
+        return true;
+      }
+      calls += 'R';
+      if (scenario == Scenario::unconfirmed) response.topology.machines.emplace_back().uuid = 7;
+      return request.clusterUUID == 1 && request.removedMachines.size() == 1 &&
+             request.removedMachines[0].uuid == 7 && request.removedMachines[0].rackUUID == 42;
+    };
+    auto say = [&](const String& line) { if (line == "plan"_ctv) calls += 'p'; };
+    return mothershipRetireMachineType(1, schema, {action, 8}, ask, membership, say,
+                                       [&] { return clock; }, [&](int64_t ms) { clock += ms; }, failure);
+  };
+  suite.expect(run(Action::check) && calls == "Pp", "retire_check_only_prints_plan");
+  suite.expect(run(Action::cancel) && calls == "C", "retire_cancel_does_not_require_a_viable_plan");
+  suite.expect(run(Action::begin) && calls == "PpBNGNNDDTNRN" && clock == 6000,
+               "retire_grows_waits_drains_rechecks_then_removes_only_named_worker");
+  suite.expect(!run(Action::begin, Scenario::changed) && calls == "PpBNGNNDDTN", "retire_changed_plan_stops_removal");
+  suite.expect(!run(Action::begin, Scenario::down) && calls == "PpBNGNND", "retire_down_is_not_empty");
+  suite.expect(!run(Action::begin, Scenario::refused) && calls == "PpBNGNND", "retire_refusal_is_not_empty");
+  suite.expect(!run(Action::begin, Scenario::unconfirmed) && calls == "PpBNGNNDDTNR", "retire_requires_confirmed_removal");
+  suite.expect(!run(Action::begin, Scenario::timeout) && clock == 8000 && calls == "PpBNGNNN",
+               "retire_wait_for_replacements_is_bounded");
+}
+
 static void testMachineGrowthCli(TestSuite& suite)
 {
   static_assert(uint16_t(MothershipTopic::growMachines) == 97);
@@ -1437,6 +1571,7 @@ int main(void)
     testMachinePurchaseResolutionCli(suite);
     testMachineGoneCli(suite);
     testMachineGrowthCli(suite);
+    testMachineRetirementCli(suite);
     basics_log("SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -1456,6 +1591,7 @@ int main(void)
   testMachinePurchaseResolutionCli(suite);
   testMachineGoneCli(suite);
   testMachineGrowthCli(suite);
+  testMachineRetirementCli(suite);
   testPricingBounds(suite);
   testPurchaseRetryListMatchesProviders(suite);
   testCreateClusterRefusalKeepsStoredCredentials(suite);

@@ -35,5 +35,6 @@ PRODIGY_VERSION_GATE_REACHABLE(ProdigyMachineLeaveMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigyMachineLoadMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigySwitchboardReplayMinimumVersion);
 PRODIGY_VERSION_GATE_REACHABLE(ProdigyStatefulCopiesMinimumVersion);
+PRODIGY_VERSION_GATE_REACHABLE(ProdigyRetireMachineTypeMinimumVersion);
 
 #undef PRODIGY_VERSION_GATE_REACHABLE

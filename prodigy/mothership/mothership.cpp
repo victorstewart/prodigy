@@ -65,7 +65,7 @@
 #include <prodigy/mothership/mothership.tidesdb.migration.h>
 #include <prodigy/mothership/mothership.addmachines.progress.h>
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
-#include <prodigy/mothership/mothership.machine.leave.h>
+#include <prodigy/mothership/machine.retire.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.fleet.h>
 #include <prodigy/mothership/mothership.daemon.h>
@@ -12812,7 +12812,8 @@ private:
     }
 
     Message *responseMessage = nullptr;
-    if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning> ||
+    if constexpr (std::is_same_v<Response, RetireMachineType> ||
+                  std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning> ||
                   std::is_same_v<Response, OperatorMonitoring> || std::is_same_v<Response, StatefulCopies> ||
                   std::is_same_v<Response, ProdigyFleetStatus> || std::is_same_v<Response, ProdigyReservedApplications>)
       // As with clusterReport, a valid large report can exceed the default
@@ -12837,7 +12838,7 @@ private:
 
     uint8_t *responseArgs = responseMessage->args;
     String serializedResponse = {};
-    if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning>)
+    if constexpr (std::is_same_v<Response, RetireMachineType> || std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning>)
     {
       if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
           responseArgs != responseMessage->terminal() || serializedResponse.size() > ListMachinePurchases::maximumBytes)
@@ -23767,6 +23768,52 @@ LOCAL_RUNTIME
     request.schema.assign(argv[1]);
     request.count = uint32_t(count);
     return true;
+  }
+
+  void runRetireMachineType(int argc, char *argv[])
+  {
+    MothershipRetireOptions options = {};
+    if (!mothershipParseRetireOptions(argc, argv, options))
+    {
+      basics_log("ex: retireMachineType [name|clusterUUID] [schema] [--check] [--wait=seconds] or retireMachineType [name|clusterUUID] [schema] --cancel\n");
+      exit(EXIT_FAILURE);
+    }
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    if (loadRemoteClusterMutationTarget("retireMachineType", argv[0], cluster, failure) &&
+        cluster.clusterUUID && socket.configureCluster(cluster, &failure) &&
+        mothershipRetireMachineType(
+            cluster.clusterUUID, argv[1], options,
+            [&](MothershipTopic topic, const auto& request, auto& response, String& error) {
+              if constexpr (std::is_same_v<std::decay_t<decltype(request)>, ProdigyMachinesLeave>)
+              {
+                RetireMachineType step = {};
+                step.clusterUUID = cluster.clusterUUID;
+                step.schema.assign(argv[1]);
+                step.action = RetireMachineTypeAction::drain;
+                step.machineUUID = request.machines.front().machineUUID;
+                return requestTopicRoundTrip(MothershipTopic::retireMachineType, step, response, error);
+              }
+              return requestTopicRoundTrip(topic, request, response, error);
+            },
+            [&](const AddMachines& request, AddMachines& response, String& error) {
+              if (request.removedMachines.empty()) return requestAddMachines(request, response, error);
+              RetireMachineType step = {};
+              step.clusterUUID = cluster.clusterUUID;
+              step.schema.assign(argv[1]);
+              step.action = RetireMachineTypeAction::remove;
+              step.machineUUID = request.removedMachines.front().uuid;
+              return requestTopicRoundTrip(MothershipTopic::retireMachineType, step, response, error);
+            },
+            [](const String& line) { basics_log("%s\n", String(line).c_str()); },
+            [] { return int64_t(Time::now<TimeResolution::ms>()); },
+            [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }, failure))
+    {
+      basics_log("retireMachineType success=1 schema=%s\n", argv[1]);
+      return;
+    }
+    basics_log("retireMachineType success=0 failure=%s\n", failure.c_str());
+    exit(EXIT_FAILURE);
   }
 
   void runGrowMachines(int argc, char *argv[])
@@ -35944,6 +35991,7 @@ public:
         {"resumeClusterCreation",           &Mothership::runResumeClusterCreation          },
         {"resumeOSUpdates",                 &Mothership::runResumeOSUpdates                },
         {"retireAdditionalIngressLocal",    &Mothership::runRetireAdditionalIngressLocal   },
+        {"retireMachineType",               &Mothership::runRetireMachineType              },
         {"revokeBGPOriginPrefix",           &Mothership::runRevokeBGPOriginPrefix          },
         {"revokeDelegatedPublicIPv6Origin", &Mothership::runRevokeDelegatedPublicIPv6Origin},
         {"revokeDevice",                    &Mothership::runRevokeDevice                   },
@@ -36077,7 +36125,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, removeTestClusterMachine, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, growMachines, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, deleteStatefulCopy, extractStatefulCopy, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, fleetBudgets, withdrawFleetApplication, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, removeTestClusterMachine, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, growMachines, retireMachineType, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, deleteStatefulCopy, extractStatefulCopy, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, fleetBudgets, withdrawFleetApplication, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -36259,6 +36307,11 @@ int main(int argc, char *argv[])
     message.append("\tReuse the ID only with the original schema and delta. replayed=1 reports the original budget, not the current cap.\n");
     message.append("growMachines [name|clusterUUID] [schema] [count]\n");
     message.append("\tremote clusters only; rents machines of one managed type until the cluster owns that many, within the type's budget. The count is the total, not a change.\n");
+    message.append("retireMachineType [name|clusterUUID] [schema] [--check] [--wait=seconds]\n");
+    message.append("\tRemote clusters only. Print the plan with --check. Otherwise rent missing capacity and drain adopted workers one at a time. Brains and provider-created machines cannot retire this way.\n");
+    message.append("\tWait up to 7200 seconds by default (1 to 86400). Repeat to resume. No forced removal.\n");
+    message.append("retireMachineType [name|clusterUUID] [schema] --cancel\n");
+    message.append("\tClear the retirement mark for remaining machines. Completed orders and removals stand.\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");
     message.append("\tremote clusters only; removes one machine schema budget row by schema and reconciles any excess created machines away\n");
     message.append("--resume-restored, as the last argument of a command that continues an operation which another machine started, says that it no longer runs there\n");

@@ -1,6 +1,7 @@
 #include <networking/includes.h>
 #include <services/prodigy.h>
 #include <prodigy/machine.leave.h>
+#include <prodigy/machine.retire.h>
 #include <prodigy/types.h>
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
@@ -295,6 +296,14 @@ static bool extractGrowMachinesRequest(uint8_t *cursor, uint8_t *terminal, GrowM
          BitseryEngine::deserializeSafe(bytes, request) && prodigyGrowMachinesRequestValid(request);
 }
 
+static bool extractRetireMachineTypeRequest(uint8_t *cursor, uint8_t *terminal, RetireMachineType& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= RetireMachineType::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyRetireMachineTypeRequestValid(request);
+}
+
 // A request carries only its identity and an empty report. Read the identity
 // and compare the rest with the one valid encoding: decoding the report first
 // would let a few bytes name a container size that exhausts memory.
@@ -370,6 +379,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       {
         GrowMachines request = {};
         return extractGrowMachinesRequest(cursor, terminal, request);
+      }
+    case MothershipTopic::retireMachineType:
+      {
+        RetireMachineType request = {};
+        return extractRetireMachineTypeRequest(cursor, terminal, request);
       }
     case MothershipTopic::freezeProvisioning:
       {

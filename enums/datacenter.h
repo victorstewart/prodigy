@@ -225,7 +225,8 @@ enum class MothershipTopic : uint16_t {
   // Lists the stateful data that members left on their machines, and deletes
   // one named copy. One shared payload for request and reply. Appended so an
   // older Brain rejects the request.
-  statefulCopies
+  statefulCopies = 98,
+  retireMachineType = 99
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -336,6 +337,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "drainMachines";
     case MothershipTopic::growMachines:
       return "growMachines";
+    case MothershipTopic::retireMachineType:
+      return "retireMachineType";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:

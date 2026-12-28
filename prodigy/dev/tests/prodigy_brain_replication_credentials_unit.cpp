@@ -13078,6 +13078,8 @@ static void testMothershipConfigureLowersSharedCPUOvercommitWithoutMovingClaims(
   brain.racks.erase(rack.uuid);
 }
 
+#include "retiring_schema_tests.h"
+
 static void testMachineSchemaMutationsQueueRuntimeStateReplication(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -25371,6 +25373,8 @@ static void testResumePendingAddMachinesRefreshesProvisionalCreatedMachine(TestS
   suite.expect(foundRefreshedMachine, "resume_pending_addmachines_refresh_finds_persisted_cloud_machine");
 }
 
+#include "retiring_fences_tests.h"
+
 static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite)
 {
   ResumableAddMachinesBrain brain;
@@ -25565,6 +25569,8 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     }
     releaseFresh(candidate);
   }
+
+  testRetiringFences(suite, prepareFresh, releaseFresh);
 
   enum class Receipt { ambiguous, duplicateUUID, duplicateCloudID, staleConfig, staleIntent, wrongTopology };
   for (Receipt receipt : {Receipt::ambiguous, Receipt::duplicateUUID, Receipt::duplicateCloudID,
@@ -73402,6 +73408,7 @@ int main(void)
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "credential-machine-schema-mutations") == 0)
   {
+    testRetiringSchemaStorage(suite);
     testMachineSchemaMutationsQueueRuntimeStateReplication(suite);
     testMachineSchemaMutationsDriveManagedBudgetActions(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -74561,6 +74568,7 @@ int main(void)
   testLegacyProvisioningWakesOnlyResidualTicket(suite);
   testStatefulProvisioningIsSizedAndBoundedBySeparation(suite);
   testSpinApplicationFailedFrameCarriesReason(suite);
+  testRetiringSchemaStorage(suite);
   testMachineSchemaMutationsQueueRuntimeStateReplication(suite);
   testManagedMachineSchemaRequestCarriesClusterUUID(suite);
   testManagedMachineSchemaRequestRepairsMixedBrains(suite);

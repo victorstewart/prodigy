@@ -3174,6 +3174,7 @@ public:
   Vector<PendingAuthorityReply<ResolveMachinePurchase>> pendingMachinePurchaseResolutionReplies;
   Vector<PendingAuthorityReply<ConfirmMachineGone>> pendingMachineGoneReplies;
   Vector<PendingAuthorityReply<GrowMachines>> pendingMachineGrowthReplies;
+  Vector<PendingAuthorityReply<RetireMachineType>> pendingMachineTypeReplies;
   // The last machine outside the topology that tried to connect as a Brain.
   String unlistedBrainAddress;
   int64_t unlistedBrainSeenMs = 0;
@@ -9306,7 +9307,7 @@ public:
       uint32_t count,
       std::function<void(bool, uint64_t)> completion)
   {
-    if (deploymentID == 0 || machineSchema.empty() || count == 0 ||
+    if (deploymentID == 0 || machineSchema.empty() || count == 0 || machineSchemaRetiring(machineSchema) ||
         masterAuthorityRuntimeState.nextPendingAddMachinesOperationID == 0 ||
         masterAuthorityRuntimeState.nextPendingAddMachinesOperationID == UINT64_MAX)
     {
@@ -9539,12 +9540,20 @@ public:
     return true;
   }
 
+  bool purchaseTargetsRetiringSchema(const Vector<CreateMachinesInstruction>& instructions) const
+  {
+    return std::any_of(instructions.begin(), instructions.end(), [&](const auto& instruction) {
+      return machineSchemaRetiring(instruction.cloud.schema);
+    });
+  }
+
   uint64_t journalAddMachinesOperation(const AddMachines& request, ClusterTopology& plannedTopology, Vector<ClusterMachine>& machinesToBootstrap,
                                        const Vector<CreateMachinesInstruction> *provisioningInstructions = nullptr,
                                        bool persist = true)
   {
     // Recording a purchase reserves budget for it; a freeze reserves nothing.
-    if (provisioningInstructions != nullptr && provisioningInstructions->empty() == false && provisioningFrozen())
+    if (provisioningInstructions && !provisioningInstructions->empty() &&
+        (provisioningFrozen() || purchaseTargetsRetiringSchema(*provisioningInstructions)))
       return 0;
     if (!assignAdoptedBootstrapMachineUUIDs(plannedTopology, machinesToBootstrap)) return 0;
     refreshMasterAuthorityRuntimeStateFromLiveFields();
@@ -12023,6 +12032,11 @@ public:
         }
       case Request::retry:
         {
+          if (purchaseTargetsRetiringSchema(intent->instructions))
+          {
+            failure.assign("cannot retry an order for a retiring machine type"_ctv);
+            return false;
+          }
           if (provisioningFrozen())
           {
             failure.assign("machine provisioning is frozen for cluster removal"_ctv);
@@ -12108,7 +12122,7 @@ public:
                                                         instruction.cloud.schema);
     ClusterTopology topology;
     uint64_t used = 0, brains = 0;
-    return schema && *schema == d.schema && loadAuthoritativeClusterTopology(topology) &&
+    return schema && !schema->retiring && *schema == d.schema && loadAuthoritativeClusterTopology(topology) &&
            managedMachineSchemaUsage(topology, *schema, used, brains);
   }
 
@@ -12193,7 +12207,7 @@ public:
         call.clusterUUID != operation->request.clusterUUID) return {};
     const auto *schema = prodigyFindManagedMachineSchema(masterAuthorityRuntimeState.machineSchemas,
                                                         instruction.cloud.schema);
-    if (!schema) return {};
+    if (!schema || schema->retiring) return {};
     auto d = std::make_shared<PurchaseDispatch>(PurchaseDispatch{
         masterAuthorityEpoch, 0, binding, iaas, *operation, *intent, *schema,
         config, brainConfig.machineReservedResources, admission, brainConfig.requiredBrainCount});
@@ -14836,6 +14850,14 @@ public:
   {
     if (!weAreMaster || !recoveryAuthoritySnapshotDurable()) return nullptr;
     return &masterAuthorityRuntimeState.machineSchemas;
+  }
+
+  // Fence placement as soon as the mark is admitted. Supply's approved
+  // catalogue is unavailable while an authority write is pending.
+  bool machineSchemaRetiring(const String& slug) const override
+  {
+    const auto *schema = prodigyFindManagedMachineSchema(masterAuthorityRuntimeState.machineSchemas, slug);
+    return schema && schema->retiring;
   }
 
   bool statefulServingDecisionExists(uint64_t deploymentID) const override
@@ -24485,6 +24507,8 @@ public:
             failure.assign("statement indeterminate, awaiting Brain receipts; repeat the command"_ctv);
           else if constexpr (std::is_same_v<Response, ResolveMachinePurchase>)
             failure.assign("purchase resolution indeterminate, awaiting Brain receipts; check it with listMachinePurchases"_ctv);
+          else if constexpr (std::is_same_v<Response, RetireMachineType>)
+            failure.assign("retirement mark awaiting Brain receipts, repeat the command"_ctv);
           else if constexpr (std::is_same_v<Response, GrowMachines>)
             failure.assign("order indeterminate, awaiting Brain receipts; repeat the command, which never orders twice"_ctv);
           appendBrainsWithoutReceipt(failure, pending.requiredGeneration);
@@ -24504,6 +24528,8 @@ public:
                           MothershipTopic::resolveMachinePurchase, "machine-purchase-resolved", true);
     flushAuthorityReplies(pendingMachineGoneReplies,
                           MothershipTopic::confirmMachineGone, "machine-gone-recorded", true);
+    flushAuthorityReplies(pendingMachineTypeReplies,
+                          MothershipTopic::retireMachineType, "retirement-mark-recorded", true);
     flushAuthorityReplies(pendingMachineGrowthReplies,
                           MothershipTopic::growMachines, "machine-growth-recorded", true);
     flushAuthorityReplies(pendingProvisioningFreezeReplies,
@@ -36453,7 +36479,7 @@ public:
     // Refuse the batch before the first ticket can place a member. Reuse
     // normal claim rollback and re-placement when the inventory disproves it.
     if (!machine->hasCurrentStorageInventory()) return;
-    if (!machine->storageReservationsFit())
+    if (machineSchemaRetiring(machine->slug) || !machine->storageReservationsFit())
     {
       resolveRetiringMachineClaims(machine);
       return;
@@ -44379,6 +44405,7 @@ public:
       failure.snprintf<"this cluster has no machine type named {}; add it with upsertMachineSchemas"_ctv>(growth.schema);
       return false;
     }
+    if (schema->retiring) return refuse("cannot grow a retiring machine type"_ctv);
     if (!iaas || !iaas->supportsAutoProvision() || !iaas->supportsDurableProvisioningRetryIdentity() ||
         !iaas->supports(schema->kind))
       return refuse("this cluster has no provider that rents such machines"_ctv);
@@ -45067,6 +45094,8 @@ public:
   }
 
   // prodigy/brain/machine.leave.h: machines that are about to be removed.
+  void advanceRetiringWorker(Mothership *stream, const RetireMachineType& request);
+  bool planMachineTypeRetirement(RetireMachineType& reply, bool& commit, String& failure);
   void answerMachinesLeave(const ProdigyMachinesLeave& request, ProdigyMachinesLeave& reply);
   bool recheckLeavingMachines(void);
   String machineRemovalRefusal(const Vector<Machine *>& leaving);
@@ -63300,6 +63329,8 @@ public:
       for (const auto& previous : *previousSchemas)
       {
         const auto *next = prodigyFindManagedMachineSchema(schemas, previous.schema);
+        if (previous.retiring && (!next || *next != previous))
+          return reject("cancel retirement before changing a retiring machine type");
         auto comparable = previous;
         if (next) comparable.budget = next->budget;
         if (next && *next == comparable) continue;
@@ -63335,17 +63366,17 @@ public:
       uint64_t used = 0, reservedBrains = 0;
       if (!managedMachineSchemaUsage(topology, schema, used, reservedBrains))
         return reject("machine schema conflicts with existing machines or reservations");
-      available.push_back(uint32_t(schema.budget - used));
+      available.push_back(schema.retiring ? 0 : uint32_t(schema.budget - used));
       if (reservedBrains)
       {
         brainSchemas.insert(&schema);
         remaining -= uint32_t(std::min<uint64_t>(remaining, reservedBrains));
       }
     }
-    // A cloud seed fixes the Brain schema. An adopted seed has no provider
+    // A cloud seed fixes the Brain schema until it retires. An adopted seed has no provider
     // binding, so its Brains may come from several schemas in the configured
     // order: one that already supplies a Brain goes first, then the others.
-    const bool fixedSchema = adoptedBrain == false && brainSchemas.size() == 1;
+    const bool fixedSchema = !adoptedBrain && brainSchemas.size() == 1 && !(*brainSchemas.begin())->retiring;
     Vector<size_t> preferred;
     preferred.reserve(schemas.size());
     for (const bool suppliesBrain : {true, false})
@@ -67037,7 +67068,8 @@ public:
     }
     for (Machine *machine : machines)
     {
-      if (machine != nullptr && machine->state == MachineState::healthy && machine->runtimeReady && machine->leavingUntilMs == 0 && machine->storageMB_available > 0)
+      if (machine != nullptr && machine->state == MachineState::healthy && machine->runtimeReady && machine->leavingUntilMs == 0 &&
+          !machineSchemaRetiring(machine->slug) && machine->storageMB_available > 0)
         report.readySchedulableStorageBytes += uint64_t(machine->storageMB_available) * 1024ull * 1024ull;
     }
     String serializedAuthority = {}, authorityDigest = {};
@@ -68318,6 +68350,7 @@ public:
 
             MachineStatusReport& mreport = report.machineReports.emplace_back();
             mreport.state.assign(machineStateName(machine->state));
+            if (machineSchemaRetiring(machine->slug)) mreport.state.append(" (machine type retiring)"_ctv);
             mreport.isBrain = machine->isBrain;
             mreport.controlPlaneReachable = neuronControlStreamActive(machine);
             mreport.runtimeReady = machine->runtimeReady && mreport.controlPlaneReachable;
@@ -69982,6 +70015,54 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::drainMachines, bytes);
             break;
           }
+      case MothershipTopic::retireMachineType:
+        {
+          PendingAuthorityReply<RetireMachineType> pending = {};
+          pending.stream = mothership;
+          pending.streamIncarnation = mothership->connectionIncarnation;
+          pending.authorityEpoch = masterAuthorityEpoch;
+          auto& response = pending.response;
+          if (!ProdigyIngressValidation::extractRetireMachineTypeRequest(args, message->terminal(), response))
+          {
+            queueCloseIfActive(mothership, "invalid-retire-machine-type");
+            return;
+          }
+          String failure = {};
+          bool commit = false;
+          if (response.action == RetireMachineTypeAction::drain || response.action == RetireMachineTypeAction::remove)
+          {
+            advanceRetiringWorker(mothership, response);
+            break;
+          }
+          response.success = planMachineTypeRetirement(response, commit, failure);
+          if (!response.success) refuseAuthorityReply(response, failure);
+          // All Brains must hold the mark before the operator proceeds.
+          pending.requiredGeneration = masterAuthorityRuntimeState.generation + (commit ? 1 : 0);
+          if (response.success && boundedAuthorityEffects())
+          {
+            if (commit) commitMasterAuthorityStateChangeAsync({});
+            awaitAuthorityReply(std::move(pending), MothershipTopic::retireMachineType, "retirement-mark-recorded");
+            break;
+          }
+          if (!response.success)
+          {
+            String bytes = {};
+            BitseryEngine::serialize(bytes, response);
+            Message::construct(mothership->wBuffer, MothershipTopic::retireMachineType, bytes);
+            break;
+          }
+          pending.deadlineMs = Time::msSinceBoot() + 30000;
+          pendingMachineTypeReplies.push_back(std::move(pending));
+          if (commit)
+          {
+            const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+            commitMasterAuthorityStateChangeAsync([this, lifetime](bool) {
+              if (!lifetime.expired()) flushCommittedAuthorityReplies();
+            });
+          }
+          flushCommittedAuthorityReplies();
+          break;
+        }
       case MothershipTopic::growMachines:
         {
           PendingAuthorityReply<GrowMachines> pending = {};
@@ -75742,3 +75823,4 @@ public:
 #include <prodigy/brain/deployments.h>
 #include <prodigy/brain/fleet.client.control.h>
 #include <prodigy/brain/machine.leave.h>
+#include <prodigy/brain/machine.retire.h>
