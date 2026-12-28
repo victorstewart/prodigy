@@ -11,8 +11,8 @@ their authenticated control paths. The Brains remain responsible for runtime,
 routing, credentials, discovery and storage fences. Start, status, resume, abort
 and crash recovery must use this same Mothership owner; neither a test harness nor
 a separate controller may take that authority. Every route below stays inside one
-cluster authority. Independent clusters exchange only BGP routes; Prodigy has no
-inter-cluster tunnel, session or workload migration.
+cluster authority. Clusters that are not in one [fleet](fleet.md) exchange only BGP routes.
+Prodigy moves no session and no workload from one cluster to another.
 
 ## Candidate behavior
 
