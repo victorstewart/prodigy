@@ -8,14 +8,22 @@
 
 #include <prodigy/mothership/mothership.cluster.test.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
+#include <prodigy/mothership/mothership.machine.leave.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/types.h>
 
-// `removeTestClusterMachine CLUSTER MACHINE_UUID` takes one machine out of a
+// `removeTestClusterMachine CLUSTER MACHINE_UUID [--wait=seconds]` takes one machine out of a
 // live test cluster: the Brain removes it as it would on a real cluster, then
 // the provider ends the fake machine and Mothership stores what is left.
+
+static inline bool mothershipParseTestMachineRemovalOptions(int argc, char *argv[], MothershipMachineLeaveOptions& options)
+{
+  if (!mothershipParseMachineLeaveOptions(argc, argv, options)) return false;
+  if (argc == 0) options.mode = MothershipMachineLeaveMode::now;
+  return argc == 0 || options.mode == MothershipMachineLeaveMode::whenEmpty;
+}
 
 struct MothershipTestMachineSlot {
   uint32_t index = 0;
@@ -145,6 +153,7 @@ public:
 
   virtual bool findSlot(uint128_t machineUUID, MothershipTestMachineSlot& slot, String& failure) = 0;
   virtual bool readTopology(ClusterTopology& topology, String& failure) = 0;
+  virtual bool emptyMember(const ClusterMachine& member, const ClusterTopology& topology, String& failure) = 0;
   // The ordinary removal request, repeated after a master hand-over.
   virtual bool removeMember(const ClusterMachine& member, ClusterTopology& topology, String& failure) = 0;
   virtual bool endMachine(const MothershipTestMachineSlot& slot, String& failure) = 0;
@@ -154,7 +163,8 @@ public:
 // Each step looks at what is already done, so the same command finishes a
 // removal that was interrupted anywhere. The fake machine ends only once the
 // Brain's durable topology no longer lists it.
-static inline bool mothershipRemoveTestClusterMachine(uint128_t machineUUID, MothershipTestMachineRemovalHooks& hooks,
+static inline bool mothershipRemoveTestClusterMachine(uint128_t machineUUID, MothershipMachineLeaveMode mode,
+                                                      MothershipTestMachineRemovalHooks& hooks,
                                                       MothershipTestMachineSlot& slot, ClusterTopology& topology, String& failure)
 {
   auto findMember = [&]() -> const ClusterMachine * {
@@ -172,6 +182,7 @@ static inline bool mothershipRemoveTestClusterMachine(uint128_t machineUUID, Mot
       return false;
     }
     const ClusterMachine member = *found;
+    if (mode == MothershipMachineLeaveMode::whenEmpty && !hooks.emptyMember(member, topology, failure)) return false;
     if (hooks.removeMember(member, topology, failure) == false)
     {
       // The answer can be lost after the Brain changed its topology. Only the

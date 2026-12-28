@@ -112,7 +112,7 @@ static inline String mothershipDescribeLeavingMachines(const ProdigyMachinesLeav
 // that nothing else can move from does not hold its own replacement up.
 template <typename Ask, typename Say, typename Now, typename Sleep>
 static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_t waitSeconds, bool roomComesLater, Ask&& ask, Say&& say,
-                                           Now&& nowMs, Sleep&& sleepMs, String& failure)
+                                           Now&& nowMs, Sleep&& sleepMs, String& failure, bool allowNow = true)
 {
   constexpr int64_t pollMs = 2'000;
   // Nothing moved for this long, so nothing more will.
@@ -167,7 +167,8 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
   ProdigyMachinesLeave kept = {};
   String keepFailure = {};
   (void)ask(request, kept, keepFailure);
-  failure.snprintf<"no machine was removed, because they were not empty after {itoa} s: {}. Repeat the command to wait longer, add a machine for the work, or remove them at once with --now"_ctv>(
+  failure.snprintf<"no machine was removed, because they were not empty after {itoa} s: {}. Repeat the command to wait longer or add a machine for the work"_ctv>(
       uint64_t(waitSeconds), open);
+  if (allowNow) failure.append(". To remove them at once use --now"_ctv);
   return false;
 }
