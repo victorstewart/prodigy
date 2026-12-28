@@ -24536,9 +24536,14 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     leaving.machine.cloud.cloudID = snapshot.cloud.cloudID;
     leaving.destroyRequired = true;
     grown.retiredMachineIdentities.insert_or_assign(leaving.id, leaving);
+    Machine *departing = grown.findMachineByUUIDForTest(grown.authoritativeTopology.machines[2].uuid);
     grown.authoritativeTopology.machines.pop_back();
     uint64_t used = 0, reserved = 0;
     auto& record = grown.retiredMachineIdentities[leaving.id];
+    // A live provider result is charged independently of the old journal.
+    suite.expect(departing && grown.managedMachineSchemaUsage(grown.authoritativeTopology, state.machineSchemas.front(), used, reserved) &&
+                     used == 2, "live_machine_is_charged_despite_a_legacy_retirement");
+    if (departing) grown.machines.erase(departing);
     suite.expect(grown.managedMachineSchemaUsage(grown.authoritativeTopology, state.machineSchemas.front(), used, reserved) &&
                      used == 1, "legacy_retirement_without_a_schema_is_uncharged");
     suite.expect(grown.mergeRetiredMachineIdentity(record, snapshot) &&
@@ -24554,6 +24559,7 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     priced.machines[1].vmImageURI = expected.vmImageURI;
     suite.expect(grown.managedMachineSchemaUsage(priced, expected, used, reserved) && used == 2,
                  "retirement_with_a_required_image_still_counts_after_a_sparse_alias");
+    if (departing) grown.machines.insert(departing);
     record.destroyHeldForData = true;
     suite.expect(says(grow(4, workerConfig.slug), "last copy") && nothingOrdered(1),
                  "grow_machines_explains_a_retirement_held_for_data");
