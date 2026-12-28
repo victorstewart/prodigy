@@ -2069,6 +2069,7 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
+  virtual String requestMemberMoveCapacity(ApplicationDeployment *) { return {}; }
   // True when the budget pays for the machines and they are on their way.
   virtual bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) { return false; }
   virtual void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) = 0;

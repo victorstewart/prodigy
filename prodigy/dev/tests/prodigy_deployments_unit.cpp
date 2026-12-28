@@ -205,6 +205,15 @@ public:
   bool memberRelocationYieldsToRollout(const ApplicationDeployment *) const override { return rolloutsYield; }
 
 
+  uint32_t moveRequests = 0;
+  String requestMemberMoveCapacity(ApplicationDeployment *) override
+  {
+    ++moveRequests;
+    String reason;
+    reason.assign("waiting for member capacity"_ctv);
+    return reason;
+  }
+
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
   bool scaleFunded = false;
@@ -332,6 +341,12 @@ public:
   const Machine *relocationSpare = nullptr;
   const Machine *secondRelocationSpare = nullptr;
   uint32_t relocationPreparations = 0;
+  bool openMemberMove = false;
+  bool acceptMemberMove = false;
+  const ProdigyStatefulServingAuthority *memberRelocation(uint64_t) const override
+  {
+    return openMemberMove ? &servingDecision : nullptr;
+  }
   bool statefulServingResourceObservationSupported(const Machine *machine) const override
   {
     return machine && (machine == relocationSpare || machine == secondRelocationSpare);
@@ -339,7 +354,7 @@ public:
   bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&) override
   {
     ++relocationPreparations;
-    return false;
+    return acceptMemberMove;
   }
 
   StatefulServingResourceAdjustmentAdmission servingResourceAdmission = StatefulServingResourceAdjustmentAdmission::ready;
@@ -5928,6 +5943,43 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     failed.previous = nullptr;
   }
 
+  for (bool neverShard : {false, true})
+  {
+    Fixture f(suite);
+    auto& deployment = f.deployment;
+    deployment.plan.moveConstructively = true;
+    deployment.plan.stateful.neverShard = neverShard;
+    ContainerView *member = f.existing[0];
+    MachineConfig shape = {};
+    shape.slug = f.machines[1].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(shape.slug, shape);
+    member->machine->state = MachineState::updatingOS;
+    // Both machines with spare resources already hold this group.
+    f.brain.relocationSpare = &f.machines[1];
+    f.brain.secondRelocationSpare = &f.machines[2];
+    deployment.relocateDrainedMembers({member});
+    deployment.relocateDrainedMembers({member});
+    suite.expect(f.ready && member->drainAwaitingCapacity && !f.brain.scaleRequests && f.brain.moveRequests == 2 &&
+                     stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 neverShard ? "never_shard_drain_retries_member_supply" : "drain_retries_member_supply");
+    member->machine->state = MachineState::healthy;
+    suite.expect(!stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 "withdrawn_drain_discards_its_capacity_wait");
+
+    const auto& grant = deployment.plan.config;
+    ProdigyDeploymentTargetTestAccess::expectResize(deployment, member->uuid);
+    deployment.refuseVerticalResize(member, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                    grant.storageMB, true, f.tickMs);
+    suite.expect(deployment.relocateRefusedStatefulMember() && deployment.relocateRefusedStatefulMember() &&
+                     !f.brain.scaleRequests && f.brain.moveRequests == 4,
+                 "refused_grant_retries_member_supply");
+    f.brain.relocationSpare = &f.machines[3];
+    deployment.relocateDrainedMembers({member});
+    suite.expect(!member->drainAwaitingCapacity && f.brain.moveRequests == 4 &&
+                     !stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 "destination_ends_member_supply_wait");
+  }
+
   {
     // A member refused its grant under a plan that moves members: it does
     // not move while a failed successor's member shares its group.
@@ -6189,6 +6241,46 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.plan.config.storageMB == prodigyContainerStorageLoopMinimumDeviceMB + 128 &&
                      f.reported("stateful.verticalCeiling") && f.brain.servingResourceCalls == 1,
                  "saturated_resource_without_a_possible_group_does_not_block_the_others");
+  }
+
+  {
+    Fixture f(suite);
+    auto& store = f.deployment;
+    store.plan.moveConstructively = true;
+    f.machines[0].state = MachineState::updatingOS;
+    f.brain.relocationSpare = &f.machines[3];
+    MachineConfig spare = {};
+    spare.slug = f.machines[3].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(spare.slug, spare);
+    auto drain = [&] {
+      store.relocateDrainedMembers({f.existing[0]});
+      return store.generateReport().rolloutHold;
+    };
+    const String refused = drain();
+    suite.expect(f.ready && stringContains(refused, "member relocation preparation refused") &&
+                     drain().equal(refused) && f.brain.relocationPreparations == 2,
+                 "drain_retries_and_reports_a_refused_member_move_once");
+    store.state = DeploymentState::deploying;
+    suite.expect(stringContains(drain(), "store is not running") && f.brain.relocationPreparations == 2,
+                 "drain_reports_a_store_that_is_not_running");
+    store.state = DeploymentState::running;
+    ApplicationDeployment waiting = {};
+    store.next = &waiting;
+    suite.expect(stringContains(drain(), "another version") && f.brain.relocationPreparations == 2,
+                 "drain_reports_a_waiting_version");
+    store.next = nullptr;
+    f.brain.openMemberMove = true;
+    suite.expect(stringContains(drain(), "member move is already open") && f.brain.relocationPreparations == 2,
+                 "drain_reports_an_open_move");
+    f.brain.openMemberMove = false;
+    f.brain.acceptMemberMove = true;
+    suite.expect(!stringContains(drain(), "drain waits") && f.brain.relocationPreparations == 3,
+                 "drain_drops_the_hold_when_the_move_starts");
+    f.brain.acceptMemberMove = false;
+    drain();
+    f.machines[0].state = MachineState::healthy;
+    suite.expect(!stringContains(store.generateReport().rolloutHold, "drain waits"),
+                 "drain_drops_the_hold_when_the_machine_returns");
   }
 
   {
@@ -6602,6 +6694,20 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
                    std::strstr(crowded.c_str(), "schema=B needed=2 available=1 purpose=resize") &&
                    !std::strstr(crowded.c_str(), "perMember") && brain.progressCount == 8,
                "combined_crowded_hold_preserves_original_shortfalls_without_partial_detail");
+  deployment.inPlaceRolloutHold.clear();
+  // A move quote is live only while a member still needs a destination.
+  Machine leaving = {};
+  leaving.state = MachineState::decommissioning;
+  ContainerView moving = {};
+  moving.machine = &leaving;
+  moving.drainAwaitingCapacity = true;
+  deployment.containers.insert(&moving);
+  suite.expect(deployment.setMachineCapacityDemand(base, 0, schema, 1, 0, config, Purpose::move) &&
+                   stringContains(deployment.generateReport().rolloutHold, "needed=1 available=0 purpose=move") &&
+                   deployment.clearMachineCapacityDemand(base, 0, Purpose::move) &&
+                   deployment.generateReport().rolloutHold.equal(full),
+               "member_move_budget_is_independent_of_shard_and_resize");
+  deployment.containers.erase(&moving);
   brain.deployments.erase(config.deploymentID());
   thisBrain = savedBrain;
 }
@@ -18399,11 +18505,97 @@ static void testMovingReplicaThatFailsKeepsItsReplacementOnly(TestSuite& suite, 
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+static void testVoluntaryDrainWaitsForPromotion(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'296);
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.moveConstructively = true;
+  Machine *leaving = h.addMachine(MachineLifetime::owned, 1);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(leaving, ApplicationLifetime::base);
+  leaving->state = MachineState::updatingOS;
+  deployment.state = DeploymentState::none;
+  deployment.nDeployedBase = deployment.nHealthyBase = 0;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.ready && h.brain.recoveryRechecks == 1 && leaving->indexedContainerCount() == 1 &&
+                   spare->indexedContainerCount() == 0 && !deployment.nDeployedBase && !deployment.nHealthyBase &&
+                   deployment.toSchedule.empty() && !h.queuedTopic(NeuronTopic::killContainer),
+               "promotion_holds_a_voluntary_drain_before_rebuilding_counters");
+
+  deployment.state = DeploymentState::running;
+  deployment.nDeployedBase = deployment.nHealthyBase = 1;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.markScheduledHealthy() == 1, "resumed_drain_places_the_replacement");
+  h.acknowledgeKills();
+  suite.expect(leaving->indexedContainerCount() == 0 && spare->indexedContainerCount() == 1 &&
+                   deployment.nHealthyBase == 1 && deployment.nDeployedBase == 1,
+               "resumed_drain_finishes_once");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A member leaves a drained machine behind its replacement. A replacement that
 // cannot start, or whose machine is lost, takes no working member with it: the
 // member serves on where it is, and the next drain check moves it again. The
 // same with a newer version queued, which also ends a move not started yet.
 enum class LostReplacement { cannotStart, machineLost, cannotStartOneOfTwo, machineOfTwoLost, machineLostNewerVersion, machineOfTwoLostNewerVersion };
+// A new master sees two healthy inventory entries without the move link or queued stop.
+static void testRecoveredStatelessDrainSurplus(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'291);
+  ApplicationDeployment& deployment = h.deployment;
+  Machine *source = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(source, ApplicationLifetime::base);
+  h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  source->state = MachineState::updatingOS;
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(h.ready && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 1,
+               "recovered_stateless_drain_stops_only_the_source");
+  h.acknowledgeKills();
+  suite.expect(deployment.nHealthyBase == 1 && deployment.nDeployedBase == 1 && deployment.containers.size() == 1,
+               "recovered_stateless_drain_keeps_the_target_serving");
+}
+
+static void testRecoveredStatefulDrainSurplus(TestSuite& suite)
+{
+  GrowthFixture f(suite, StatefulWriterMode::allMasters);
+  ApplicationDeployment& deployment = *f.deployment;
+  auto *replacement = new ContainerView();
+  replacement->uuid = f.earlier[2]->uuid + 1;
+  replacement->deploymentID = deployment.plan.config.deploymentID();
+  replacement->applicationID = deployment.plan.config.applicationID;
+  replacement->machine = &f.machines[3];
+  replacement->isStateful = true;
+  replacement->lifetime = ApplicationLifetime::base;
+  replacement->state = ContainerState::healthy;
+  replacement->runtimeReady = true;
+  replacement->explicitStatefulMeshRoles = f.earlier[0]->explicitStatefulMeshRoles;
+  deployment.containers.insert(replacement);
+  deployment.containersByShardGroup.insert(0, replacement);
+  deployment.racksByShardGroup[0].insert(replacement->machine->rack);
+  f.brain.containers.insert_or_assign(replacement->uuid, replacement);
+  replacement->machine->upsertContainerIndexEntry(replacement->deploymentID, replacement);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(f.ready && f.killsQueued() == 0 && f.brain.progressContaining("no machine is leaving") == 1,
+               "recovered_store_without_a_leaving_machine_keeps_every_member");
+
+  Machine *source = f.earlier[1]->machine;
+  // After promotion only an identified drain may select the old member.
+  // The former master's compaction flag has not survived.
+  source->state = MachineState::updatingOS;
+  replacement->runtimeReady = false;
+  deployment.recoverAfterReboot();
+  suite.expect(f.killsQueued() == 0 && f.brain.recoveryRechecks > 0, "recovered_store_waits_for_the_group_to_serve");
+  replacement->runtimeReady = true;
+  deployment.recoverAfterReboot();
+  suite.expect(f.killsQueued() == 1 && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&
+                   deployment.nHealthyBase == 3 && deployment.nDeployedBase == 3,
+               "recovered_store_stops_only_the_leaving_member");
+}
+
 static void testMoveWithoutAReplacementKeepsTheMember(TestSuite& suite, LostReplacement loss)
 {
   StatelessAutoscaleHarness h(suite, uint16_t(31'260 + uint32_t(loss)));
@@ -22334,10 +22526,13 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   for (bool routesConfirmed : {false, true})
     expectChildScenario(suite, "replica_lost_during_a_restored_route_wait_is_replaced",
                         [=](TestSuite& local) { testReplicaLostDuringARestoredRouteWaitIsReplaced(local, routesConfirmed); });
+  expectChildScenario(suite, "voluntary_drain_waits_for_promotion", testVoluntaryDrainWaitsForPromotion);
   expectChildScenario(suite, "moving_replica_that_fails",
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::running); });
   expectChildScenario(suite, "moving_replica_that_fails_in_a_rollout",
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::deploying); });
+  expectChildScenario(suite, "recovered_stateless_drain_surplus", testRecoveredStatelessDrainSurplus);
+  expectChildScenario(suite, "recovered_stateful_drain_surplus", testRecoveredStatefulDrainSurplus);
   for (LostReplacement loss : {LostReplacement::cannotStart, LostReplacement::machineLost, LostReplacement::cannotStartOneOfTwo,
                                LostReplacement::machineOfTwoLost, LostReplacement::machineLostNewerVersion, LostReplacement::machineOfTwoLostNewerVersion})
     expectChildScenario(suite, "move_without_a_replacement_keeps_the_member",
@@ -26143,9 +26338,9 @@ int main(void)
       info.si_status = SIGSEGV;
       info.si_pid = container.pid;
 
-      // The crash loop below fails a millisecond apart from here, and a log
-      // request leaves out a failure that is still to come.
-      const int64_t failureTimeMs = Time::now<TimeResolution::ms>() - 1'000;
+      // Collection ignores future timestamps, even for the newest bundle in the loop.
+      constexpr uint32_t restarts = containerLogsMaximumEntries + 5;
+      const int64_t failureTimeMs = Time::now<TimeResolution::ms>() - restarts;
       String retainedBundlePath = {};
       String failure = {};
       bool preserved = ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
@@ -26197,7 +26392,7 @@ int main(void)
       // once a log request could no longer return them.
       const std::filesystem::path loopPath = retainedPath.parent_path();
       bool looped = true;
-      for (uint32_t index = 1; index <= containerLogsMaximumEntries + 5; index += 1)
+      for (uint32_t index = 1; index <= restarts; index += 1)
       {
         looped = looped && ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
             retentionRoot.path, &container, info, failureTimeMs + index, SIGSEGV, &retainedBundlePath, &failure);

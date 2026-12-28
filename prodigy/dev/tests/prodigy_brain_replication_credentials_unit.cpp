@@ -25515,6 +25515,57 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     thisBrain = savedBrain;
   };
 
+  // A fourth Brain invalidates the entire order, even the worker ordered first.
+  for (bool resume : {false, true})
+  {
+    ResumableAddMachinesBrain candidate;
+    AutoProvisionBrainIaaS provider;
+    ApplicationDeployment deployment;
+    prepareFresh(candidate, provider, deployment);
+    auto& state = candidate.masterAuthorityRuntimeState;
+    auto pending = operation;
+    for (uint128_t uuid : {0x9911, 0x9912})
+    {
+      ClusterMachine ready = {};
+      ready.uuid = uuid;
+      ready.isBrain = true;
+      pending.request.readyMachines.push_back(ready);
+      pending.plannedTopology.machines.push_back(ready);
+    }
+    auto order = intent;
+    order.instructions.back().isBrain = true;
+    const auto reason = "adding brain machines requires final brain count to be odd and >= 3 (got 4)"_ctv;
+    if (!resume)
+    {
+      Brain::ManagedAddMachinesWork work;
+      work.createdMachines = order.instructions;
+      work.requiredBrainCount = candidate.brainConfig.requiredBrainCount;
+      AddMachines response = {};
+      candidate.addMachines(nullptr, pending.request, work, &response);
+      suite.expect(!response.success && response.failure.equals(reason) &&
+                       !provider.spinCalls && !provider.purchasePermits &&
+                       state.nextPendingAddMachinesOperationID == operation.operationID &&
+                       state.pendingAddMachinesOperations.empty() && state.pendingAddMachinesProvisioningIntents.empty(),
+                   "addmachines_rejects_fourth_brain_before_journaling_or_buying");
+    }
+    else
+    {
+      state.nextPendingAddMachinesOperationID = operation.operationID + 1;
+      state.pendingAddMachinesOperations.push_back(pending);
+      state.pendingAddMachinesProvisioningIntents.push_back(order);
+      candidate.commitMasterAuthorityStateChangeAsync({});
+      candidate.pendingProvisioningAcknowledgements[operation.operationID] =
+          {state.generation, candidate.masterAuthorityEpoch, provider.inventoryBinding};
+      candidate.resumePendingAddMachinesOperation(operation.operationID);
+      const auto *held = candidate.findPendingAddMachinesOperation(operation.operationID);
+      const auto *kept = candidate.findPendingAddMachinesProvisioningIntent(operation.operationID);
+      suite.expect(!provider.spinCalls && !provider.purchasePermits && held && held->lastFailure.equals(reason) &&
+                       kept && *kept == order,
+                   "resume_pending_addmachines_rejects_fourth_brain_before_any_purchase");
+    }
+    releaseFresh(candidate);
+  }
+
   enum class Receipt { ambiguous, duplicateUUID, duplicateCloudID, staleConfig, staleIntent, wrongTopology };
   for (Receipt receipt : {Receipt::ambiguous, Receipt::duplicateUUID, Receipt::duplicateCloudID,
                           Receipt::staleConfig, Receipt::staleIntent, Receipt::wrongTopology})
@@ -25715,10 +25766,48 @@ static void testPendingAddMachinesRecoveredHoldAndFreshReceipts(TestSuite& suite
     // One of them was retired, and the provider still bills for it.
     ResumableAddMachinesBrain::RetiredMachineIdentity leaving = {};
     leaving.id = 1;
-    leaving.machine = grown.authoritativeTopology.machines[2];
+    auto retired = prodigyBuildMachineSnapshotFromClusterMachine(grown.authoritativeTopology.machines[2]);
+    retired.currentImageURI = "image://worker"_ctv;
+    auto expected = state.machineSchemas.front();
+    expected.vmImageURI = retired.currentImageURI;
+    const auto snapshot = grown.retiredMachineIdentity(retired);
+    suite.expect(grown.managedMachineSchemaMatchesClusterMachine(snapshot, expected),
+                 "retired_vm_preserves_the_managed_machine_type_and_image");
+    // An older journal held only the cloud ID until a complete alias arrived.
+    leaving.machine.source = snapshot.source;
+    leaving.machine.backing = snapshot.backing;
+    leaving.machine.hasCloud = true;
+    leaving.machine.cloud.cloudID = snapshot.cloud.cloudID;
     leaving.destroyRequired = true;
     grown.retiredMachineIdentities.insert_or_assign(leaving.id, leaving);
+    Machine *departing = grown.findMachineByUUIDForTest(grown.authoritativeTopology.machines[2].uuid);
     grown.authoritativeTopology.machines.pop_back();
+    uint64_t used = 0, reserved = 0;
+    auto& record = grown.retiredMachineIdentities[leaving.id];
+    // A live provider result is charged independently of the old journal.
+    suite.expect(departing && grown.managedMachineSchemaUsage(grown.authoritativeTopology, state.machineSchemas.front(), used, reserved) &&
+                     used == 2, "live_machine_is_charged_despite_a_legacy_retirement");
+    if (departing) grown.machines.erase(departing);
+    suite.expect(grown.managedMachineSchemaUsage(grown.authoritativeTopology, state.machineSchemas.front(), used, reserved) &&
+                     used == 1, "legacy_retirement_without_a_schema_is_uncharged");
+    suite.expect(grown.mergeRetiredMachineIdentity(record, snapshot) &&
+                     grown.managedMachineSchemaMatchesClusterMachine(record.machine, expected),
+                 "retirement_merge_recovers_the_managed_machine_type_and_image");
+    auto sparse = snapshot;
+    sparse.cloud.providerMachineType.clear();
+    sparse.vmImageURI.clear();
+    suite.expect(grown.mergeRetiredMachineIdentity(record, sparse) &&
+                     grown.managedMachineSchemaMatchesClusterMachine(record.machine, expected),
+                 "retirement_sparse_alias_keeps_provider_type_and_image");
+    auto priced = grown.authoritativeTopology;
+    priced.machines[1].vmImageURI = expected.vmImageURI;
+    suite.expect(grown.managedMachineSchemaUsage(priced, expected, used, reserved) && used == 2,
+                 "retirement_with_a_required_image_still_counts_after_a_sparse_alias");
+    if (departing) grown.machines.insert(departing);
+    record.destroyHeldForData = true;
+    suite.expect(says(grow(4, workerConfig.slug), "last copy") && nothingOrdered(1),
+                 "grow_machines_explains_a_retirement_held_for_data");
+    grown.retiredMachineIdentities[leaving.id].destroyHeldForData = false;
     suite.expect(says(grow(3, workerConfig.slug), "2 more machines are needed, but the budget of 3 leaves room for 1") &&
                      says(grow(3, workerConfig.slug), "Retired machines that the provider has not deleted yet use 1 of it") && nothingOrdered(1),
                  "grow_machines_counts_a_retired_machine_until_it_is_deleted");
@@ -56110,13 +56199,13 @@ static void testResumedAddMachinesRetiresRemovedMachine(TestSuite& suite)
 static void testSettlementRecordsRetirements(TestSuite& suite)
 {
   using Source = ClusterMachineSource;
-  enum Case { firstAttempt, resumed, failedWrite, busyJournal };
-  for (Case mode : {firstAttempt, resumed, failedWrite, busyJournal})
+  enum Case { firstAttempt, resumed, failedWrite, busyJournal, rented };
+  for (Case mode : {firstAttempt, resumed, failedWrite, busyJournal, rented})
   {
     ReturningMachineFixture f;
     ResumableAddMachinesBrain& brain = f.brain;
     f.join(0x5261, Source::adopted, "vm-kept"_ctv);
-    f.join(0x5262, Source::adopted, "vm-a"_ctv);
+    f.join(0x5262, mode == rented ? Source::created : Source::adopted, "vm-a"_ctv);
     f.join(0x5263, Source::adopted, "vm-b"_ctv);
     AddMachines request = {}, response = {};
     request.clusterUUID = brain.brainConfig.clusterUUID;
@@ -56154,6 +56243,10 @@ static void testSettlementRecordsRetirements(TestSuite& suite)
       return UINT32_MAX;
     };
     const uint32_t recorded = settle();
+    if (mode == rented)
+      suite.expect(std::any_of(brain.authoritativeTopology.machines.begin(), brain.authoritativeTopology.machines.end(),
+                               [](const ClusterMachine& machine) { return machine.uuid == 0x5262 && machine.source == Source::created; }),
+                   "rented_machine_remains_until_retirement_is_durable");
     if (mode == busyJournal)
     {
       suite.expect(recorded == UINT32_MAX && response.success && pending.size() == 1 && brain.retiredMachineIdentities.empty() &&
@@ -56175,7 +56268,7 @@ static void testSettlementRecordsRetirements(TestSuite& suite)
     f.settle("vm-kept"_ctv);
     suite.expect(pending.empty() && brain.authoritativeTopology.machines.size() == 1 && brain.findMachineByUUIDForTest(0x5262) == nullptr &&
                      brain.findMachineByUUIDForTest(0x5263) == nullptr && brain.findMachineByUUIDForTest(0x5261) != nullptr &&
-                     brain.retiredMachineIdentities.empty() && f.iaas.destroyCalls == 0,
+                     brain.retiredMachineIdentities.empty() && f.iaas.destroyCalls == (mode == rented ? 1 : 0),
                  "settled_retirements_finish_once");
   }
 }
@@ -56226,20 +56319,29 @@ static void testRetirementEndsWithoutMachineObject(TestSuite& suite)
 static void testResumedSettlementRetiresUnknownMachine(TestSuite& suite)
 {
   using Source = ClusterMachineSource;
-  enum Case { ownMachine, createdVM, sameMemberAgain };
-  for (Case mode : {ownMachine, createdVM, sameMemberAgain})
+  enum Case { ownMachine, createdVM, rediscoveredVM, adoptedVM, sameMemberAgain, reusedCreatedVM };
+  for (Case mode : {ownMachine, createdVM, rediscoveredVM, adoptedVM, sameMemberAgain, reusedCreatedVM})
   {
     ReturningMachineFixture f;
     ResumableAddMachinesBrain& brain = f.brain;
     f.join(0x5281, Source::adopted, "vm-kept"_ctv);
     ProdigyPendingAddMachinesOperation operation = {};
     operation.operationID = 1;
-    ClusterMachine removed = f.member(0x5282, mode == createdVM ? Source::created : Source::adopted, mode == ownMachine ? String() : String("vm-removed"));
+    const bool destroy = mode == createdVM || mode == rediscoveredVM;
+    const bool reused = mode == sameMemberAgain || mode == reusedCreatedVM;
+    ClusterMachine removed = f.member(0x5282, destroy || mode == reusedCreatedVM ? Source::created : Source::adopted,
+                                      mode == ownMachine ? String() : String("vm-removed"));
     if (mode == ownMachine) { removed.hasCloud = false; removed.backing = ClusterMachineBacking::owned; removed.cloud = {}; }
     operation.request.removedMachines.push_back(removed);
     operation.plannedTopology.machines.push_back(f.member(0x5281, Source::adopted, "vm-kept"_ctv));
+    if (mode == rediscoveredVM)
+    {
+      // Inventory found the server but has no record of who created it.
+      f.join(0x5282, Source::adopted, "vm-removed"_ctv);
+      brain.authoritativeTopology.machines.pop_back();
+    }
     // The same VM is a member under another UUID by now.
-    if (mode == sameMemberAgain) f.join(0x5283, Source::adopted, "vm-removed"_ctv);
+    if (reused) f.join(0x5283, Source::adopted, "vm-removed"_ctv);
     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(operation);
     brain.masterAuthorityRuntimeState.nextPendingAddMachinesOperationID = 2;
     brain.persistLocalRuntimeState();
@@ -56249,12 +56351,12 @@ static void testResumedSettlementRetiresUnknownMachine(TestSuite& suite)
     recorded = uint32_t(brain.retiredMachineIdentities.size());
     ProdigyMachineRetirementJournal journal = {};
     const bool decoded = brain.decodeMachineRetirementJournal(brain.masterAuthorityRuntimeState, journal);
-    suite.expect(decoded && recorded == (mode == ownMachine ? 1 : 0) && journal.retirements.size() == recorded,
-                 mode == ownMachine ? "resumed_settlement_records_an_unknown_machine" : "resumed_settlement_spares_an_uncertain_identity");
+    suite.expect(decoded && recorded == (reused ? 0 : 1) && journal.retirements.size() == recorded,
+                 reused ? "resumed_settlement_spares_an_uncertain_identity" : "resumed_settlement_records_an_unknown_machine");
     f.settle(""_ctv);
     suite.expect(brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() && brain.retiredMachineIdentities.empty() &&
-                     brain.findMachineByUUIDForTest(0x5281) != nullptr && f.iaas.destroyCalls == 0 &&
-                     brain.authoritativeTopology.machines.size() == (mode == sameMemberAgain ? 2 : 1),
+                     brain.findMachineByUUIDForTest(0x5281) != nullptr && f.iaas.destroyCalls == (destroy ? 1 : 0) &&
+                     brain.authoritativeTopology.machines.size() == (reused ? 2 : 1),
                  "resumed_settlement_of_an_unknown_machine_ends");
   }
 }
@@ -56275,7 +56377,9 @@ struct MasterRemovalFixture : ReturningMachineFixture {
     brain.nBrains = count + 1;
     self.uuid = 0x5251;
     thisNeuron = &self;
-    joinBrain(0x5251, "vm-1"_ctv)->isThisMachine = true;
+    Machine *local = joinBrain(0x5251, "vm-1"_ctv);
+    local->isThisMachine = true;
+    local->runtimeReady = true;
     for (uint32_t index = 0; index < count; ++index)
     {
       BrainView& peer = peers[index];
@@ -56284,6 +56388,7 @@ struct MasterRemovalFixture : ReturningMachineFixture {
       machine->brain = &peer;
       peer.machine = machine;
       peer.uuid = machine->uuid;
+      peer.version = ProdigyBinaryVersion;
       peer.boottimens = 100;
       peer.registrationFresh = true;
       peer.connected = true;
@@ -56358,7 +56463,23 @@ static void testMasterHandsOffBeforeItsOwnRemoval(TestSuite& suite)
     suite.expect(!response.success && textContains(response.failure, "1 of the 2 Brains") && f.brain.weAreMaster &&
                      f.brain.authoritativeTopology.machines.size() == 3,
                  "removal_waits_for_a_majority_that_stays");
-    suite.expect(f.remove({0x5252}).success && f.brain.authoritativeTopology.machines.size() == 2, "removal_of_another_brain_stays_open");
+    response = f.remove({0x5252});
+    const auto& pending = f.brain.masterAuthorityRuntimeState.pendingAddMachinesOperations;
+    suite.expect(!response.success && textContains(response.failure, "1 of the 2 Brains") &&
+                     f.brain.authoritativeTopology.machines.size() == 3 && pending.size() == 1 &&
+                     textContains(pending.front().lastFailure, "1 of the 2 Brains"),
+                 "removal_of_another_brain_waits_for_a_surviving_majority");
+    const uint64_t id = pending.empty() ? 0 : pending.front().operationID;
+    f.peers[1].registrationFresh = true;
+    f.peers[1].machine->state = MachineState::updatingOS;
+    f.brain.resumePendingAddMachinesOperationAsync(id);
+    suite.expect(f.brain.authoritativeTopology.machines.size() == 3 && pending.size() == 1 &&
+                     textContains(pending.front().lastFailure, "operating system"),
+                 "resumed_removal_waits_for_the_staying_brain_to_finish_its_update");
+    f.peers[1].machine->state = MachineState::healthy;
+    f.brain.resumePendingAddMachinesOperationAsync(id);
+    suite.expect(f.brain.authoritativeTopology.machines.size() == 2 && pending.empty(),
+                 "removal_of_another_brain_retries_after_recovery");
   }
   {
     MasterRemovalFixture f(suite, 0);
@@ -57948,6 +58069,14 @@ static void testMemberLostAfterBrainMachineRetiredIsReplaced(TestSuite& suite, b
   local.isBrain = true;
   brain.authoritativeTopology.version = 5;
   brain.authoritativeTopology.machines.push_back(local);
+  Machine localMachine = {};
+  localMachine.uuid = local.uuid;
+  localMachine.isThisMachine = true;
+  localMachine.isBrain = true;
+  localMachine.state = MachineState::healthy;
+  localMachine.runtimeReady = true;
+  brain.machines.insert(&localMachine);
+  brain.machinesByUUID.insert_or_assign(localMachine.uuid, &localMachine);
   for (uint32_t index = 0; index < machineCount; ++index)
   {
     Rack *rack = racks[index] = new Rack();

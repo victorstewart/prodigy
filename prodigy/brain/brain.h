@@ -9698,24 +9698,27 @@ public:
   {
     Vector<Machine *> retiring;
     Vector<ClusterMachine> unknown;
+    Vector<std::unique_ptr<Machine>> recorded;
     for (const ClusterMachine& removedMachine : removedMachines)
     {
       Machine *machine = findRemovedMachine(removedMachine);
-      if (machine == nullptr)
+      if (machine == nullptr) unknown.push_back(removedMachine);
+      // Inventory defaults to adopted. Stage the durable identity first so
+      // alias collection can include the inventory object without losing proof
+      // of ownership, even on a restart after an older topology-only removal.
+      if (machine == nullptr || retirementDeletesProviderMachine(removedMachine))
       {
-        unknown.push_back(removedMachine);
-        continue;
+        if (recordedMachineCanRetire(removedMachine))
+          recorded.push_back(retiringMachineFromRecord(removedMachine));
+        else continue;
+        if (machine == nullptr || !retiredMachineIdentitiesMatch(removedMachine, *machine)) continue;
       }
       // Until its retirement such a machine keeps its containers, and the
       // terminal state keeps new ones away.
       if (machine->state != MachineState::hardwareFailure) machine->state = MachineState::decommissioning;
-      if (!machineIdentityIsRetiring(*machine)) retiring.push_back(machine);
+      if (!retirementDeletesProviderMachine(removedMachine) && !machineIdentityIsRetiring(*machine))
+        retiring.push_back(machine);
     }
-    // A master that took over after the topology lost these machines has no
-    // object for them.
-    Vector<std::unique_ptr<Machine>> recorded;
-    for (const ClusterMachine& machine : unknown)
-      if (recordedMachineCanRetire(machine)) recorded.push_back(retiringMachineFromRecord(machine));
     PersistenceCompletion settled = [this, unknown = std::move(unknown), completion](bool durable) {
       if (durable)
         for (const ClusterMachine& machine : unknown) stopClusterMachineBootstrap(machine);
@@ -9744,7 +9747,13 @@ public:
     for (const auto& machine : recorded)
     {
       uint64_t identityID = 0;
-      if (machineIdentityIsRetiring(*machine) == false) (void)stageMachineDecommission(machine.get(), identityID);
+      if (!machineIdentityIsRetiring(*machine) && !stageMachineDecommission(machine.get(), identityID))
+      {
+        retiredMachineIdentities = std::move(previousRetirements);
+        nextRetiredMachineIdentityID = previousNextIdentityID;
+        completion(AddMachinesSettlement::deferred);
+        return;
+      }
     }
     std::function<void()> restoreOperation = pendingAddMachinesOperationRestorer(operationID);
     (void)stagePendingAddMachinesOperationRemoval(operationID);
@@ -10158,7 +10167,10 @@ public:
     for (const ClusterMachine& removedMachine : operation.request.removedMachines)
     {
       auto it = std::remove_if(mergedTopology.machines.begin(), mergedTopology.machines.end(), [&](const ClusterMachine& existing) {
-        return existing.sameIdentityAs(removedMachine);
+        // A rented server stays in the topology until the retirement journal
+        // has quorum. Never apply an old creation record to an adopted member.
+        return existing.sameIdentityAs(removedMachine) && !retirementDeletesProviderMachine(existing) &&
+               !retirementDeletesProviderMachine(removedMachine);
       });
       mergedTopology.machines.erase(it, mergedTopology.machines.end());
     }
@@ -10733,6 +10745,29 @@ public:
         havePeerAddress ? &peerAddress : nullptr, havePeerAddress ? &peerAddressText : nullptr);
   }
 
+  static bool validateAddMachinesBrainCount(const ClusterTopology& topology, bool addingBrains,
+                                            uint32_t required, String& failure,
+                                            const Vector<CreateMachinesInstruction>& instructions = {},
+                                            size_t confirmed = 0)
+  {
+    uint64_t count = clusterTopologyBrainCount(topology);
+    for (const auto& instruction : instructions)
+    {
+      if (!instruction.isBrain) continue;
+      addingBrains = true;
+      count += instruction.count;
+      // Receipts from the current instruction already appear in the plan.
+      if (&instruction == &instructions.front()) count -= confirmed;
+    }
+    if (count > UINT32_MAX)
+      failure.assign("final brain count exceeds supported range"_ctv);
+    else if (count < required)
+      failure.snprintf<"final brain count {itoa} is below requiredBrainCount {itoa}"_ctv>(count, required);
+    else if (addingBrains && !clusterTopologyBrainCountSatisfiesQuorum(uint32_t(count)))
+      failure.snprintf<"adding brain machines requires final brain count to be odd and >= 3 (got {itoa})"_ctv>(count);
+    return failure.empty();
+  }
+
   void resumePendingAddMachinesOperationAsync(uint64_t operationID,
                                               PersistenceCompletion completion = {})
   {
@@ -10920,6 +10955,29 @@ public:
           iaas->supportsDurableProvisioningRetryIdentity() == false)
       {
         failure.assign("durable addMachines provisioning instruction is no longer supported"_ctv);
+        (void)co_await persistFailure(failure);
+        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+        finish(false);
+        co_return;
+      }
+
+      ClusterTopology projected = {};
+      const auto addsBrain = [](const auto& machines) {
+        return std::any_of(machines.begin(), machines.end(), [](const auto& machine) { return machine.isBrain; });
+      };
+      const bool merged = mergePendingAddMachinesTopology(*persistedOperation, projected, failure);
+      if (merged)
+      {
+        // Rented departures remain published until journal settlement.
+        std::erase_if(projected.machines, [&](const ClusterMachine& machine) {
+          return prodigyFindClusterMachineByIdentity(persistedOperation->request.removedMachines, machine) != nullptr;
+        });
+      }
+      if (!merged || !validateAddMachinesBrainCount(projected, addsBrain(persistedOperation->request.readyMachines) ||
+                                         addsBrain(persistedOperation->machinesToBootstrap),
+                                         brainConfig.requiredBrainCount, failure, recordedIntent->instructions,
+                                         recordedIntent->confirmedCloudIDs.size()))
+      {
         (void)co_await persistFailure(failure);
         if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
         finish(false);
@@ -11274,6 +11332,13 @@ public:
                              !recoveredCloudMachinesMatch(operation, mergedTopology)))
     {
       failure.assign("ambiguous addMachines cloud topology association"_ctv);
+      (void)co_await persistFailure(failure);
+      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+      finish(false);
+      co_return;
+    }
+    if (!brainRemovalReady(operation, mergedTopology, failure))
+    {
       (void)co_await persistFailure(failure);
       if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
       finish(false);
@@ -37677,6 +37742,10 @@ public:
       identity.hasCloud = true;
       identity.backing = ClusterMachineBacking::cloud;
       identity.cloud.cloudID = candidate.cloudID;
+      identity.cloud.schema = candidate.slug;
+      identity.kind = candidate.bareMetal ? MachineConfig::MachineKind::bareMetal : MachineConfig::MachineKind::vm;
+      identity.cloud.providerMachineType = candidate.type;
+      if (!candidate.bareMetal) identity.vmImageURI = candidate.currentImageURI;
     }
     identity.ssh.address = candidate.sshAddress;
     identity.ssh.port = candidate.sshPort;
@@ -37764,7 +37833,21 @@ public:
     // Created is always recorded explicitly. Provider inventory snapshots carry
     // the adopted default, so one of those cannot undo it.
     if (candidateIdentity.source == ClusterMachineSource::created) identity.source = candidateIdentity.source;
-    identity.lifetime = candidateIdentity.lifetime;
+    // Keep the complete billing identity when a sparse inventory alias arrives.
+    const bool fillsIdentity = candidateIdentity.source == ClusterMachineSource::created &&
+        !candidateIdentity.cloud.schema.empty() && !candidateIdentity.cloud.providerMachineType.empty() &&
+        (identity.cloud.providerMachineType.empty() ||
+         (candidateIdentity.kind == MachineConfig::MachineKind::vm && identity.vmImageURI.empty() &&
+          !candidateIdentity.vmImageURI.empty() && candidateIdentity.cloud.schema.equals(identity.cloud.schema) &&
+          candidateIdentity.cloud.providerMachineType.equals(identity.cloud.providerMachineType)));
+    if (identity.cloud.schema.empty() || fillsIdentity)
+    {
+      identity.lifetime = candidateIdentity.lifetime;
+      identity.cloud.schema = candidateIdentity.cloud.schema;
+      identity.kind = candidateIdentity.kind;
+      identity.cloud.providerMachineType = candidateIdentity.cloud.providerMachineType;
+      identity.vmImageURI = candidateIdentity.vmImageURI;
+    }
     identity.isBrain = identity.isBrain || candidateIdentity.isBrain;
     if (identity.uuid == 0)
     {
@@ -38618,17 +38701,19 @@ public:
     return machine;
   }
 
-  // Whether a request's record of a removed machine is enough to retire it. A
-  // record that would delete a VM, has no identity of its own, or meets a
-  // current member is not.
+  // Only the exact created member may still be present. A legacy
+  // operation may already have committed a topology without it.
   bool recordedMachineCanRetire(const ClusterMachine& record) const
   {
-    if (retirementDeletesProviderMachine(record) || retiredClusterMachineHasStableIdentity(record) == false ||
-        clusterMachineIdentityIsRetiring(record) || clusterMachineMatchesThisBrain(record)) return false;
+    if (!retiredClusterMachineHasStableIdentity(record) || clusterMachineIdentityIsRetiring(record) ||
+        clusterMachineMatchesThisBrain(record)) return false;
     ClusterTopology topology = {};
     return loadAuthoritativeClusterTopology(topology) &&
            std::none_of(topology.machines.begin(), topology.machines.end(), [&](const ClusterMachine& member) {
-             return retiredMachineIdentitiesMatch(member, record) || retiredMachineIdentitiesConflict(member, record);
+             if (retiredMachineIdentitiesConflict(member, record)) return true;
+             if (!retiredMachineIdentitiesMatch(member, record)) return false;
+             return !retirementDeletesProviderMachine(record) || !retirementDeletesProviderMachine(member) ||
+                    !member.cloud.cloudID.equals(record.cloud.cloudID);
            });
   }
 
@@ -38848,6 +38933,7 @@ public:
       return;
     }
 
+    bool retiresBrain = false;
     bytell_hash_set<uint64_t> present;
     for (const ClusterMachine& machine : topology.machines)
     {
@@ -38857,6 +38943,7 @@ public:
             retiredMachineIdentitiesMatch(machine, retirement.machine))
         {
           present.insert(identityID);
+          retiresBrain |= machine.isBrain;
           (void)mergeRetiredMachineIdentity(retirement, machine);
           retirement.destroyRequired = retirement.destroyRequired ||
                                        retirementDeletesProviderMachine(retirement.machine);
@@ -38896,15 +38983,11 @@ public:
             return false;
           }),
           topology.machines.end());
-      bool retiresBrain = false;
-      for (const auto& [identityID, retirement] : retiredMachineIdentities)
+      String failure;
+      if (retiresBrain && !brainRemovalReady(topology, {}, failure))
       {
-        (void)identityID;
-        retiresBrain = retiresBrain ||
-                       (retirement.authoritySettled == false && retirement.machine.isBrain);
-      }
-      if (retiresBrain && clusterTopologyBrainCount(topology) == 0)
-      {
+        basics_log("machine retirement deferred reason=%.*s\n", int(failure.size()), failure.c_str());
+        armMachineRetirementRecheck();
         return;
       }
       topology.version += 1;
@@ -39383,6 +39466,7 @@ public:
     }
     machine->topologySource = uint8_t(clusterMachine.source);
     machine->bareMetal = clusterMachine.kind == MachineConfig::MachineKind::bareMetal;
+    if (!machine->bareMetal && !clusterMachine.vmImageURI.empty()) machine->currentImageURI = clusterMachine.vmImageURI;
     machine->sshAddress = clusterMachine.ssh.address;
     machine->sshPort = clusterMachine.ssh.port > 0 ? clusterMachine.ssh.port : 22;
     machine->sshUser = clusterMachine.ssh.user;
@@ -44048,7 +44132,7 @@ public:
 
   // A pending allocation is neither free budget nor a placement. Wait for
   // the existing owner to publish it and for Neuron to confirm its inventory.
-  bool pendingMachineSupply(const ClusterTopology& topology, const String& slug) const
+  bool pendingMachineSupply(const ClusterTopology& topology, const String& slug, bool memberMove = false) const
   {
     for (const auto& pending : masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations)
       if (pending.machineSchema.equals(slug)) return true;
@@ -44063,15 +44147,17 @@ public:
       if (member.source != ClusterMachineSource::created || !member.cloud.schema.equals(slug)) continue;
       if (std::none_of(machines.begin(), machines.end(), [&](Machine *machine) {
             return machine && machine->slug.equals(slug) && machine->cloudID.equals(member.cloud.cloudID) &&
-                (!member.uuid || machine->uuid == member.uuid) && prodigyMachineServes(machine) &&
-                ApplicationDeployment::currentPlacementInventory(machine);
+                (!member.uuid || machine->uuid == member.uuid) &&
+                // A departing machine still consumes budget, but cannot arrive as a destination.
+                ((memberMove && (machine->state == MachineState::decommissioning || machine->state == MachineState::updatingOS)) ||
+                 (prodigyMachineServes(machine) && ApplicationDeployment::currentPlacementInventory(machine)));
           })) return true;
     }
     return false;
   }
 
   std::optional<MachineSupply> validateSupplyDemand(ApplicationDeployment& deployment, const ApplicationConfig& target,
-                                                   ApplicationLifetime lifetime, uint32_t members, bool scaling)
+                                                   ApplicationLifetime lifetime, uint32_t members, bool scaling, bool memberMove)
   {
     const auto id = target.deploymentID();
     const auto owner = deployments.find(id);
@@ -44079,6 +44165,14 @@ public:
         deployment.operatorCancellationOwnsTransition || deployment.next || deploymentLaunchFenced(id) ||
         (deployment.state != DeploymentState::deploying && deployment.state != DeploymentState::running &&
          deployment.state != DeploymentState::canaries)) return MachineSupply::unknown;
+    if (memberMove && (!scaling || lifetime != ApplicationLifetime::base || members != 1 ||
+        !deployment.plan.isStateful || !deployment.statefulRefusalMovesMember() || !deployment.nShardGroups ||
+        deployment.nShardGroups > maxStatefulShardGroups || deployment.state != DeploymentState::running ||
+        deployment.previous || deployment.statefulWorkerTopologyUpgradePending || deployment.deployingNewShardGroup ||
+        !deployment.unlaunchedPlannerReservationsQuiescent() || !statefulScaleTargetSettled(target) ||
+        !prodigyStatefulServingApplicationConfigEqual(target, deployment.plan.config) ||
+        !statefulTopologyRetirementActivationEnabled() || !statefulServingPeersCapable(false, true, false) ||
+        !containerRetirementAuthorityAcknowledged() || memberRelocation(id))) return MachineSupply::unknown;
     if (!scaling)
     {
       const auto shortfall = lifetime == ApplicationLifetime::base
@@ -44101,16 +44195,18 @@ public:
         !owner->second->ownsSupplyAdmission(origin.lifetime, origin.purpose, id, wake.admissionEpoch)) return false;
     const bool scaling = origin.purpose != ApplicationDeployment::MachineCapacityDemand::Purpose::launch;
     if (scaling && !prodigyStatefulServingApplicationConfigEqual(origin.live, owner->second->plan.config)) return false;
-    return !validateSupplyDemand(*owner->second, origin.live, origin.lifetime, origin.members, scaling);
+    return !validateSupplyDemand(*owner->second, origin.live, origin.lifetime, origin.members, scaling,
+                                 origin.purpose == ApplicationDeployment::MachineCapacityDemand::Purpose::move);
   }
 
   MachineSupply requestManagedSupply(ApplicationDeployment& deployment, const ApplicationConfig& target,
-                                     ApplicationLifetime lifetime, uint32_t members, uint32_t minimum, bool scaling)
+                                     ApplicationLifetime lifetime, uint32_t members, uint32_t minimum, bool scaling,
+                                     bool memberMove = false)
   {
     auto& state = masterAuthorityRuntimeState;
     using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
     const auto& live = deployment.plan.config;
-    const auto purpose = !scaling ? Purpose::launch :
+    const auto purpose = memberMove ? Purpose::move : !scaling ? Purpose::launch :
         (target.memoryMB == live.memoryMB && target.storageMB == live.storageMB ? Purpose::shard : Purpose::resize);
     if (iaas && iaas->hasNoProvider())
     {
@@ -44118,7 +44214,7 @@ public:
       // work waiting: a machine that the operator adds takes it up.
       if (thisBrain != this || !isActiveMaster() || !masterAuthorityEpoch || !recoveryAuthoritySnapshotDurable() ||
           !statefulServingRecoveryReady() || !members || !minimum || minimum > members) return MachineSupply::unknown;
-      if (const auto refused = validateSupplyDemand(deployment, target, lifetime, members, scaling)) return *refused;
+      if (const auto refused = validateSupplyDemand(deployment, target, lifetime, members, scaling, memberMove)) return *refused;
       deployment.setOwnedMachineDemand(lifetime, minimum, target, purpose);
       return MachineSupply::exhausted;
     }
@@ -44128,7 +44224,7 @@ public:
         !state.nextPendingAddMachinesOperationID || state.nextPendingAddMachinesOperationID == UINT64_MAX ||
         state.generation == UINT64_MAX || !members || !minimum || minimum > members ||
         provisioningFrozen() || bundleUpdateOwnsMachineSet()) return MachineSupply::unknown;
-    const auto admission = validateSupplyDemand(deployment, target, lifetime, members, scaling);
+    const auto admission = validateSupplyDemand(deployment, target, lifetime, members, scaling, memberMove);
     if (admission) return *admission;
     ClusterTopology topology = {};
     AddMachines request = {};
@@ -44155,7 +44251,7 @@ public:
             prodigyStaticPlacementMaximum(deployment.nTarget(), deployment.plan.stateless.maxPerMachineRatio));
       if (!fit) return;
       uint32_t count = std::max(minimum, prodigyRoundUpDivideU64(members, fit));
-      if (scaling)
+      if (scaling && !memberMove)
       {
         uint32_t high = members;
         if (!deployment.statefulScaleCapacityFits(target, high, fit)) return;
@@ -44167,7 +44263,7 @@ public:
           else count = mid + 1;
         }
       }
-      if (pendingMachineSupply(topology, schema.schema)) { pending = true; return; }
+      if (pendingMachineSupply(topology, schema.schema, memberMove)) { pending = true; return; }
       uint64_t used = 0, brains = 0;
       if (!managedMachineSchemaUsage(topology, schema, used, brains)) { conflict = true; return; }
       const uint32_t left = uint32_t(schema.budget - used);
@@ -44257,9 +44353,14 @@ public:
     // A retired machine is still paid for until the provider deletes it, so it
     // holds budget, but the cluster no longer owns it.
     uint64_t leaving = 0;
+    bool heldForData = false;
     for (const auto& [id, retired] : retiredMachineIdentities)
-      leaving += !retired.authoritySettled && retired.destroyRequired && !retired.destroySucceeded &&
-                 retired.machine.cloud.schema.equals(schema->schema);
+    {
+      if (retired.authoritySettled || !retired.destroyRequired || retired.destroySucceeded ||
+          !retired.machine.cloud.schema.equals(schema->schema)) continue;
+      ++leaving;
+      heldForData |= retired.destroyHeldForData && !retired.dataGivenUp;
+    }
     // An adopted machine is the cluster's too, but not bought from the budget.
     uint64_t adopted = 0;
     for (const auto& machine : topology.machines)
@@ -44288,6 +44389,7 @@ public:
       failure.snprintf<"{itoa} more machines are needed, but the budget of {itoa} leaves room for {itoa}; raise it with deltaMachineBudget"_ctv>(
           missing, schema->budget, uint32_t(schema->budget - used));
       if (leaving) failure.snprintf_add<". Retired machines that the provider has not deleted yet use {itoa} of it"_ctv>(leaving);
+      if (heldForData) failure.append(". A retired machine still uses budget because it may hold the last copy of a database shard"_ctv);
       return false;
     }
     if (provisioningFrozen())
@@ -44329,6 +44431,24 @@ public:
           (authority.initialCohortV1 || authority.phase != StatefulWorkerTopologyUpgradePhase::none ||
            !prodigyStatefulServingApplicationConfigEqual(authority.targetConfig, live))) return false;
     return true;
+  }
+
+  String requestMemberMoveCapacity(ApplicationDeployment *deployment) override
+  {
+    const std::weak_ptr<uint8_t> alive = deployment->lifetime;
+    const auto result = requestManagedSupply(*deployment, deployment->plan.config, ApplicationLifetime::base, 1, 1, true, true);
+    if (result != MachineSupply::exhausted && !alive.expired())
+      deployment->clearMachineCapacityDemand(ApplicationLifetime::base, 0, ApplicationDeployment::MachineCapacityDemand::Purpose::move);
+    String reason;
+    switch (result)
+    {
+      case MachineSupply::unknown: reason.assign("member move: managed supply unavailable"_ctv); break;
+      case MachineSupply::ineligible: reason.assign("member move: no eligible machine type"_ctv); break;
+      case MachineSupply::pending: reason.assign("member move: waiting for pending machine supply"_ctv); break;
+      case MachineSupply::exhausted: reason.assign("member move: machine budget exhausted"_ctv); break;
+      case MachineSupply::journaled: reason.assign("member move: machine requested"_ctv); break;
+    }
+    return reason;
   }
 
   bool requestStatefulScaleCapacity(ApplicationDeployment *deployment, const ApplicationConfig& target,
@@ -45826,7 +45946,7 @@ public:
     {
       if (auto deployment = deployments.find(deploymentID); deployment != deployments.end() && deployment->second)
       {
-        deployment->second->drainMachine(machine, false);
+        deployment->second->drainResumedDeployment(machine);
       }
     }
   }
@@ -46260,6 +46380,54 @@ public:
                relayedPeers);
     // The election persists the state this Brain held as master.
     electBrainToMaster(target);
+    return true;
+  }
+
+  // Bootstrap, drain and promotion can all outlive the original handoff check.
+  // Count each connected peer once, excluding even removals deferred to the journal.
+  bool brainRemovalReady(const ClusterTopology& projected, const Vector<ClusterMachine>& removed, String& failure)
+  {
+    uint32_t staying = 0;
+    bool localReady = false;
+    bytell_hash_set<const BrainView *> ready;
+    for (const ClusterMachine& member : projected.machines)
+    {
+      if (!member.isBrain || prodigyFindClusterMachineByIdentity(removed, member)) continue;
+      ++staying;
+      const bool local = clusterMachineMatchesThisBrain(member);
+      BrainView *peer = local ? nullptr : brainPeerForTopologyMember(member);
+      Machine *machine = peer && peer->machine ? peer->machine : findRemovedMachine(member);
+      if (machine && (machine->state == MachineState::updatingOS || machine->osUpdateCommandIssued))
+      {
+        failure.assign("Brain removal waits for a staying machine to finish its operating system update"_ctv);
+        return false;
+      }
+      if (local)
+        localReady = isActiveMaster() && machine && machine->state == MachineState::healthy && machine->runtimeReady;
+      else if (masterHandoffPeerReady(peer))
+        ready.insert(peer);
+    }
+    const uint32_t available = uint32_t(ready.size()) + uint32_t(localReady);
+    if (localReady && available * 2 > staying) return true;
+    failure.snprintf<"Brain removal waits for the master and a ready majority. {itoa} of the {itoa} Brains that stay are ready"_ctv>(
+        uint64_t(available), uint64_t(staying));
+    return false;
+  }
+
+  bool brainRemovalReady(const ProdigyPendingAddMachinesOperation& operation,
+                         const ClusterTopology& projected, String& failure)
+  {
+    const auto& removed = operation.request.removedMachines;
+    if (removed.empty()) return true;
+    ClusterTopology current = {};
+    if (!loadAuthoritativeClusterTopology(current))
+    {
+      failure.assign("authoritative cluster topology unavailable"_ctv);
+      return false;
+    }
+    for (const ClusterMachine& member : current.machines)
+      if (member.isBrain && prodigyFindClusterMachineByIdentity(removed, member))
+        return brainRemovalReady(projected, removed, failure);
     return true;
   }
 
@@ -63301,12 +63469,12 @@ public:
       const auto managedBinding = managedWork.createdMachines.empty()
           ? BrainIaaS::MachineInventoryBinding{} : purchaseBinding();
       bool unsettledProvisioning = false;
+      bool waitingForRemoval = false;
       std::shared_ptr<PurchaseDispatch> indeterminatePurchase;
       Vector<ClusterMachine> machinesToBootstrap;
       Vector<ClusterMachine> startedMachines;
       Vector<ClusterMachine> streamedBootstrapQueuedMachines;
       std::vector<Machine *> createdProvisionedSnapshots;
-      Vector<ClusterMachine> removedMachinesToDecommission;
       bool requireSynchronousBootstrap = (capturedResponse != nullptr && mothership == nullptr);
       bool bootstrapCanSuspend = (canSuspendRemoteBootstrap() && requireSynchronousBootstrap == false);
       // AEGIS material is an authority-state receipt, not speculative
@@ -64002,25 +64170,19 @@ public:
 
       if (response.failure.size() == 0)
       {
+        // Journal the topology's ownership and provider ID, never a
+        // caller-supplied claim about an adopted or unknown server.
+        Vector<ClusterMachine> removals;
         for (const ClusterMachine& removedMachine : request.removedMachines)
         {
-          bool removedAny = false;
           auto it = std::remove_if(targetTopology.machines.begin(), targetTopology.machines.end(), [&](const ClusterMachine& existingMachine) {
-            if (existingMachine.sameIdentityAs(removedMachine) == false)
-            {
-              return false;
-            }
-
-            removedAny = true;
+            if (!existingMachine.sameIdentityAs(removedMachine)) return false;
+            removals.push_back(existingMachine);
             return true;
           });
-
-          if (removedAny)
-          {
-            targetTopology.machines.erase(it, targetTopology.machines.end());
-            removedMachinesToDecommission.push_back(removedMachine);
-          }
+          targetTopology.machines.erase(it, targetTopology.machines.end());
         }
+        request.removedMachines = std::move(removals);
       }
 
       if (response.failure.size() == 0)
@@ -64046,6 +64208,11 @@ public:
           }
         }
       }
+
+      if (response.failure.empty() && !managedWork.createdMachines.empty() &&
+          !validateAddMachinesBrainCount(targetTopology, addedBrainCount > 0, managedWork.requiredBrainCount,
+                                         response.failure, managedWork.createdMachines))
+        goto addmachines_finalize;
 
       if (response.failure.size() == 0)
       {
@@ -64418,21 +64585,9 @@ public:
 
       if (response.failure.size() == 0 && readOnlyTopologyRequest == false)
       {
-        uint32_t finalBrainCount = clusterTopologyBrainCount(targetTopology);
-        if (managedWork.requiredBrainCount > 0 && finalBrainCount < managedWork.requiredBrainCount)
-        {
-          response.failure.snprintf<"final brain count {itoa} is below requiredBrainCount {itoa}"_ctv>(finalBrainCount, managedWork.requiredBrainCount);
-        }
-
-        if (response.failure.size() > 0)
-        {
+        if (!validateAddMachinesBrainCount(targetTopology, addedBrainCount > 0, managedWork.requiredBrainCount,
+                                           response.failure))
           goto addmachines_finalize;
-        }
-
-        if (addedBrainCount > 0 && clusterTopologyBrainCountSatisfiesQuorum(finalBrainCount) == false)
-        {
-          response.failure.snprintf<"adding brain machines requires final brain count to be odd and >= 3 (got {itoa})"_ctv>(finalBrainCount);
-        }
       }
 
       if (readOnlyTopologyRequest == false)
@@ -64630,6 +64785,11 @@ public:
           }
           goto addmachines_finalize;
         }
+        if (!brainRemovalReady(*pendingOperation, reconciledTopology, response.failure))
+        {
+          waitingForRemoval = true;
+          goto addmachines_finalize;
+        }
         targetTopology = std::move(reconciledTopology);
         PRODIGY_DEBUG_LOG( "prodigy mothership addMachines-post-bootstrap started=%u targetMachines=%u currentVersion=%u\n",
                      uint32_t(startedMachines.size()),
@@ -64686,8 +64846,8 @@ public:
                          (unsigned long long)pendingAddMachinesOperationID);
             PRODIGY_DEBUG_FLUSH();
             const auto settlement = co_await ProdigyHostCompletion<AddMachinesSettlement>(
-                [this, pendingAddMachinesOperationID, &removedMachinesToDecommission](auto completion) {
-              settlePendingAddMachinesOperationAsync(pendingAddMachinesOperationID, removedMachinesToDecommission, std::move(completion));
+                [this, pendingAddMachinesOperationID, &request](auto completion) {
+              settlePendingAddMachinesOperationAsync(pendingAddMachinesOperationID, request.removedMachines, std::move(completion));
             });
             if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
             if (settlement == AddMachinesSettlement::deferred) armAddMachinesRetry();
@@ -64720,7 +64880,7 @@ public:
         // authenticated bootstrap; explicit revocation is a separate action.
         // Uncertain provider outcomes likewise retain their original idempotency
         // keys and reservations. Discard local copies only.
-        if (pendingAddMachinesOperationID > 0 && (unsettledProvisioning ||
+        if (pendingAddMachinesOperationID > 0 && (waitingForRemoval || unsettledProvisioning ||
             pendingAddMachinesTransportCohortIsLive(pendingAddMachinesOperationID)))
         {
           cleanupProvisionedSnapshots(false);
