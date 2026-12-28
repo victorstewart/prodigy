@@ -706,7 +706,20 @@ enum class NeuronTopic : uint16_t {
   cousinProgress = 106,
   // Neuron -> Brain, only once this connection's Brain sent fleetRouting: the
   // prefixes this machine announces over established BGP sessions now.
-  fleetAnnouncing = 107
+  fleetAnnouncing = 107,
+  // Brain -> Neuron: the shares of new connections that the copies behind each
+  // public port take, as one variable field (prodigy/ingress.weights.h). It
+  // replaces the former table. No reply.
+  switchboardIngressWeights = 108,
+  // Brain -> Neuron: containerUUID(16) perSecond(4) limitMs(4): have the
+  // container move its clients to other copies. The Neuron's clock runs from
+  // the first request, so the Brain may repeat it. With limitMs 0 nothing
+  // begins: the Brain only asks how it stands. With both 0 the container
+  // serves normally again, and there is no answer. Neuron -> Brain:
+  // containerUUID(16) state(1) remaining(4), a ProdigyClientHandover::State
+  // and the clients that are left, or ProdigyClientHandover::uncounted. A
+  // container that takes part and was not asked yet is running.
+  clientHandover = 109
 };
 
 enum class SwitchboardReplayStep : uint8_t {
@@ -821,7 +834,15 @@ enum class ContainerTopic : uint16_t {
   // Container -> Neuron: how far one of its shard group's cousin streams has
   // got (prodigy/fleet.container.wire.h). Sent only after fleetClusters. No
   // reply.
-  cousinProgress = 47
+  cousinProgress = 47,
+  // Container -> Neuron, empty: this container can move its clients to other
+  // copies before it stops. Sent only after a pong naming
+  // ProdigyNeuronCapabilityClientHandover. Neuron -> Container: perSecond(4)
+  // remainingMs(4): close about that many idle clients a second so that they
+  // connect to another copy; the container gets no new connections meanwhile.
+  // remainingMs 0: stop closing them, the container stays. Container ->
+  // Neuron: remaining(4), the clients that are left; 0 when it is done.
+  clientHandover = 48
 };
 
 enum class PulseTopic : uint16_t {

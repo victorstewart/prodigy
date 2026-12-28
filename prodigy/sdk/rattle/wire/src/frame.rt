@@ -42,6 +42,7 @@ pub enum ContainerTopic
    PairingHandover,
    FleetClusters,
    CousinProgress,
+   ClientHandover,
 }
 
 impl ContainerTopic
@@ -79,6 +80,7 @@ impl ContainerTopic
          ContainerTopic::PairingHandover => 45,
          ContainerTopic::FleetClusters => 46,
          ContainerTopic::CousinProgress => 47,
+         ContainerTopic::ClientHandover => 48,
       }
    }
 
@@ -116,6 +118,7 @@ impl ContainerTopic
          45 => Ok(ContainerTopic::PairingHandover),
          46 => Ok(ContainerTopic::FleetClusters),
          47 => Ok(ContainerTopic::CousinProgress),
+         48 => Ok(ContainerTopic::ClientHandover),
          _ => Err(WireError::UnknownTopic),
       }
    }

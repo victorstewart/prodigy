@@ -60950,7 +60950,8 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
     if (ContainerTopic(frame->topic) == ContainerTopic::pong && frame->terminal() - frame->args == 8) memcpy(&capabilities, frame->args, 8);
   });
   suite.expect(capabilities == (ProdigyNeuronCapabilityCredentialFailing | ProdigyNeuronCapabilityApplicationMetrics |
-                                ProdigyNeuronCapabilityPairingHandover), "neuron_pong_names_its_capabilities");
+                                ProdigyNeuronCapabilityPairingHandover | ProdigyNeuronCapabilityClientHandover),
+               "neuron_pong_names_its_capabilities");
 
   report("token"_ctv, 7);
   report("token"_ctv, 7);
@@ -61126,6 +61127,129 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
   confirmation.append(reinterpret_cast<const uint8_t *>(&retiring), sizeof(retiring));
   send(ContainerTopic::pairingHandover, confirmation);
   suite.expect(handoverAnswers(true) == 1, "neuron_relays_a_handover_confirmation");
+
+  // Client handover: the Neuron answers every question of the Brain, owns the
+  // clock, and speaks to the container only about a handover that runs.
+  using HandoverState = ProdigyClientHandover::State;
+  ProdigyContainerClientHandover& clients = container->clientHandover;
+  struct ClientHandoverFrames {
+    uint32_t count = 0, first = 0, second = 0;
+  };
+  auto clientHandoverAnswers = [&]() {
+    ClientHandoverFrames answers = {};
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::clientHandover ||
+          !ProdigyIngressValidation::validateNeuronPayloadForBrain(frame->topic, frame->args, frame->terminal())) return;
+      uint8_t *args = frame->args;
+      uint128_t uuid = 0;
+      uint8_t state = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, state);
+      Message::extractArg<ArgumentNature::fixed>(args, answers.second);
+      answers.first = state;
+      answers.count += uuid == container->plan.uuid;
+    });
+    return answers;
+  };
+  auto clientHandoverRequests = [&]() {
+    ClientHandoverFrames requests = {};
+    forEachMessageInBuffer(container->wBuffer, [&](Message *frame) {
+      if (ContainerTopic(frame->topic) != ContainerTopic::clientHandover) return;
+      ProdigyWire::Reader reader(frame->args, uint64_t(frame->terminal() - frame->args));
+      requests.count += reader.u32(requests.first) && reader.u32(requests.second);
+    });
+    return requests;
+  };
+  uint32_t answered = 0, requested = 0;
+  // One more answer of this content, and as many new frames to the container.
+  auto clientHandoverAnswered = [&](HandoverState state, uint32_t remaining, uint32_t newRequests) {
+    const ClientHandoverFrames answers = clientHandoverAnswers();
+    const bool matches = answers.count == answered + 1 && answers.first == uint32_t(state) && answers.second == remaining &&
+        clientHandoverRequests().count == requested + newRequests;
+    answered = answers.count;
+    requested = clientHandoverRequests().count;
+    return matches;
+  };
+  auto askClients = [&](uint32_t perSecond, uint32_t limitMs) {
+    neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::clientHandover, container->plan.uuid, perSecond, limitMs));
+  };
+  auto reportClients = [&](uint32_t remaining) {
+    String payload = {};
+    ProdigyWire::Writer(payload).u32(remaining);
+    send(ContainerTopic::clientHandover, payload);
+  };
+  const pid_t containerProcess = std::exchange(container->pid, 4242);
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_that_hands_no_clients_over");
+  askClients(200, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0) && clients.startedAtMs == 0,
+               "neuron_begins_no_handover_that_the_container_did_not_declare");
+  send(ContainerTopic::clientHandover, String {});
+  suite.expect(clients.declared && clientHandoverAnswers().count == answered && clientHandoverRequests().count == 0,
+               "neuron_notes_that_a_container_hands_its_clients_over");
+  reportClients(7);
+  suite.expect(clientHandoverAnswers().count == answered, "neuron_drops_a_client_count_nobody_asked_for");
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::running, ProdigyClientHandover::uncounted, 0) && clients.startedAtMs == 0,
+               "neuron_begins_no_handover_for_a_question");
+  askClients(200, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::running, ProdigyClientHandover::uncounted, 1) &&
+                   clientHandoverRequests().first == 200 && clientHandoverRequests().second > 59'000 &&
+                   clientHandoverRequests().second <= 60'000,
+               "neuron_passes_the_handover_to_the_container");
+  reportClients(7);
+  suite.expect(clientHandoverAnswered(HandoverState::running, 7, 0), "neuron_relays_the_clients_that_are_left");
+  reportClients(7);
+  suite.expect(clientHandoverAnswers().count == answered, "neuron_relays_an_unchanged_client_count_once");
+  // A repeated request, also from a new master, never prolongs the handover.
+  clients.startedAtMs -= 20'000;
+  const int64_t startedAtMs = clients.startedAtMs;
+  askClients(200, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::running, 7, 0) && clients.startedAtMs == startedAtMs,
+               "neuron_keeps_the_clock_of_a_repeated_handover");
+  askClients(400, 60'000);
+  suite.expect(clientHandoverAnswered(HandoverState::running, 7, 1) && clientHandoverRequests().first == 400 &&
+                   clientHandoverRequests().second <= 40'000 && clientHandoverRequests().second > 39'000,
+               "neuron_passes_a_new_pace_with_the_time_left");
+  // The container declares on every connection, and may not have read the
+  // request on the last one.
+  send(ContainerTopic::clientHandover, String {});
+  suite.expect(clientHandoverRequests().count == requested + 1 && clientHandoverRequests().first == 400 &&
+                   clientHandoverRequests().second <= 40'000 && clientHandoverAnswers().count == answered,
+               "neuron_repeats_a_running_handover_on_a_new_connection");
+  requested = clientHandoverRequests().count;
+  clients.startedAtMs -= 60'000;
+  askClients(400, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::expired, 7, 0), "neuron_says_that_the_time_has_passed");
+  send(ContainerTopic::clientHandover, String {});
+  suite.expect(clientHandoverRequests().count == requested, "neuron_does_not_repeat_an_expired_handover");
+  // The copy stays after all: it hears so once, and could be asked anew.
+  askClients(0, 0);
+  suite.expect(clientHandoverRequests().count == requested + 1 && clientHandoverRequests().first == 0 && clientHandoverRequests().second == 0 &&
+                   clientHandoverAnswers().count == answered && clients.declared && clients.startedAtMs == 0,
+               "neuron_cancels_a_handover");
+  askClients(0, 0);
+  requested += 1;
+  suite.expect(clientHandoverRequests().count == requested, "neuron_cancels_a_handover_once");
+  askClients(200, 60'000);
+  (void)clientHandoverAnswered(HandoverState::running, ProdigyClientHandover::uncounted, 1);
+  reportClients(0);
+  suite.expect(clientHandoverAnswered(HandoverState::done, 0, 0), "neuron_relays_that_no_client_is_left");
+  // One that lost its connection for good, or that is stopping, cannot hear.
+  container->controlAbsentSinceMs = clients.startedAtMs - 60'000;
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_without_a_connection");
+  container->controlAbsentSinceMs = 0;
+  container->pendingDestroy = true;
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_that_is_stopping");
+  container->pendingDestroy = false;
+  container->pid = 0;
+  askClients(200, 0);
+  suite.expect(clientHandoverAnswered(HandoverState::unsupported, 0, 0), "neuron_answers_for_a_container_between_restarts");
+  container->pid = containerProcess;
+  clients = {};
+
   container->pendingSend = false;
   container->pendingSendBytes = 0;
   container->isFixedFile = containerFixedFile;
@@ -72358,6 +72482,267 @@ static void testReplayNamesTheWormholeContainersThatRemain(TestSuite& suite)
   suite.expect(named() == std::vector<uint32_t>({0}), "replay_to_an_older_neuron_stays_as_it_was");
 }
 
+// Two copies behind one public port, on a Neuron that takes live ring weights
+// and one that is a version behind.
+struct IngressWeightsFixture : NewFlowRingFixture
+{
+  constexpr static uint32_t noTable = UINT32_MAX;
+  int64_t startMs = Time::msSinceBoot();
+  Wormhole port = makeTlsResumptionTestWormhole();
+
+  IngressWeightsFixture()
+  {
+    replica.wormholes.push_back(port);
+    sibling.wormholes = replica.wormholes;
+    for (Machine *machine : {&lost, &router})
+    {
+      machine->neuron.reportedBinaryVersion = machine == &router ? ProdigyIngressWeightsMinimumVersion : ProdigyIngressWeightsMinimumVersion - 1;
+      machine->neuron.reportedBinaryVersionIOGeneration = machine->neuron.ioGeneration;
+    }
+  }
+
+  // As the container's Neuron passes it on, but heard at a time of the test's.
+  void report(ContainerView& container, uint64_t permille, int64_t atMs)
+  {
+    String buffer = {};
+    brain.neuronHandler(&container.machine->neuron, buildNeuronMessage(
+        buffer, NeuronTopic::containerStatistics, container.deploymentID, container.uuid, Time::now<TimeResolution::ms>(),
+        ProdigyMetrics::runtimeIngressLoadKey(true, port.containerPort), permille,
+        ProdigyMetrics::runtimeUsersConnectedKey(), permille * 65));
+    for (ContainerView::IngressShare& share : container.ingressShares)
+      if (share.reportedAtMs != 0) share.reportedAtMs = startMs + atMs;
+  }
+
+  void drive(int64_t atMs) { brain.driveIngressWeights(startMs + atMs); }
+
+  // The table that a machine was sent since the last call.
+  static bool taken(Machine& machine, std::vector<ProdigyIngressFactor>& rows)
+  {
+    uint32_t tables = 0;
+    bool valid = true;
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) != NeuronTopic::switchboardIngressWeights) return;
+      tables += 1;
+      valid = valid && ProdigyIngressValidation::validateNeuronPayloadForNeuron(queued->topic, queued->args, queued->terminal());
+      uint8_t *args = queued->args;
+      String table = {};
+      Message::extractToStringView(args, table);
+      bool known = false;
+      valid = valid && prodigyDecodeIngressFactors(table.data(), table.size(), rows, known) && known;
+    });
+    machine.neuron.wBuffer.clear();
+    return tables == 1 && valid;
+  }
+
+  bool sent(void)
+  {
+    std::vector<ProdigyIngressFactor> rows;
+    const bool toOlder = taken(lost, rows);
+    return taken(router, table) && !toOlder;
+  }
+
+  std::vector<ProdigyIngressFactor> table;
+
+  uint32_t factor(ContainerView& container) const
+  {
+    for (const ProdigyIngressFactor& row : table)
+      if (row.containerID == container.generateContainerID() && row.containerPort == port.containerPort && row.layer4 == port.layer4)
+        return row.factor;
+    return ProdigyIngressFactor::neutral;
+  }
+};
+
+static void testIngressLoadReportsStayInMemory(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  f.report(f.replica, 420, 0);
+  Vector<ProdigyMetricSample> samples = {};
+  f.brain.metrics.exportSamples(samples);
+  suite.expect(samples.size() == 1 && samples[0].metricKey == ProdigyMetrics::runtimeUsersConnectedKey(),
+               "ingress_weights_load_leaves_no_metric_history");
+  suite.expect(f.replica.ingressShares.size() == 1 && f.replica.ingressShares[0].permille == 420 &&
+                   f.replica.ingressShares[0].factor == ProdigyIngressFactor::neutral,
+               "ingress_weights_load_is_kept_for_its_wormhole");
+  f.report(f.replica, UINT64_MAX, 0);
+  suite.expect(f.replica.ingressShares[0].permille == 1000, "ingress_weights_load_is_bounded");
+
+  // A port that is not this copy's own is a metric like any other.
+  String buffer = {};
+  f.brain.neuronHandler(&f.lost.neuron, buildNeuronMessage(
+      buffer, NeuronTopic::containerStatistics, f.replica.deploymentID, f.replica.uuid, Time::now<TimeResolution::ms>(),
+      ProdigyMetrics::runtimeIngressLoadKey(false, f.port.containerPort), uint64_t(7)));
+  f.brain.metrics.exportSamples(samples);
+  suite.expect(samples.size() == 3 && f.replica.ingressShares[0].permille == 1000, "ingress_weights_load_of_another_port_is_an_ordinary_metric");
+}
+
+static void testIngressWeightsFollowTheLoads(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  // Another version of the application on the same public port.
+  f.sibling.deploymentID += 1;
+  for (int64_t at = 0; at <= 400'000; at += 1'000) f.drive(at);
+  f.sibling.state = ContainerState::destroying;
+  f.drive(401'000);
+  suite.expect(!f.sent() && f.table.empty() && f.router.neuron.wBuffer.size() == 0,
+               "ingress_weights_are_never_sent_without_a_report");
+  f.sibling.state = ContainerState::healthy;
+  f.sibling.deploymentID -= 1;
+  f.drive(402'000);
+
+  int64_t now = 500'000;
+  const auto run = [&](int64_t forMs, uint64_t replicaLoad, uint64_t siblingLoad) {
+    uint32_t tables = 0;
+    for (const int64_t end = now + forMs; now < end; now += 1'000)
+    {
+      f.report(f.replica, replicaLoad, now);
+      f.report(f.sibling, siblingLoad, now);
+      f.drive(now);
+      tables += f.sent();
+    }
+    return tables;
+  };
+  suite.expect(run(10'000, 700, 100) == 1 && f.factor(f.replica) < 700 && f.factor(f.sibling) > 1300,
+               "ingress_weights_send_new_connections_to_the_emptier_copy");
+  const auto first = f.table;
+  suite.expect(run(50'000, 700, 100) == 0, "ingress_weights_unchanged_table_is_not_sent_again_at_once");
+  suite.expect(run(20'000, 700, 100) == 1 && f.table == first, "ingress_weights_unchanged_table_is_repeated_each_minute");
+
+  suite.expect(run(50'000, 400, 400) == 1 && f.table.empty(), "ingress_weights_empty_table_undoes_the_former_one");
+  suite.expect(run(120'000, 400, 400) == 0, "ingress_weights_empty_table_is_not_repeated");
+
+  // A balance that keeps changing moves the rings twice a minute at most.
+  uint32_t tables = 0;
+  for (uint32_t round = 0; round < 6; ++round) tables += run(10'000, round % 2 ? 700 : 100, round % 2 ? 100 : 700);
+  suite.expect(tables >= 1 && tables <= 2, "ingress_weights_balance_changes_wait_for_their_turn");
+
+  // Its public routes are published again, such as after a key rotation.
+  (void)run(60'000, 400, 400);
+  f.sibling.runtimeReady = false;
+  f.sibling.wormholeRuntimeFailureSuppressedReady = true;
+  ApplicationDeployment::planRetirement(&f.replica);
+  suite.expect(run(20'000, 400, 400) == 0, "ingress_weights_copies_that_still_serve_keep_their_share");
+  f.sibling.runtimeReady = true;
+  f.sibling.wormholeRuntimeFailureSuppressedReady = false;
+
+  f.replica.replacementTCPDrain = 7'102;
+  f.replica.clientHandover.phase = ContainerView::ClientHandover::Phase::runs;
+  suite.expect(run(2'000, 400, 400) == 1 && f.table.size() == 1 && f.factor(f.replica) == 0,
+               "ingress_weights_draining_copy_gets_no_new_connections_at_once");
+  // The restore reaches some routers before the last acknowledgement clears the drain.
+  f.replica.replacementRestoring = true;
+  suite.expect(run(2'000, 400, 400) == 1 && f.factor(f.replica) == ProdigyIngressFactor::neutral,
+               "ingress_weights_restored_copy_returns_at_once");
+  f.replica.replacementRestoring = false;
+  f.replica.replacementTCPDrain = 0;
+  f.replica.forgetReplacementProgress();
+  suite.expect(run(2'000, 400, 400) == 0 && f.factor(f.replica) == ProdigyIngressFactor::neutral,
+               "ingress_weights_restored_copy_keeps_its_share_after_the_last_ack");
+  f.replica.state = ContainerState::destroying;
+  suite.expect(run(1'000, 400, 400) == 1 && f.factor(f.replica) == 0, "ingress_weights_stopping_copy_gets_no_new_connections");
+  // Its container ID can go to another container now.
+  f.replica.state = ContainerState::destroyed;
+  suite.expect(run(12'000, 400, 400) == 1 && f.table.empty(), "ingress_weights_forget_a_copy_that_is_gone");
+}
+
+static void testIngressWeightsReachANewStreamBeforeTheWormholes(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  const auto replay = [&](Machine& machine) {
+    f.clearBuffers();
+    for (ContainerView *container : {&f.replica, &f.sibling})
+    {
+      container->wormholeRuntimePendingMachines.clear();
+      container->wormholeRuntimePendingIOGenerations.clear();
+    }
+    f.brain.sendNeuronSwitchboardStateSync(&machine);
+    String order = {};
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) == NeuronTopic::resetSwitchboardState) order.append("R"_ctv);
+      if (NeuronTopic(queued->topic) == NeuronTopic::switchboardIngressWeights) order.append("W"_ctv);
+      if (NeuronTopic(queued->topic) == NeuronTopic::openSwitchboardWormholes) order.append("O"_ctv);
+    });
+    return order;
+  };
+  suite.expect(replay(f.router).equals("ROO"_ctv), "ingress_weights_replay_without_a_table_stays_as_it_was");
+  f.router.neuron.ioGeneration += 1;
+  f.report(f.replica, 700, 0);
+  f.report(f.sibling, 100, 0);
+  f.drive(0);
+  f.router.neuron.reportedBinaryVersionIOGeneration = f.router.neuron.ioGeneration;
+  suite.expect(replay(f.router).equals("RWOO"_ctv), "ingress_weights_replay_gives_the_first_rings_their_weights");
+  // A version that another connection reported says nothing about this one.
+  f.router.neuron.ioGeneration += 1;
+  suite.expect(replay(f.router).equals("ROO"_ctv), "ingress_weights_wait_for_the_version_of_this_stream");
+  suite.expect(replay(f.lost).equals("ROO"_ctv), "ingress_weights_never_reach_an_older_neuron");
+}
+
+static void testIngressWeightsWaitForANewMastersReports(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  IngressWeightsFixture f = {};
+  f.brain.recoveringPersistedNeuronInventory = true;
+  f.brain.recoveredNeuronPairingsUnified = false;
+  f.report(f.replica, 700, 0);
+  f.report(f.sibling, 100, 0);
+  f.drive(0);
+  suite.expect(!f.sent(), "ingress_weights_wait_for_every_inventory");
+  f.brain.recoveringPersistedNeuronInventory = false;
+  f.drive(1'000);
+  suite.expect(f.sent() && f.factor(f.sibling) > 1300, "ingress_weights_start_when_every_copy_has_reported");
+
+  // It loses the role and gets it back: nothing it knew counts any more.
+  f.brain.weAreMaster = false;
+  f.drive(2'000);
+  f.report(f.sibling, 100, 2'500);
+  suite.expect(f.sibling.ingressShares.size() == 1 && !f.sibling.ingressShares[0].reportedAtMs,
+               "ingress_follower_does_not_seed_a_new_master_with_late_loads");
+  f.brain.weAreMaster = true;
+  // Both previous reports would still be fresh on a fast re-election.
+  int64_t now = 3'000;
+  bool early = false;
+  for (const int64_t start = now; now < start + 90'000; now += 1'000)
+  {
+    f.report(f.replica, 400, now);
+    f.drive(now);
+    early = early || f.sent();
+  }
+  suite.expect(!early, "ingress_weights_of_a_new_master_wait_for_a_silent_copy");
+  f.drive(now);
+  suite.expect(f.sent() && f.table.empty(), "ingress_weights_of_a_new_master_replace_the_former_table_in_the_end");
+
+  // Copies that a new master finds are old: an empty one gets its full share.
+  f.brain.weAreMaster = false;
+  f.drive(now += 1'000);
+  f.brain.weAreMaster = true;
+  f.report(f.replica, 700, now);
+  f.report(f.sibling, 0, now);
+  f.drive(now);
+  suite.expect(f.sent() && f.factor(f.sibling) == 1536, "ingress_weights_of_a_new_master_treat_the_copies_it_finds_as_old");
+
+  // One that starts later begins with a fair share.
+  f.sibling.state = ContainerState::scheduled;
+  f.sibling.runtimeReady = f.sibling.ingressOpen = false;
+  f.sibling.ingressShares.clear();
+  f.sibling.ingressOpenSinceMs.reset();
+  f.drive(now += 60'000);
+  f.sibling.state = ContainerState::healthy;
+  f.sibling.runtimeReady = true;
+  uint32_t most = 0;
+  for (const int64_t start = now; now < start + 160'000; now += 1'000)
+  {
+    f.report(f.replica, 700, now);
+    f.report(f.sibling, 0, now);
+    f.drive(now);
+    (void)f.sent();
+    if (now == start + 15'000) most = f.factor(f.sibling);
+  }
+  suite.expect(most <= ProdigyIngressFactor::neutral + 4 * ProdigyIngressBalance::step && f.factor(f.sibling) == 1536,
+               "ingress_weights_new_copy_starts_slowly");
+}
+
 static void testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -72560,6 +72945,29 @@ static void testStateSyncReplaysMembersThatWaitForRetirement(TestSuite& suite)
                "state_sync_replays_nothing_for_a_member_that_never_served_or_is_stopping");
 }
 
+static void testVersion78OwnerRetiresWithANewRouter(TestSuite& suite)
+{
+  ReplacementDrainFixture f(IPPROTO_UDP);
+  f.reportVersion(ProdigyBinaryVersion);
+  f.owner.neuron.reportedBinaryVersion = 78;
+  f.drainConfirmed();
+
+  const Wormhole& port = f.source.wormholes[0];
+  std::vector<ProdigyIngressFactor> rows = {{f.source.generateContainerID(), port.containerPort, port.layer4, 0}};
+  suite.require(prodigyEncodeIngressFactors(rows, f.brain.ingress.table), "mixed_cluster_encodes_drain_weights");
+  f.brain.ingress.published = true;
+  f.brain.sendIngressWeights(Time::msSinceBoot());
+  suite.expect(f.owner.neuron.wBuffer.empty() && IngressWeightsFixture::taken(f.router, rows) &&
+                   rows.size() == 1 && rows[0].factor == 0,
+               "mixed_cluster_sends_weights_only_to_the_new_router");
+
+  f.brain.driveReplacementTCPRetirement(&f.source);
+  suite.expect(f.clientHandoverRequests().count == 0 && f.queued(NeuronTopic::stopDrainedReplacement),
+               "version_78_owner_stops_without_client_handover");
+  f.deliverStopReceipt();
+  suite.expect(f.sourceDestroyed(), "version_78_owner_completes_retirement");
+}
+
 static void runNewFlowRingWithdrawalTests(TestSuite& suite)
 {
   testStateSyncReplaysMembersThatWaitForRetirement(suite);
@@ -72568,6 +72976,11 @@ static void runNewFlowRingWithdrawalTests(TestSuite& suite)
   testNewFlowRingWithdrawsReplicaOnNeuronBootChange(suite);
   testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(suite);
   testReplayNamesTheWormholeContainersThatRemain(suite);
+  testIngressLoadReportsStayInMemory(suite);
+  testIngressWeightsFollowTheLoads(suite);
+  testIngressWeightsReachANewStreamBeforeTheWormholes(suite);
+  testIngressWeightsWaitForANewMastersReports(suite);
+  testVersion78OwnerRetiresWithANewRouter(suite);
   testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
 }
 
@@ -73941,7 +74354,12 @@ int main(void)
     testReplacementDrainSurvivesTakeover(suite);
     testReplacementDrainEndsWhenTheMachineLostTheSource(suite);
     testPlannedStopDrainsBehindOwnDeployment(suite);
-    testPlannedStopDrainEndsWhenDeploymentIsRemoved(suite);
+    for (const bool handsClientsOver : {false, true}) testPlannedStopDrainEndsWhenDeploymentIsRemoved(suite, handsClientsOver);
+    testClientHandoverComesBeforeTheStop(suite);
+    testClientHandoverOutlivesLostStreams(suite);
+    testClientHandoverSurvivesTakeover(suite);
+    testClientHandoverPace(suite);
+    testReplayBringsADrainingSourceBack(suite);
     testContainerHealthyWaitsForTCPListeners(suite);
     testLocalIngressAdmissionFollowsHealth(suite);
     std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));

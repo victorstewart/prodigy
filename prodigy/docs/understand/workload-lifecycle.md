@@ -15,6 +15,25 @@ Each move overlaps: the client gets its new pairing first and loses the old one 
 
 Subscriptions that pair with every instance never move, and neither do a store's streams with its own members. When only one instance may serve clients (`writerMode: localSingleWriter`), there is nothing to balance.
 
+## How an instance with public ports is stopped
+
+A rolling update, a scale-in or a drained machine stops an instance that people are connected to. Prodigy does this in order:
+
+1. Every router stops sending new connections to the instance. The ones it has go on.
+2. An application that declared [client handover](../../sdk/WIRE.md#clienthandover) moves its clients to the other instances, some each second. This lasts until none is left, at most 10 minutes. Each instance that stays gets about 200 of them a second, also when several instances leave at once.
+3. The instance gets its stop event and has 15 seconds to finish and exit.
+
+Without the declaration the second step does not exist.
+
+While instances hand their clients over:
+
+- No more of them do so at once than there are instances to move to. The others wait for their turn.
+- Instances that Prodigy adds start without waiting for them.
+- A rolling update with `moveConstructively` goes on with the next instance. Without it the next instance can need the room of the one that leaves, so it waits.
+- A rolling update is complete, and the next version can begin, only once every replaced instance has gone.
+- If no other instance serves for 10 seconds, the ones that are leaving get new connections again and keep their clients.
+- A change of master or a restart of a Neuron does not start the 10 minutes again and cuts no connection.
+
 ## References
 
 Read [SDK quickstart](../../sdk/README.md) for examples, [INTERFACES](../../sdk/INTERFACES.md) for semantics, [CONTRACT](../../sdk/CONTRACT.md) for callbacks, and [WIRE](../../sdk/WIRE.md) for encodings.

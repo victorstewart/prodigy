@@ -549,6 +549,10 @@ export const ContainerTopic =
    FleetClusters: 46,
    // Container -> Neuron only: how far one cousin stream has got.
    CousinProgress: 47
+   // Move the clients to other copies before the stop. This SDK does not take
+   // part yet, so the Neuron never asks; it accepts the topic and ignores the
+   // body.
+   ClientHandover: 48
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -611,6 +615,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.PairingHandover:
       case ContainerTopic.FleetClusters:
       case ContainerTopic.CousinProgress:
+      case ContainerTopic.ClientHandover:
       {
          return value
       }
@@ -2867,6 +2872,7 @@ export class NeuronHub
          case ContainerTopic.StatefulShardGroups:
          case ContainerTopic.ApplicationMetrics:
          case ContainerTopic.Panel:
+         case ContainerTopic.ClientHandover:
          {
             break
          }

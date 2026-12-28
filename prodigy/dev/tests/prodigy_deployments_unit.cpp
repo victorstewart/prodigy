@@ -232,6 +232,8 @@ public:
   Mesh meshStorage = {};
   uint32_t recordLimit = UINT32_MAX;
   uint32_t containerRecordLimit() const override { return recordLimit; }
+  bool drainsPlannedStops = false;
+  bool replacementTCPHasSuccessor(ContainerView *) override { return drainsPlannedStops; }
   Vector<uint128_t> lostTaskAttempts = {};
   void noteTaskAttemptTerminal(ApplicationDeployment *, ContainerView *container, const TaskTermination& termination) override
   {
@@ -2649,6 +2651,12 @@ struct ProdigyDeploymentTargetTestAccess {
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
   static void growShardGroupsAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.growStatefulShardGroups(nowMs); }
   static bool autoscaleArmed(const ApplicationDeployment& deployment) { return deployment.autoscaleTimerArmed; }
+  static ProdigyGrowthWatch& growthWatch(ApplicationDeployment& deployment) { return deployment.growthWatch; }
+  static void giveUpPlace(ApplicationDeployment& deployment, ContainerView *container) { deployment.releaseContainerPlacementCounts(container); }
+  static bool peopleArmed(const ApplicationDeployment& deployment) { return deployment.peopleTimerArmed; }
+  static void firePeople(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.peopleTimer); }
+  static void armAutoscale(ApplicationDeployment& deployment) { deployment.armAutoscaleTimer(); }
+  static void cancelAutoscale(ApplicationDeployment& deployment) { deployment.cancelAutoscaleTimer(); }
   static void fireAutoscale(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.autoscaleTimer); }
   static TimeoutPacket& autoscaleTimer(ApplicationDeployment& deployment) { return deployment.autoscaleTimer; }
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
@@ -17255,7 +17263,9 @@ public:
   }
 
   // A recovered, healthy instance as Neuron inventory reports it.
-  ContainerView *seedHealthy(Machine *machine, ApplicationLifetime lifetime)
+  ContainerView *seedHealthy(Machine *machine, ApplicationLifetime lifetime) { return seedHealthy(deployment, machine, lifetime); }
+
+  ContainerView *seedHealthy(ApplicationDeployment& deployment, Machine *machine, ApplicationLifetime lifetime)
   {
     ContainerView *container = new ContainerView();
     container->uuid = nextUUID++;
@@ -17330,8 +17340,51 @@ public:
     }
     brain.metrics.record(deployment.plan.config.deploymentID(), reporter,
                          ProdigyMetrics::metricKeyForName(metricName), clockMs, 100.0);
+    for (const auto& [container, count] : people) reportPeople(container, count, clockMs);
     evaluateAt(clockMs);
   }
+
+  // The people that each of these copies reports with every tick.
+  std::map<ContainerView *, double> people;
+
+  void reportPeople(ContainerView *container, double count, int64_t atMs)
+  {
+    brain.metrics.record(container->deploymentID, container->uuid, ProdigyMetrics::runtimeUsersConnectedKey(), atMs, count);
+  }
+
+  void declareUsersPerCopy(uint32_t maximum)
+  {
+    Wormhole wormhole = {};
+    wormhole.userCapacity.minimum = 1;
+    wormhole.userCapacity.maximum = maximum;
+    deployment.plan.wormholes.push_back(wormhole);
+  }
+
+  // The launched copies become healthy, and every router confirms their
+  // wormholes. Until then the scheduler starts nothing more.
+  uint32_t serveScheduled(void)
+  {
+    const uint32_t served = markScheduledHealthy();
+    Vector<ContainerView *> healthy;
+    for (ContainerView *container : deployment.containers)
+      if (container->state == ContainerState::healthy) healthy.push_back(container);
+    for (ContainerView *container : healthy)
+    {
+      container->wormholeRuntimeRevision.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+      container->wormholeRuntimePendingMachines.clear();
+      deployment.containerWormholeRoutesSettled(container);
+    }
+    return served;
+  }
+
+  // What the people timer does.
+  void lookAtPeople(int64_t clockMs)
+  {
+    deployment.statelessAutoscaleClockOverrideMs = clockMs;
+    deployment.scaleOnConnectedPeople(clockMs);
+  }
+
+  uint32_t target(void) { return deployment.nTargetBase + deployment.nTargetSurge; }
 
   // As Brain applies the state upload of a lost replica's returning Neuron.
   void returnLost(ContainerView *lost)
@@ -17379,6 +17432,23 @@ public:
       deployment.containerDestroyed(container);
     }
     return killed.size();
+  }
+
+  // Its Neuron says that a draining copy takes part in client handovers.
+  static void beginClientHandover(ContainerView *container)
+  {
+    container->handsClientsOver = true;
+    ApplicationDeployment::continueBesideClientHandover(container);
+  }
+
+  // Mirrors Brain::completeReplacementTCPRetirement for a copy that ended.
+  void endDrain(ContainerView *container)
+  {
+    brain.deployments[container->deploymentID]->destructContainer(container, false, true);
+    container->replacementTCPDrain = 0;
+    ApplicationDeployment *waiter = brain.deployments[container->destructionWaiterDeploymentID];
+    container->destructionWaiterDeploymentID = 0;
+    waiter->containerDestroyed(container);
   }
 
   ContainerView *draining(void)
@@ -18045,6 +18115,558 @@ static void testStatelessCanariesWaitForNewMachine(TestSuite& suite)
   }
 }
 
+// The pure rule, up to ten million people. Every size holds everyone below the
+// fill level, also after the loss of one copy, and a size that was just reached
+// is left alone in both directions.
+static void testUserCapacityRule(TestSuite& suite)
+{
+  using Capacity = ProdigyUserCapacity;
+  constexpr uint32_t perCopy = 65'536;
+  bool holds = true, settles = true, shrinks = true;
+  for (uint64_t people = 1; people <= 10'000'000; people += 9'973)
+  {
+    const uint64_t copies = Capacity::grownTo(double(people), perCopy, 0);
+    holds = holds && double(people) <= Capacity::fill * perCopy * double(copies) + 1 &&
+        (people <= perCopy || people <= (copies - 1) * perCopy);
+    settles = settles && Capacity::grownTo(double(people), perCopy, copies) == copies &&
+        !Capacity::oneCanGo(double(people), perCopy, copies);
+    // Whatever may go does not come back for the same people.
+    for (uint64_t more = copies; more < copies + 4; ++more)
+      if (Capacity::oneCanGo(double(people), perCopy, more))
+        shrinks = shrinks && Capacity::grownTo(double(people), perCopy, more - 1) == more - 1;
+  }
+  suite.expect(holds, "user_capacity_every_size_holds_everyone_without_one_copy");
+  suite.expect(settles, "user_capacity_a_new_size_is_left_alone");
+  suite.expect(shrinks, "user_capacity_a_removed_copy_is_not_added_back");
+  suite.expect(Capacity::grownTo(10'000'000, perCopy, 2) == 210, "user_capacity_ten_million_people");
+  suite.expect(Capacity::copiesFor(1e30, perCopy) > 1'000'000 && Capacity::grownTo(5, 0, 3) == 3 &&
+                   Capacity::oneCanGo(0, perCopy, 2) && !Capacity::oneCanGo(0, perCopy, 1),
+               "user_capacity_bounds");
+}
+
+static constexpr uint32_t testUsersPerCopy = 65'536;
+static constexpr int64_t testPeopleStepMs = 15'000;
+
+// The connected people set the number of copies at once, as an absolute number.
+static void testConnectedPeopleAddCopies(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'201);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(1'024);
+  h.declareUsersPerCopy(testUsersPerCopy); // another door into the same process: not added up
+  int64_t now = 1'000'000;
+  h.reportPeople(a, testUsersPerCopy / 2, now);
+  h.reportPeople(b, testUsersPerCopy / 2, now);
+  h.lookAtPeople(now);
+  suite.expect(h.ready && h.target() == 2 && h.queuedTopic(NeuronTopic::spinContainer) == 0,
+               "people_that_fit_without_one_copy_add_nothing");
+
+  now += testPeopleStepMs;
+  h.reportPeople(a, testUsersPerCopy / 2, now);
+  h.reportPeople(b, testUsersPerCopy / 2 + 1, now);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 3 && h.deployment.nTargetSurge == 1 && h.queuedTopic(NeuronTopic::spinContainer) == 1 &&
+                   h.brain.statelessAutoscaleRuntimeState.size() == 1 && h.brain.statelessAutoscaleRuntimeState[0].targetSurge == 1,
+               "one_person_more_adds_one_copy_and_records_the_target");
+
+  // Both copies fill while the third starts, one beyond the plan's maximum.
+  // The third counts as room already.
+  now += testPeopleStepMs;
+  h.reportPeople(a, 1.1 * testUsersPerCopy, now);
+  h.reportPeople(b, testUsersPerCopy, now);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 4 && h.deployment.containers.size() == 4, "full_copies_add_one_more_beside_the_starting_one");
+  for (int64_t round = 0; round < 3; ++round) h.lookAtPeople(now += testPeopleStepMs);
+  suite.expect(h.target() == 4 && h.deployment.containers.size() == 4, "starting_copies_count_as_room");
+  // The scheduler launches it once the first one serves.
+  suite.expect(h.serveScheduled() == 1 && h.queuedTopic(NeuronTopic::spinContainer) == 2 && h.serveScheduled() == 1,
+               "people_copies_become_healthy");
+  h.lookAtPeople(now += testPeopleStepMs);
+  suite.expect(h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 2 && h.draining() == nullptr,
+               "a_copy_without_a_report_counts_as_empty");
+}
+
+// Every copy that is needed starts in one evaluation, and no report starts a
+// fleet: one evaluation at most doubles the copies that serve.
+static void testConnectedPeopleGrowthIsBounded(TestSuite& suite)
+{
+  for (const bool absurd : {false, true})
+  {
+    StatelessAutoscaleHarness h(suite, 31'202);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 40);
+    h.deployment.nTargetBase = 2;
+    ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+    ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+    h.addSurgeScalers();
+    h.declareUsersPerCopy(testUsersPerCopy);
+    int64_t now = 1'000'000;
+    h.reportPeople(a, absurd ? 1.8e19 : testUsersPerCopy, now);
+    h.reportPeople(b, absurd ? 0 : testUsersPerCopy, now);
+    h.lookAtPeople(now);
+    suite.expect(h.ready && h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 2,
+                 absurd ? "an_absurd_report_only_doubles" : "full_copies_double_in_one_evaluation");
+    for (uint32_t round = 0; round < 6; ++round)
+    {
+      h.serveScheduled();
+      h.reportPeople(a, absurd ? 1.8e19 : testUsersPerCopy, now += testPeopleStepMs);
+      h.lookAtPeople(now);
+    }
+    // Four copies' worth is the most that one copy is believed to hold.
+    suite.expect(h.target() == (absurd ? 6 : 4), absurd ? "an_absurd_report_ends_at_a_few_copies" : "doubled_copies_are_enough");
+  }
+}
+
+static void testConnectedPeopleStopAtTheMaximum(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'203);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.deployment.plan.horizontalScalers[0].maxValue = 3;
+  h.declareUsersPerCopy(testUsersPerCopy);
+  int64_t now = 1'000'000;
+  auto full = [&] {
+    h.reportPeople(a, 1.1 * testUsersPerCopy, now);
+    h.reportPeople(b, 1.1 * testUsersPerCopy, now);
+    h.lookAtPeople(now);
+    now += testPeopleStepMs;
+  };
+  for (uint32_t round = 0; round < 4; ++round)
+  {
+    full();
+    h.serveScheduled();
+  }
+  suite.expect(h.ready && h.target() == 3 && h.deployment.containers.size() == 3, "people_stop_at_the_plans_maximum");
+  suite.expect(h.brain.progressContaining("growth alert: copies is at 3, the plan's maximum is 3; it grows no further although a scaler still asks for more") == 1,
+               "people_at_the_maximum_are_announced_once");
+
+  // A maximum that was lowered below the size asks for nothing by itself.
+  ProdigyGrowthWatch& watch = ProdigyDeploymentTargetTestAccess::growthWatch(h.deployment);
+  watch.holdAtMaximum(ProdigyGrowthWatch::Target::copies, false);
+  h.deployment.plan.horizontalScalers[0].maxValue = 2;
+  for (ContainerView *copy : {a, b}) h.reportPeople(copy, 1, now);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 3 && watch.held(ProdigyGrowthWatch::Target::copies) == false,
+               "a_lowered_maximum_is_no_wish_for_more");
+}
+
+// Queues are short on copies full of quiet people, so the latency rule alone
+// would remove copies that are needed.
+static void testConnectedPeopleHoldScaleDown(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'204);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetSurge = 3;
+  ContainerView *copies[4] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                              h.seedHealthy(durable, ApplicationLifetime::surge), h.seedHealthy(durable, ApplicationLifetime::surge)};
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  h.feedLowQueueWait();
+  auto spread = [&](std::initializer_list<double> shares) {
+    size_t index = 0;
+    for (double share : shares) h.people[copies[index++]] = share * testUsersPerCopy;
+  };
+
+  spread({0.45, 0.45, 0.45, 0.45}); // 1.8 copies: with 20% more, and one lost, 4
+  h.tick(1'000'000);
+  h.tick();
+  suite.expect(h.ready && h.target() == 4 && h.draining() == nullptr && h.deployment.containers.size() == 4 &&
+                   h.deployment.statelessDownscaleSinceMs == 0,
+               "low_latency_removes_no_copy_that_people_need");
+
+  spread({0.45, 0.45, 0.20, 0.40}); // 1.5 copies fit into 3
+  h.tick();
+  ContainerView *leaving = h.draining();
+  const int64_t heldSince = h.deployment.statelessDownscaleSinceMs;
+  suite.expect(leaving == copies[2] && h.target() == 3 && h.deployment.containers.size() == 3 && heldSince != 0,
+               "the_copy_with_the_fewest_people_leaves");
+
+  // The people of the one that leaves are gone from the count, everyone fits
+  // into two copies, and still the next one waits.
+  h.people.erase(copies[2]);
+  spread({0.2, 0.2});
+  h.people[copies[3]] = 0.3 * testUsersPerCopy;
+  h.tick();
+  suite.expect(h.target() == 3 && h.deployment.containers.size() == 3 && h.deployment.statelessDownscaleSinceMs == heldSince,
+               "a_second_copy_waits_until_the_first_has_left");
+  suite.expect(h.acknowledgeKills() == 1, "the_first_copy_has_left");
+  h.tick();
+  suite.expect(h.draining() == copies[1] && h.target() == 2, "then_the_next_copy_leaves");
+  h.people.erase(copies[1]);
+  h.acknowledgeKills();
+
+  h.tick();
+  suite.expect(h.draining() == copies[3] && h.target() == 1, "people_that_fit_into_one_copy_leave_one");
+}
+
+static void testSurplusHandsOverBeforeFurtherScaleDown(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'212);
+  h.brain.drainsPlannedStops = true;
+  h.deployment.nTargetSurge = 2;
+  Machine *machine = h.addMachine(MachineLifetime::owned, 4);
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (auto lifetime : {ApplicationLifetime::base, ApplicationLifetime::surge, ApplicationLifetime::surge})
+    h.seedHealthy(machine, lifetime)->wormholes.push_back(endpoint);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  h.feedLowQueueWait();
+  h.tick(1'000'000);
+  ContainerView *leaving = h.draining();
+  suite.expect(h.ready && h.target() == 2 && leaving != nullptr && leaving->state == ContainerState::aboutToDestroy &&
+                   leaving->replacementTCPDrain != 0 && h.queuedTopic(NeuronTopic::killContainer) == 0,
+               "autoscale_surplus_enters_drain_before_stop");
+  if (leaving == nullptr || leaving->replacementTCPDrain == 0) return;
+  h.beginClientHandover(leaving);
+  h.tick();
+  suite.expect(h.target() == 2 && h.draining() == leaving && h.deployment.waitingOnContainers.size() == 1,
+               "handover_holds_scale_down_even_before_people_report");
+  // Even a lower target already in place must not begin a second drain.
+  h.deployment.nTargetSurge = 0;
+  h.deployment.reconcileStatelessInstancesToTargets();
+  suite.expect(h.deployment.nDeployedSurge == 1 && h.deployment.waitingOnContainers.size() == 1,
+               "handover_holds_retirement_of_an_existing_surplus");
+  h.endDrain(leaving);
+  h.tick();
+  suite.expect(h.target() == 1 && h.draining() != nullptr, "surplus_can_drain_after_handover");
+  if (ContainerView *last = h.draining(); last != nullptr && last->replacementTCPDrain != 0) h.endDrain(last);
+}
+
+// A copy that is being emptied still holds its people. They count, and the
+// copies they need start while it leaves.
+static void testConnectedPeopleOnALeavingCopy(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'205);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetSurge = 2;
+  ContainerView *copies[4] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                              h.seedHealthy(durable, ApplicationLifetime::surge), h.seedHealthy(durable, ApplicationLifetime::surge)};
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  // As the scheduler leaves a copy behind its own deployment while it drains.
+  copies[3]->state = ContainerState::aboutToDestroy;
+  copies[3]->stateBeforeRetirement = ContainerState::healthy;
+  ProdigyDeploymentTargetTestAccess::giveUpPlace(h.deployment, copies[3]);
+  h.feedLowQueueWait();
+  for (ContainerView *copy : copies) h.people[copy] = 0.1 * testUsersPerCopy;
+  h.tick(1'000'000);
+  suite.expect(h.ready && h.target() == 3 && h.draining() == nullptr && h.deployment.containers.size() == 4,
+               "no_copy_leaves_beside_one_that_drains");
+
+  // At the growth threshold even one extra phone would launch a copy.
+  // The next pair of reports replaces the old counts as phones reconnect.
+  int64_t now = 1'000'000 + testPeopleStepMs;
+  constexpr uint32_t half = testUsersPerCopy / 2;
+  for (ContainerView *copy : copies) h.reportPeople(copy, half, now);
+  h.lookAtPeople(now);
+  now += 10'000;
+  h.reportPeople(copies[0], half + 1000, now);
+  h.reportPeople(copies[3], half - 1000, now);
+  h.lookAtPeople(now);
+  suite.expect(h.deployment.connectedPeople(now).count == 2 * testUsersPerCopy &&
+                   h.target() == 3 && h.queuedTopic(NeuronTopic::spinContainer) == 0,
+               "transferred_people_count_once_after_both_reports");
+
+  now += testPeopleStepMs;
+  for (ContainerView *copy : copies) h.reportPeople(copy, 0.6 * testUsersPerCopy, now);
+  const auto people = h.deployment.connectedPeople(now);
+  suite.expect(people.serving == 3 && people.leaving && people.fresh && std::fabs(people.count - 2.4 * testUsersPerCopy) < 1,
+               "people_of_a_leaving_copy_count_and_its_room_does_not");
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 1, "copies_start_while_one_leaves");
+
+  // The process of a crashed copy is gone, and its people connect elsewhere.
+  copies[2]->state = ContainerState::crashedRestarting;
+  suite.expect(std::fabs(h.deployment.connectedPeople(now).count - 1.8 * testUsersPerCopy) < 1, "people_of_a_crashed_copy_do_not_count");
+  copies[2]->state = ContainerState::healthy;
+}
+
+static void testConnectedPeopleStaleReports(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'206);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetSurge = 2;
+  ContainerView *copies[3] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                              h.seedHealthy(durable, ApplicationLifetime::surge)};
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  h.feedLowQueueWait();
+  for (ContainerView *copy : copies) h.people[copy] = 10;
+  h.people.erase(copies[1]); // it has not reported
+  constexpr int64_t heldSince = 900'000;
+  h.deployment.statelessDownscaleSinceMs = heldSince;
+  h.tick(1'000'000);
+  suite.expect(h.ready && h.target() == 3 && h.draining() == nullptr && h.deployment.statelessDownscaleSinceMs == heldSince,
+               "no_copy_leaves_while_one_has_not_reported");
+
+  // Nor while a report is older than three periods. The reading still holds.
+  const int64_t now = 1'000'000 + h.intervalMs;
+  h.reportPeople(copies[1], 10, now - 35'001);
+  auto lowQueuesAt = [&](int64_t atMs) {
+    h.brain.metrics.record(h.deployment.plan.config.deploymentID(), copies[0]->uuid,
+                           ProdigyMetrics::metricKeyForName("runtime.ingress.queue_wait_us.fine.bucket.2"), atMs, 100.0);
+  };
+  h.reportPeople(copies[0], 10, now);
+  h.reportPeople(copies[2], 10, now);
+  lowQueuesAt(now);
+  h.evaluateAt(now);
+  suite.expect(h.target() == 3 && h.draining() == nullptr && h.deployment.statelessDownscaleSinceMs == heldSince,
+               "no_copy_leaves_while_a_report_is_stale");
+  h.reportPeople(copies[1], 10, now - 35'000 + h.intervalMs);
+  h.reportPeople(copies[0], 10, now + h.intervalMs);
+  h.reportPeople(copies[2], 9, now + h.intervalMs);
+  lowQueuesAt(now + h.intervalMs);
+  h.evaluateAt(now + h.intervalMs);
+  suite.expect(h.target() == 2 && h.draining() == copies[2], "a_copy_leaves_once_every_report_is_recent");
+
+  // The last number of a silent copy still counts towards growth.
+  const int64_t later = now + 10 * h.intervalMs;
+  h.reportPeople(copies[0], testUsersPerCopy, later);
+  h.reportPeople(copies[1], 1, later - 60'000);
+  h.lookAtPeople(later);
+  suite.expect(h.target() == 3, "growth_needs_no_recent_report_of_every_copy");
+}
+
+// Without every one of its conditions the rule changes nothing at all.
+static void testConnectedPeopleNeedEveryCondition(TestSuite& suite)
+{
+  enum class Without { nothing, report, capacity, scalers, stateless, service };
+  auto run = [&](Without without, uint32_t& target, uint32_t& launches, uint32_t& stopped, bool& timer) {
+    StatelessAutoscaleHarness h(suite, 31'207);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+    h.deployment.nTargetSurge = 2;
+    ContainerView *copies[3] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                                h.seedHealthy(durable, ApplicationLifetime::surge)};
+    if (without != Without::scalers) h.addSurgeScalers();
+    if (without != Without::capacity) h.declareUsersPerCopy(testUsersPerCopy);
+    if (without == Without::stateless) h.deployment.plan.isStateful = true;
+    if (without == Without::service) h.deployment.plan.config.type = ApplicationType::task;
+    if (without != Without::report)
+      for (ContainerView *copy : copies) h.people[copy] = testUsersPerCopy;
+    for (const auto& [copy, count] : h.people) h.reportPeople(copy, count, 1'000'000);
+    ProdigyDeploymentTargetTestAccess::armAutoscale(h.deployment);
+    timer = ProdigyDeploymentTargetTestAccess::peopleArmed(h.deployment);
+    h.lookAtPeople(1'000'000);
+    target = h.target();
+    launches = h.queuedTopic(NeuronTopic::spinContainer);
+    stopped = 0;
+    if (without == Without::report || without == Without::capacity || without == Without::nothing)
+    {
+      h.feedLowQueueWait();
+      h.tick(2'000'000);
+      // As ever, the newest identity.
+      stopped = h.draining() == nullptr ? 0 : h.draining() == copies[2] ? 1 : 2;
+    }
+    ProdigyDeploymentTargetTestAccess::cancelAutoscale(h.deployment);
+    h.deployment.plan.isStateful = false;
+    h.deployment.plan.config.type = ApplicationType::stateless;
+    suite.expect(h.ready, "people_condition_fixture_ready");
+  };
+  uint32_t target = 0, launches = 0, stopped = 0;
+  bool timer = false;
+  run(Without::nothing, target, launches, stopped, timer);
+  suite.expect(target == 5 && launches == 2 && stopped == 0 && timer, "people_scale_when_everything_is_declared");
+  run(Without::report, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && stopped == 1 && timer, "people_need_a_report");
+  run(Without::capacity, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && stopped == 1 && !timer, "people_need_a_declared_maximum");
+  run(Without::scalers, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && !timer, "people_need_horizontal_scalers");
+  run(Without::stateless, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && !timer, "people_never_scale_a_stateful_plan");
+  run(Without::service, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && !timer, "people_never_scale_a_task");
+}
+
+// The timer for people lives and dies with the autoscale timer.
+static void testConnectedPeopleTimer(TestSuite& suite)
+{
+  using Access = ProdigyDeploymentTargetTestAccess;
+  StatelessAutoscaleHarness h(suite, 31'208);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  suite.expect(h.ready && !Access::peopleArmed(h.deployment), "people_timer_starts_idle");
+  Access::armAutoscale(h.deployment);
+  suite.expect(Access::peopleArmed(h.deployment), "people_timer_starts_with_the_autoscale_timer");
+  const int64_t now = Time::now<TimeResolution::ms>();
+  h.reportPeople(a, testUsersPerCopy, now);
+  h.reportPeople(b, testUsersPerCopy, now);
+  Access::firePeople(h.deployment);
+  suite.expect(h.target() == 4 && Access::peopleArmed(h.deployment), "people_timer_scales_and_goes_on");
+
+  // It decides nothing for a version that is being replaced.
+  h.serveScheduled();
+  for (ContainerView *copy : h.deployment.containers) h.reportPeople(copy, testUsersPerCopy, now + 1);
+  ApplicationDeployment successor = {};
+  successor.plan = h.deployment.plan;
+  successor.plan.config.versionID = 2;
+  successor.state = DeploymentState::deploying;
+  successor.previous = &h.deployment;
+  h.deployment.next = &successor;
+  Access::firePeople(h.deployment);
+  suite.expect(h.target() == 4, "people_timer_waits_for_a_rollout");
+  h.deployment.next = nullptr;
+  successor.previous = nullptr;
+
+  Access::cancelAutoscale(h.deployment);
+  suite.expect(!Access::peopleArmed(h.deployment), "people_timer_stops_with_the_autoscale_timer");
+  Access::firePeople(h.deployment); // an expiry that was already queued
+  suite.expect(h.target() == 4 && !Access::peopleArmed(h.deployment), "people_timer_does_not_outlive_it");
+}
+
+// A version that serves beside its failed successor: the successor's replicas
+// hold slots of its targets, so their people count too.
+static void testConnectedPeopleOfAFailedSuccessor(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'209);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *own = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  ApplicationDeployment failed = {};
+  failed.plan = h.deployment.plan;
+  failed.plan.config.versionID = 2;
+  failed.state = DeploymentState::failed;
+  failed.previous = &h.deployment;
+  h.deployment.next = &failed;
+  ContainerView other = {};
+  other.uuid = h.nextUUID++;
+  other.deploymentID = failed.plan.config.deploymentID();
+  other.lifetime = ApplicationLifetime::base;
+  other.state = ContainerState::healthy;
+  other.machine = durable;
+  failed.containers.insert(&other);
+  h.reportPeople(own, testUsersPerCopy, 1'000'000);
+  h.reportPeople(&other, testUsersPerCopy, 1'000'000);
+  const auto people = h.deployment.connectedPeople(1'000'000);
+  suite.expect(h.ready && people.serving == 2 && people.count == 2.0 * testUsersPerCopy, "people_on_a_failed_successor_count");
+  h.lookAtPeople(1'000'000);
+  suite.expect(h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 2, "people_scale_beside_a_failed_successor");
+  failed.containers.erase(&other);
+  h.deployment.next = nullptr;
+  failed.previous = nullptr;
+}
+
+// A new master has the replicated targets and samples. It keeps the targets,
+// grows from its first look, and removes nothing before every copy has
+// reported to it, not even copies its targets do not know yet.
+static void testConnectedPeopleSurviveFailover(TestSuite& suite)
+{
+  decltype(ProdigyMasterAuthorityRuntimeState::statelessAutoscaleStates) replicated;
+  Vector<ProdigyMetricSample> samples;
+  constexpr int64_t before = 1'000'000;
+  {
+    StatelessAutoscaleHarness h(suite, 31'210);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+    h.deployment.nTargetBase = 2;
+    ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+    ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+    h.deployment.plan.stateless.nBase = 2;
+    h.addSurgeScalers();
+    h.declareUsersPerCopy(testUsersPerCopy);
+    h.reportPeople(a, 40'000, before);
+    h.reportPeople(b, 30'000, before);
+    h.lookAtPeople(before);
+    suite.expect(h.ready && h.target() == 3, "people_failover_source_grew");
+    replicated = h.brain.statelessAutoscaleRuntimeState;
+    h.brain.metrics.exportSamples(samples);
+  }
+
+  StatelessAutoscaleHarness promoted(suite, 31'210);
+  promoted.brain.statelessAutoscaleRuntimeState = replicated;
+  promoted.brain.metrics.importSamples(samples);
+  Machine *durable = promoted.addMachine(MachineLifetime::owned, 12);
+  promoted.deployment.state = DeploymentState::none;
+  promoted.deployment.nTargetBase = 0;
+  promoted.deployment.plan.stateless.nBase = 2;
+  // The same identities as before, and one copy more than the targets say.
+  ContainerView *copies[4] = {
+      promoted.seedHealthy(durable, ApplicationLifetime::base), promoted.seedHealthy(durable, ApplicationLifetime::base),
+      promoted.seedHealthy(durable, ApplicationLifetime::surge), promoted.seedHealthy(durable, ApplicationLifetime::surge)};
+  promoted.addSurgeScalers();
+  promoted.declareUsersPerCopy(testUsersPerCopy);
+  promoted.deployment.recoverAfterReboot();
+  promoted.deployment.state = DeploymentState::running;
+  suite.expect(promoted.ready && promoted.target() == 3 && promoted.deployment.containers.size() == 4 && promoted.draining() == nullptr &&
+                   promoted.deployment.connectedPeople(before + 60'000).count == 70'000,
+               "people_failover_keeps_targets_and_samples");
+
+  // Low latency under the new master, but no copy has reported to it.
+  int64_t now = before + 600'000;
+  promoted.deployment.recoverScalerEvaluationTime(now - promoted.intervalMs);
+  promoted.brain.metrics.record(promoted.deployment.plan.config.deploymentID(), copies[0]->uuid,
+                                ProdigyMetrics::metricKeyForName("runtime.ingress.queue_wait_us.fine.bucket.2"), now, 100.0);
+  promoted.evaluateAt(now);
+  suite.expect(promoted.target() == 3 && promoted.draining() == nullptr && promoted.deployment.containers.size() == 4,
+               "people_failover_removes_nothing_before_fresh_reports");
+
+  // Fresh reports: people need the fourth copy, so it becomes part of the
+  // target before the autoscale tick looks for a surplus.
+  now += testPeopleStepMs;
+  promoted.feedLowQueueWait();
+  for (ContainerView *copy : copies) promoted.people[copy] = 45'000;
+  promoted.tick(now);
+  suite.expect(promoted.target() == 5 && promoted.queuedTopic(NeuronTopic::spinContainer) == 1 && promoted.draining() == nullptr,
+               "people_failover_grows_from_the_first_look");
+
+  // With few people left the latency rule works again, one copy at a time.
+  promoted.serveScheduled();
+  for (ContainerView *copy : promoted.deployment.containers) promoted.people[copy] = 100;
+  promoted.tick(now + promoted.intervalMs);
+  suite.expect(promoted.target() == 4 && promoted.draining() != nullptr && promoted.deployment.containers.size() == 4,
+               "people_failover_scales_down_with_fresh_reports");
+}
+
+// People keep raising the target while a machine is on its way. What came
+// meanwhile is placed when the wait ends, not at the next autoscale tick.
+static void testConnectedPeopleDuringAMachineWait(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'211);
+  Machine *full = h.addMachine(MachineLifetime::owned, 2);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(full, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(full, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  int64_t now = 1'000'000;
+  h.reportPeople(a, 1.1 * testUsersPerCopy, now);
+  h.reportPeople(b, 1, now);
+  h.lookAtPeople(now);
+  MachineTicket *ticket = h.brain.lastMachineTicket;
+  suite.expect(h.ready && h.target() == 3 && h.brain.requestMachinesCount == 1 && h.brain.lastRequestedMachines == 1 && ticket != nullptr,
+               "people_request_a_machine");
+  h.reportPeople(b, testUsersPerCopy, now += testPeopleStepMs);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 4 && h.brain.requestMachinesCount == 1, "people_raise_the_target_during_the_wait");
+
+  // The machine has room for the one copy it was asked for, which holds it.
+  Machine *arrived = h.addMachine(MachineLifetime::owned, 1);
+  if (ticket != nullptr && arrived != nullptr && h.ready)
+  {
+    prodigyDebitMachineScalarResources(arrived, h.deployment.plan.config, 1);
+    // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.
+    ticket->nNow = 1;
+    ticket->machineNow = arrived;
+    ticket->coro->co_consume();
+  }
+  suite.expect(h.liveOn(arrived, ApplicationLifetime::surge) == 1 && h.brain.requestMachinesCount == 2 &&
+                   h.brain.lastRequestedMachines == 1 && h.deployment.nUnplaced() == 1,
+               "people_that_came_during_the_wait_ask_for_the_next_machine");
+}
+
 static void testStatelessAutoscale(TestSuite& suite)
 {
   testStatelessAutoscaleDownscaleRetiresSurplus(suite);
@@ -18063,6 +18685,19 @@ static void testStatelessAutoscale(TestSuite& suite)
   testStatelessAutoscaleUpscaleRequestsMachines(suite);
   testStatelessAutoscaleStateSurvivesFailover(suite);
   testStatelessSurgePromotionAndDemotion(suite);
+  testUserCapacityRule(suite);
+  testConnectedPeopleAddCopies(suite);
+  testConnectedPeopleGrowthIsBounded(suite);
+  testConnectedPeopleStopAtTheMaximum(suite);
+  testConnectedPeopleHoldScaleDown(suite);
+  testSurplusHandsOverBeforeFurtherScaleDown(suite);
+  testConnectedPeopleOnALeavingCopy(suite);
+  testConnectedPeopleStaleReports(suite);
+  testConnectedPeopleNeedEveryCondition(suite);
+  testConnectedPeopleTimer(suite);
+  testConnectedPeopleOfAFailedSuccessor(suite);
+  testConnectedPeopleSurviveFailover(suite);
+  testConnectedPeopleDuringAMachineWait(suite);
 }
 
 // Never two members of one stateful shard group on one machine. Each test
@@ -19282,6 +19917,149 @@ static void testExitCrossingAKill(TestSuite& suite)
   suite.expect(h.acknowledgeKills() == 1 && h.deployment.waitingOnContainers.empty() && h.live(ApplicationLifetime::base) == 1 &&
                    serving->state == ContainerState::healthy,
                "exit_crossing_a_kill_completes_on_its_acknowledgement");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A copy that a scale-in retires hands its clients over for minutes. If more
+// copies are needed meanwhile, they start at once.
+static void testScaleUpStartsBesideACopyThatHandsOver(TestSuite& suite, bool handsOver)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'270 + handsOver));
+  h.brain.drainsPlannedStops = true;
+  ApplicationDeployment& deployment = h.deployment;
+  ContainerView *leaving = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  ContainerView *staying = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  h.addMachine(MachineLifetime::owned, 1);
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (ContainerView *container : {leaving, staying}) container->wormholes.push_back(endpoint);
+  deployment.toSchedule.push_back(deployment.planStatelessDestruction(leaving));
+  deployment.countPerMachine[leaving->machine] = deployment.countPerRack[leaving->machine->rack] = 0;
+  deployment.nDeployedBase = 1;
+  deployment.schedule(nullptr);
+  suite.expect(h.ready && leaving->state == ContainerState::aboutToDestroy && leaving->replacementTCPDrain != 0 && h.draining() == leaving,
+               "scale_in_waits_for_the_copy_that_it_drains");
+  if (handsOver) h.beginClientHandover(leaving);
+
+  deployment.nTargetBase = 2;
+  deployment.architect(nullptr, false, false, false);
+  deployment.schedule(nullptr);
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == handsOver && h.draining() == leaving,
+               handsOver ? "scale_up_starts_beside_a_copy_that_hands_over" : "scale_up_waits_for_an_ordinary_drain");
+  if (handsOver)
+  {
+    h.markScheduledHealthy();
+    suite.expect(deployment.state == DeploymentState::running && deployment.nHealthyBase == 3 && h.draining() == leaving,
+                 "scaled_up_copy_serves_while_the_other_hands_over");
+    h.endDrain(leaving);
+    suite.expect(deployment.waitingOnContainers.empty() && deployment.state == DeploymentState::running &&
+                     deployment.nDeployedBase == 2 && deployment.nHealthyBase == 2 && h.live(ApplicationLifetime::base) == 2 &&
+                     h.queuedTopic(NeuronTopic::spinContainer) == 1 && staying->state == ContainerState::healthy,
+                 "copy_that_handed_over_leaves_exactly_the_target");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class HandoverRollout { constructive, destroyFirst, newMaster };
+
+// Each copy that a new version replaces hands its clients over for minutes.
+// A constructive rollout goes on meanwhile, so that several do it at once,
+// but it is complete, and its predecessor gone, only once all of them have
+// ended. A destroy-first rollout may need the room of the copies that leave.
+static void testRolloutGoesOnWhileCopiesHandOver(TestSuite& suite, HandoverRollout kind)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'272 + uint32_t(kind)));
+  h.brain.drainsPlannedStops = true;
+  ApplicationDeployment& current = h.deployment;
+  ApplicationDeployment *previous = new ApplicationDeployment();
+  current.plan.moveConstructively = kind != HandoverRollout::destroyFirst;
+  current.plan.stateless.nBase = current.nTargetBase = 2;
+  previous->plan = current.plan;
+  previous->nTargetBase = 2;
+  previous->state = DeploymentState::running;
+  const uint64_t previousID = previous->plan.config.deploymentID();
+  h.brain.deployments.insert_or_assign(previousID, previous);
+  current.plan.config.versionID += 1;
+  current.state = DeploymentState::waitingToDeploy;
+  h.brain.deployments.insert_or_assign(current.plan.config.deploymentID(), &current);
+  h.brain.deploymentsByApp.insert_or_assign(current.plan.config.applicationID, &current);
+  previous->next = &current;
+  current.previous = previous;
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (uint32_t index = 0; index < 2; ++index)
+    h.seedHealthy(*previous, h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base)->wormholes.push_back(endpoint);
+  for (uint32_t index = 0; index < 2; ++index) h.addMachine(MachineLifetime::owned, 1);
+  const auto need = [&](bool holds, const char *name) {
+    suite.expect(holds, name);
+    std::fflush(stdout);
+    if (holds == false) _exit(1);
+  };
+  const auto launches = [&] { return h.queuedTopic(NeuronTopic::spinContainer); };
+  const auto newlyDraining = [&]() -> ContainerView * {
+    for (const auto& [container, awaited] : current.waitingOnContainers)
+      if (awaited == ContainerState::destroyed && container->handsClientsOver == false) return container;
+    return nullptr;
+  };
+  const auto finished = [&] {
+    TimeoutPacket due = {};
+    due.flags = uint64_t(DeploymentTimeoutFlags::compactionsReleased);
+    current.dispatchTimeout(&due);
+    return current.state == DeploymentState::running;
+  };
+
+  previous->rollForward();
+  if (kind == HandoverRollout::destroyFirst)
+  {
+    ContainerView *first = newlyDraining();
+    need(h.ready && first != nullptr && current.waitingOnContainers.size() == 2 && launches() == 0, "destroy_first_rollout_begins_with_the_drains");
+    h.beginClientHandover(first);
+    ContainerView *second = newlyDraining();
+    h.beginClientHandover(second);
+    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_copies_that_hand_over");
+    h.endDrain(first);
+    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_last_of_them");
+    h.endDrain(second);
+    suite.expect(launches() == 2, "destroy_first_rollout_goes_on_once_they_have_ended");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+  need(h.ready && launches() == 1 && h.markScheduledHealthy() == 1, "handover_rollout_starts_its_first_copy");
+  ContainerView *first = newlyDraining();
+  need(first != nullptr && launches() == 1, "handover_rollout_waits_until_it_knows_that_a_copy_hands_over");
+  h.beginClientHandover(first);
+  suite.expect(launches() == 2 && previous->containers.contains(first), "handover_rollout_starts_the_next_copy_meanwhile");
+  need(h.markScheduledHealthy() == 1, "handover_rollout_second_copy_serves");
+  ContainerView *second = newlyDraining();
+  need(second != nullptr && second != first, "handover_rollout_retires_the_next_copy_meanwhile");
+  if (kind == HandoverRollout::newMaster)
+  {
+    // A new master has their drains, but its scheduler never waited for them.
+    current.waitingOnContainers.clear();
+    first->handsClientsOver = false;
+    suite.expect(!finished() && first->handsClientsOver && second->handsClientsOver, "handover_rollout_of_a_new_master_finds_the_copies_that_leave");
+  }
+  else h.beginClientHandover(second);
+  suite.expect(current.state == DeploymentState::deploying && current.previous == previous && current.waitingOnContainers.size() == 2 &&
+                   current.schedulerAwaitsContainers() == false && h.brain.progressContaining("still hand their clients over") == 1,
+               "handover_rollout_is_not_complete_while_copies_hand_over");
+  suite.expect(!finished(), "handover_rollout_resumed_early_goes_on_waiting");
+  // A router is lost for long, after every copy has been routed once.
+  ContainerView *unrouted = *current.containers.begin();
+  unrouted->wormholes.push_back(endpoint);
+  unrouted->wormholeRuntimeAwaitingSinceMs = 1'000;
+  current.expireRolloutRouteWait(2'000, 1'000);
+  suite.expect(current.state == DeploymentState::deploying && h.brain.failureCount == 0, "handover_rollout_outlives_a_lost_router");
+  h.endDrain(first);
+  suite.expect(!finished() && h.brain.deployments.contains(previousID), "handover_rollout_waits_for_the_last_copy");
+  h.endDrain(second);
+  suite.expect(finished() && current.previous == nullptr && !h.brain.deployments.contains(previousID) &&
+                   current.waitingOnContainers.empty() && current.nHealthyBase == 2 && launches() == 2,
+               "handover_rollout_completes_with_the_last_copy");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -23431,6 +24209,12 @@ static void testDeploymentAuditFixes(TestSuite& suite)
     testLostDrainingPredecessorReleasesItsSuccessor(local, false);
   });
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
+  for (bool handsOver : {false, true})
+    expectChildScenario(suite, "scale_up_beside_a_client_handover",
+                        [handsOver](TestSuite& local) { testScaleUpStartsBesideACopyThatHandsOver(local, handsOver); });
+  for (HandoverRollout kind : {HandoverRollout::constructive, HandoverRollout::destroyFirst, HandoverRollout::newMaster})
+    expectChildScenario(suite, "rollout_beside_client_handovers",
+                        [kind](TestSuite& local) { testRolloutGoesOnWhileCopiesHandOver(local, kind); });
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
   expectChildScenario(suite, "canary_lifetime_restarts", testCanaryLifetimeRestartsAfterAnIgnoredExpiry);
   expectChildScenario(suite, "expired_windows_wait_for_the_authority", testExpiredWindowsWaitForTheAuthority);

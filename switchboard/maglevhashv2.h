@@ -10,7 +10,7 @@ public:
   struct Endpoint {
 
     uint32_t num;
-    uint32_t weight;
+    uint64_t weight; // the planned weight times a live factor needs more than 32 bits
     uint64_t hash;
   };
 

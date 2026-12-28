@@ -5454,6 +5454,71 @@ protected:
       (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::pairingHandover, payload);
   }
 
+  static void sendClientHandover(Container *container, uint32_t perSecond, uint32_t remainingMs)
+  {
+    String payload = {};
+    ProdigyWire::Writer writer(payload);
+    writer.u32(perSecond);
+    writer.u32(remainingMs);
+    (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::clientHandover, payload);
+    if (streamIsActive(container)) Ring::queueSend(container);
+  }
+
+  // The container stays after all: it keeps the clients that it has.
+  static void cancelClientHandover(Container *container)
+  {
+    if (container == nullptr || container->clientHandover.startedAtMs == 0) return;
+    const bool declared = container->clientHandover.declared;
+    container->clientHandover = {};
+    container->clientHandover.declared = declared;
+    sendClientHandover(container, 0, 0);
+  }
+
+  // Whether the process can be told to hand its clients over. One that is
+  // stopping, restarting or gone cannot, nor one that has had no connection
+  // for longer than a connection takes to come back.
+  static bool containerTakesClientHandover(const Container *container)
+  {
+    return container != nullptr && container->clientHandover.declared && !container->pendingDestroy && !container->killedOnPurpose &&
+           !containerBetweenRestarts(container) &&
+           (container->controlAbsentSinceMs == 0 ||
+            containerControlNowMs() - container->controlAbsentSinceMs < containerControlReportDelayMs);
+  }
+
+  // The Brain repeats its question until the handover has ended, so nothing
+  // here needs a timer. The clock runs from the first request.
+  void answerClientHandover(uint128_t containerUUID, uint32_t perSecond, uint32_t limitMs)
+  {
+    const auto it = containers.find(containerUUID);
+    Container *container = it == containers.end() ? nullptr : it->second;
+    if (perSecond == 0)
+    {
+      cancelClientHandover(container);
+      return;
+    }
+    if (!containerTakesClientHandover(container))
+    {
+      queueClientHandoverStateToBrain(containerUUID, ProdigyClientHandover::State::unsupported, 0);
+      return;
+    }
+    ProdigyContainerClientHandover& handover = container->clientHandover;
+    const int64_t nowMs = containerControlNowMs();
+    if (limitMs != 0)
+    {
+      const bool starts = handover.startedAtMs == 0;
+      if (starts)
+      {
+        handover.startedAtMs = nowMs;
+        handover.limitMs = limitMs;
+      }
+      const bool changes = handover.perSecond != perSecond;
+      handover.perSecond = perSecond;
+      if ((starts || changes) && handover.state(nowMs) == ProdigyClientHandover::State::running)
+        sendClientHandover(container, perSecond, handover.leftMs(nowMs));
+    }
+    queueClientHandoverStateToBrain(containerUUID, handover.state(nowMs), handover.remaining);
+  }
+
   void applyPendingPairings(Container *container)
   {
     if (container == nullptr)
@@ -7309,6 +7374,14 @@ public:
       Switchboard& board, uint32_t containerID, const SwitchboardWormholeDesiredState& desired,
       Container *container)
   {
+    // Reopening a drain must keep the inherited endpoint proof and exclude
+    // new flows from the first publication.
+    auto publish = [&](const SwitchboardLocalWormholeOwner& owner,
+                       const Vector<Switchboard::RetainedWormholeEndpoint> *retained = nullptr) {
+      return desired.retirement == SwitchboardWormholeRetirement::drain
+          ? board.openRetiringWormholes(containerID, desired, owner, retained)
+          : board.openWormholes(containerID, desired, owner, retained);
+    };
     Vector<Switchboard::RetainedWormholeEndpoint> rows;
     if (inheritedWorkerExecSnapshot)
       for (const auto& proof : inheritedWorkerExecSnapshot->endpoints)
@@ -7320,8 +7393,7 @@ public:
           !inheritedEndpointProcessStillMatches(container->plan.uuid))
         return SwitchboardWormholeOperationStatus::rejected;
 
-      const auto status = board.openWormholes(containerID, desired,
-          localSwitchboardWormholeOwner(container, true),
+      const auto status = publish(localSwitchboardWormholeOwner(container, true),
           inheritedWorkerExecEndpointsTaken.contains(container->plan.uuid) ? nullptr : &rows);
       if (status == SwitchboardWormholeOperationStatus::applied)
         inheritedWorkerExecEndpointsTaken.insert(container->plan.uuid);
@@ -7335,12 +7407,12 @@ public:
     {
       if (container || !workerBundleResetCarrierCurrent(inheritedWorkerExecSnapshot->binding))
         return SwitchboardWormholeOperationStatus::rejected;
-      const auto status = board.openWormholes(containerID, desired, {}, &rows);
+      const auto status = publish({}, &rows);
       if (status == SwitchboardWormholeOperationStatus::applied)
         inheritedWorkerReplicatedOwnersTaken.insert(containerID);
       return status;
     }
-    return board.openWormholes(containerID, desired, localSwitchboardWormholeOwner(container, true));
+    return publish(localSwitchboardWormholeOwner(container, true));
   }
 
   void retireInheritedWorkerBundleTransitionBinding()
@@ -9405,7 +9477,7 @@ public:
   }
 
   static constexpr uint64_t containerControlCapabilities = ProdigyNeuronCapabilityCredentialFailing |
-      ProdigyNeuronCapabilityApplicationMetrics | ProdigyNeuronCapabilityPairingHandover;
+      ProdigyNeuronCapabilityApplicationMetrics | ProdigyNeuronCapabilityPairingHandover | ProdigyNeuronCapabilityClientHandover;
 
   static void appendContainerControlPong(Container *container)
   {
@@ -9494,6 +9566,27 @@ public:
           String body = {};
           body.setInvariant(args, uint64_t(terminal - args));
           queueCousinProgressToBrain(container->plan.uuid, body);
+          break;
+        }
+      case ContainerTopic::clientHandover:
+        {
+          // Validated above: empty, or the clients that are left.
+          ProdigyContainerClientHandover& handover = container->clientHandover;
+          const int64_t nowMs = containerControlNowMs();
+          if (args == terminal)
+          {
+            // Said once per connection: the last one may have ended before
+            // the request was read.
+            handover.declared = true;
+            if (handover.startedAtMs != 0 && handover.state(nowMs) == ProdigyClientHandover::State::running)
+              sendClientHandover(container, handover.perSecond, handover.leftMs(nowMs));
+            break;
+          }
+          uint32_t remaining = 0;
+          (void)ProdigyWire::Reader(args, sizeof(remaining)).u32(remaining);
+          if (handover.startedAtMs == 0 || remaining == handover.remaining) break;
+          handover.remaining = remaining;
+          queueClientHandoverStateToBrain(container->plan.uuid, handover.state(nowMs), remaining);
           break;
         }
       case ContainerTopic::panel:
@@ -10205,6 +10298,7 @@ public:
     record.absentSinceMs = container.controlAbsentSinceMs;
     record.reportedReason.assign(container.controlReportedReason);
     record.capabilitiesTold = container.controlCapabilitiesTold;
+    record.clientHandover = container.clientHandover;
     if (rawStreamIsActive(&container) == false)
     {
       record.unsent = container.takeUndeliveredControlFrames();
@@ -12204,6 +12298,13 @@ protected:
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
+  void queueClientHandoverStateToBrain(uint128_t containerUUID, ProdigyClientHandover::State state, uint32_t remaining)
+  {
+    if (brain == nullptr) return;
+    Message::construct(brain->wBuffer, NeuronTopic::clientHandover, containerUUID, uint8_t(state), remaining);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
   // The Brain tells the peer to dial only after the answer. The container's own
   // half of the pairing came first on this stream, and is applied by now.
   void answerForwardingQuestions(Container *container)
@@ -13437,6 +13538,17 @@ public:
             sendPairingHandover(container, notice);
             Ring::queueSend(container);
           }
+          break;
+        }
+      case NeuronTopic::clientHandover:
+        {
+          // containerUUID(16) perSecond(4) limitMs(4)
+          uint128_t containerUUID = 0;
+          uint32_t perSecond = 0, limitMs = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, perSecond);
+          Message::extractArg<ArgumentNature::fixed>(args, limitMs);
+          answerClientHandover(containerUUID, perSecond, limitMs);
           break;
         }
       case NeuronTopic::panel:
@@ -14842,11 +14954,12 @@ public:
                 (!ensureSwitchboard()->servesWormholesOf(operation.containerID) &&
                  (container == nullptr || !container->replacementTCPStopIssued));
             SwitchboardWormholeDesiredState endpoints = {};
-            if (opening && desired.retiring()) endpoints.wormholes = desired.wormholes;
+            const bool restore = desired.retirement == SwitchboardWormholeRetirement::restore;
+            if (opening && restore) endpoints.wormholes = desired.wormholes;
             operation.status = !opening
                 ? SwitchboardWormholeOperationStatus::applied
                 : openWorkerWormholes(*ensureSwitchboard(), operation.containerID,
-                    desired.retiring() ? endpoints : desired, container);
+                    restore ? endpoints : desired, container);
             if (opening)
             {
               syncSwitchboardBalancerOverlayRoutingProgram();
@@ -14890,6 +15003,7 @@ public:
               current->replacementTCPDrainPublished = false;
               current->replacementTCPSuccessorDeploymentID = 0;
               current->replacementTCPWaiterDeploymentID = 0;
+              cancelClientHandover(current);
             }
             ensureSwitchboard()->restoreRetiringWormholes(requestContainerID, desired, std::move(respond));
           }
@@ -14970,6 +15084,22 @@ public:
           Vector<uint32_t> containerIDs(serialized.size() / sizeof(uint32_t), 0);
           if (!containerIDs.empty()) std::memcpy(containerIDs.data(), serialized.data(), serialized.size());
           ensureSwitchboard()->noteMasterWormholeContainers(containerIDs);
+          break;
+        }
+      case NeuronTopic::switchboardIngressWeights:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          std::vector<ProdigyIngressFactor> rows;
+          bool known = false;
+          if (!prodigyDecodeIngressFactors(serialized.data(), serialized.size(), rows, known) || !known)
+          {
+            // A newer master's format, or damage: the rings stay as they are.
+            basics_log("neuron ignored ingress weights version=%u bytes=%llu\n",
+                       serialized.empty() ? 0u : unsigned(serialized[0]), (unsigned long long)serialized.size());
+            break;
+          }
+          ensureSwitchboard()->setIngressFactors(rows);
           break;
         }
       case NeuronTopic::closeSwitchboardWormholesToContainer:
@@ -16202,6 +16332,8 @@ public:
     container->wBuffer.append(record.unsent);
     container->wBuffer.append(queued);
     container->controlAbsentSinceMs = std::clamp<int64_t>(record.absentSinceMs, 0, containerControlNowMs());
+    container->clientHandover = record.clientHandover;
+    container->clientHandover.startedAtMs = std::clamp<int64_t>(record.clientHandover.startedAtMs, 0, containerControlNowMs());
     container->controlReportedReason = std::move(record.reportedReason);
     if (record.fd >= 0)
     {

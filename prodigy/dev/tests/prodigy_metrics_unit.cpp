@@ -203,10 +203,44 @@ static void testStoragePressure(TestSuite& suite)
   suite.expect(!pressure().hasFresh, "storage_pressure_conflicting_duplicate_is_not_a_measurement");
 }
 
+static void testLatestMeasured(TestSuite& suite)
+{
+  MetricsStore store;
+  int64_t atMs = 0;
+  float value = 0;
+  auto latest = [&](uint128_t uuid, int64_t nowMs) {
+    atMs = 0, value = -1;
+    return store.latestMeasured(7, uuid, 5, nowMs, atMs, value);
+  };
+  suite.expect(!latest(11, 1000), "latest_measured_of_an_unknown_container_is_nothing");
+  store.record(7, 12, 5, 1000, 99);
+  store.record(7, 11, 6, 1000, 98);
+  store.record(8, 11, 5, 1000, 97);
+  suite.expect(!latest(11, 1000), "latest_measured_never_borrows_from_another_series");
+
+  store.record(7, 11, 5, 1000, 10);
+  store.record(7, 11, 5, 3000, 30);
+  store.record(7, 11, 5, 2000, 20); // arrived late
+  suite.expect(latest(11, 3000) && atMs == 3000 && value == 30, "latest_measured_goes_by_time_and_not_by_arrival");
+  suite.expect(latest(11, 2999) && atMs == 2000 && value == 20 && latest(11, 1999) && atMs == 1000 && value == 10,
+               "latest_measured_passes_over_what_comes_after_the_moment");
+  suite.expect(!latest(11, 999), "latest_measured_before_the_first_sample_is_nothing");
+  store.record(7, 11, 5, 3000, 31);
+  suite.expect(latest(11, 3000) && value == 31, "latest_measured_takes_the_newer_of_two_at_one_time");
+
+  // More than one block, with a late report near the end of it.
+  for (int64_t at = 1; at <= 3000; ++at) store.record(7, 11, 5, 3000 + at, double(at));
+  store.record(7, 11, 5, 3500, 1);
+  suite.expect(latest(11, 1'000'000) && atMs == 6000 && value == 3000, "latest_measured_is_found_behind_a_late_report");
+  store.trimRetention(1'000'000, 1);
+  suite.expect(!latest(11, 1'000'000), "latest_measured_ends_with_the_retention");
+}
+
 int main(void)
 {
   TestSuite suite;
   testMeasuredTimeExports(suite);
+  testLatestMeasured(suite);
   testStoragePressure(suite);
 
   MetricsStore store;

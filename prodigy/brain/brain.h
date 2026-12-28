@@ -788,6 +788,15 @@ inline bool BrainBase::confirmsPairingForwarding(const Machine *machine)
          machine->neuron.reportedBinaryVersion >= ProdigyPairingForwardingMinimumVersion;
 }
 
+// Whether this machine's Neuron knows client handovers, and opens a draining
+// container's endpoints again after its routing was reset.
+inline bool BrainBase::neuronHandsClientsOver(const Machine *machine)
+{
+  return neuronControlStreamActive(machine) &&
+         machine->neuron.reportedBinaryVersionIOGeneration == machine->neuron.ioGeneration &&
+         machine->neuron.reportedBinaryVersion >= ProdigyClientHandoverMinimumVersion;
+}
+
 inline void BrainBase::askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress)
 {
   advertiser->machine->queueSend(NeuronTopic::pairingForwarding, advertiser->uuid, subscriberAddress);
@@ -922,10 +931,10 @@ enum class ReplacementTCPRouterStep : uint8_t
   // Live, and its current control stream has not carried the withdrawal.
   republish,
   // Live but still unconfirmed at the bound. Renew its control stream: a new
-  // stream starts with a Switchboard reset that closes the source's routes
-  // (a draining source is never retained across one) before the replay of the
-  // withdrawal, so the router confirms, rejects into a closed state, or drops
-  // out to the liveness logic above.
+  // stream starts with a Switchboard reset that closes the source's routes,
+  // and the replay of the withdrawal opens them again only for established
+  // flows, so the router confirms, rejects into a closed state, or drops out
+  // to the liveness logic above.
   renewStream
 };
 
@@ -1284,6 +1293,8 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     return;
   }
 
+  // Before the wormholes, so that their first rings already have these shares.
+  appendNeuronIngressWeights(machine);
   for (const auto& [uuid, container] : containers)
   {
     (void)uuid;
@@ -1301,8 +1312,11 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     {
       continue;
     }
-    // The drain publishes its own revision to a new stream.
-    if (container->replacementTCPDrain && container->state == ContainerState::aboutToDestroy) continue;
+    // A draining source comes back here with the others, or its established
+    // flows would have no route until the drain publishes again. An older
+    // Neuron cannot open one outside the rings.
+    if (container->replacementTCPDrain && container->state == ContainerState::aboutToDestroy &&
+        !neuronHandsClientsOver(machine)) continue;
     // A withdrawn replica re-enters new-flow rings only through
     // containerIsHealthy, never through a reconnecting router's replay.
     if (container->switchboardAdmissionWithheld) continue;
@@ -1407,14 +1421,7 @@ inline void BrainBase::sendNeuronOpenSwitchboardWormholes(ContainerView *contain
   if (container->replacementTCPDrain)
   {
     pendingReplacementTCPRetirements.insert(container->uuid);
-    if (!sameRevision)
-    {
-      container->replacementTCPRouterAcks.clear();
-      container->replacementTCPRouterRenewals.clear();
-      container->replacementTCPDrainStartedAtMs = 0;
-      container->replacementTCPStopGeneration = 0;
-      container->replacementTCPStopSent = false;
-    }
+    if (!sameRevision) container->forgetReplacementProgress();
   }
   container->wormholeRuntimeRevision = operation.revision;
   container->wormholeRuntimeDesired = operation.desired;
@@ -22549,10 +22556,9 @@ public:
     // a fresh bound: the marker's action says which one was in flight.
     container->replacementTCPDrain = replicatedDesired.replacementSuccessorDeploymentID;
     container->replacementRestoring = replicatedDesired.retirement == SwitchboardWormholeRetirement::restore;
-    container->replacementTCPRouterAcks.clear();
-    container->replacementTCPRouterRenewals.clear();
-    container->replacementTCPDrainStartedAtMs = 0;
-    container->replacementTCPStopSent = false;
+    container->forgetReplacementProgress();
+    container->handsClientsOver = false;
+    container->replacementDrainInherited = replicatedDesired.retiring();
     if (replicatedDesired.retiring())
     {
       container->destructionWaiterDeploymentID = replicatedDesired.replacementWaiterDeploymentID;
@@ -42892,6 +42898,7 @@ public:
     if (mesh != nullptr && collectingRecoveredPairingHalves()) mesh->discardPairings();
     advanceMasterAuthorityEpoch();
     weAreMaster = false;
+    forgetIngressWeights();
     resetCopyFetches();
     Vector<String> publicTlsJobKeys;
     publicTlsJobKeys.reserve(publicTlsCertbotJobs.size());
@@ -48418,6 +48425,7 @@ public:
           expireContainerLogRequests();
           expireUnconfirmedContainerLaunches(Time::msSinceBoot());
           reconcileTaskExecutions();
+          driveIngressWeights(Time::msSinceBoot());
           brainPeerHeartbeatTicker.setTimeoutMs(brainPeerHeartbeatIntervalMs);
           Ring::queueTimeout(&brainPeerHeartbeatTicker);
           break;
@@ -62831,6 +62839,201 @@ public:
     container->launchConfirmationDeadlineMs = 0;
   }
 
+  // Live shares of new connections (prodigy/ingress.weights.h). Only the
+  // master weighs the copies, and none of this is stored or replicated.
+  struct IngressBalancer
+  {
+    constexpr static int64_t weighEveryMs = 10'000;
+    constexpr static int64_t rebalanceEveryMs = 30'000;
+    constexpr static int64_t repeatEveryMs = 60'000; // well within Switchboard's ingressFactorsLifetimeMs
+    constexpr static int64_t freshMs = 30'000;
+    constexpr static int64_t hearingMs = 90'000;
+
+    int64_t sinceMs = 0; // since when this master knows every copy, 0: not yet
+    bool heard = false;  // and the copies have had time to report
+    int64_t weighedAtMs = 0;
+    int64_t rebalancedAtMs = 0;
+    int64_t sentAtMs = 0;
+    bool published = false;
+    String table; // what the Neurons were told last
+  };
+  IngressBalancer ingress;
+
+  // A re-election can come before the next heartbeat, while the previous
+  // term's reports still look fresh. Only reports to the new master count.
+  void forgetIngressWeights()
+  {
+    ingress = {};
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container) container->ingressShares.clear();
+    }
+  }
+
+  void appendNeuronIngressWeights(Machine *machine) override
+  {
+    if (!ingress.published || machine->neuron.reportedBinaryVersionIOGeneration != machine->neuron.ioGeneration ||
+        machine->neuron.reportedBinaryVersion < ProdigyIngressWeightsMinimumVersion) return;
+    Message::construct(machine->neuron.wBuffer, NeuronTopic::switchboardIngressWeights, ingress.table);
+  }
+
+  // Called about once a second. Looks for copies that started or stopped
+  // taking new connections, and weighs all copies then and every 10 seconds.
+  void driveIngressWeights(int64_t nowMs)
+  {
+    if (!weAreMaster)
+    {
+      if (ingress.sinceMs != 0) forgetIngressWeights();
+      return;
+    }
+    if (!isActiveMaster() || !knowsEveryWormholeContainer()) return;
+    const bool first = ingress.sinceMs == 0;
+    if (first) ingress.sinceMs = nowMs;
+    bool moved = false;
+    bool heard = false, unheard = false;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->wormholes.empty()) continue;
+      const bool open = container->takesNewConnections();
+      if (first)
+      {
+        // The copies that this master found were started long ago, or a
+        // failover would send them all through the slow start again.
+        for (ContainerView::IngressShare& share : container->ingressShares) share.factor = ProdigyIngressFactor::neutral;
+        container->ingressOpenSinceMs.reset();
+        if (container->state != ContainerState::none && container->state != ContainerState::planned &&
+            container->state != ContainerState::scheduled)
+          container->ingressOpenSinceMs = nowMs - int64_t(ProdigyIngressBalance::slowStartMs);
+      }
+      else if (open != container->ingressOpen)
+      {
+        moved = true;
+        if (open) container->ingressOpenSinceMs = nowMs;
+      }
+      container->ingressOpen = open;
+      if (!ingress.heard && container->ingressOpenSinceMs)
+        for (const ContainerView::IngressShare& share : container->matchIngressShares())
+          (share.reportedAtMs != 0 && nowMs - share.reportedAtMs <= IngressBalancer::freshMs ? heard : unheard) = true;
+    }
+    if (!ingress.heard)
+    {
+      // Until then the Neurons keep the former master's table. A weighing with
+      // only some of the loads would undo it.
+      if ((!heard || unheard) && nowMs - ingress.sinceMs < IngressBalancer::hearingMs) return;
+      ingress.heard = moved = true;
+    }
+    if ((moved || nowMs - ingress.weighedAtMs >= IngressBalancer::weighEveryMs) && weighIngress(nowMs))
+      sendIngressWeights(nowMs);
+    else if (ingress.published && ingress.table.size() > ProdigyIngressFactor::headerBytes &&
+             nowMs - ingress.sentAtMs >= IngressBalancer::repeatEveryMs)
+      sendIngressWeights(nowMs);
+  }
+
+  // Weighs the copies of every public port against each other, whatever
+  // deployment they belong to. True if the Neurons need the table.
+  bool weighIngress(int64_t nowMs)
+  {
+    struct Port
+    {
+      std::vector<ProdigyIngressLoad> loads;
+      std::vector<ContainerView::IngressShare *> shares;
+    };
+    using PortKey = std::tuple<std::array<uint8_t, 17>, uint16_t, uint8_t>; // external address, port, layer 4
+    std::map<PortKey, Port> ports;
+    ingress.weighedAtMs = nowMs;
+    // A copy that never took new connections gets no share yet, and one that
+    // is gone may have left its container ID to another.
+    const auto weighed = [](const ContainerView *container) {
+      return container != nullptr && container->ingressOpenSinceMs && container->state != ContainerState::destroyed &&
+          container->machine != nullptr && container->machine->fragment != 0 && container->fragment != 0;
+    };
+    bool anyReported = false;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (!weighed(container)) continue;
+      auto& shares = container->matchIngressShares();
+      for (uint32_t index = 0; index < shares.size(); ++index)
+      {
+        ContainerView::IngressShare& share = shares[index];
+        const IPAddress& address = wormholeSwitchboardAddress(container->wormholes[index]);
+        std::array<uint8_t, 17> bytes = {};
+        std::memcpy(bytes.data(), address.v6, 16);
+        bytes[16] = address.is6;
+        Port& port = ports[{bytes, container->wormholes[index].externalPort, share.layer4}];
+        ProdigyIngressLoad load = {};
+        load.permille = share.permille;
+        load.ageMs = uint64_t(std::max<int64_t>(nowMs - *container->ingressOpenSinceMs, 0));
+        load.previous = share.factor;
+        load.reported = share.reportedAtMs != 0;
+        load.fresh = load.reported && nowMs - share.reportedAtMs <= IngressBalancer::freshMs;
+        load.open = container->ingressOpen;
+        anyReported = anyReported || load.reported;
+        port.loads.push_back(load);
+        port.shares.push_back(&share);
+      }
+    }
+
+    // Each change makes every machine build a new ring, so a new balance waits
+    // its turn. A copy that starts or stops taking new connections does not.
+    const bool rebalance = !ingress.published || nowMs - ingress.rebalancedAtMs >= IngressBalancer::rebalanceEveryMs;
+    for (auto& [key, port] : ports)
+    {
+      // Without a report the planned weights stay, also those of a copy that
+      // leaves.
+      const bool reported = std::any_of(port.loads.begin(), port.loads.end(), [](const ProdigyIngressLoad& load) { return load.reported; });
+      const std::vector<uint16_t> factors = reported ? prodigyIngressFactors(port.loads, std::get<2>(key) == IPPROTO_TCP)
+                                                     : std::vector<uint16_t>(port.loads.size(), ProdigyIngressFactor::neutral);
+      bool changed = false, toggled = false;
+      for (size_t index = 0; index < factors.size(); ++index)
+      {
+        changed = changed || factors[index] != port.shares[index]->factor;
+        toggled = toggled || (factors[index] == 0) != (port.shares[index]->factor == 0);
+      }
+      if (!changed || (!rebalance && !toggled)) continue;
+      for (size_t index = 0; index < factors.size(); ++index) port.shares[index]->factor = factors[index];
+      if (rebalance) ingress.rebalancedAtMs = nowMs;
+    }
+
+    std::vector<ProdigyIngressFactor> rows;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (!weighed(container)) continue;
+      for (const ContainerView::IngressShare& share : container->ingressShares)
+        if (share.factor != ProdigyIngressFactor::neutral)
+          rows.push_back({container->generateContainerID(), share.containerPort, share.layer4, share.factor});
+    }
+    std::sort(rows.begin(), rows.end(), [](const ProdigyIngressFactor& lhs, const ProdigyIngressFactor& rhs) {
+      return std::tie(lhs.containerID, lhs.containerPort, lhs.layer4) < std::tie(rhs.containerID, rhs.containerPort, rhs.layer4);
+    });
+    String table = {};
+    if (!prodigyEncodeIngressFactors(rows, table))
+    {
+      basics_log("brain ingress weights not sent: %llu rows are too many\n", (unsigned long long)rows.size());
+      return false;
+    }
+    // The first table goes out even if it is empty, because a former master's
+    // may still be in use. A cluster whose copies never report gets none.
+    if (ingress.published ? table.equals(ingress.table) : !anyReported) return false;
+    ingress.table = std::move(table);
+    ingress.published = true;
+    return true;
+  }
+
+  void sendIngressWeights(int64_t nowMs)
+  {
+    ingress.sentAtMs = nowMs;
+    for (Machine *machine : machines)
+    {
+      if (!neuronControlStreamActive(machine)) continue;
+      appendNeuronIngressWeights(machine);
+      Ring::queueSend(&machine->neuron);
+    }
+  }
+
   // Bounds Brain's belief that a container is launching or running when its
   // Neuron never confirmed the start. A request that belonged to an older
   // stream is asked again on the live one; a Neuron that cannot confirm is
@@ -73124,20 +73327,43 @@ public:
   // source's own deployment for every other planned stop.
   static bool replacementSuccessorDeploymentLive(const ApplicationDeployment *owner, const ApplicationDeployment *next)
   {
-    if (owner == next) return owner->state != DeploymentState::decommissioning;
+    // A deployment that is being replaced meanwhile still has members, and
+    // then its own successor's take over from them.
+    if (owner == next) return owner->state != DeploymentState::decommissioning || owner->next != nullptr;
     return owner->next == next && next->previous == owner && owner->state == DeploymentState::decommissioning;
   }
 
-  bool replacementTCPHasSuccessor(ContainerView *source) override
+  // The deployment that succeeds a draining source, or nullptr once the
+  // operation that retires the source no longer exists.
+  ApplicationDeployment *replacementSuccessorDeployment(const ContainerView *source) const
   {
-    if (!source || !source->machine || !source->replacementTCPDrain || source->isStateful) return false;
+    if (!source || !source->machine || !source->replacementTCPDrain || source->isStateful) return nullptr;
     auto owner = deployments.find(source->deploymentID);
     auto next = deployments.find(source->replacementTCPDrain);
     auto waiter = deployments.find(source->destructionWaiterDeploymentID);
     if (owner == deployments.end() || !owner->second || next == deployments.end() || !next->second ||
-        waiter == deployments.end() || !waiter->second || !owner->second->containers.contains(source) ||
+        waiter == deployments.end() || !waiter->second || !owner->second->containers.contains(const_cast<ContainerView *>(source)) ||
         next->second->plan.config.applicationID != source->applicationID ||
-        !replacementSuccessorDeploymentLive(owner->second, next->second)) return false;
+        !replacementSuccessorDeploymentLive(owner->second, next->second)) return nullptr;
+    return next->second;
+  }
+
+  // The members that new flows reach and that stay: those that succeed a
+  // source, and receive the clients it hands over.
+  template <typename Visit>
+  static void forEachReplacementSuccessor(ApplicationDeployment *next, Visit&& visit)
+  {
+    for (; next != nullptr; next = next->state == DeploymentState::decommissioning ? next->next : nullptr)
+      for (ContainerView *member : next->containers)
+        if (member && member->state == ContainerState::healthy && member->runtimeReady && !member->replacementTCPDrain &&
+            neuronControlStreamActive(member->machine) && next->containerWormholeRoutesApplied(member) &&
+            member->wormholeRuntimeFailure.empty()) visit(member);
+  }
+
+  bool replacementTCPHasSuccessor(ContainerView *source) override
+  {
+    ApplicationDeployment *next = replacementSuccessorDeployment(source);
+    if (next == nullptr) return false;
     bool sawEndpoint = false;
     for (const Wormhole& endpoint : source->wormholes)
     {
@@ -73145,18 +73371,13 @@ public:
       if (endpoint.externalAddress.isNull()) return false;
       sawEndpoint = true;
       bool covered = false;
-      for (ContainerView *member : next->second->containers)
-      {
-        if (!member || member == source || member->state != ContainerState::healthy || !member->runtimeReady ||
-            member->replacementTCPDrain || !neuronControlStreamActive(member->machine) ||
-            !next->second->containerWormholeRoutesApplied(member) ||
-            !member->wormholeRuntimeFailure.empty()) continue;
-        covered = std::any_of(member->wormholes.begin(), member->wormholes.end(), [&](const Wormhole& listener) {
-          return listener.layer4 == endpoint.layer4 && listener.externalPort == endpoint.externalPort &&
-                 listener.externalAddress.equals(endpoint.externalAddress);
-        });
-        if (covered) break;
-      }
+      forEachReplacementSuccessor(next, [&](const ContainerView *member) {
+        covered = covered || (member != source &&
+            std::any_of(member->wormholes.begin(), member->wormholes.end(), [&](const Wormhole& listener) {
+              return listener.layer4 == endpoint.layer4 && listener.externalPort == endpoint.externalPort &&
+                     listener.externalAddress.equals(endpoint.externalAddress);
+            }));
+      });
       if (!covered) return false;
     }
     return sawEndpoint;
@@ -73223,8 +73444,8 @@ public:
     if (machine) queueCloseIfActive(&machine->neuron);
   }
 
-  // The hard end of one drain or restore. A router that never confirms
-  // cannot hold a rollout past it.
+  // The hard end of one drain or restore, from when a router was first
+  // missing. A router that never confirms cannot hold a rollout past it.
   constexpr static int64_t replacementDrainHardEndMs = 2 * replacementTCPRouterWithdrawalTimeoutMs;
 
   // How often a held restore renews the stream of a router that refuses it.
@@ -73316,10 +73537,7 @@ public:
     source->replacementTCPDrain = 0;
     source->replacementAwaitingSuccessor = 0;
     source->replacementRestoring = source->replacementRestoreHeld = false;
-    source->replacementTCPRouterAcks.clear();
-    source->replacementTCPRouterRenewals.clear();
-    source->replacementTCPDrainStartedAtMs = 0;
-    source->replacementTCPStopSent = false;
+    source->forgetReplacementProgress();
     auto owner = deployments.find(source->deploymentID);
     if (owner == deployments.end() || !owner->second || !source->machine) return;
     ApplicationDeployment::planRetirement(source);
@@ -73328,7 +73546,8 @@ public:
   }
 
   // The successor was lost before the stop: put the source back in every
-  // router's rings with the restore marker.
+  // router's rings with the restore marker, which also ends a client handover
+  // that only an earlier master knew about.
   void beginReplacementRestore(ContainerView *source)
   {
     std::fprintf(stderr, "brain replacement drain restoring containerUUID=%llu deploymentID=%llu successorDeploymentID=%llu: "
@@ -73336,6 +73555,8 @@ public:
                  (unsigned long long)source->uuid, (unsigned long long)source->deploymentID,
                  (unsigned long long)source->replacementTCPDrain);
     source->replacementRestoring = true;
+    if (source->clientHandover.phase == ContainerView::ClientHandover::Phase::runs && neuronHandsClientsOver(source->machine))
+      source->machine->queueSend(NeuronTopic::clientHandover, source->uuid, uint32_t(0), uint32_t(0));
     sendNeuronOpenSwitchboardWormholes(source, source->wormholes);
   }
 
@@ -73346,10 +73567,7 @@ public:
     source->replacementAwaitingSuccessor = source->replacementTCPDrain;
     source->replacementTCPDrain = 0;
     source->replacementRestoring = source->replacementRestoreHeld = false;
-    source->replacementTCPRouterAcks.clear();
-    source->replacementTCPRouterRenewals.clear();
-    source->replacementTCPDrainStartedAtMs = 0;
-    source->replacementTCPStopSent = false;
+    source->forgetReplacementProgress();
     pendingReplacementTCPRetirements.erase(source->uuid);
     replacementSuccessorWaits.insert(source->uuid);
   }
@@ -73423,10 +73641,115 @@ public:
     return true;
   }
 
+  // How often the Neuron of a source is asked how its client handover stands.
+  // It reports changes on its own.
+  constexpr static int64_t clientHandoverAskIntervalMs = 5'000;
+
+  // The Neuron ends a handover at its limit. The Brain stops waiting this
+  // much later for one that is connected and still says nothing.
+  constexpr static int64_t clientHandoverAnswerLimitMs = 60'000;
+
+  // The Neurons of all successors can be away for some seconds of a handover
+  // that takes minutes, for example while a new master meets them. Their
+  // containers serve on, so the source comes back only after this long.
+  constexpr static int64_t replacementSuccessorLossToleranceMs = 10'000;
+
+  // The pace for one source, so that every receiving copy gets about
+  // ProdigyClientHandover::perSecond clients a second from all sources
+  // together. A source makes some progress even while few can receive.
+  static uint32_t clientHandoverPace(uint32_t receivers, uint32_t sources)
+  {
+    const uint64_t pace = uint64_t(ProdigyClientHandover::perSecond) * receivers / std::max<uint32_t>(sources, 1);
+    return uint32_t(std::clamp<uint64_t>(pace, 50, ProdigyClientHandover::maximumPerSecond));
+  }
+
+  static void setClientHandoverPhase(ContainerView *source, ContainerView::ClientHandover::Phase phase, int64_t now)
+  {
+    source->clientHandover.phase = phase;
+    source->clientHandover.phaseSinceMs = now;
+    source->clientHandover.askedAtMs = 0;
+  }
+
+  // Every router has withdrawn the source, so its clients can move to the
+  // copies that take over, some each second. Returns whether the stop still
+  // has to wait for that.
+  bool driveClientHandover(ContainerView *source, int64_t now)
+  {
+    using Phase = ContainerView::ClientHandover::Phase;
+    ContainerView::ClientHandover& handover = source->clientHandover;
+    const bool neuronAnswers = neuronHandsClientsOver(source->machine);
+    if (handover.phase == Phase::ended || (handover.phase == Phase::unknown && !neuronAnswers)) return false;
+    uint32_t receivers = 0, sources = 0;
+    if (handover.phase != Phase::unknown)
+    {
+      forEachReplacementSuccessor(replacementSuccessorDeployment(source), [&](const ContainerView *) { ++receivers; });
+      for (uint128_t uuid : pendingReplacementTCPRetirements)
+        if (const auto other = containers.find(uuid); other != containers.end() && other->second &&
+            other->second->replacementTCPDrain == source->replacementTCPDrain &&
+            other->second->clientHandover.phase == Phase::runs) ++sources;
+      // Never more sources than copies that receive.
+      if (handover.phase == Phase::waits && sources < receivers)
+      {
+        setClientHandoverPhase(source, Phase::runs, now);
+        ++sources;
+      }
+    }
+    if (handover.phaseSinceMs == 0) handover.phaseSinceMs = now;
+    const uint32_t limitMs = handover.phase == Phase::runs ? ProdigyClientHandover::limitMs : 0;
+    if (handover.phase != Phase::waits && now - handover.phaseSinceMs >= int64_t(limitMs) + clientHandoverAnswerLimitMs)
+    {
+      reportReplacementDrainState(source, "its Neuron never ended the client handover; stopping it now", {});
+      setClientHandoverPhase(source, Phase::ended, now);
+      return false;
+    }
+    // On a new stream its Neuron first has to say which version it is.
+    if (!neuronAnswers) return true;
+    const uint64_t generation = source->machine->neuron.ioGeneration;
+    if (handover.askedAtMs == 0 || handover.askedGeneration != generation || now - handover.askedAtMs >= clientHandoverAskIntervalMs)
+    {
+      handover.askedAtMs = now;
+      handover.askedGeneration = generation;
+      source->machine->queueSend(NeuronTopic::clientHandover, source->uuid, clientHandoverPace(receivers, sources), limitMs);
+    }
+    return true;
+  }
+
+  void noteClientHandover(NeuronView *neuron, uint128_t containerUUID, ProdigyClientHandover::State state, uint32_t remaining)
+  {
+    using Phase = ContainerView::ClientHandover::Phase;
+    const auto current = containers.find(containerUUID);
+    ContainerView *source = current == containers.end() ? nullptr : current->second;
+    if (!isActiveMaster() || !source || !source->machine || &source->machine->neuron != neuron ||
+        !source->replacementTCPDrain || source->replacementRestoring || source->replacementTCPStopSent ||
+        source->clientHandover.phase == Phase::ended || source->clientHandover.askedGeneration != neuron->ioGeneration) return;
+    ContainerView::ClientHandover& handover = source->clientHandover;
+    const int64_t now = Time::msSinceBoot();
+    bool begins = false;
+    handover.remaining = remaining;
+    if (state == ProdigyClientHandover::State::running)
+    {
+      if (handover.phase != Phase::unknown) return;
+      begins = !std::exchange(source->handsClientsOver, true);
+      // One that has counted its clients was asked by an earlier master.
+      setClientHandoverPhase(source, remaining == ProdigyClientHandover::uncounted ? Phase::waits : Phase::runs, now);
+    }
+    else
+    {
+      if (handover.phase != Phase::unknown)
+        std::fprintf(stderr, "brain client handover ended containerUUID=%llu deploymentID=%llu state=%u remaining=%u\n",
+                   (unsigned long long)source->uuid, (unsigned long long)source->deploymentID, unsigned(state), remaining);
+      setClientHandoverPhase(source, Phase::ended, now);
+    }
+    driveReplacementTCPRetirement(source);
+    // Last: the scheduler goes on with the work behind this retirement.
+    if (begins) ApplicationDeployment::continueBesideClientHandover(source);
+  }
+
   void driveReplacementTCPRetirement(ContainerView *source)
   {
     if (!isActiveMaster() || recoveringPersistedNeuronInventory ||
         !containerRetirementAuthorityAcknowledged() || !source || !source->replacementTCPDrain) return;
+    const int64_t now = Time::msSinceBoot();
     // Once the stop was sent the process is leaving: the receipt completes
     // it whether or not the successor survives. Before that, a lost
     // successor restores the source.
@@ -73443,13 +73766,21 @@ public:
       }
       if (!source->replacementRestoring)
       {
+        // Only its Neuron can tell a promoted master whether the source was
+        // handing its clients over.
+        const bool asks = source->replacementDrainInherited &&
+            source->clientHandover.phase == ContainerView::ClientHandover::Phase::unknown;
+        if (source->replacementSuccessorMissingSinceMs == 0) source->replacementSuccessorMissingSinceMs = now;
+        if ((source->clientHandover.active() || (asks && driveClientHandover(source, now))) &&
+            replacementSuccessorDeployment(source) != nullptr &&
+            now - source->replacementSuccessorMissingSinceMs < replacementSuccessorLossToleranceMs) return;
         beginReplacementRestore(source);
         return;
       }
     }
-    const int64_t now = Time::msSinceBoot();
-    if (source->replacementTCPDrainStartedAtMs == 0) source->replacementTCPDrainStartedAtMs = now;
-    bool sawOwner = false, waiting = false, republish = false;
+    else source->replacementSuccessorMissingSinceMs = 0;
+    if (source->replacementTCPUnconfirmedSinceMs == 0) source->replacementTCPUnconfirmedSinceMs = now;
+    bool sawOwner = false, waiting = false, republish = false, stopsAnyway = false;
     Vector<uint32_t> unconfirmed = {};
     for (Machine *machine : machines)
     {
@@ -73463,7 +73794,7 @@ public:
         router.confirmedOnStream = ack != source->replacementTCPRouterAcks.end() && ack->second == generation;
         router.publicationOutstanding = source->wormholeRuntimePendingMachines.contains(machine->fragment) ||
                                         source->wormholeRuntimeFailedMachines.contains(machine->fragment);
-        int64_t since = source->replacementTCPDrainStartedAtMs;
+        int64_t since = source->replacementTCPUnconfirmedSinceMs;
         const auto renewal = source->replacementTCPRouterRenewals.find(machine->fragment);
         if (renewal != source->replacementTCPRouterRenewals.end())
         {
@@ -73502,7 +73833,12 @@ public:
           break;
       }
     }
-    const bool hardEnd = now - source->replacementTCPDrainStartedAtMs >= replacementDrainHardEndMs;
+    const bool hardEnd = now - source->replacementTCPUnconfirmedSinceMs >= replacementDrainHardEndMs;
+    if (!waiting && sawOwner) source->replacementTCPUnconfirmedSinceMs = 0;
+    // Its Neuron is away and the source still serves the clients that it has
+    // to hand over. Whether the machine is lost is for its liveness to say.
+    if (source->clientHandover.active() && !source->replacementTCPStopSent && !source->replacementRestoring &&
+        prodigyWormholeRuntimeTargetMachine(source->machine) && !neuronControlStreamActive(source->machine)) return;
     // Routed by some routers, the source is still better than nothing.
     const bool holdRestore = (waiting || !sawOwner) && hardEnd && source->replacementRestoring &&
         !replacementSourceProcessGone(source) && !applicationServesWithout(source, unconfirmed);
@@ -73527,8 +73863,7 @@ public:
         stopReplacementSourceImmediately(source);
         return;
       }
-      if (!source->replacementTCPStopSent)
-        reportReplacementDrainEnd(source, "routers never confirmed their withdrawal at the bound; stopping anyway", unconfirmed);
+      stopsAnyway = !source->replacementTCPStopSent;
       waiting = false;
       republish = false;
     }
@@ -73546,6 +73881,7 @@ public:
       completeReplacementRestore(source);
       return;
     }
+    if (!source->replacementTCPStopSent && driveClientHandover(source, now)) return;
     const uint64_t generation = source->machine->neuron.ioGeneration;
     const bool repeated = source->replacementTCPStopSent && source->replacementTCPStopGeneration == generation;
     if (repeated && now - source->replacementTCPStopSentAtMs < 5000) return;
@@ -73553,6 +73889,8 @@ public:
     if (!repeated) source->replacementTCPStopUnansweredSinceMs = now;
     else if (now - source->replacementTCPStopUnansweredSinceMs >= replacementTCPStopAnswerLimitMs &&
              settleUnansweredReplacementStop(source, now)) return;
+    if (stopsAnyway)
+      reportReplacementDrainEnd(source, "routers never confirmed their withdrawal at the bound; stopping anyway", unconfirmed);
     source->replacementTCPStopSent = true;
     source->replacementTCPStopGeneration = generation;
     source->replacementTCPStopSentAtMs = now;
@@ -75494,6 +75832,11 @@ public:
             break;
           }
 
+          // The machines' clocks can differ, so the age of a load counts from
+          // its arrival here.
+          const int64_t arrivedAtMs = Time::msSinceBoot();
+          (void)containerIt->second->matchIngressShares();
+
           while (args < terminal)
           {
             if (size_t(terminal - args) < (sizeof(uint64_t) * 2))
@@ -75506,6 +75849,10 @@ public:
 
             Message::extractArg<ArgumentNature::fixed>(args, metricKey);
             Message::extractArg<ArgumentNature::fixed>(args, metricValue);
+
+            // Only the latest load counts, for the ring weights: no history,
+            // and no copy at the followers.
+            if (containerIt->second->applyIngressLoadMetric(metricKey, metricValue, arrivedAtMs, weAreMaster)) continue;
 
             recordContainerMetric(deploymentID, containerUUID, metricKey, sampleTimeMs, static_cast<double>(metricValue));
             forwardMetricSampleToMaster(deploymentID, containerUUID, sampleTimeMs, metricKey, metricValue);
@@ -75622,6 +75969,18 @@ public:
           auto owner = deployments.find(deploymentID);
           if (owner == deployments.end() || !owner->second) break;
           completeReplacementTCPRetirement(owner->second, source);
+          break;
+        }
+      case NeuronTopic::clientHandover:
+        {
+          // containerUUID(16) state(1) remaining(4)
+          uint128_t containerUUID = 0;
+          uint8_t state = 0;
+          uint32_t remaining = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, state);
+          Message::extractArg<ArgumentNature::fixed>(args, remaining);
+          noteClientHandover(neuron, containerUUID, ProdigyClientHandover::State(state), remaining);
           break;
         }
       case NeuronTopic::updateContainerInPlace:

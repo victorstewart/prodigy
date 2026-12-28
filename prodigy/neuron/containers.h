@@ -1781,6 +1781,8 @@ public:
   // while the activation of its replacement still waits for forwarding.
   bool takesPairingHandovers = false;
   Vector<ProdigyPairingHandover> waitingPairingHandovers;
+  // The started process's part in client handovers.
+  ProdigyContainerClientHandover clientHandover;
   uint64_t applicationMetricsRequestID = 0;
   // Panel reads passed to this container and not answered, oldest first.
   static constexpr uint32_t maximumPanelRequests = 64;
@@ -3001,6 +3003,7 @@ public:
     offersApplicationMetrics = false;
     takesPairingHandovers = false;
     waitingPairingHandovers.clear();
+    clientHandover = {};
     applicationMetricsRequestID = 0;
     panelRequestIDs.clear();
     armHealthDeadlineIn(plan.config.msTilHealthy);

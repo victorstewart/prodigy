@@ -937,6 +937,55 @@ struct ReplacementDrainFixture
         deploymentID, containerID, member.deploymentID, uint8_t(1)));
   }
 
+  // Every Neuron says on its current stream which version it runs.
+  void reportVersion(uint64_t version)
+  {
+    for (Machine *machine : {&owner, &router})
+    {
+      machine->neuron.reportedBinaryVersion = version;
+      machine->neuron.reportedBinaryVersionIOGeneration = machine->neuron.ioGeneration;
+    }
+  }
+
+  // The client handover frames queued for the source since the last clear.
+  struct ClientHandoverRequests
+  {
+    uint32_t count = 0, perSecond = 0, limitMs = 0;
+  };
+
+  ClientHandoverRequests clientHandoverRequests()
+  {
+    ClientHandoverRequests requests = {};
+    forEachMessageInBuffer(owner.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::clientHandover) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, requests.perSecond);
+      Message::extractArg<ArgumentNature::fixed>(args, requests.limitMs);
+      requests.count += uuid == sourceUUID;
+    });
+    return requests;
+  }
+
+  // The answer comes once the question has left, and a stop follows only then.
+  void answerClientHandover(ProdigyClientHandover::State state, uint32_t remaining)
+  {
+    clearQueues();
+    String inbound = {};
+    brain.neuronHandler(&owner.neuron, buildNeuronMessage(inbound, NeuronTopic::clientHandover, sourceUUID, uint8_t(state), remaining));
+  }
+
+  // Its Neuron has said that the source takes part, and it was told to begin.
+  void handoverRuns()
+  {
+    reportVersion(ProdigyClientHandoverMinimumVersion);
+    drainConfirmed();
+    brain.driveReplacementTCPRetirement(&source);
+    answerClientHandover(ProdigyClientHandover::State::running, ProdigyClientHandover::uncounted);
+    clearQueues();
+  }
+
   // Drain published and confirmed by every router, stop not yet sent.
   void drainConfirmed()
   {
@@ -1176,7 +1225,7 @@ static void testReplacementDrainUnconfirmedRestoreEndsAtBound(TestSuite& suite)
   // The member is back, routed by every router that routes the source.
   fixture.member.state = ContainerState::healthy;
   fixture.member.wormholeRuntimePendingMachines.insert(fixture.router.fragment);
-  fixture.source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
+  fixture.source.replacementTCPUnconfirmedSinceMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
   fixture.brain.spinApplicationProgressMessages.clear();
   fixture.brain.driveReplacementTCPRetirement(&fixture.source);
   String routerName = {};
@@ -1206,7 +1255,7 @@ static void testReplacementDrainKeepsTheLastServingSource(TestSuite& suite)
     fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
     fixture.clearQueues();
     const int64_t bound = Brain::replacementDrainHardEndMs + 1;
-    source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - bound;
+    source.replacementTCPUnconfirmedSinceMs = Time::msSinceBoot() - bound;
     source.replacementTCPRouterRenewals.insert_or_assign(fixture.router.fragment,
         ContainerView::ReplacementTCPRouterRenewal{fixture.router.neuron.ioGeneration, Time::msSinceBoot() - 1});
     brain.spinApplicationProgressMessages.clear();
@@ -1230,7 +1279,7 @@ static void testReplacementDrainKeepsTheLastServingSource(TestSuite& suite)
     source.replacementTCPRouterRenewals[fixture.router.fragment].atMs = Time::msSinceBoot() - Brain::replacementTCPRouterWithdrawalTimeoutMs - 1;
     brain.driveReplacementTCPRetirement(&source);
     const size_t early = brain.renewedNeuronControlFragments.size();
-    source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementRestoreHeldRenewalMs - 1;
+    source.replacementTCPUnconfirmedSinceMs = Time::msSinceBoot() - Brain::replacementRestoreHeldRenewalMs - 1;
     source.replacementTCPRouterRenewals[fixture.router.fragment].atMs = Time::msSinceBoot() - Brain::replacementRestoreHeldRenewalMs - 1;
     brain.driveReplacementTCPRetirement(&source);
     suite.expect(early == before && brain.renewedNeuronControlFragments.size() == before + 1,
@@ -1480,7 +1529,7 @@ static void testPlannedStopDrainsBehindOwnDeployment(TestSuite& suite)
 
 // A scale-in drain whose deployment is then removed stops the source at
 // once instead of restoring it: nothing will succeed it.
-static void testPlannedStopDrainEndsWhenDeploymentIsRemoved(TestSuite& suite)
+static void testPlannedStopDrainEndsWhenDeploymentIsRemoved(TestSuite& suite, bool handsClientsOver)
 {
   ReplacementDrainFixture fixture(IPPROTO_UDP);
   fixture.retiring.next = nullptr;
@@ -1490,7 +1539,9 @@ static void testPlannedStopDrainEndsWhenDeploymentIsRemoved(TestSuite& suite)
   fixture.member.deploymentID = fixture.source.deploymentID;
   fixture.retiring.containers.insert(&fixture.member);
   fixture.source.replacementTCPDrain = fixture.source.destructionWaiterDeploymentID = fixture.source.deploymentID;
-  fixture.brain.sendNeuronOpenSwitchboardWormholes(&fixture.source, fixture.source.wormholes);
+  if (handsClientsOver) fixture.handoverRuns();
+  else fixture.brain.sendNeuronOpenSwitchboardWormholes(&fixture.source, fixture.source.wormholes);
+  suite.expect(fixture.source.handsClientsOver == handsClientsOver, "deployment_removed_mid_drain_fixture_hands_over");
   fixture.clearQueues();
   fixture.retiring.state = DeploymentState::decommissioning;
   fixture.brain.driveReplacementTCPRetirement(&fixture.source);
@@ -1500,6 +1551,271 @@ static void testPlannedStopDrainEndsWhenDeploymentIsRemoved(TestSuite& suite)
                "deployment_removed_mid_drain_stops_the_source_without_a_restore");
   fixture.retiring.containers.erase(&fixture.member);
   fixture.successor.containers.insert(&fixture.member);
+}
+
+// Between the withdrawal and the stop a copy hands its clients over, if its
+// application takes part. One that never said so is asked once and stopped,
+// and one on an older Neuron is not even asked.
+static void testClientHandoverComesBeforeTheStop(TestSuite& suite)
+{
+  using State = ProdigyClientHandover::State;
+  for (const uint64_t version : {uint64_t(0), ProdigyClientHandoverMinimumVersion - 1})
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    if (version != 0) fixture.reportVersion(version);
+    fixture.drainConfirmed();
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    suite.expect(fixture.clientHandoverRequests().count == 0 && fixture.queued(NeuronTopic::stopDrainedReplacement),
+                 "client_handover_is_never_asked_of_an_older_neuron");
+  }
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    fixture.reportVersion(ProdigyClientHandoverMinimumVersion);
+    fixture.brain.sendNeuronOpenSwitchboardWormholes(&fixture.source, fixture.source.wormholes);
+    fixture.receipt(fixture.owner, SwitchboardWormholeOperationStatus::applied);
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    suite.expect(fixture.clientHandoverRequests().count == 0, "client_handover_waits_until_every_router_withdrew_the_source");
+    fixture.receipt(fixture.router, SwitchboardWormholeOperationStatus::applied);
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    const auto question = fixture.clientHandoverRequests();
+    suite.expect(question.count == 1 && question.perSecond != 0 && question.limitMs == 0 &&
+                     !fixture.queued(NeuronTopic::stopDrainedReplacement),
+                 "client_handover_first_asks_whether_the_copy_takes_part");
+    fixture.answerClientHandover(State::unsupported, 0);
+    suite.expect(fixture.clientHandoverRequests().count == 0 && fixture.queued(NeuronTopic::stopDrainedReplacement) &&
+                     !fixture.source.handsClientsOver,
+                 "copy_that_takes_no_part_stops_after_one_round_trip");
+  }
+  for (const State ending : {State::done, State::expired, State::unsupported})
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    ContainerView& source = fixture.source;
+    fixture.reportVersion(ProdigyClientHandoverMinimumVersion);
+    fixture.drainConfirmed();
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    fixture.answerClientHandover(State::running, ProdigyClientHandover::uncounted);
+    auto request = fixture.clientHandoverRequests();
+    suite.expect(request.count == 1 && request.perSecond == ProdigyClientHandover::perSecond &&
+                     request.limitMs == ProdigyClientHandover::limitMs && source.handsClientsOver &&
+                     !fixture.queued(NeuronTopic::stopDrainedReplacement),
+                 "client_handover_begins_with_a_pace_and_a_limit");
+    fixture.answerClientHandover(State::running, 40);
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    suite.expect(source.clientHandover.remaining == 40 && fixture.clientHandoverRequests().count == 0 &&
+                     !fixture.queued(NeuronTopic::stopDrainedReplacement),
+                 "client_handover_holds_the_stop_while_clients_are_left");
+    source.clientHandover.askedAtMs -= Brain::clientHandoverAskIntervalMs;
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    request = fixture.clientHandoverRequests();
+    suite.expect(request.count == 1 && request.limitMs == ProdigyClientHandover::limitMs, "client_handover_is_asked_for_again");
+    fixture.answerClientHandover(ending, ending == State::expired ? 3 : 0);
+    suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+                 "client_handover_that_ended_is_followed_by_the_stop");
+    fixture.deliverStopReceipt();
+    suite.expect(fixture.sourceDestroyed(), "client_handover_ends_with_the_exit_of_the_copy");
+  }
+  // A connected Neuron that never ends the handover does not hold the copy.
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  fixture.handoverRuns();
+  const int64_t limit = int64_t(ProdigyClientHandover::limitMs) + Brain::clientHandoverAnswerLimitMs;
+  fixture.source.clientHandover.phaseSinceMs = Time::msSinceBoot() - limit + 5'000;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  const bool early = fixture.queued(NeuronTopic::stopDrainedReplacement);
+  fixture.source.clientHandover.phaseSinceMs = Time::msSinceBoot() - limit;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(!early && fixture.queued(NeuronTopic::stopDrainedReplacement), "client_handover_that_never_ends_is_bounded");
+}
+
+// A handover takes minutes, in which streams come and go. Neither a router
+// that reconnects nor the source's own Neuron that does ends it, and neither
+// does a successor whose Neuron is away for some seconds.
+static void testClientHandoverOutlivesLostStreams(TestSuite& suite)
+{
+  using State = ProdigyClientHandover::State;
+  const int64_t longAgo = Brain::replacementDrainHardEndMs + 1;
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    ContainerView& source = fixture.source;
+    fixture.handoverRuns();
+    suite.expect(source.replacementTCPUnconfirmedSinceMs == 0, "drain_bound_ends_with_the_last_confirmation");
+    fixture.router.neuron.ioGeneration += 1;
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    suite.expect(source.replacementTCPUnconfirmedSinceMs != 0 && !fixture.queued(NeuronTopic::stopDrainedReplacement) &&
+                     !fixture.queued(NeuronTopic::killContainer),
+                 "router_that_reconnects_gets_the_whole_bound_again");
+    fixture.confirmEveryRouter();
+    fixture.answerClientHandover(State::done, 0);
+    suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement), "handover_ends_after_a_router_came_back");
+  }
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    ContainerView& source = fixture.source;
+    fixture.handoverRuns();
+    fixture.owner.neuron.connected = false;
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    source.replacementTCPUnconfirmedSinceMs = Time::msSinceBoot() - longAgo;
+    source.replacementSuccessorMissingSinceMs = 0;
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    suite.expect(!fixture.sourceDestroyed() && fixture.brain.pendingReplacementTCPRetirements.contains(source.uuid) &&
+                     !fixture.queued(NeuronTopic::killContainer) && !source.replacementRestoring,
+                 "source_whose_neuron_is_away_is_not_stopped");
+    // The successor is on the same machine, so both are back together.
+    fixture.owner.neuron.connected = true;
+    fixture.owner.neuron.ioGeneration += 1;
+    fixture.confirmEveryRouter();
+    fixture.clearQueues();
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    suite.expect(fixture.clientHandoverRequests().count == 0 && !fixture.queued(NeuronTopic::stopDrainedReplacement),
+                 "handover_waits_for_the_version_of_a_new_stream");
+    fixture.reportVersion(ProdigyClientHandoverMinimumVersion);
+    fixture.brain.driveReplacementTCPRetirement(&source);
+    suite.expect(fixture.clientHandoverRequests().count == 1 &&
+                     fixture.clientHandoverRequests().limitMs == ProdigyClientHandover::limitMs &&
+                     !fixture.queued(NeuronTopic::stopDrainedReplacement),
+                 "handover_goes_on_on_the_new_stream");
+  }
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  ContainerView& source = fixture.source;
+  fixture.handoverRuns();
+  fixture.member.state = ContainerState::crashedRestarting;
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  suite.expect(!source.replacementRestoring && !fixture.queued(NeuronTopic::stopDrainedReplacement),
+               "successor_that_is_away_for_a_moment_ends_no_handover");
+  fixture.member.state = ContainerState::healthy;
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  suite.expect(source.replacementSuccessorMissingSinceMs == 0, "successor_that_returns_starts_the_tolerance_anew");
+  fixture.member.state = ContainerState::crashedRestarting;
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  source.replacementSuccessorMissingSinceMs -= Brain::replacementSuccessorLossToleranceMs;
+  fixture.clearQueues();
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+  const auto cancel = fixture.clientHandoverRequests();
+  suite.expect(source.replacementRestoring && fixture.lastPublication(fixture.router, action) &&
+                   action == SwitchboardWormholeRetirement::restore && cancel.count == 1 && cancel.perSecond == 0 && cancel.limitMs == 0 &&
+                   !fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+               "successor_that_stays_away_restores_the_source_and_cancels_its_handover");
+  fixture.answerClientHandover(State::done, 0);
+  suite.expect(!fixture.queued(NeuronTopic::stopDrainedReplacement), "late_answer_stops_no_restored_source");
+}
+
+// The Neuron keeps the clock and the count, so a new master only asks how the
+// handover stands. It never stops a source because it does not know yet.
+static void testClientHandoverSurvivesTakeover(TestSuite& suite)
+{
+  using State = ProdigyClientHandover::State;
+  const auto takeOver = [](ReplacementDrainFixture& fixture) {
+    BrainReplicatedContainerRuntimeState state = {};
+    state.plan.uuid = fixture.source.uuid;
+    state.plan.config = fixture.retiring.plan.config;
+    state.plan.fragment = fixture.source.fragment;
+    state.plan.wormholes = fixture.source.wormholes;
+    state.machineUUID = fixture.owner.uuid;
+    state.wormholeRuntimeDesired = fixture.source.wormholeRuntimeDesired;
+    state.wormholeRuntimeRevision = fixture.source.wormholeRuntimeRevision;
+    fixture.brain.pendingReplacementTCPRetirements.clear();
+    fixture.clearQueues();
+    return fixture.brain.applyReplicatedContainerRuntimeStateNow(state) == Brain::ReplicatedContainerRuntimeStateApplyResult::applied &&
+           !fixture.source.handsClientsOver && fixture.source.replacementDrainInherited &&
+           fixture.source.clientHandover.phase == ContainerView::ClientHandover::Phase::unknown;
+  };
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    fixture.handoverRuns();
+    suite.expect(takeOver(fixture), "takeover_forgets_how_the_handover_stood");
+    // The new master meets the source's Neuron before the successor's.
+    fixture.member.state = ContainerState::crashedRestarting;
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    suite.expect(!fixture.source.replacementRestoring && fixture.clientHandoverRequests().count == 1 &&
+                     fixture.clientHandoverRequests().limitMs == 0,
+                 "takeover_asks_how_the_handover_stands_before_it_restores_the_source");
+    fixture.answerClientHandover(State::running, 12);
+    suite.expect(!fixture.source.replacementRestoring && fixture.source.handsClientsOver, "takeover_waits_for_the_successor_of_a_handover");
+    fixture.member.state = ContainerState::healthy;
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    fixture.confirmEveryRouter();
+    fixture.clearQueues();
+    fixture.source.clientHandover.askedAtMs = 0;
+    fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+    suite.expect(fixture.clientHandoverRequests().count == 1 &&
+                     fixture.clientHandoverRequests().limitMs == ProdigyClientHandover::limitMs &&
+                     !fixture.queued(NeuronTopic::stopDrainedReplacement),
+                 "takeover_keeps_a_running_handover");
+    fixture.answerClientHandover(State::expired, 2);
+    suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement), "takeover_mid_handover_ends_with_the_stop");
+  }
+  // One that takes no part is restored at once, as without handovers.
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  fixture.reportVersion(ProdigyClientHandoverMinimumVersion);
+  fixture.drainConfirmed();
+  (void)takeOver(fixture);
+  fixture.member.state = ContainerState::crashedRestarting;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  const bool asked = !fixture.source.replacementRestoring;
+  fixture.answerClientHandover(State::unsupported, 0);
+  suite.expect(asked && fixture.source.replacementRestoring, "takeover_restores_a_source_that_hands_nothing_over");
+}
+
+// A copy sends its clients to all that stay, and these shall not get more
+// than they can welcome from all copies that leave.
+static void testClientHandoverPace(TestSuite& suite)
+{
+  suite.expect(Brain::clientHandoverPace(1, 1) == 200 && Brain::clientHandoverPace(3, 2) == 300 &&
+                   Brain::clientHandoverPace(30, 1) == ProdigyClientHandover::maximumPerSecond &&
+                   Brain::clientHandoverPace(1, 8) == 50 && Brain::clientHandoverPace(0, 0) == 50,
+               "client_handover_pace_follows_the_copies_that_receive");
+  using State = ProdigyClientHandover::State;
+  using Phase = ContainerView::ClientHandover::Phase;
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  // One more copy leaves, and only one receives.
+  ContainerView second = {};
+  second.uuid = uint128_t(0x5B23);
+  second.machine = &fixture.owner;
+  second.fragment = 11;
+  second.deploymentID = fixture.source.deploymentID;
+  second.state = ContainerState::aboutToDestroy;
+  second.replacementTCPDrain = fixture.source.replacementTCPDrain;
+  second.clientHandover.phase = Phase::runs;
+  fixture.brain.containers.insert_or_assign(second.uuid, &second);
+  fixture.brain.pendingReplacementTCPRetirements.insert(second.uuid);
+  fixture.handoverRuns();
+  const bool waited = fixture.source.clientHandover.phase == Phase::waits;
+  fixture.source.clientHandover.askedAtMs -= Brain::clientHandoverAskIntervalMs;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(waited && fixture.clientHandoverRequests().count == 1 && fixture.clientHandoverRequests().limitMs == 0 &&
+                   !fixture.queued(NeuronTopic::stopDrainedReplacement),
+               "no_more_copies_hand_over_than_can_receive");
+  // It may still find that nobody is connected to it.
+  fixture.clearQueues();
+  second.clientHandover.phase = Phase::ended;
+  fixture.brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.expect(fixture.source.clientHandover.phase == Phase::runs &&
+                   fixture.clientHandoverRequests().limitMs == ProdigyClientHandover::limitMs,
+               "the_next_copy_hands_over_once_one_has_ended");
+  fixture.answerClientHandover(State::done, 0);
+  suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement), "the_next_copy_stops_after_its_handover");
+  fixture.brain.pendingReplacementTCPRetirements.erase(second.uuid);
+  fixture.brain.containers.erase(second.uuid);
+}
+
+// A router that starts anew gets the draining source with the others, marked
+// so that no new flow reaches it. One of an older version cannot open it so.
+static void testReplayBringsADrainingSourceBack(TestSuite& suite)
+{
+  for (const uint64_t version : {ProdigyClientHandoverMinimumVersion - 1, ProdigyClientHandoverMinimumVersion})
+  {
+    ReplacementDrainFixture fixture(IPPROTO_UDP);
+    fixture.reportVersion(version);
+    fixture.drainConfirmed();
+    ApplicationDeployment::planRetirement(&fixture.source);
+    fixture.brain.sendNeuronSwitchboardStateSync(&fixture.router);
+    SwitchboardWormholeRetirement action = SwitchboardWormholeRetirement::none;
+    const bool published = fixture.lastPublication(fixture.router, action);
+    if (version < ProdigyClientHandoverMinimumVersion)
+      suite.expect(!published, "replay_leaves_a_draining_source_out_for_an_older_neuron");
+    else
+      suite.expect(published && action == SwitchboardWormholeRetirement::drain, "replay_brings_a_draining_source_back_with_its_marker");
+  }
 }
 
 static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
@@ -1597,7 +1913,7 @@ static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
   // The owner withdrew; the live router rejected the withdrawal on its
   // current stream, which leaves its earlier, admitting state in place.
   source.replacementTCPRouterAcks.insert_or_assign(owner.fragment, owner.neuron.ioGeneration);
-  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - 1'000;
+  source.replacementTCPUnconfirmedSinceMs = Time::msSinceBoot() - 1'000;
   deliverReceipt(SwitchboardWormholeOperationStatus::rejected);
   suite.expect(!source.replacementTCPRouterAcks.contains(router.fragment) &&
                    source.wormholeRuntimeFailedMachines.contains(router.fragment),
@@ -1607,7 +1923,7 @@ static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
                "drain_holds_source_while_a_live_router_has_not_withdrawn");
 
   // At the bound Brain renews that router's control stream, once per stream.
-  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementTCPRouterWithdrawalTimeoutMs - 1;
+  source.replacementTCPUnconfirmedSinceMs = Time::msSinceBoot() - Brain::replacementTCPRouterWithdrawalTimeoutMs - 1;
   brain.driveReplacementTCPRetirement(&source);
   brain.driveReplacementTCPRetirement(&source);
   suite.expect(brain.renewedNeuronControlFragments.size() == 1 &&
@@ -1632,7 +1948,7 @@ static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
   resetStop();
   source.replacementTCPRouterAcks.erase(router.fragment);
   router.neuron.connected = false;
-  source.replacementTCPDrainStartedAtMs =
+  source.replacementTCPUnconfirmedSinceMs =
       Time::msSinceBoot() - (Brain::replacementTCPRouterWithdrawalTimeoutMs + Brain::replacementDrainHardEndMs) / 2;
   brain.driveReplacementTCPRetirement(&source);
   suite.expect(!replacementTCPStopQueuedForTest(owner, source.uuid) && brain.renewedNeuronControlFragments.size() == 1,
@@ -1646,7 +1962,7 @@ static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
   resetStop();
   router.state = MachineState::healthy;
   brain.spinApplicationProgressMessages.clear();
-  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
+  source.replacementTCPUnconfirmedSinceMs = Time::msSinceBoot() - Brain::replacementDrainHardEndMs - 1;
   brain.driveReplacementTCPRetirement(&source);
   String routerName = {};
   routerName.snprintf<" {itoa}"_ctv>(uint64_t(router.fragment));

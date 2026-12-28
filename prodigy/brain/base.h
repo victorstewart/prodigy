@@ -965,6 +965,7 @@ public:
   void notePairingHandoverAnswer(const Machine *machine, uint128_t subscriber, uint128_t retiring, bool confirmed, int64_t nowMs);
   // A subscriber is told of a pairing once the advertiser can send to it.
   static bool confirmsPairingForwarding(const Machine *machine);
+  static bool neuronHandsClientsOver(const Machine *machine);
   void askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress);
   void retryLaunchesAwaitingForwarding(uint64_t deploymentID);
   void notePairingForwarding(const Machine *machine, uint128_t advertiser, uint128_t subscriberAddress);
@@ -2410,6 +2411,8 @@ public:
   static bool acceptsStatefulCopies(const Machine *machine);
   static uint8_t keptSwitchboardRoutes(const ContainerView *container, const Machine *machine);
   bool appendNeuronSwitchboardReplay(Machine *machine, bool begin);
+  // The current shares of new connections, if this master has any.
+  virtual void appendNeuronIngressWeights(Machine *) {}
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

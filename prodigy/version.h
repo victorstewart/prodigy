@@ -23,6 +23,8 @@
 // Version 80 lets a Neuron keep its public routing while a new control stream
 // replays it, and keeps an index of the stateful storage that no container owns
 // any more, which it deletes only when the master names the copy.
+// Version 81 lets a Neuron scale the ring weights of the copies behind a public
+// port, and ask a container to hand its clients over before it stops.
 // Version 82 understands the optional machine type lists in deployment plans.
 // Version 83 reads retiring machine types in replicated authority state.
 constexpr inline uint64_t ProdigyBinaryVersion = 83;
@@ -60,6 +62,11 @@ constexpr inline uint64_t ProdigySwitchboardReplayMinimumVersion = 80;
 // An older Neuron refuses NeuronTopic::statefulCopies, and a stop that keeps
 // the storage of the container. A plain stop deletes that storage.
 constexpr inline uint64_t ProdigyStatefulCopiesMinimumVersion = 80;
+// An older Neuron refuses NeuronTopic::switchboardIngressWeights.
+constexpr inline uint64_t ProdigyIngressWeightsMinimumVersion = 81;
+// An older Neuron refuses NeuronTopic::clientHandover, and cannot open the
+// endpoints of a draining container again after its routing was reset.
+constexpr inline uint64_t ProdigyClientHandoverMinimumVersion = 81;
 constexpr inline uint64_t ProdigyMachineTypesMinimumVersion = 82;
 constexpr inline uint64_t ProdigyRetireMachineTypeMinimumVersion = 83;
 
