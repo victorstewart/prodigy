@@ -893,11 +893,21 @@ public:
 
   bool storageTelemetryInFlightForTest(void) const { return storageTelemetryInFlight != 0; }
 
-  bool queueStorageTelemetryBlockerForTest(std::atomic<bool>& entered, std::atomic<bool>& release)
+  void queueStorageTelemetryBlockerForTest(std::atomic<bool>& entered, std::atomic<bool>& release, Vector<String> mounts = {})
   {
-    return ensureStorageTelemetryIO() && storageTelemetryIO->submit(0,
-        [&entered, &release] { entered.store(true); while (!release.load()) usleep(1'000); },
-        [] {}, [](std::exception_ptr) {});
+    ensureStorageTelemetryIO().submit({}, std::move(mounts),
+        [&entered, &release](String *) {
+          entered.store(true);
+          while (!release.load()) usleep(1'000);
+          return true;
+        }, {});
+  }
+
+  using Neuron::nextStorageTelemetryRequestGeneration;
+
+  void refreshStorageTelemetryForTest()
+  {
+    ensureStorageTelemetryIO().refresh(silentStorageMounts);
   }
 
   uint32_t storageMetricMessagesForTest(uint128_t first, uint128_t second) const
@@ -1857,6 +1867,20 @@ static void testStatefulCopies(TestSuite& suite)
   (void)scan(false, named(member, deploymentID, 3), std::chrono::steady_clock::now() - ContainerManager::statefulCopyDecisionLifetime);
   suite.expect(settle() && std::filesystem::exists(imageOf(first, member)) && !std::filesystem::exists(teardownOf(member)),
                "copy_is_not_deleted_on_an_old_decision");
+  // Advance the clock during inspection, without delaying the test for ten seconds.
+  {
+    auto snapshot = ContainerManager::absentStorageOwner({member.plan.uuid, deploymentID, uint32_t(member.plan.config.storageMB)});
+    ContainerManager::StatefulCopyDeletion decision = {};
+    decision.decidedAt = std::chrono::steady_clock::now();
+    unsigned reads = 0;
+    auto now = [&] { return decision.decidedAt + ContainerManager::statefulCopyDecisionLifetime * reads++; };
+    String failure = {};
+    suite.expect(!ContainerManager::teardownUnprovenStorageNow(snapshot.get(), &decision, &failure, now) &&
+                     failure.equal("the decision to delete it is too old"_ctv) && !std::filesystem::exists(teardownOf(member)) &&
+                     std::filesystem::exists(imageOf(first, member)) && std::filesystem::exists(imageOf(second, member)) &&
+                     std::filesystem::exists(rootOf(member)),
+                 "decision_expires_during_storage_inspection");
+  }
   suite.expect(remove(member, deploymentID, 3) && settle() && !std::filesystem::exists(imageOf(first, member)) && !std::filesystem::exists(imageOf(second, member)) &&
                    !std::filesystem::exists(rootOf(member)) && !std::filesystem::exists(teardownOf(member)),
                "named_copy_is_deleted");
@@ -1886,12 +1910,29 @@ static void testStatefulCopies(TestSuite& suite)
   copies = list();
   suite.expect(copies.copies.size() == 1 && copies.copies[0].paths.size() == 2, "copy_with_a_disk_away_is_listed");
   (void)remove(neighbour, deploymentID, 3);
-  suite.expect(settle() && std::filesystem::exists(imageOf(first, neighbour)), "copy_with_a_disk_away_is_not_deleted");
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, neighbour)) && !std::filesystem::exists(teardownOf(neighbour)),
+               "copy_with_a_disk_away_is_not_deleted");
   std::filesystem::rename(base / "away", second);
   (void)list();
-  suite.expect(settle() && !std::filesystem::exists(imageOf(first, neighbour)) && !std::filesystem::exists(imageOf(second, neighbour)) &&
-                   list().copies.empty(),
-               "copy_is_deleted_once_its_disk_is_back");
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, neighbour)) && std::filesystem::exists(imageOf(second, neighbour)),
+               "returning_disk_requires_a_new_decision");
+  suite.expect(remove(neighbour, deploymentID, 3) && settle() && !std::filesystem::exists(imageOf(first, neighbour)) &&
+                   !std::filesystem::exists(imageOf(second, neighbour)) && list().copies.empty(),
+               "copy_is_deleted_on_a_new_decision_once_its_disk_is_back");
+
+  // A durable teardown resumes as soon as both disks answer.
+  Container committed = {};
+  launch(committed, 0xc011a2ff, 3);
+  ContainerManager::recordStorageTeardown(&committed);
+  std::filesystem::rename(second, base / "away");
+  (void)list();
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, committed)) && std::filesystem::exists(teardownOf(committed)),
+               "committed_teardown_waits_for_the_missing_disk");
+  std::filesystem::rename(base / "away", second);
+  (void)list();
+  suite.expect(settle() && !std::filesystem::exists(imageOf(first, committed)) && !std::filesystem::exists(imageOf(second, committed)) &&
+                   !std::filesystem::exists(teardownOf(committed)) && list().copies.empty(),
+               "committed_teardown_resumes_once_its_disk_is_back");
 
   // A stop that keeps the storage, and one that does not.
   for (const bool keep : {true, false})
@@ -2270,6 +2311,58 @@ public:
     completed = true;
   }
 };
+
+static void testDefragSkipsBlockedStorageOwners(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  neuron.lcoreCount = nReservedCores + 5;
+  std::memset(neuron.lcores, 0, sizeof(neuron.lcores));
+  Container first = {}, second = {}, requester = {};
+  requester.plan.config.nLogicalCores = 2;
+  uint16_t core = nReservedCores + 1;
+  for (Container *owner : {&first, &second})
+  {
+    owner->plan.uuid = 0xdef0 + core;
+    owner->plan.config.nLogicalCores = 1;
+    owner->lcores[0] = core;
+    owner->isolatedCoresHeld = true;
+    neuron.lcores[core] = 1;
+    neuron.containers.insert_or_assign(owner->plan.uuid, owner);
+    core += 2;
+  }
+  ContainerManager::StorageTurn low(&first), high(&second);
+  suite.expect(ContainerManager::tryAcquireStorageTurn(low) && ContainerManager::tryAcquireStorageTurn(high),
+               "defrag_test_holds_both_storage_turns");
+  IsolatedCoreRequest request = {};
+  request.start(&requester);
+  suite.expect(!request.completed && first.storageTurnWaiters.size() == 1 && second.storageTurnWaiters.empty(),
+               "defrag_waits_for_the_first_owner");
+  ContainerManager::markStorageBlocked(first.plan.uuid);
+  suite.expect(!request.completed && low.alive() && second.storageTurnWaiters.size() == 1,
+               "defrag_passes_an_owner_that_became_blocked_while_waiting");
+  ContainerManager::markStorageBlocked(second.plan.uuid);
+  suite.expect(request.completed && !request.result && low.alive() && high.alive(),
+               "defrag_finishes_without_taking_a_blocked_owners_turn");
+  ContainerManager::markStorageBlocked(first.plan.uuid);
+  ContainerManager::unmarkStorageBlocked(first.plan.uuid);
+  IsolatedCoreRequest next = {};
+  next.start(&requester);
+  suite.expect(next.completed && !next.result, "defrag_skips_owners_until_their_last_blocked_step_finishes");
+  ContainerManager::unmarkStorageBlocked(first.plan.uuid);
+  ContainerManager::unmarkStorageBlocked(second.plan.uuid);
+  IsolatedCoreRequest resumed = {};
+  resumed.start(&requester);
+  suite.expect(!resumed.completed, "defrag_waits_for_an_owner_again_after_recovery");
+  ContainerManager::releaseIsolatedCores(&first);
+  low.release();
+  high.release();
+  suite.expect(resumed.completed && resumed.result && !first.storageTurnHeld && !second.storageTurnHeld,
+               "defrag_rechecks_the_table_and_releases_interrupted_waits");
+  neuron.containers.clear();
+  thisNeuron = savedNeuron;
+}
 
 // The Brain places a launch on the cores of a container it has only just told
 // to stop. The launch waits for that process instead of failing, but never
@@ -2888,7 +2981,8 @@ static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
   ring.timedOut = false;
   neuron.clearBrainBufferForStorageTelemetryTest();
   std::atomic<bool> entered {false}, release {false};
-  suite.expect(neuron.queueStorageTelemetryBlockerForTest(entered, release) && waitForArtifactWorker(entered),
+  neuron.queueStorageTelemetryBlockerForTest(entered, release);
+  suite.expect(waitForArtifactWorker(entered),
                "storage_telemetry_test_blocks_only_telemetry_worker");
   neuron.sampleStorageTelemetryForTest(nowNs + cadenceNs);
   neuron.advanceBrainGenerationForReplyTest();
@@ -2915,8 +3009,8 @@ static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
   const std::filesystem::path replacementPath = std::filesystem::path(store.root.c_str()) / "storage-replacement";
   std::filesystem::create_directories(replacementPath);
   std::ofstream(replacementPath / "payload") << "replacement";
-  suite.expect(neuron.queueStorageTelemetryBlockerForTest(replacementEntered, replacementRelease) &&
-                   waitForArtifactWorker(replacementEntered),
+  neuron.queueStorageTelemetryBlockerForTest(replacementEntered, replacementRelease);
+  suite.expect(waitForArtifactWorker(replacementEntered),
                "storage_telemetry_test_blocks_replaced_volume_completion");
   neuron.sampleStorageTelemetryForTest(nowNs + 4 * cadenceNs);
   first.storagePayloadPath.assign(replacementPath.c_str());
@@ -2924,6 +3018,31 @@ static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
   runRingUntil(ring, [&] { return !neuron.storageTelemetryInFlightForTest(); });
   suite.expect(!ring.timedOut && neuron.storageMetricMessagesForTest(first.plan.uuid, second.plan.uuid) == 0,
                "storage_telemetry_rejects_replaced_volume_completion");
+
+  ring.timedOut = false;
+  neuron.clearBrainBufferForStorageTelemetryTest();
+  first.storageLoopDevices.emplace_back().mountPath.assign("disk-a"_ctv);
+  second.storageLoopDevices.emplace_back().mountPath.assign("disk-b"_ctv);
+  std::atomic<bool> stalled {false}, recovered {false};
+  neuron.queueStorageTelemetryBlockerForTest(stalled, recovered, {"disk-a"_ctv});
+  suite.expect(waitForArtifactWorker(stalled),
+               "storage_telemetry_stalls_one_mount");
+  neuron.sampleStorageTelemetryForTest(nowNs + 5 * cadenceNs);
+  neuron.trackContainerForStorageTelemetryTest(&second);
+  neuron.silentStorageMounts.push_back("disk-a"_ctv);
+  neuron.refreshStorageTelemetryForTest();
+  runRingUntil(ring, [&] { return !neuron.storageTelemetryInFlightForTest(); });
+  suite.expect(!ring.timedOut && neuron.storageMetricMessagesForTest(second.plan.uuid, second.plan.uuid) == 1 &&
+                   !neuron.storageMetricMessagesForTest(first.plan.uuid, first.plan.uuid),
+               "storage_telemetry_skips_silent_mount_and_samples_another_before_recovery");
+  neuron.untrackContainerForStorageTelemetryTest(second.plan.uuid);
+  const auto generation = neuron.nextStorageTelemetryRequestGeneration;
+  neuron.sampleStorageTelemetryForTest(nowNs + 6 * cadenceNs);
+  suite.expect(generation == neuron.nextStorageTelemetryRequestGeneration,
+               "storage_telemetry_never_submits_another_walk_on_a_silent_mount");
+  recovered.store(true);
+  neuron.silentStorageMounts.clear();
+  neuron.refreshStorageTelemetryForTest();
 
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
@@ -3858,6 +3977,50 @@ public:
   }
 };
 
+static void testInPlaceImageTurnOnSilentMount(TestSuite& suite)
+{
+  ScopedArtifactStore store;
+  ArtifactRing ring;
+  TestNeuron neuron = {};
+  auto *saved = thisNeuron;
+  thisNeuron = &neuron;
+  if (suite.require(neuron.startForArtifactTest(store.root), "inplace_storage_image_worker"))
+  {
+    auto *io = neuron.containerArtifactIO();
+    ProdigyArtifactIO::ImageLease first, second;
+    io->whenImageTurnAvailable([&](auto lease) { first = std::move(lease); });
+    io->whenImageTurnAvailable([&](auto lease) { second = std::move(lease); });
+    suite.expect(first && !second, "inplace_staging_holds_the_image_turn");
+    StorageGate gate;
+    StorageStepTask one, two;
+    String reason;
+    one.start([&] {
+      return ContainerManager::runDataStep({1}, {"/a"_ctv}, [&](String *why) { return gate.wait(why); },
+                                            &reason, false, ContainerManager::releaseImageWhenBlocked(first));
+    });
+    runRingUntil(ring, [&] { return gate.entered.load(); });
+    neuron.storageSteps.refresh({"/a"_ctv});
+    runRingUntil(ring, [&] { return bool(second); });
+    suite.expect(second && !first && !one.completed && ContainerManager::blockedStorageSteps.contains(1),
+                 "inplace_second_update_takes_image_while_first_waits_for_disk");
+    two.start([&] {
+      return ContainerManager::runDataStep({2}, {"/b"_ctv}, [](String *) { return true; },
+                                            &reason, false, ContainerManager::releaseImageWhenBlocked(second));
+    });
+    runRingUntil(ring, [&] { return two.completed; });
+    suite.expect(two.result && second && !one.completed, "second_update_finishes_storage_before_first_disk_returns");
+    second.reset();
+    gate.release = true;
+    neuron.storageSteps.refresh({});
+    runRingUntil(ring, [&] { return one.completed && neuron.storageSteps.quiesceForExec(); });
+    suite.expect(one.result && !ContainerManager::blockedStorageSteps.contains(1), "inplace_owner_unmarked_on_recovery");
+  }
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(!ring.timedOut, "inplace_image_queue_drained");
+  thisNeuron = saved;
+}
+
 static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
 {
   const char *sizes = std::getenv("PRODIGY_TEST_STORAGE_STALL_MB");
@@ -4752,6 +4915,7 @@ int main()
   {
     TestSuite suite = {};
     testStorageSteps(suite);
+    testInPlaceImageTurnOnSilentMount(suite);
     std::printf("STORAGE_STEPS passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -4763,6 +4927,7 @@ int main()
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "container-start-ring") == 0)
   {
     TestSuite suite = {};
+    testDefragSkipsBlockedStorageOwners(suite);
     testStartupHandshakeWaitsOnTheRing(suite);
     testFailedStartChildIsReapedOnTheRing(suite);
     testDeletedContainerStartClosesItsDescriptors(suite);
@@ -4840,6 +5005,7 @@ int main()
   testBoundedStorageCommands(suite);
   testFramesDeferredBehindRestart(suite);
   testLaunchWaitsForStoppingContainersCores(suite);
+  testDefragSkipsBlockedStorageOwners(suite);
   {
     NeuronContainerBootstrap bootstrap = {};
     auto& plan = bootstrap.plan;
@@ -4902,6 +5068,7 @@ int main()
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testStorageSteps(suite);
+  testInPlaceImageTurnOnSilentMount(suite);
   testAdoptedStorageDestroyedBeforeInventory(suite);
   testStorageMountDiscovery(suite);
   testStatefulCopies(suite);

@@ -335,7 +335,8 @@ protected:
   // Storage accounting walks a container filesystem and can take arbitrarily
   // longer than a metric cadence.  Keep it off both the Ring and the artifact
   // worker: deploy/download progress must not sit behind telemetry.
-  std::unique_ptr<ProdigyArtifactIO> storageTelemetryIO;
+  // Its queue also lets grants progress during a long directory walk.
+  std::unique_ptr<ProdigyStorageSteps> storageTelemetryIO;
   // Receipt-driven operations may complete after their control stream was
   // replaced.  The callback must not touch a destroyed Neuron.
   std::shared_ptr<uint8_t> asyncOperationLifetime = std::make_shared<uint8_t>(0);
@@ -1224,6 +1225,7 @@ protected:
   int64_t storageFailureReportedMs = 0;
   uint64_t storageFailureReportedOn = 0;
 
+  struct StorageMetricScan;
   struct ContainerMetricSampleState {
 
     uint64_t lastSampleNs = 0;
@@ -1231,6 +1233,8 @@ protected:
     uint64_t lastCpuWaitUs = 0;
     uint64_t lastStorageRequestNs = 0;
     uint64_t storageRequestGeneration = 0;
+    // A mount can answer again before its abandoned walk returns.
+    std::weak_ptr<StorageMetricScan> storageScan;
     bool hasLastCpuUsage = false;
     bool hasLastCpuWait = false;
     // The background child (see prodigyBackgroundChildAdmitsMemorySample).
@@ -3559,6 +3563,7 @@ protected:
       ++it;
     }
     storageSteps.refresh(silentStorageMounts);
+    if (storageTelemetryIO) storageTelemetryIO->refresh(silentStorageMounts);
     if (!storageChecksPaused) startStorageCheckWorker();
     reportStorageFailure(nowMs);
     if (storageCheckWake == nullptr && Ring::getRingFD() > 0)
@@ -4815,7 +4820,6 @@ protected:
     uint64_t storageTurnGeneration = 0;
     String path = {};
     uint64_t usageBytes = 0;
-    bool collected = false;
   };
 
   void completeStorageMetricScan(uint128_t containerUUID, uint64_t requestGeneration,
@@ -4829,6 +4833,8 @@ protected:
       const uint64_t nowNs = monotonicNowNs();
       if (nowNs > 0) queueDueStorageMetricScan(nowNs);
     };
+    // A set-aside walk still owns its result. Never read it on abandonment.
+    if (!scan) { scheduleNext(); return; }
     const auto found = containers.find(containerUUID);
     if (found == containers.end()) { scheduleNext(); return; }
     ContainerMetricSampleState *state = nullptr;
@@ -4839,7 +4845,7 @@ protected:
     if (state == nullptr || state->storageRequestGeneration != requestGeneration ||
         brain != requestStream || requestStream == nullptr || requestStream->ioGeneration != streamGeneration ||
         !streamIsActive(requestStream) || (activeMetricsMask(found->second) &
-        ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 || !scan->collected ||
+        ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 ||
         scan->owner.lock() != found->second->storageLifetime ||
         scan->storageTurnGeneration != found->second->storageTurnGeneration ||
         found->second->plan.config.deploymentID() != deploymentID || storageLimitBytes == 0 ||
@@ -4863,11 +4869,14 @@ protected:
     scheduleNext();
   }
 
-  bool ensureStorageTelemetryIO(void)
+  ProdigyStorageSteps& ensureStorageTelemetryIO(void)
   {
-    if (storageTelemetryIO != nullptr) return true;
-    storageTelemetryIO = ProdigyArtifactIO::startOwned();
-    return storageTelemetryIO != nullptr;
+    if (!storageTelemetryIO)
+    {
+      storageTelemetryIO = std::make_unique<ProdigyStorageSteps>();
+      storageTelemetryIO->refresh(silentStorageMounts);
+    }
+    return *storageTelemetryIO;
   }
 
   void queueDueStorageMetricScan(uint64_t sampleTimeNs)
@@ -4880,7 +4889,10 @@ protected:
       if (container == nullptr || (activeMetricsMask(container) &
           ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 ||
           container->plan.config.storageMB == 0 || !prodigyStoragePayloadPublished(*container)) return false;
+      for (const auto& device : container->storageLoopDevices)
+        if (storageMountSilent(device.mountPath)) return false;
       ContainerMetricSampleState& state = metricSampleStateByContainer[uuid];
+      if (!state.storageScan.expired()) return false;
       const uint64_t cadenceNs = uint64_t(normalizedMetricsCadenceMs(container)) * 1'000'000ULL;
       return state.storageRequestGeneration == 0 ||
           (sampleTimeNs > state.lastStorageRequestNs && sampleTimeNs - state.lastStorageRequestNs >= cadenceNs);
@@ -4910,7 +4922,6 @@ protected:
     if (containerStoragePayloadPath(selected, storagePath) == false) return;
     const uint64_t storageLimitBytes = uint64_t(selected->plan.config.storageMB) * 1024ULL * 1024ULL;
     if (storageLimitBytes == 0) return;
-    if (ensureStorageTelemetryIO() == false) return;
     ContainerMetricSampleState& state = metricSampleStateByContainer[selectedUUID];
     const uint64_t requestGeneration = ++nextStorageTelemetryRequestGeneration;
     const uint64_t deploymentID = selected->plan.config.deploymentID();
@@ -4921,23 +4932,23 @@ protected:
     scan->owner = selected->storageLifetime;
     scan->storageTurnGeneration = selected->storageTurnGeneration;
     scan->path = std::move(storagePath);
-    if (!storageTelemetryIO->submit(0,
-          [scan, stop = &stopStorageTelemetry] { scan->collected = approximateDirectoryUsageBytes(scan->path, scan->usageBytes, stop); },
-          [this, lifetime, selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan] {
-            if (lifetime.expired()) return;
-            completeStorageMetricScan(selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan);
-          },
-          [this, lifetime, selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan](std::exception_ptr) {
-            scan->collected = false;
-            if (lifetime.expired()) return;
-            completeStorageMetricScan(selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan);
-          })) return;
-
+    // Publish before submit, which can synchronously refuse a scan.
+    state.storageScan = scan;
     state.lastStorageRequestNs = sampleTimeNs;
     state.storageRequestGeneration = requestGeneration;
     storageTelemetryCursor = selectedUUID;
     storageTelemetryCursorSet = true;
     storageTelemetryInFlight = true;
+    ensureStorageTelemetryIO().submit({selectedUUID}, ContainerManager::knownStorageMounts(selected),
+        [scan, stop = &stopStorageTelemetry](String *) {
+          return approximateDirectoryUsageBytes(scan->path, scan->usageBytes, stop);
+        },
+        [this, lifetime, selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan]
+        (bool ok, int, String) {
+          if (lifetime.expired()) return;
+          completeStorageMetricScan(selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes,
+                                    ok ? scan : nullptr);
+        }, true);
   }
 
   void returnStrayContainerThreads(void)

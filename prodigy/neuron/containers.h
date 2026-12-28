@@ -10953,7 +10953,7 @@ public:
   // mounted Btrfs members and their actual backing inodes, never path guesses.
   static bool verifyMountedStorage(String& root, Vector<Container::StorageLoopDevice>& devices,
                                    String *failureReport, const Vector<uint64_t> *grownSizes = nullptr,
-                                   bool retiring = false)
+                                   bool retiring = false, const std::function<bool()>& beforeRetirement = {})
   {
     auto fail = [&](const char *reason) {
       if (failureReport) failureReport->assign(reason);
@@ -11031,6 +11031,7 @@ public:
 
     // Upgrade only a fully verified legacy set at intentional teardown.
     // Pin the exact descriptors until every member has been checked.
+    if (beforeRetirement && !beforeRetirement()) return false;
     for (auto& member : legacy)
     {
       member.status.lo_flags |= LO_FLAGS_AUTOCLEAR;
@@ -11752,7 +11753,7 @@ public:
   // Select, pin and reserve against one snapshot. The live owner may be
   // retired while the worker checks the grant or waits for dirty data.
   static ProdigyHostTask<bool> reserveReplacementStorageAsync(Container *owner, ContainerPlan successor, String *failure,
-                                                              ReplacementStorage *selection = nullptr)
+                                                              ReplacementStorage *selection = nullptr, std::function<void()> blocked = {})
   {
     auto probe = std::make_unique<Container>();
     probe->name = owner->name;
@@ -11787,7 +11788,7 @@ public:
           if (selection && copy->storageUsesLoopFilesystem &&
               !pinRetainedStorage(copy->storageLoopDevices, selection->retained, stepFailure)) return false;
           return reserveReplacementStorage(copy, *target, stepFailure);
-        }, failure, successor.uuid);
+        }, failure, successor.uuid, std::move(blocked));
   }
 
   static bool resizeContainerStorage(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr,
@@ -12645,7 +12646,7 @@ public:
   // A reboot leaves a loop-backed grant as its image files and an empty mount
   // point, with no mounted filesystem left to prove. Its teardown was decided
   // before, so it deletes exactly the files that carry this member's name.
-  static bool deleteUnmountedLoopStorage(const Container *container, const Vector<String>& mountPaths)
+  static bool deleteUnmountedLoopStorage(const Container *container, const Vector<String>& mountPaths, const std::function<bool()>& beforeChange)
   {
     String expectedName = {}, root = {};
     expectedName.assignItoa(container->plan.uuid);
@@ -12663,18 +12664,22 @@ public:
           return lstat(image.c_str(), &metadata) != 0 && !storageImageGone(image);
         })) return false;
 
-    uint32_t deleted = 0;
+    Vector<String> images;
     for (const String& mountPath : mountPaths)
     {
       String backing;
       prodigyContainerStorageBackingFilePathForMount(mountPath, container->name, backing);
       struct stat metadata = {};
       if (lstat(backing.c_str(), &metadata) != 0) continue;
-      if (!S_ISREG(metadata.st_mode) || ::unlink(backing.c_str()) != 0) return false;
-      ++deleted;
+      if (!S_ISREG(metadata.st_mode)) return false;
+      images.push_back(std::move(backing));
     }
+    if (images.empty() ? !recorded : !beforeChange()) return false;
+    for (const String& image : images)
+      if (::unlink(image.c_str()) != 0) return false;
     // An attempt cut short may have deleted every image before.
-    if (recorded ? !std::all_of(stateful.images.begin(), stateful.images.end(), storageImageGone) : deleted == 0) return false;
+    if (recorded && !std::all_of(stateful.images.begin(), stateful.images.end(), storageImageGone)) return false;
+    if (images.empty() && !beforeChange()) return false;
     return ::rmdir(root.c_str()) == 0;
   }
 
@@ -12682,6 +12687,34 @@ public:
   // proved. Storage that cannot be proved stays, as after a failed adoption.
   // The record comes before the first change and the storage's own record goes
   // last, so a crash in between leaves work that the next list takes up again.
+  static bool teardownUnprovenStorageNow(Container *snapshot, const StatefulCopyDeletion *deletion, String *failure,
+                                         auto now, const Vector<String> *mounts = nullptr)
+  {
+    auto current = [&] {
+      if (!deletion || now() - deletion->decidedAt < statefulCopyDecisionLifetime) return true;
+      failure->assign("the decision to delete it is too old"_ctv);
+      return false;
+    };
+    if (!current()) return false;
+    // Even the last backing-file lookup can stall. Once the record exists,
+    // recovery must finish the deletion without asking the master again.
+    auto beforeChange = [&] {
+      if (!deletion) return true;
+      if (!current()) return false;
+      recordStorageTeardown(snapshot);
+      if (pathExists(storageTeardownRecordPath(snapshot->plan.uuid))) return true;
+      failure->assign("its teardown could not be recorded"_ctv);
+      return false;
+    };
+    if (!hydrateObservedContainerStorageBackend(snapshot, failure, mounts))
+    {
+      Vector<String> configured;
+      if (!mounts) collectConfiguredContainerStorageMountPaths(configured);
+      return deleteUnmountedLoopStorage(snapshot, mounts ? *mounts : configured, beforeChange);
+    }
+    return teardownContainerStorageNow(snapshot, beforeChange);
+  }
+
   static void teardownUnprovenStorage(std::shared_ptr<Container> snapshot, std::shared_ptr<StatefulCopyDeletion> deletion = {})
   {
     String failure;
@@ -12689,24 +12722,7 @@ public:
     if (!co_await resolveStorageMounts(snapshot.get(), mounts, &failure) ||
         !co_await runDataStep({snapshot->plan.uuid}, mounts,
             [snapshot, deletion, mounts](String *stepFailure) {
-              if (deletion)
-              {
-                if (std::chrono::steady_clock::now() - deletion->decidedAt >= statefulCopyDecisionLifetime)
-                {
-                  stepFailure->assign("the decision to delete it is too old"_ctv);
-                  return false;
-                }
-                recordStorageTeardown(snapshot.get());
-                if (!pathExists(storageTeardownRecordPath(snapshot->plan.uuid)))
-                {
-                  stepFailure->assign("its teardown could not be recorded"_ctv);
-                  return false;
-                }
-              }
-              if (!hydrateObservedContainerStorageBackend(snapshot.get(), stepFailure, &mounts))
-                return deleteUnmountedLoopStorage(snapshot.get(), mounts);
-              teardownContainerStorageNow(snapshot.get());
-              return true;
+              return teardownUnprovenStorageNow(snapshot.get(), deletion.get(), stepFailure, std::chrono::steady_clock::now, &mounts);
             }, &failure))
     {
       std::fprintf(stderr, "destroyContainer retained unproven storage uuid=%llu reason=%s\n",
@@ -12775,24 +12791,28 @@ public:
     }
   }
 
-  static void teardownContainerStorageNow(Container *container)
+  static bool teardownContainerStorageNow(Container *container, const std::function<bool()>& beforeChange = {})
   {
     if (container == nullptr || container->plan.config.storageMB == 0)
     {
-      return;
+      return true;
     }
 
     if (container->storageUsesLoopFilesystem)
     {
       auto& devices = container->storageLoopDevices;
       String failure;
-      if (std::any_of(devices.begin(), devices.end(), [](const auto& device) { return device.legacyLoop; }) &&
-          !verifyMountedStorage(container->storageRootPath, devices, &failure, nullptr, true))
+      if (std::any_of(devices.begin(), devices.end(), [](const auto& device) { return device.legacyLoop; }))
       {
-        basics_log("retaining unverified legacy storage uuid=%llu reason=%s\n",
-                   (unsigned long long)container->plan.uuid, failure.c_str());
-        return;
+        // Arming automatic release is itself the first change.
+        if (!verifyMountedStorage(container->storageRootPath, devices, &failure, nullptr, true, beforeChange))
+        {
+          if (!failure.empty()) basics_log("retaining unverified legacy storage uuid=%llu reason=%s\n",
+                                           (unsigned long long)container->plan.uuid, failure.c_str());
+          return false;
+        }
       }
+      else if (beforeChange && !beforeChange()) return false;
       if (container->storageRootPath.size() > 0 &&
           ContainerStoreRoot::removable(container->storageRootPath, "storage unmount"))
       {
@@ -12815,12 +12835,13 @@ public:
       }
 
       container->storageLoopDevices.clear();
-      return;
+      return true;
     }
 
     if (container->deleteStorageOnCleanUp && container->storageRootPath.size() > 0 &&
         ContainerStoreRoot::removable(container->storageRootPath, "storage subvolume removal"))
     {
+      if (beforeChange && !beforeChange()) return false;
       std::vector<char *> argv;
       argv.push_back((char *)"btrfs");
       argv.push_back((char *)"subvolume");
@@ -12838,6 +12859,7 @@ public:
         removeDirectStorageProvenance(container);
       }
     }
+    return true;
   }
 
   static bool renameStorageArtifactPaths(
@@ -13791,6 +13813,29 @@ public:
   static inline bool isolatedCoreDefragRunning = false;
   static inline std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> isolatedCoreDefragWaiters;
 
+  // Ring only. More than one step may wait on the same container. There
+  // is only one defrag, so at most one turn wait needs interrupting.
+  static inline std::map<uint128_t, size_t> blockedStorageSteps;
+  static inline uint128_t defragStorageOwner = 0;
+  static inline std::function<void(bool)> defragStorageWake;
+
+  static void markStorageBlocked(uint128_t uuid)
+  {
+    ++blockedStorageSteps[uuid];
+    if (defragStorageWake && defragStorageOwner == uuid)
+    {
+      // Resumes inline and may immediately wait on a different owner.
+      auto wake = std::move(defragStorageWake);
+      wake(false);
+    }
+  }
+
+  static void unmarkStorageBlocked(uint128_t uuid)
+  {
+    auto it = blockedStorageSteps.find(uuid);
+    if (it != blockedStorageSteps.end() && --it->second == 0) blockedStorageSteps.erase(it);
+  }
+
   // Compacts the isolated-core table until the requester's span fits and
   // books it; false when no owner can move further. Each move freezes the owner's slice and
   // waits up to a second for the kernel, so it runs on the artifact worker
@@ -13828,7 +13873,9 @@ public:
     } finish;
 
     std::vector<const Container *> fixed;
-    auto isFixed = [&](const Container *owner) { return std::find(fixed.begin(), fixed.end(), owner) != fixed.end(); };
+    auto isFixed = [&](const Container *owner) {
+      return blockedStorageSteps.contains(owner->plan.uuid) || std::find(fixed.begin(), fixed.end(), owner) != fixed.end();
+    };
     const bool requirePartition = prodigyTestClusterOvercommitsCPUs() == false;
     while (findAvailableCoreSpan(requester) == false)
     {
@@ -13836,12 +13883,12 @@ public:
           thisNeuron->lcores, uint16_t(thisNeuron->lcoreCount), nReservedCores, thisNeuron->containers, requester, isFixed);
       Container *owner = step.owner;
       if (owner == nullptr) co_return false;
-      // A resize or storage step holding the owner's turn finishes first;
-      // the table may change meanwhile, so the step is chosen again.
+      // Choose again after the turn is released or the owner becomes
+      // blocked on a silent mount. In the latter case it keeps the turn.
       StorageTurn turn(owner);
       if (!tryAcquireStorageTurn(turn))
       {
-        if (co_await acquireStorageTurn(turn)) turn.release();
+        if (co_await acquireStorageTurn(turn, true)) turn.release();
         continue;
       }
       // Move the owner's cores left into the gap, keeping each of its pinned
@@ -15421,18 +15468,28 @@ public:
   }
 
   // Waits for the container's storage turn. False if the container is
-  // destroyed first; the caller then must not touch it.
-  static ProdigyHostTask<bool> acquireStorageTurn(StorageTurn& turn)
+  // destroyed first or a defrag must skip it. The caller then must not touch it.
+  static ProdigyHostTask<bool> acquireStorageTurn(StorageTurn& turn, bool defrag = false)
   {
     if (tryAcquireStorageTurn(turn)) co_return true;
     if (turn.lifetime.expired()) co_return false;
     auto waiting = std::make_shared<bool>(true);
     struct Abandon {
       std::shared_ptr<bool> waiting;
-      ~Abandon() { *waiting = false; }
-    } abandon {waiting};
+      bool defrag;
+      ~Abandon()
+      {
+        *waiting = false;
+        if (defrag) defragStorageWake = {};
+      }
+    } abandon {waiting, defrag};
     Container *container = turn.container;
-    const bool granted = co_await ProdigyHostCompletion<bool>([container, waiting](auto wake) {
+    const bool granted = co_await ProdigyHostCompletion<bool>([container, waiting, defrag](auto wake) {
+      if (defrag)
+      {
+        defragStorageOwner = container->plan.uuid;
+        defragStorageWake = wake;
+      }
       container->storageTurnWaiters.emplace_back(waiting, std::move(wake));
     });
     *waiting = false;
@@ -15456,10 +15513,25 @@ public:
       int error;
       String failure;
     };
+    // Marks live exactly as long as the blocked operation. A second
+    // operation on the same UUID can independently hold another mark.
+    struct Blocked {
+      Vector<uint128_t> owners;
+      ~Blocked() { for (auto id : owners) unmarkStorageBlocked(id); }
+    };
     auto result = co_await ProdigyHostCompletion<Result>([&](auto complete) {
+      auto marks = std::make_shared<Blocked>();
+      if (!ids.empty())
+        blocked = [marks, ids, notify = std::move(blocked)] {
+          marks->owners = ids;
+          for (auto id : ids) markStorageBlocked(id);
+          if (notify) notify();
+        };
       thisNeuron->storageSteps.submit(std::move(ids), std::move(mounts), std::move(step),
-          [complete](bool ok, int error, String reason) { complete(Result{ok, error, std::move(reason)}); },
-          abandonable, std::move(blocked));
+          [complete, marks = std::move(marks)](bool ok, int error, String reason) mutable {
+            marks.reset();
+            complete(Result{ok, error, std::move(reason)});
+          }, abandonable, std::move(blocked));
     });
     if (failure) *failure = std::move(result.failure);
     errno = result.error;
@@ -19599,6 +19671,13 @@ public:
     return true;
   }
 
+  // The staged tree is already accounted for. Retirement obtains its own
+  // image lease if the storage worker has had to give this one up.
+  static std::function<void()> releaseImageWhenBlocked(ProdigyArtifactIO::ImageLease& turn)
+  {
+    return [&turn] { turn.reset(); };
+  }
+
   static void updateContainerInPlace(uint128_t uuid, ContainerPlan plan, NeuronContainerMetricPolicy metricPolicy)
   {
     const uint64_t requestedDeploymentID = plan.config.deploymentID();
@@ -19817,7 +19896,7 @@ public:
       co_return;
     }
 
-    if (!co_await reserveReplacementStorageAsync(container, plan, &failure))
+    if (!co_await reserveReplacementStorageAsync(container, plan, &failure, nullptr, releaseImageWhenBlocked(turn)))
     {
       (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
       if (stillServing() == false) co_return;
@@ -19825,7 +19904,7 @@ public:
       receipt(ContainerInPlaceUpdateResult::refused, failure);
       co_return;
     }
-    // The reservation ran on the artifact worker: a kill or crash meanwhile
+    // The reservation ran on the storage worker: a kill or crash meanwhile
     // may have retired the member, so re-check it before touching it.
     if (stillServing() == false)
     {
@@ -19897,7 +19976,7 @@ public:
       coro->finish();
     }
 
-    // The grant grows and is proven on the artifact worker, in this quiescent
+    // The grant grows and is proven on the storage worker, in this quiescent
     // window, holding the container's storage turn; the steps below consume
     // the results in their usual order. Neither binary runs and the plan is
     // not yet adopted; a kill meanwhile is handled by the check below, as one
@@ -19919,7 +19998,7 @@ public:
       const uint32_t target = plan.config.storageMB;
       prepared.grown = co_await runContainerDataStep(container,
           [container, target](String *stepFailure) { return resizeContainerStorage(container, target, stepFailure); },
-          &prepared.growReport);
+          &prepared.growReport, 0, releaseImageWhenBlocked(retirement->turn));
       if (!storageTurn.alive()) co_return;
     }
     if (container->plan.config.storageMB > 0)
@@ -19930,7 +20009,7 @@ public:
       if (prepared.grown) proof->plan.config.storageMB = std::max(proof->plan.config.storageMB, plan.config.storageMB);
       prepared.verified = co_await runContainerDataStep(container,
           [proof](String *stepFailure) { return verifyWarmRestartStorage(proof.get(), stepFailure); },
-          &prepared.verifyReport);
+          &prepared.verifyReport, 0, releaseImageWhenBlocked(retirement->turn));
       if (!storageTurn.alive()) co_return;
     }
 
