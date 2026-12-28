@@ -471,3 +471,5 @@ b2 verified-prodigy_deployments_unit exit=0
 The independent reviewer found sparse aliases overwriting billing details (1c138f55, 2026-12-27, fixed ea914234), an unrepeatable surplus stop and a test assuming the old master's compaction flag survived (4cb51087, 2026-12-27, addressed e4c9bfca), and stale capacity holds after withdrawal (a0f428b3, 2026-12-27, fixed 95d126cb). Updated tests and ran `bash .run/checks.sh {1..8} | diff -u .run/end.out -` and `git diff --check 0e3aa595`. Both exited 0 with no output.
 
 An OS drain can be reasserted. An unmarked former compaction donor is indistinguishable from a healthy machine after a cold restart. Keep the surplus and report it in that case. Recovering that intent would need a durable donor identity. Recommend deciding that format separately.
+
+A fresh Linux follow-up review compared the three edited test files with the build hashes and checked the base and branch logs, including the corrected case 3 proof and the log race. No further changes requested.
