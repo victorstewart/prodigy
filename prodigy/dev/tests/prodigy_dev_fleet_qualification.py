@@ -150,9 +150,11 @@ class Cluster:
                 return index
         raise Failure(f'{self.name} reports no master')
 
-    def runs(self, application):
+    def runs(self, application, reports=None):
         """The machines that run a copy of this application."""
-        return {index for index, block in self.machine_reports().items()
+        if reports is None:
+            reports = self.machine_reports()
+        return {index for index, block in reports.items()
                 if application in re.search(r'^\s*placement .*? applications=(\S*)', block, re.M).group(1).split(',')}
 
 
@@ -283,6 +285,9 @@ class Qualification:
     def create(self):
         for name in CONNECTIONS:
             self.fleet.clusters[name] = Cluster(self.mothership, name, 3, 3)
+        self.connect()
+
+    def connect(self):
         for name, cluster in self.fleet.clusters.items():
             self.within(90, f'{name} is healthy', cluster.healthy)
         self.mothership('connectTestClusters', AGGREGATE, *self.fleet.clusters)
@@ -526,6 +531,14 @@ class Qualification:
             shutil.copy(self.mothership.state / 'daemon' / 'daemon.log', self.evidence / 'mothership-daemon.log')
 
 
+def prepare_probe():
+    # Building the probe's images mounts things. A mount namespace of its own keeps those out of everybody else's.
+    if os.environ.get('PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS') != '1':
+        os.environ['PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS'] = '1'
+        os.execvp('unshare', ['unshare', '--mount', sys.executable, *sys.argv])
+    (REPOSITORY / '.run').mkdir(exist_ok=True)
+
+
 def main():
     if len(sys.argv) not in (3, 4) or os.geteuid() != 0:
         raise SystemExit(__doc__)
@@ -535,11 +548,7 @@ def main():
     last = sys.argv[3] if len(sys.argv) == 4 else PHASES[-1]
     if last not in PHASES:
         raise SystemExit(f'phases: {" ".join(PHASES)}')
-    # Building the probe's images mounts things. A mount namespace of its own keeps those out of everybody else's.
-    if os.environ.get('PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS') != '1':
-        os.environ['PRODIGY_DEV_FLEET_PRIVATE_MOUNT_NS'] = '1'
-        os.execvp('unshare', ['unshare', '--mount', sys.executable, *sys.argv])
-    (REPOSITORY / '.run').mkdir(exist_ok=True)
+    prepare_probe()
     evidence = pathlib.Path(tempfile.mkdtemp(prefix='prodigy-fleet-qualification.', dir=REPOSITORY / '.run'))
     print(f'FLEET_QUALIFICATION_EVIDENCE={evidence}', flush=True)
     run = Qualification(evidence, Mothership(mothership, evidence), prodigy)

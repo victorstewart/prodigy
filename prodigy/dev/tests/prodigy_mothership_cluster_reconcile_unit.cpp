@@ -81,7 +81,7 @@ static void testMachinesLeave(TestSuite& suite)
     std::vector<State> states; // the last one stays; `unknown` is no answer
     bool roomComesLater = false;
     uint32_t waitSeconds = 60;
-    int64_t clockMs = 1'000;
+    int64_t clockMs = 1'000, responseMs = 0;
     uint32_t asks = 0, kept = 0, said = 0;
     String failure;
 
@@ -98,6 +98,7 @@ static void testMachinesLeave(TestSuite& suite)
               ++kept;
               return true;
             }
+            clockMs += responseMs;
             const State state = states[std::min<size_t>(asks++, states.size() - 1)];
             if (state == State::unknown)
             {
@@ -115,6 +116,11 @@ static void testMachinesLeave(TestSuite& suite)
   };
   Run emptied = {.states = {State::busy, State::busy, State::unknown, State::noRoom, State::empty}};
   suite.expect(emptied.go() && emptied.asks == 5 && emptied.kept == 0 && emptied.said == 3, "leave_waits_until_the_machine_is_empty");
+  Run shortWait = {.states = {State::busy, State::empty}, .waitSeconds = 1};
+  suite.expect(!shortWait.go() && shortWait.clockMs == 2'000 && shortWait.asks == 1 && shortWait.kept == 1,
+               "leave_does_not_poll_again_after_the_deadline");
+  Run late = {.states = {State::empty}, .waitSeconds = 1, .responseMs = 1'001};
+  suite.expect(!late.go() && late.kept == 1, "leave_does_not_accept_a_late_empty_reply");
   Run down = {.states = {State::down}};
   suite.expect(down.go() && down.asks == 1, "leave_waits_for_no_machine_that_is_down");
   Run full = {.states = {State::noRoom}};

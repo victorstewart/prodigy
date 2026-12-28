@@ -18,7 +18,7 @@ setLocalClusterMembership [name|clusterUUID] [json|-|@path] [--wait=seconds|--no
 confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]
 deleteStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [optional acceptLastCopy]
 extractStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [new file.tar]
-removeTestClusterMachine [name|clusterUUID] [machineUUID]
+removeTestClusterMachine [name|clusterUUID] [machineUUID] [--wait=seconds]
 unfreezeProvisioning [name|clusterUUID]
 resumeOSUpdates [name|clusterUUID]
 addManagementEndpoint [name|clusterUUID] [json]
@@ -117,7 +117,9 @@ Mothership can move to another machine with its vault. `removeCluster` then leav
 
 ### Machines removed from a test cluster
 
-`removeTestClusterMachine` takes one machine out of a running virtual-datacenter cluster (`deploymentMode: "test"`) and refuses every other cluster. The cluster removes it as described above for a local cluster, with the same hand-over and the same refusals. Once the cluster no longer lists the machine, Mothership ends that fake machine, deletes its disks, and stores the new machine and Brain counts. The other machines keep their numbers. Repeat an interrupted command with the same UUID to finish it.
+`removeTestClusterMachine` takes one machine out of a running virtual-datacenter cluster (`deploymentMode: "test"`) and refuses every other cluster. By default it requests removal immediately. Add `--wait=<seconds>` (1 to 86,400) to move work off the machine first. If the cluster cannot empty the machine or the wait expires, Mothership leaves it in the cluster. Neither `--now` nor `--accept-data-loss` is accepted.
+
+Removal follows the same hand-over and refusal rules as for a local cluster. Once the cluster no longer lists the machine, Mothership ends that fake machine, deletes its disks, and stores the new machine and Brain counts. The other machines keep their numbers. Repeat an interrupted command with the same UUID to finish it.
 
 The command also refuses the machine that a public ingress binding routes to, a cluster with an SSH spare, and one whose virtual datacenter was started by a Mothership without this command.
 

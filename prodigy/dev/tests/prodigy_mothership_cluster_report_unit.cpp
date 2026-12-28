@@ -2627,7 +2627,7 @@ static int runClusterReportUnit(const char *created)
   suite.expect(helpListsCommand(helpOutput, "configureTestClusterPublicIngressSource"), "help_lists_typed_test_cluster_public_ingress_command");
   suite.expect(stringContains(helpOutput, "setLocalClusterMembership [name|clusterUUID] [json]"), "help_includes_set_local_cluster_membership");
   suite.expect(stringContains(helpOutput, "setTestClusterMachineCount [name|clusterUUID] [json]"), "help_includes_set_test_cluster_machine_count");
-  suite.expect(stringContains(helpOutput, "removeTestClusterMachine [name|clusterUUID] [machineUUID]"), "help_includes_remove_test_cluster_machine");
+  suite.expect(stringContains(helpOutput, "removeTestClusterMachine [name|clusterUUID] [machineUUID] [--wait=seconds]"), "help_includes_remove_test_cluster_machine");
   suite.expect(stringMissing(helpOutput, "allApplicationsReport"), "help_omits_legacy_alias");
   suite.expect(stringMissing(helpOutput, "updateCluster [name|clusterUUID] [json]"), "help_omits_update_cluster");
 

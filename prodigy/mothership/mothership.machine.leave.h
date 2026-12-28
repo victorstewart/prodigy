@@ -112,7 +112,7 @@ static inline String mothershipDescribeLeavingMachines(const ProdigyMachinesLeav
 // that nothing else can move from does not hold its own replacement up.
 template <typename Ask, typename Say, typename Now, typename Sleep>
 static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_t waitSeconds, bool roomComesLater, Ask&& ask, Say&& say,
-                                           Now&& nowMs, Sleep&& sleepMs, String& failure)
+                                           Now&& nowMs, Sleep&& sleepMs, String& failure, bool allowNow = true)
 {
   constexpr int64_t pollMs = 2'000;
   // Nothing moved for this long, so nothing more will.
@@ -121,7 +121,7 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
   request.action = ProdigyMachineLeaveAction::drain;
   String told = {}, open = {};
   int64_t openSinceMs = nowMs();
-  for (;;)
+  while (nowMs() < deadlineMs)
   {
     ProdigyMachinesLeave reply = {};
     String now = {}, askFailure = {};
@@ -142,6 +142,11 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
       now.assign("the cluster does not answer: "_ctv);
       now.append(askFailure.empty() ? String("invalid answer"_ctv) : askFailure);
     }
+    if (nowMs() >= deadlineMs)
+    {
+      if (open.empty()) open.assign("the cluster did not answer in time"_ctv);
+      break;
+    }
     if (!busy && !waitsForRoom) return true;
     if (!now.equals(open))
     {
@@ -158,8 +163,8 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
       told = open;
       say(told);
     }
-    if (nowMs() >= deadlineMs) break;
-    sleepMs(pollMs);
+    const int64_t leftMs = deadlineMs - nowMs();
+    if (leftMs > 0) sleepMs(std::min(pollMs, leftMs));
   }
 
   // Without this they would take work again a minute later.
@@ -167,7 +172,8 @@ static inline bool mothershipEmptyMachines(ProdigyMachinesLeave request, uint32_
   ProdigyMachinesLeave kept = {};
   String keepFailure = {};
   (void)ask(request, kept, keepFailure);
-  failure.snprintf<"no machine was removed, because they were not empty after {itoa} s: {}. Repeat the command to wait longer, add a machine for the work, or remove them at once with --now"_ctv>(
+  failure.snprintf<"no machine was removed, because they were not empty after {itoa} s: {}. Repeat the command to wait longer or add a machine for the work"_ctv>(
       uint64_t(waitSeconds), open);
+  if (allowNow) failure.append(". To remove them at once use --now"_ctv);
   return false;
 }

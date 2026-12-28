@@ -290,7 +290,7 @@ case "$(uname -s)" in
             [[ "${argument}" != --runtime-qualification=* ]] || qualification="${argument#*=}"
          done
       fi
-      if [[ "${qualification}" == management-endpoint || "${qualification}" == management-endpoint-fallback || "${qualification}" == fleet ]]
+      if [[ "${qualification}" == management-endpoint || "${qualification}" == management-endpoint-fallback || "${qualification}" == fleet || "${qualification}" == drain ]]
       then
          echo "APPLE_GUEST_ONLY: guest=${container_name} scenario=${qualification}"
       else
