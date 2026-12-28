@@ -1278,6 +1278,33 @@ int main(void)
       subscriberStream.rBuffer.outstandingBytes() == 40 && subscriberStream.rBuffer.tentativeCapacity() < 16 * streamed.size(),
       "opinionated aegis stream reuses the room of consumed frames");
 
+  // Writes that always end inside a frame never empty the outbound buffer.
+  subscriberStream.wBuffer.reset();
+  ProdigySDK::Bytes sent;
+  bool queued = subscriberStream.queueEncrypted(message);
+  const std::size_t queuedFrame = subscriberStream.queuedOutboundBytesView().size();
+  for (std::size_t index = 0; index < 2000; index += 1)
+  {
+    queued = subscriberStream.queueEncrypted(message) && queued;
+    const std::span<const std::uint8_t> view = subscriberStream.queuedOutboundBytesView();
+    const std::size_t written = view.size() - 40;
+    sent.insert(sent.end(), view.begin(), view.begin() + written);
+    subscriberStream.wBuffer.consume(written, false);
+  }
+  const std::span<const std::uint8_t> last = subscriberStream.queuedOutboundBytesView();
+  sent.insert(sent.end(), last.begin(), last.end());
+  std::size_t intact = 0;
+  for (std::size_t at = 0; at + queuedFrame <= sent.size(); at += queuedFrame)
+  {
+    ProdigySDK::Bytes plaintext;
+    intact += subscriberStream.session.decryptInto(std::span<const std::uint8_t>(sent).subspan(at, queuedFrame), plaintext) == ProdigySDK::Result::ok &&
+              plaintext == message;
+  }
+  suite.expect(queued && intact == 2001 && sent.size() == 2001 * queuedFrame, "opinionated aegis stream keeps frames whole across partial writes");
+  suite.expect(
+      last.size() == 40 && subscriberStream.wBuffer.tentativeCapacity() < 16 * queuedFrame,
+      "opinionated aegis stream reuses the room of written frames");
+
   ProdigySDK::MessageFrame adoptedFrame;
   ProdigySDK::Bytes adoptedBytes = readFixture("frame.resource_delta.adopted.bin");
   suite.expect(

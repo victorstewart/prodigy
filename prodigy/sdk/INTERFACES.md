@@ -809,6 +809,7 @@ Validation rules for decrypt:
 
 - transport-neutral SDKs should expose caller-owned Aegis session or codec helpers
 - opinionated SDKs may expose a convenience `AegisStream`-style wrapper
+  - it queues encrypted frames without a bound, since it does not own the socket: an application whose peer reads slowly has to stop queueing, or close the connection, by the size of the queue
 - `AegisHub` is out of SDK scope
 
 ## Authoritative Examples

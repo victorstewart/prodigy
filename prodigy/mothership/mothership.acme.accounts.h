@@ -86,9 +86,11 @@ public:
           return resolved;
         }(),
            // Cluster records name accounts, so an answered account is on disk.
-           TidesDB::Durability::full, {MothershipInlineTidesDBStore::text(accountsColumnFamily)})
+           TidesDB::Durability::full, registryColumnFamilies())
   {
   }
+
+  static std::vector<std::string> registryColumnFamilies(void) { return {MothershipInlineTidesDBStore::text(accountsColumnFamily)}; }
 
   bool prepareStore(MothershipInlineTidesDBReport& report, bool forceRewrite, String *failure = nullptr)
   {
@@ -203,6 +205,12 @@ public:
       accounts.push_back(std::move(account));
     }
     return true;
+  }
+
+  // Puts back a record copied out of this registry, unchanged.
+  bool restoreAccountRecord(const MothershipACMEAccount& account, String *failure = nullptr)
+  {
+    return mothershipValidateACMEAccount(account, failure) && writeAccount(account, failure);
   }
 
   // The caller supplies the current cluster records; an account that any

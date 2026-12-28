@@ -121,6 +121,8 @@ static void testSupersededMemberReturningIsStopped(TestSuite& suite)
     machine.uuid = uint128_t(0x5409);
     machine.rack = &rack;
     machine.neuron.machine = &machine;
+    machine.neuron.ioGeneration = machine.neuron.reportedBinaryVersionIOGeneration = 1;
+    machine.neuron.reportedBinaryVersion = ProdigyBinaryVersion;
     ApplicationDeployment deployment = {};
     seedStatefulDeployRequestPlan(deployment.plan, 62'046);
     deployment.nShardGroups = 2;
@@ -197,7 +199,7 @@ static void testSupersededMemberReturningIsStopped(TestSuite& suite)
       uint8_t *args = queued->args;
       uint128_t uuid = 0;
       Message::extractArg<ArgumentNature::fixed>(args, uuid);
-      killed |= uuid == lost.uuid;
+      killed |= uuid == lost.uuid && args != queued->terminal(); // and keeps its storage
     });
     suite.expect(killed, "superseded_member_is_stopped_on_its_machine");
     String answer = {};

@@ -48,6 +48,26 @@
 #define PRODIGY_BRAIN_PEER_KEEPALIVE_SECONDS 35u
 #endif
 
+// A machine that has not answered for this long is lost, and its stateless
+// containers move. That is after its Neuron gave up on the master, and long
+// enough for a cable or a switch that is soon back. The kernel counts anew from
+// what the master sent into the silence, so it can take twice as long.
+#ifndef PRODIGY_BRAIN_NEURON_SILENCE_SECONDS
+#define PRODIGY_BRAIN_NEURON_SILENCE_SECONDS 45u
+#endif
+
+// A lone Brain that hears no machine takes itself for the one that is cut off.
+// It gives them up after its gateway answered for this long all the same. With
+// a silent gateway, or none, it never does.
+#ifndef PRODIGY_BRAIN_LONE_SILENCE_SECONDS
+#define PRODIGY_BRAIN_LONE_SILENCE_SECONDS 300u
+#endif
+
+// How often the master makes sure of a machine that has nothing to say.
+#ifndef PRODIGY_BRAIN_NEURON_PROBE_SECONDS
+#define PRODIGY_BRAIN_NEURON_PROBE_SECONDS 5u
+#endif
+
 #ifndef PRODIGY_BRAIN_PEER_HEARTBEAT_INTERVAL_MS
 #define PRODIGY_BRAIN_PEER_HEARTBEAT_INTERVAL_MS 1000u
 #endif
@@ -267,6 +287,9 @@ constexpr inline uint32_t prodigyBrainControlPlaneConnectTimeoutMs = PRODIGY_BRA
 constexpr inline uint32_t prodigyBrainControlPlaneConnectAttempts = PRODIGY_BRAIN_CONTROL_PLANE_CONNECT_ATTEMPTS;
 constexpr inline uint32_t prodigyBrainControlPlaneSoftEscalationFloorMs = PRODIGY_BRAIN_CONTROL_PLANE_SOFT_ESCALATION_FLOOR_MS;
 constexpr inline uint32_t prodigyBrainPeerKeepaliveSeconds = PRODIGY_BRAIN_PEER_KEEPALIVE_SECONDS;
+constexpr inline uint32_t prodigyBrainNeuronSilenceSeconds = PRODIGY_BRAIN_NEURON_SILENCE_SECONDS;
+constexpr inline uint32_t prodigyBrainNeuronProbeSeconds = PRODIGY_BRAIN_NEURON_PROBE_SECONDS;
+constexpr inline uint32_t prodigyBrainLoneSilenceSeconds = PRODIGY_BRAIN_LONE_SILENCE_SECONDS;
 constexpr inline uint32_t prodigyBrainPeerHeartbeatIntervalMs = PRODIGY_BRAIN_PEER_HEARTBEAT_INTERVAL_MS;
 constexpr inline uint32_t prodigyBrainPeerHeartbeatTimeoutMs = PRODIGY_BRAIN_PEER_HEARTBEAT_TIMEOUT_MS;
 constexpr inline uint32_t prodigyRemoteBootstrapSSHRetrySleepMs = PRODIGY_REMOTE_BOOTSTRAP_SSH_RETRY_SLEEP_MS;

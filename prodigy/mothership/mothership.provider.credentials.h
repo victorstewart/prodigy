@@ -579,9 +579,11 @@ public:
         }(),
            // A durable cluster record can name a credential as soon as its
            // write is answered, so the credential must be on disk by then too.
-           TidesDB::Durability::full, {MothershipInlineTidesDBStore::text(credentialsColumnFamily)})
+           TidesDB::Durability::full, registryColumnFamilies())
   {
   }
+
+  static std::vector<std::string> registryColumnFamilies(void) { return {MothershipInlineTidesDBStore::text(credentialsColumnFamily)}; }
 
   bool prepareStore(MothershipInlineTidesDBReport& report, bool forceRewrite, String *failure = nullptr)
   {

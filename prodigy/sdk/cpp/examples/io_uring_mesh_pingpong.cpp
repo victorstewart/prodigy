@@ -68,6 +68,12 @@ bool sameSecret(const U128& left, const U128& right)
   return left == right;
 }
 
+// A peer that moved has its old address revoked under the same secret.
+bool revokes(const ProdigySDK::Pairing& revoke, const ProdigySDK::Pairing& held)
+{
+  return sameSecret(revoke.secret, held.secret) && revoke.address == held.address;
+}
+
 Result private6Address(const ContainerParameters& parameters, IPAddress& address)
 {
   if (parameters.private6.isIPv6 == false || isUnspecified(parameters.private6.address))
@@ -230,7 +236,7 @@ struct State {
         continue;
       }
       // Ignore replays and late revocations for a superseded address.
-      if (held == pairing || (!pairing.activate && held.address != pairing.address))
+      if (held == pairing || (!pairing.activate && !revokes(pairing, held)))
       {
         return;
       }
@@ -271,7 +277,7 @@ struct State {
 
     for (auto it = advertisements.begin(); it != advertisements.end(); ++it)
     {
-      if (sameSecret(it->secret, pairing.secret))
+      if (revokes(pairing, *it))
       {
         advertisements.erase(it);
         return;

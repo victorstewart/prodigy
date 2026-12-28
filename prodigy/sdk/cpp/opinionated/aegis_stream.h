@@ -70,9 +70,17 @@ public:
     }
   }
 
+  // The caller writes queuedOutboundBytesView() and consumes from wBuffer what
+  // was written. Nothing bounds what it leaves there. A view taken before this
+  // call is no longer valid after it.
   bool queueEncrypted(std::span<const std::uint8_t> plaintext)
   {
     const std::size_t frameBytes = AegisSession::frameBytesForPlaintext(plaintext.size());
+    // As for reads: a partial write only moves the head.
+    if (frameBytes > wBuffer.remainingCapacity())
+    {
+      wBuffer.shiftHeadToZero();
+    }
     if (wBuffer.need(frameBytes) == false)
     {
       return false;

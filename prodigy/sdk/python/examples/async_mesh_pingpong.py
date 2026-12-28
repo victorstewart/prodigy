@@ -57,6 +57,13 @@ def subscription_key(pairing: SubscriptionPairing) -> bytes:
    return pairing.secret.bytes
 
 
+# A peer that moved has its old address revoked under the same secret.
+def drop_revoked(held: dict[bytes, Pairing], revoke: Pairing) -> None:
+   current = held.get(revoke.secret.bytes)
+   if current is not None and current.address.bytes == revoke.address.bytes:
+      del held[revoke.secret.bytes]
+
+
 class MeshDispatch(DefaultDispatch):
    def __init__(self) -> None:
       self.subscriptions_changed = asyncio.Event()
@@ -126,7 +133,7 @@ class MeshDispatch(DefaultDispatch):
       if pairing.activate:
          self._active_advertisements[advertisement_key(pairing)] = pairing
       else:
-         self._active_advertisements.pop(advertisement_key(pairing), None)
+         drop_revoked(self._active_advertisements, pairing)
 
    def _track_subscription(self, pairing: SubscriptionPairing) -> None:
       self.pairing_events += 1
@@ -134,10 +141,7 @@ class MeshDispatch(DefaultDispatch):
       if pairing.activate:
          self.subscriptions[key] = pairing
       else:
-         current = self.subscriptions.get(key)
-         if current is None or (current.address, current.port) != (pairing.address, pairing.port):
-            return
-         del self.subscriptions[key]
+         drop_revoked(self.subscriptions, pairing)
       if self.dial is not None:
          current, timeout = self.dial
          if self.subscriptions.get(subscription_key(current)) != current:

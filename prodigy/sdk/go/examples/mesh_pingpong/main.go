@@ -48,17 +48,15 @@ const (
 type eventKind uint8
 
 const (
-	eventAdvertisementPairing eventKind = iota + 1
-	eventSubscriptionPairing
+	eventSubscriptionPairing eventKind = iota + 1
 	eventAttemptDone
 )
 
 type meshEvent struct {
-	Kind          eventKind
-	Attempt       context.Context
-	Success       bool
-	Advertisement neuronhub.AdvertisementPairing
-	Subscription  neuronhub.SubscriptionPairing
+	Kind         eventKind
+	Attempt      context.Context
+	Success      bool
+	Subscription neuronhub.SubscriptionPairing
 }
 
 type meshDispatch struct {
@@ -81,10 +79,6 @@ func (dispatch *meshDispatch) AdvertisementPairing(hub *neuronhub.NeuronHub, pai
 		metric(statDatacenterTag, uint64(hub.Parameters.DatacenterUniqueTag)),
 		metric(statAdvertisementPairing, boolValue(pairing.Activate)),
 	)
-	dispatch.sink.Emit(meshEvent{
-		Kind:          eventAdvertisementPairing,
-		Advertisement: pairing,
-	})
 }
 
 func (dispatch *meshDispatch) SubscriptionPairing(hub *neuronhub.NeuronHub, pairing neuronhub.SubscriptionPairing) {
@@ -176,7 +170,10 @@ func run() error {
 		if err := handle.SignalRuntimeReady(); err != nil {
 			return err
 		}
-		seedAdvertisements(dispatch.sink, params.AdvertisementPairings)
+		// It serves from here on, also while it has no subscriber yet.
+		if err := handle.SignalReady(); err != nil {
+			return err
+		}
 	} else {
 		// A subscriber signals runtimeReady before it waits for a pairing.
 		if err := handle.SignalRuntimeReady(); err != nil {
@@ -202,15 +199,6 @@ func run() error {
 		if event.Neuron != nil {
 			return nil
 		}
-		if event.App == nil {
-			continue
-		}
-
-		if event.App.Kind == eventAdvertisementPairing && event.App.Advertisement.Activate {
-			if err := handle.SignalReady(); err != nil {
-				return err
-			}
-		}
 	}
 }
 
@@ -222,15 +210,6 @@ func detectRole(params neuronhub.ContainerParameters) (role, uint16) {
 	}
 
 	return roleSubscriber, 0
-}
-
-func seedAdvertisements(sink neuronhub.ReactorSink[meshEvent], pairings []neuronhub.AdvertisementPairing) {
-	for _, pairing := range pairings {
-		sink.Emit(meshEvent{
-			Kind:          eventAdvertisementPairing,
-			Advertisement: pairing,
-		})
-	}
 }
 
 func seedSubscriptions(sink neuronhub.ReactorSink[meshEvent], pairings []neuronhub.SubscriptionPairing) {

@@ -1728,11 +1728,11 @@ async function testMeshSubscriber(withdraw: boolean): Promise<void>
    const stalled = net.createServer((socket) => {
       attempts += 1
       socket.resume()
-      dispatch.subscriptionPairing(hub, second)
       if (withdraw)
       {
          dispatch.subscriptionPairing(hub, { ...first, activate: false })
       }
+      dispatch.subscriptionPairing(hub, second)
    })
    const advertiser = net.createServer((socket) => {
       void servePingPong(socket, sdk.AegisSession.fromAdvertisement(second))

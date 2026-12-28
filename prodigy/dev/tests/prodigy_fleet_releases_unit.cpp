@@ -345,6 +345,48 @@ static void leavesForGood(void)
   expect(world[1].healthy(40) && world[1].admissions == 2, "and_the_other_runs_on");
 }
 
+// A new master does not find its deployments at once, and must not take that
+// for their absence.
+static void leavesUnderANewMaster(void)
+{
+  World world(2);
+  const String blob = image('w', 1000);
+  ProdigyFleetCredentials set = {};
+  set.credentials.push_back(credential("mail", 10, "one"));
+  for (uint8_t tag = 1; tag <= 2; ++tag) world[tag].shardGroups = 1;
+  world[1].hold(blob);
+  world[1].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 10, release(blob, {}, 10, true)),
+                    world.mothership.sign(ProdigyFleetEntryKind::credentials, 10, set)});
+  world.until(300, [&] { return world[1].healthy(10) && world[2].healthy(10); });
+  ProdigyFleetRelease moved = release(blob, {2}, 10, true);
+  moved.leaving.push_back(1);
+  world[1].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 20, moved)});
+  world.run(60, [&] { world[1].wrote(2, 500); });
+  expect(world[1].is(ProdigyFleetReleaseState::leaving) && world[1].stops == 0, "a_cluster_waits_to_leave");
+  auto takeover = [&](int64_t seconds) {
+    world[1].newMaster();
+    world.connect(1);
+    world[1].learning = true;
+    world.run(seconds, [&] { world[1].wrote(2, 500); });
+    world[1].learning = false;
+  };
+  takeover(60);
+  expect(world[1].is(ProdigyFleetReleaseState::leaving) && !world[1].credentialSet.credentials.empty(), "a_new_master_takes_nothing_for_gone");
+  world.run(60, [&] { world[1].wrote(2, 500); });
+  expect(world[1].stops == 0 && world[1].is(ProdigyFleetReleaseState::leaving), "and_keeps_data_that_the_other_cluster_lacks");
+
+  world[1].stopsTakeMs = 300'000;
+  world.until(60, [&] { world[1].wrote(2, 0); return world[1].stops == 1; });
+  takeover(60);
+  expect(world[1].is(ProdigyFleetReleaseState::stopping) && !world[1].credentialSet.credentials.empty(), "nor_one_that_is_being_stopped");
+  // Wanted back meanwhile, it still ends first.
+  world[2].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 30, release(blob, {}, 10, true))});
+  takeover(60);
+  expect(world[1].is(ProdigyFleetReleaseState::stopping) && world[1].admissions == 1, "also_when_it_is_wanted_back");
+  world.run(600);
+  expect(world[1].healthy(30) && world[1].admissions == 2, "then_it_ends_and_starts_afresh");
+}
+
 static void plansAlone(void)
 {
   World world(1);
@@ -395,6 +437,7 @@ int main(void)
   forgeries();
   scopes();
   leavesForGood();
+  leavesUnderANewMaster();
   plansAlone();
   reports();
   std::printf("%s\n", failures == 0 ? "prodigy_fleet_releases_unit: all passed" : "prodigy_fleet_releases_unit: FAILED");

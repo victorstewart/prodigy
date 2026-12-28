@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import importlib.util
 import io
 import json
 import os
@@ -1941,13 +1942,72 @@ def test_container_cpu_range() -> None:
       raise failures[0]
 
 
-async def test_mesh_subscriber(withdraw: bool) -> None:
-   sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-   try:
-      import async_mesh_pingpong as mesh
-   finally:
-      sys.path.pop(0)
+def load_mesh_example():
+   path = Path(__file__).resolve().parent.parent / "examples" / "async_mesh_pingpong.py"
+   spec = importlib.util.spec_from_file_location("async_mesh_pingpong", path)
+   assert spec is not None and spec.loader is not None
+   example = importlib.util.module_from_spec(spec)
+   spec.loader.exec_module(example)
+   return example
 
+
+# When a peer moves, its old address is revoked under the same secret.
+def test_mesh_example_keeps_a_moved_pairing(params: prodigy.ContainerParameters) -> None:
+   dispatch = load_mesh_example().MeshDispatch()
+   held = params.subscription_pairings[0]
+   moved = dataclasses.replace(held, address=prodigy.U128(bytes(15) + b"\x09"))
+   for track, table in (
+      (dispatch._track_subscription, dispatch.subscriptions),
+      (dispatch._track_advertisement, dispatch._active_advertisements),
+   ):
+      track(dataclasses.replace(moved, activate=True))
+      track(dataclasses.replace(held, activate=False))
+      assert list(table.values()) == [dataclasses.replace(moved, activate=True)]
+      track(dataclasses.replace(moved, activate=False))
+      assert not table
+
+
+# An advertiser that hasn't heard of the pairing yet closes the connection
+# without reading it, which resets it.
+async def test_mesh_example_retries_a_reset_connection(params: prodigy.ContainerParameters) -> None:
+   example = load_mesh_example()
+   connections = 0
+
+   async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+      nonlocal connections
+      connections += 1
+      if connections == 1:
+         writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+         await reader.readexactly(4)
+         writer.close()
+         return
+      session = prodigy.AegisSession.from_advertisement(pairing)
+      for index in range(example.PING_COUNT):
+         session.decrypt(await example.read_aegis_frame(reader))
+         writer.write(session.encrypt(f"pong {index}\n".encode()))
+      await writer.drain()
+      writer.close()
+
+   server = await asyncio.start_server(serve, host="::1", port=0, family=socket.AF_INET6)
+   pairing = dataclasses.replace(
+      params.subscription_pairings[0],
+      address=prodigy.U128(bytes(15) + b"\x01"),
+      activate=True,
+      peer_application_name=example.ADVERTISER_APPLICATION,
+      role=prodigy.ServiceRole.CLIENTS,
+      port=server.sockets[0].getsockname()[1],
+   )
+   dispatch = example.MeshDispatch()
+   dispatch._track_subscription(pairing)
+   try:
+      assert await asyncio.wait_for(example.run_subscriber(dispatch), 5) == example.Role.SUBSCRIBER
+      assert connections == 2
+   finally:
+      server.close()
+
+
+async def test_mesh_subscriber(withdraw: bool) -> None:
+   mesh = load_mesh_example()
    dispatch = mesh.MeshDispatch()
    loopback = prodigy.U128(socket.inet_pton(socket.AF_INET6, "::1"))
    first = dataclasses.replace(demo_subscription_pairing(), address=loopback,
@@ -1962,9 +2022,9 @@ async def test_mesh_subscriber(withdraw: bool) -> None:
       async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
          nonlocal attempts
          attempts += 1
-         dispatch._track_subscription(second)
          if withdraw:
             dispatch._track_subscription(dataclasses.replace(first, activate=False))
+         dispatch._track_subscription(second)
          try:
             await reader.read()
          finally:
@@ -2006,6 +2066,8 @@ def main() -> None:
    test_credential_failing(params)
    test_pairing_handover(params)
    test_publish_statistics_splits(params)
+   test_mesh_example_keeps_a_moved_pairing(params)
+   asyncio.run(test_mesh_example_retries_a_reset_connection(params))
    test_fleet_clusters(params)
    test_blocking_run_forever_returns_at_stop(params)
    test_frames_before_a_closed_stream(params)

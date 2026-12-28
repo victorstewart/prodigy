@@ -15,6 +15,7 @@ import {
    formatIPv6Address,
    type NeuronHub,
    NeuronEvent,
+   type Pairing,
    Reactor,
    type ResourceDelta,
    type ReactorSink,
@@ -472,8 +473,7 @@ function upsertAdvertisementPairing(pairings: AdvertisementPairing[], next: Adve
 
 function removeAdvertisementPairing(pairings: AdvertisementPairing[], target: AdvertisementPairing): void
 {
-   const key = advertisementPairingKey(target)
-   const index = pairings.findIndex((value) => advertisementPairingKey(value) === key)
+   const index = pairings.findIndex((value) => revokes(target, value))
    if (index >= 0)
    {
       pairings.splice(index, 1)
@@ -500,12 +500,17 @@ function upsertSubscriptionPairing(pairings: SubscriptionPairing[], next: Subscr
 
 function removeSubscriptionPairing(pairings: SubscriptionPairing[], target: SubscriptionPairing): void
 {
-   const key = subscriptionPairingKey(target)
-   const index = pairings.findIndex((value) => subscriptionPairingKey(value) === key && sameEndpoint(value, target))
+   const index = pairings.findIndex((value) => revokes(target, value))
    if (index >= 0)
    {
       pairings.splice(index, 1)
    }
+}
+
+// A peer that moved has its old address revoked under the same secret.
+function revokes(revoke: Pairing, held: Pairing): boolean
+{
+   return Buffer.from(revoke.secret.bytes).equals(held.secret.bytes) && Buffer.from(revoke.address.bytes).equals(held.address.bytes)
 }
 
 // The secret is unique to one pairing, so it keys the pairing tables.

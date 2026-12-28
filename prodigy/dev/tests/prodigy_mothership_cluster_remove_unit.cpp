@@ -999,7 +999,7 @@ int main(void)
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false, "offline_recovery_dns_failure_rejected");
     suite.expect(equalStrings(hooks.callOrder, {"quiesce", "quiesce", "export", "export", "dns"}), "offline_recovery_dns_failure_preserves_roots");
     hooks = {}; hooks.inventory.clusterUUID = cluster.clusterUUID; hooks.inventory.sourceSnapshotClusterUUID = cluster.clusterUUID; hooks.inventory.machines.push_back({.uuid = 101, .sshAddress = "10.0.3.1"_ctv}); hooks.inventory.machines.push_back({.uuid = 102, .sshAddress = "10.0.3.2"_ctv}); hooks.failWipeCall = 2;
-    suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false && summary.dnsTeardownCompleted && summary.wipedAdoptedMachines == 1, "offline_recovery_partial_wipe_records_completed_dns_and_progress");
+    suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false && summary.dnsTeardownCompleted && summary.wipedAdoptedMachines == 1 && summary.wipedMachines.size() == 1, "offline_recovery_partial_wipe_records_completed_dns_and_progress");
     for (uint32_t invalidCase = 0; invalidCase < 5; ++invalidCase)
     {
       MothershipProdigyCluster invalid = cluster;
@@ -1381,6 +1381,182 @@ int main(void)
     suite.expect(hooks.destroyCreatedCalls == 0, "remove_local_cluster_destroy_not_called");
     suite.expect(equalStrings(hooks.callOrder, {"dns", "local", "adopted"}), "remove_local_cluster_call_order");
 
+    // B is away, and C has moved to the address on record for it.
+    {
+      MothershipProdigyCluster moved = {};
+      moved.deploymentMode = MothershipClusterDeploymentMode::local;
+      for (const auto& [address, key] : std::initializer_list<std::pair<const char *, const char *>> {{"10.0.0.10", "ssh-ed25519 AAAAa"}, {"10.0.0.11", "ssh-ed25519 AAAAb"}, {"10.0.0.11", "ssh-ed25519 AAAAc"}, {"10.0.0.11", "ssh-ed25519 AAAAc"}})
+      {
+        moved.machines.push_back(makeAdoptedMachine(String(address), true));
+        moved.machines.back().ssh.hostPublicKeyOpenSSH.assign(key);
+      }
+      Vector<MothershipProdigyClusterMachine> wipes = {};
+      mothershipCollectAdoptedClusterRemoveMachines(moved, wipes);
+      suite.expect(wipes.size() == 3, "remove_local_cluster_wipes_both_machines_with_one_recorded_address");
+    }
+
+    // Every member counts, also one that no declared machine is for certain.
+    {
+      const auto declare = [&](const char *address, const char *key) {
+        MothershipProdigyClusterMachine machine = makeAdoptedMachine(String(address), true);
+        machine.ssh.hostPublicKeyOpenSSH.assign(key);
+        return machine;
+      };
+      const auto member = [&](uint128_t uuid, const MothershipProdigyClusterMachine& machine) {
+        ClusterMachine entry = {};
+        mothershipFillAdoptedClusterMachine(machine, entry);
+        entry.uuid = uuid;
+        return entry;
+      };
+      const auto unwiped = [&] {
+        Vector<uint128_t> uuids = {};
+        for (const MothershipUnwipedMachine& entry : summary.unwipedAdoptedMachines) uuids.push_back(entry.machine.uuid);
+        return uuids;
+      };
+      const auto a = declare("10.0.0.10", "ssh-ed25519 AAAAa"), c = declare("10.0.0.12", "ssh-ed25519 AAAAc");
+      MothershipProdigyCluster site = {};
+      site.name = "site"_ctv;
+      site.deploymentMode = MothershipClusterDeploymentMode::local;
+      site.includeLocalMachine = false;
+
+      // A's clone moved to A's address, and one of the two is away.
+      site.machines = {a, declare("10.0.0.11", "ssh-ed25519 AAAAa"), c};
+      site.topology.machines = {member(0xA1, a), member(0xB1, a), member(0xC1, c)};
+      hooks = {};
+      hooks.unreachableAddress = "10.0.0.11"_ctv;
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure);
+      suite.expect(!ok && hooks.stopAdoptedCalls == 3 && summary.wipedAdoptedMachines == 2 && unwiped() == Vector<uint128_t> {0, 0xA1, 0xB1} && stringContains(failure, "cannot tell which of the two it wiped"),
+                   "remove_local_cluster_names_both_clones_with_one_address");
+      // The clone is back at a new address, which the declared one does not have.
+      site.topology.machines[1] = member(0xB1, declare("10.0.0.13", "ssh-ed25519 AAAAa"));
+      hooks = {};
+      hooks.unreachableAddress = "10.0.0.11"_ctv;
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure);
+      suite.expect(ok && hooks.stopAdoptedCalls == 4 && summary.wipedAdoptedMachines == 3 && summary.unwipedAdoptedMachines.empty(), "remove_local_cluster_wipes_a_clone_at_its_new_address");
+      site.machines.push_back(declare("10.0.0.14", "ssh-ed25519 AAAAa"));
+      hooks = {};
+      hooks.unreachableAddress = "10.0.0.11"_ctv;
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure);
+      suite.expect(!ok && unwiped() == Vector<uint128_t> {0}, "remove_local_cluster_names_a_declared_clone_that_is_no_member");
+
+      // C is away and nothing declares it. The one at its address is another one.
+      site.machines = {a, declare("10.0.0.12", "ssh-ed25519 AAAAnew")};
+      site.topology.machines = {member(0xA1, a), member(0xC1, c), member(0xD1, declare("10.0.0.12", "ssh-ed25519 AAAAd"))};
+      hooks = {};
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure);
+      suite.expect(ok && hooks.stopAdoptedCalls == 4 && summary.wipedAdoptedMachines == 4 && summary.unwipedAdoptedMachines.empty(), "remove_local_cluster_wipes_members_that_nothing_declares");
+      site.machines = {a};
+      site.topology.machines.resize(2);
+      hooks = {};
+      hooks.unreachableAddress = "10.0.0.12"_ctv;
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure);
+      suite.expect(!ok && unwiped() == Vector<uint128_t> {0xC1} && stringContains(failure, "10.0.0.12 machineUUID=0xc1"), "remove_local_cluster_names_a_member_that_nothing_declares");
+
+      // The included local machine is one that nothing declares, and is wiped.
+      site.includeLocalMachine = true;
+      hooks = {};
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure, nullptr, false, 0xC1);
+      suite.expect(ok && hooks.stopLocalCalls == 1 && hooks.stopAdoptedCalls == 1, "remove_local_cluster_wipes_its_local_member_once");
+      hooks = {};
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure);
+      suite.expect(ok && hooks.stopLocalCalls == 1 && hooks.stopAdoptedCalls == 2, "remove_local_cluster_wipes_a_member_that_is_not_the_local_one");
+      site.topology.machines.push_back(member(0xE1, declare("10.0.0.15", "ssh-ed25519 AAAAe")));
+      hooks = {};
+      hooks.unreachableAddress = "10.0.0.12"_ctv;
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure, nullptr, false, 0xC1);
+      suite.expect(ok && hooks.stopLocalCalls == 1 && hooks.stopAdoptedCalls == 2 && summary.unwipedAdoptedMachines.empty(), "remove_local_cluster_wipes_the_others_that_nothing_declares");
+      site.includeLocalMachine = false;
+
+      // Both clones are declared by UUID at one address, where only one is.
+      site.machines = {a, a, c};
+      site.machines[0].uuid = 0xA1;
+      site.machines[1].uuid = 0xB1;
+      site.topology.machines = {member(0xA1, a), member(0xB1, a), member(0xC1, c)};
+      hooks = {};
+      ok = mothershipRemoveClusterRuntime(site, hooks, summary, &failure);
+      suite.expect(!ok && unwiped() == Vector<uint128_t> {0xA1, 0xB1}, "remove_local_cluster_credits_no_clone_by_its_uuid");
+
+      // C joined, and the command that added it stored nothing.
+      site.machines = {a};
+      site.topology.machines = {member(0xA1, a), member(0xB1, declare("10.0.0.11", "ssh-ed25519 AAAAb"))};
+      site.topology.version = 4;
+      ClusterTopology now = site.topology;
+      now.machines = {member(0xA1, a), member(0xC1, c)};
+      now.version = 5;
+      MothershipProdigyCluster taken = site;
+      suite.expect(mothershipTakeMembersBeforeRemoval(taken, now) && taken.topology.machines.size() == 3 && taken.topology.machines[2].uuid == 0xC1 && taken.topology.machines[1].uuid == 0xB1,
+                   "removal_takes_members_that_the_record_lacks");
+      suite.expect(mothershipTakeMembersBeforeRemoval(taken, now) == false, "removal_takes_missing_members_once");
+      hooks = {};
+      ok = mothershipRemoveClusterRuntime(taken, hooks, summary, &failure);
+      suite.expect(ok && hooks.stopAdoptedCalls == 3, "removal_wipes_members_that_the_record_lacked");
+      now.version = 3;
+      taken = site;
+      suite.expect(mothershipTakeMembersBeforeRemoval(taken, now) == false && taken.topology == site.topology, "removal_takes_nothing_from_an_older_topology");
+
+      // The creation failed after its seed was recorded, before it had a UUID.
+      taken.machines = {a};
+      taken.topology.machines = {member(0, a)};
+      now.machines = {member(0xA1, a)};
+      now.version = 5;
+      hooks = {};
+      suite.expect(mothershipTakeMembersBeforeRemoval(taken, now) && taken.topology.machines.size() == 1 && taken.topology.machines[0].uuid == 0xA1 && mothershipTakeMembersBeforeRemoval(taken, now) == false &&
+                       mothershipRemoveClusterRuntime(taken, hooks, summary, &failure) && hooks.stopAdoptedCalls == 1,
+                   "removal_knows_the_seed_of_a_failed_creation_by_its_uuid");
+
+      // B, a clone, joined unrecorded, and D never became a member.
+      const auto cloneB = declare("10.0.0.11", "ssh-ed25519 AAAAa"), cloneD = declare("10.0.0.16", "ssh-ed25519 AAAAa");
+      taken.machines = {a, cloneD};
+      taken.topology.machines = {member(0xA1, a)};
+      now.machines = {member(0xA1, a), member(0xB1, cloneB)};
+      now.version = 6;
+      suite.expect(mothershipTakeMembersBeforeRemoval(taken, now) && taken.machines.size() == 3 && taken.machines[1].ssh.address.equals("10.0.0.16"_ctv) && taken.machines[2].uuid == 0xB1 &&
+                       mothershipTakeMembersBeforeRemoval(taken, now) == false,
+                   "removal_declares_a_member_that_joined_unrecorded");
+      hooks = {};
+      suite.expect(mothershipRemoveClusterRuntime(taken, hooks, summary, &failure) && hooks.stopAdoptedCalls == 3, "removal_wipes_the_clone_that_is_no_member_too");
+      hooks = {};
+      hooks.unreachableAddress = "10.0.0.16"_ctv;
+      suite.expect(!mothershipRemoveClusterRuntime(taken, hooks, summary, &failure) && unwiped() == Vector<uint128_t> {0}, "removal_names_the_clone_that_is_no_member");
+
+      // B got the host key of C and later its address, while C is away.
+      const auto rekeyedB = declare("10.0.0.11", "ssh-ed25519 AAAAc");
+      taken.machines = {rekeyedB, c};
+      taken.topology.machines = {member(0xB1, declare("10.0.0.12", "ssh-ed25519 AAAAb")), member(0xC1, c)};
+      hooks = {};
+      hooks.unreachableAddress = "10.0.0.11"_ctv;
+      suite.expect(!mothershipRemoveClusterRuntime(taken, hooks, summary, &failure) && unwiped() == Vector<uint128_t> {0, 0xB1, 0xC1} &&
+                       mothershipIsSameSSHEndpoint(summary.unwipedAdoptedMachines[1].machine.ssh, summary.unwipedAdoptedMachines[2].machine.ssh),
+                   "removal_names_two_members_that_share_a_newer_host_key");
+
+      // D never became a member and is dead. The operator can still name it.
+      const auto d = declare("10.0.0.16", "ssh-ed25519 AAAAd");
+      site.clusterUUID = 0x51;
+      site.topology.machines = {member(0xA1, a)};
+      Vector<MothershipUnwipedMachine> left(2);
+      left[0].machine = d;
+      left[1].machine = a;
+      mothershipIdentifyUnwipedMachines(site, {}, left);
+      const uint128_t named = left[0].machine.uuid;
+      suite.expect(named != 0 && left[1].machine.uuid == 0xA1, "removal_names_a_machine_that_is_no_member");
+      left[0].machine.uuid = 0;
+      mothershipIdentifyUnwipedMachines(site, {}, left);
+      suite.expect(left[0].machine.uuid == named, "removal_names_a_machine_that_is_no_member_the_same_each_time");
+      Vector<MothershipProdigyClusterMachine> declared = {a, d};
+      Vector<MothershipProdigyClusterMachine> confirmed = {left[0].machine};
+      mothershipDropGoneMachines(declared, confirmed, site.topology.machines);
+      suite.expect(declared.size() == 1 && declared[0].ssh.address.equals("10.0.0.10"_ctv), "confirmed_machine_that_is_no_member_is_dropped");
+      // Also if the failed creation recorded it as its seed.
+      taken.machines = {d};
+      taken.topology.machines = {member(0, d)};
+      mothershipDropSeedsWithoutUUID(taken);
+      mothershipDropGoneMachines(taken.machines, confirmed, taken.topology.machines);
+      suite.expect(taken.machines.empty() && taken.topology.machines.empty(), "confirmed_seed_that_is_no_member_is_dropped");
+      left[0].machine = declare("10.0.0.17", "ssh-ed25519 AAAAa");
+      mothershipIdentifyUnwipedMachines(site, {}, left);
+      suite.expect(left[0].machine.uuid == 0 && left[1].machine.uuid == 0xA1, "removal_names_no_older_address_of_a_member");
+    }
+
     // One dead machine does not keep the others from being wiped, and the
     // removal then fails with its name and the way to settle it.
     cluster.name = "site"_ctv;
@@ -1390,6 +1566,7 @@ int main(void)
     hooks.unreachableAddress = "10.0.0.20"_ctv;
     ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
     suite.expect(!ok && hooks.stopAdoptedCalls == 2 && summary.wipedAdoptedMachines == 1, "remove_local_cluster_goes_on_past_an_unreachable_machine");
+    suite.expect(summary.wipedMachines.size() == 1 && summary.wipedMachines[0].ssh.address.equals("10.0.0.21"_ctv), "remove_local_cluster_names_what_was_wiped");
     suite.expect(summary.unwipedAdoptedMachines.size() == 1 && summary.unwipedAdoptedMachines[0].machine.uuid == 0x2a &&
                      stringContains(failure, "10.0.0.20 machineUUID=") && stringContains(failure, "adopted wipe failed") &&
                      stringContains(failure, "confirmMachineGone site [machineUUID]") && !stringContains(failure, "10.0.0.21"),

@@ -310,6 +310,30 @@ static void starting(void)
   silent.run(Control::settleMs);
   expect(waited && silent.is(true, Reason::ready), "a_connected_peer_that_says_nothing_is_waited_for_briefly");
 
+  // A machine that crashed keeps the inventory of the next master open.
+  Cluster learning(fleetOf(3), 1, true);
+  learning.control.setPeersTried(true);
+  learning.run(Control::settleMs * 4, {{2, report()}});
+  expect(learning.is(true, Reason::settling) && !learning.control.decided(), "a_master_without_its_inventory_changes_nothing");
+  Vector<Control::Outgoing> reports;
+  learning.control.takeReports(learning.now, reports);
+  expect(reports.empty(), "and_does_not_report_that_it_runs_nothing");
+  learning.applications({application(5)});
+  learning.run(1000, {{2, report()}});
+  learning.control.takeReports(learning.now, reports);
+  expect(learning.is(true, Reason::ready) && reports.size() == 1 && reports[0].report.applications.size() == 1,
+         "it_goes_on_serving_and_reports_once_it_has_it");
+
+  // Nothing answers here, and one of the two peers has not been heard yet.
+  Cluster unanswered(fleetOf(3), 1, true);
+  unanswered.control.setPeersTried(true);
+  unanswered.control.peerUp(3);
+  unanswered.applications({application(5, false)});
+  unanswered.run(2000, {{2, report(false, false)}});
+  expect(unanswered.is(true, Reason::settling), "a_new_master_keeps_clients_that_no_other_cluster_would_take");
+  unanswered.run(1000, {{2, report()}});
+  expect(unanswered.is(false, Reason::nothingHealthy) && unanswered.control.decided(), "and_sends_them_to_one_that_takes_them_at_once");
+
   Cluster empty(fleetOf(1));
   empty.applications({});
   empty.control.setPeersTried(true);

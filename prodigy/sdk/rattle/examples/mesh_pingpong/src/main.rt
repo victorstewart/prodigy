@@ -4,29 +4,25 @@
 //! Two applications that exchange three pings. The advertiser serves role `clients`, and the subscriber finds it by its
 //! application name. It speaks the same lines as the other SDKs' mesh examples.
 //!
-//! The subscriber watches the Neuron while connecting. A stop during the exchange waits for it to end.
+//! One thread does everything, so a `stop` that comes during the exchange waits for it to end.
 
 #![dialect(Rust)]
 
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::linux;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use prodigy_sdk::{Dispatch, NeuronHub, Pairing, PairingBook, ServiceRole, parameters_from_process};
+use prodigy_sdk::{Dispatch, NeuronHub, Pairing, ServiceRole};
 
 const ADVERTISER_APPLICATION: &str = "RattleMeshPingPongAdvertiser";
 const ROUNDS: u32 = 3;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_FOR: Duration = Duration::from_secs(45);
 
-#[derive(Default)]
 struct Mesh
 {
-   book: PairingBook,
-   peers: Vec<Pairing>,
+   peer: Option<Pairing>,
 }
 
 impl Mesh
@@ -37,13 +33,17 @@ impl Mesh
       {
          return;
       }
-      // The book ignores replays and revocations for an address the peer has already left.
-      if self.book.apply_subscription(pairing.clone()).is_some()
+      if pairing.activate
       {
-         self.peers.retain(|peer| peer.secret != pairing.secret);
-         if pairing.activate
+         self.peer = Some(pairing);
+         return;
+      }
+      // Another advertiser may go, and one that moved has its old address revoked under the same secret.
+      if let Some(held) = &self.peer
+      {
+         if held.secret == pairing.secret && held.address == pairing.address
          {
-            self.peers.push(pairing);
+            self.peer = None;
          }
       }
    }
@@ -61,13 +61,7 @@ impl Dispatch for Mesh
 
 fn main() -> io::Result<()>
 {
-   let parameters = parameters_from_process()?;
-   let mut mesh = Mesh::default();
-   for peer in &parameters.subscription_pairings
-   {
-      mesh.consider(peer.clone());
-   }
-   let mut hub = NeuronHub::new(parameters, mesh)?;
+   let mut hub = NeuronHub::from_process(Mesh { peer: None })?;
    hub.acknowledges_credentials = true;
    let own = hub.parameters.own_services.iter().find(|it| it.role == ServiceRole::Clients).copied();
    if let Some(service) = own
@@ -88,140 +82,53 @@ fn main() -> io::Result<()>
       return hub.run_forever();
    }
 
+   let mut peer = hub.parameters.subscription_pairings.iter().find(|it| {
+      it.role == ServiceRole::Clients && it.peer_application_name.as_str() == ADVERTISER_APPLICATION
+   }).cloned();
+   // It can take live pairings before its advertiser exists.
    hub.signal_runtime_ready()?;
-   let Some(stream) = connect(&mut hub)? else {
-      return Ok(());
-   };
-   exchange(stream)?;
+   while peer.is_none()
+   {
+      if !hub.run_once()?
+      {
+         if !hub.has_listener()
+         {
+            return Ok(());
+         }
+         hub.reattach()?;
+      }
+      if hub.shutdown_requested()
+      {
+         return Ok(());
+      }
+      peer = hub.dispatch().and_then(|it| it.peer.clone());
+   }
+   if let Some(pairing) = peer
+   {
+      exchange(connect(&pairing)?)?;
+   }
    hub.signal_ready()?;
    hub.run_forever()
 }
 
-// Start a nonblocking IPv6 connection so revoking a pairing can close it immediately.
-fn dial(peer: &Pairing) -> io::Result<TcpStream>
+fn connect(pairing: &Pairing) -> io::Result<TcpStream>
 {
-   const AF_INET6: u32 = 10;
-   const STREAM_CLOEXEC: u32 = 0x8_0001;
-   const IN_PROGRESS: isize = -115;
-
-   let fd = linux::socket(AF_INET6, STREAM_CLOEXEC, 0);
-   if fd < 0
+   let target = SocketAddr::new(Ipv6Addr::from(pairing.address).into(), pairing.port);
+   let start = Instant::now();
+   loop
    {
-      return Err(io::Error::from_raw_os_error((-fd) as i32));
+      match TcpStream::connect_timeout(&target, Duration::from_secs(1))
+      {
+         Ok(stream) => return Ok(stream),
+         Err(error) => {
+            if start.elapsed() >= CONNECT_FOR
+            {
+               return Err(error);
+            }
+         }
+      }
+      thread::sleep(Duration::from_millis(250));
    }
-   // The new socket belongs to this stream, including on error.
-   let stream = unsafe { TcpStream::from_raw_fd(fd as i32) };
-   stream.set_nonblocking(true)?;
-   let mut address = [0u8; 28];
-   address[..2].copy_from_slice(&(AF_INET6 as u16).to_ne_bytes());
-   address[2..4].copy_from_slice(&peer.port.to_be_bytes());
-   address[8..24].copy_from_slice(&peer.address);
-   let answer = linux::connect(fd as u32, Some(&address), 28);
-   if answer < 0 && answer != IN_PROGRESS
-   {
-      return Err(io::Error::from_raw_os_error((-answer) as i32));
-   }
-   Ok(stream)
-}
-
-fn connect(hub: &mut NeuronHub<Mesh>) -> io::Result<Option<TcpStream>>
-{
-   let deadline = Instant::now() + CONNECT_FOR;
-   let mut tried: Vec<Pairing> = Vec::new();
-   let mut pending: Option<(Pairing, TcpStream, Instant)> = None;
-   let mut retry = None;
-   while Instant::now() < deadline
-   {
-      let Some(mesh) = hub.dispatch() else {
-         return Ok(None);
-      };
-      tried.retain(|peer| mesh.peers.contains(peer));
-      let now = Instant::now();
-      if let Some((peer, _, until)) = &pending
-      {
-         if now >= *until || !mesh.peers.contains(peer)
-         {
-            pending = None;
-         }
-      }
-      if let Some(until) = retry
-      {
-         if now >= until
-         {
-            tried.clear();
-            retry = None;
-         }
-      }
-      if pending.is_none()
-      {
-         if let Some(peer) = mesh.peers.iter().find(|peer| !tried.contains(*peer))
-         {
-            tried.push(peer.clone());
-            retry = None;
-            if let Ok(stream) = dial(peer)
-            {
-               pending = Some((peer.clone(), stream, now + Duration::from_secs(2)));
-            }
-            else
-            {
-               continue;
-            }
-         }
-         else if retry.is_none() && !tried.is_empty()
-         {
-            retry = Some(now + Duration::from_millis(250));
-         }
-      }
-
-      // pollfd pairs: Neuron POLLIN and optional TCP POLLOUT. Process updates before success.
-      let (fd, until) = match &pending
-      {
-         Some((_, stream, until)) => (stream.as_raw_fd(), *until),
-         None => (-1, retry.unwrap_or(deadline)),
-      };
-      let [a, b, c, d] = hub.raw_fd().to_le_bytes();
-      let [e, f, g, h] = fd.to_le_bytes();
-      let mut entries = [a, b, c, d, 1, 0, 0, 0, e, f, g, h, 4, 0, 0, 0];
-      let wait = until.min(deadline).duration_since(Instant::now()).as_millis() as u32;
-      let answer = linux::poll(entries.as_mut_slice(), 2, wait);
-      if answer == -4 // EINTR
-      {
-         continue;
-      }
-      if answer < 0
-      {
-         return Err(io::Error::from_raw_os_error((-answer) as i32));
-      }
-      if entries[6] != 0
-      {
-         if !hub.run_once()?
-         {
-            pending = None;
-            if !hub.has_listener()
-            {
-               return Ok(None);
-            }
-            hub.reattach()?;
-         }
-         if hub.shutdown_requested()
-         {
-            return Ok(None);
-         }
-         continue;
-      }
-      if entries[14] != 0 && Instant::now() < until.min(deadline)
-      {
-         if let Some((_, stream, _)) = pending.take()
-         {
-            if stream.take_error()?.is_none() && entries[14] & 4 != 0
-            {
-               stream.set_nonblocking(false)?;
-               return Ok(Some(stream));
-            }
-         }
-      }
-   }
-   Err(io::Error::new(ErrorKind::TimedOut, "no mesh peer connected"))
 }
 
 fn serve(stream: TcpStream) -> io::Result<()>
