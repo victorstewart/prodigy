@@ -7931,67 +7931,88 @@ public:
     return reserved;
   }
 
-  // Its machine is charged for the grant the member really holds.
-  void recordHeldStorage(ContainerView *container, uint32_t storageMB)
+  // A refusal and a retained volume can describe the same storage.
+  // Move the combined reservation only once when either record changes.
+  template<typename Change>
+  void changeMemberReservation(ContainerView *member, Change change)
   {
-    if (container == nullptr) return;
-    const uint32_t kept = storageMB > resourceConfigForContainer(container).storageMB ? storageMB : 0;
-    if (kept == container->keptStorageMB) return;
-    const ApplicationConfig before = reservedConfigForContainer(container);
-    container->keptStorageMB = kept;
-    if (container->machine == nullptr) return;
-    const ApplicationConfig after = reservedConfigForContainer(container);
-    container->machine->storageMB_available -= int32_t(int64_t(after.totalStorageMB()) - int64_t(before.totalStorageMB()));
-    container->machine->storageReserved.adjust(before, -1);
-    container->machine->storageReserved.adjust(after, 1);
+    const auto before = reservedConfigForContainer(member);
+    if (!change() || !member->machine) return;
+    const auto after = reservedConfigForContainer(member);
+    prodigyCreditMachineScalarResources(member->machine, before, 1);
+    prodigyDebitMachineScalarResources(member->machine, after, 1);
   }
 
-  // A new step sends every member the next grant, a refused one included:
-  // its machine is charged the current grant again before the step is priced,
-  // so the step's delta applies to it like to every other member.
-  // Returns the refusals it charged, so a pricing that sends no step can
-  // release them again (releaseRestoredResizeReservations).
-  Vector<uint128_t> restoreRefusedResizeReservations(void)
+  // Inventory rebuilds capacity separately. Even a volume exactly at the
+  // plan can raise the reservation of a member that refused the step.
+  bool updateHeldStorageRecords(ContainerView *member, uint32_t storageMB)
   {
-    Vector<uint128_t> restored = {};
+    const uint32_t kept = storageMB > resourceConfigForContainer(member).storageMB ? storageMB : 0;
+    bool changed = member->keptStorageMB != kept;
+    member->keptStorageMB = kept;
+    auto *refusal = currentStatefulResizeRefusal(member->uuid);
+    if (refusal && refusal->storageMB < storageMB)
+    {
+      refusal->storageMB = storageMB;
+      changed = true;
+    }
+    return changed;
+  }
+
+  void recordHeldStorage(ContainerView *container, uint32_t storageMB)
+  {
+    if (container)
+      changeMemberReservation(container, [&] { return updateHeldStorageRecords(container, storageMB); });
+  }
+
+  ContainerView *refusedResizeMember(uint128_t uuid) const
+  {
+    for (ContainerView *member : containers)
+      if (member && member->uuid == uuid) return member;
+    return nullptr;
+  }
+
+  struct RestoredResizeReservation {
+    uint128_t containerUUID;
+    uint32_t keptStorageMB;
+  };
+
+  // A new step sends every member the next grant, a refused one included.
+  // Preserve a volume above the plan while pricing the step, and save the
+  // exact prior record in case no step goes out.
+  Vector<RestoredResizeReservation> restoreRefusedResizeReservations(void)
+  {
+    Vector<RestoredResizeReservation> restored = {};
     for (auto& refusal : statefulResizeRefusals)
     {
       if (!refusal.releasedCapacity || !statefulResizeRefusalCurrent(refusal)) continue;
-      refusal.releasedCapacity = false;
-      if (chargeRefusedResizeReservation(refusal, 1)) restored.push_back(refusal.containerUUID);
+      ContainerView *member = refusedResizeMember(refusal.containerUUID);
+      if (!member || !member->machine) continue;
+      restored.push_back({member->uuid, member->keptStorageMB});
+      changeMemberReservation(member, [&] {
+        refusal.releasedCapacity = false;
+        if (refusal.storageMB > plan.config.storageMB)
+          member->keptStorageMB = std::max(member->keptStorageMB, refusal.storageMB);
+        return true;
+      });
     }
     return restored;
   }
 
-  void releaseRestoredResizeReservations(const Vector<uint128_t>& restored)
+  void releaseRestoredResizeReservations(const Vector<RestoredResizeReservation>& restored)
   {
-    for (auto& refusal : statefulResizeRefusals)
+    for (const auto& prior : restored)
     {
-      if (refusal.releasedCapacity || !statefulResizeRefusalCurrent(refusal) ||
-          std::find(restored.begin(), restored.end(), refusal.containerUUID) == restored.end()) continue;
-      refusal.releasedCapacity = true;
-      (void)chargeRefusedResizeReservation(refusal, -1);
+      auto *refusal = currentStatefulResizeRefusal(prior.containerUUID);
+      if (!refusal || refusal->releasedCapacity) continue;
+      ContainerView *member = refusedResizeMember(prior.containerUUID);
+      if (!member) continue;
+      changeMemberReservation(member, [&] {
+        refusal->releasedCapacity = true;
+        member->keptStorageMB = prior.keptStorageMB;
+        return true;
+      });
     }
-  }
-
-  // Moves the member's machine between the grant its cgroup holds and the
-  // plan's grant: direction 1 charges the plan's grant, -1 returns it.
-  bool chargeRefusedResizeReservation(const StatefulResizeRefusal& refusal, int32_t direction)
-  {
-    ContainerView *member = nullptr;
-    for (ContainerView *candidate : containers)
-      if (candidate && candidate->uuid == refusal.containerUUID) member = candidate;
-    if (member == nullptr || member->machine == nullptr) return false;
-    ApplicationConfig held = {};
-    (void)refusedResizeReservationFor(refusal, held);
-    Machine *machine = member->machine;
-    prodigyAdjustMachineCPUCommitment(machine, held, -direction);
-    prodigyAdjustMachineCPUCommitment(machine, plan.config, direction);
-    machine->memoryMB_available -= direction * int32_t(int64_t(plan.config.totalMemoryMB()) - int64_t(held.totalMemoryMB()));
-    machine->storageMB_available -= direction * int32_t(int64_t(plan.config.totalStorageMB()) - int64_t(held.totalStorageMB()));
-    machine->storageReserved.adjust(held, -direction);
-    machine->storageReserved.adjust(plan.config, direction);
-    return true;
   }
 
   bool refusedResizeReservationFor(const StatefulResizeRefusal& refusal, ApplicationConfig& held) const
@@ -8017,27 +8038,12 @@ public:
     applicationApplyCPUCoreTarget(actual, cores);
     actual.memoryMB = memoryMB;
     actual.storageMB = storageMB;
-    if (releaseCapacity && container->machine != nullptr)
-    {
-      recordHeldStorage(container, 0); // The refusal records it from here.
-      Machine *machine = container->machine;
-      prodigyAdjustMachineCPUCommitment(machine, plan.config, -1);
-      prodigyAdjustMachineCPUCommitment(machine, actual, 1);
-      machine->memoryMB_available += int32_t(int64_t(plan.config.totalMemoryMB()) - int64_t(actual.totalMemoryMB()));
-      machine->storageMB_available += int32_t(int64_t(plan.config.totalStorageMB()) - int64_t(actual.totalStorageMB()));
-      machine->storageReserved.adjust(plan.config, -1);
-      machine->storageReserved.adjust(actual, 1);
-      if (thisBrain) thisBrain->machineCapacityFreed = true;
-    }
     container->runtime_nLogicalCores = cores;
     container->runtime_memoryMB = actual.totalMemoryMB();
     container->runtime_storageMB = actual.totalStorageMB();
     verticalResizeUnobservedMembers.erase(container->uuid);
 
     // A member has at most one refusal: the one for the plan's current grant.
-    std::erase_if(statefulResizeRefusals, [&](const StatefulResizeRefusal& refusal) {
-      return refusal.containerUUID == container->uuid;
-    });
     StatefulResizeRefusal refusal = {};
     refusal.containerUUID = container->uuid;
     refusal.grantLogicalCores = plan.config.nLogicalCores;
@@ -8047,7 +8053,15 @@ public:
     refusal.memoryMB = memoryMB;
     refusal.storageMB = storageMB;
     refusal.releasedCapacity = releaseCapacity;
-    statefulResizeRefusals.push_back(refusal);
+    changeMemberReservation(container, [&] {
+      std::erase_if(statefulResizeRefusals, [&](const StatefulResizeRefusal& prior) {
+        return prior.containerUUID == container->uuid;
+      });
+      statefulResizeRefusals.push_back(refusal);
+      if (releaseCapacity) container->keptStorageMB = 0; // The refusal now holds the volume.
+      return releaseCapacity;
+    });
+    if (releaseCapacity && container->machine && thisBrain) thisBrain->machineCapacityFreed = true;
 
     ++statefulResizeRefusalReports;
     String outcome, message;
@@ -8876,7 +8890,7 @@ public:
     // A step would send every member the next grant, a refused one included:
     // price it with that member's machine charged the current grant, and
     // return the charge, since this only decides.
-    const Vector<uint128_t> restored = restoreRefusedResizeReservations();
+    const auto restored = restoreRefusedResizeReservations();
     const bool saturated = statefulVerticalStepsFitNowhere(resource, diff);
     releaseRestoredResizeReservations(restored);
     return saturated;
@@ -19884,7 +19898,8 @@ public:
     // what the member holds.
     if (!stillServing && plan.config.storageMB > record.predecessorConfig.storageMB)
     {
-      record.predecessorConfig.storageMB = container->keptStorageMB = plan.config.storageMB;
+      source->updateHeldStorageRecords(container, plan.config.storageMB);
+      record.predecessorConfig.storageMB = plan.config.storageMB;
       record.predecessor.runtimeStorageMB = record.predecessorConfig.totalStorageMB();
     }
     prodigyDebitMachineScalarResources(machine, record.predecessorConfig, 1);
