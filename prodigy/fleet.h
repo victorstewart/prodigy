@@ -187,6 +187,16 @@ static inline bool prodigyFleetReservedSubnet(const IPPrefix& aggregate, uint8_t
   return true;
 }
 
+// Client addresses specific to this cluster occupy :ffff:0:1::/96.
+// The gateway and fleet link remain in :ffff:0:0::/96.
+static inline bool prodigyFleetOwnSubnet(const IPPrefix& aggregate, uint8_t tag, IPPrefix& subnet)
+{
+  if (!prodigyFleetReservedSubnet(aggregate, tag, subnet)) return false;
+  subnet.network.v6[11] = 1;
+  subnet.cidr = 96;
+  return true;
+}
+
 static inline bool prodigyFleetGatewayAddress(const IPPrefix& aggregate, uint8_t tag, IPAddress& address)
 {
   IPPrefix subnet = {};

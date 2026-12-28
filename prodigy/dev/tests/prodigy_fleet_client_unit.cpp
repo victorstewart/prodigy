@@ -180,6 +180,66 @@ static void prefixes(void)
   expect(!resolve(bare, 9, true, nullptr, none, a, failure), "a_cluster_outside_a_fleet_has_no_shared_address");
 }
 
+static void clusterAddresses(void)
+{
+  const IPPrefix aggregate = prefix("2001:db8::", true, 40);
+  IPPrefix here = {}, there = {}, reserved = {};
+  IPAddress gateway = {}, link = {};
+  expect(!prodigyFleetOwnSubnet(aggregate, 0, here) &&
+             prodigyFleetOwnSubnet(aggregate, 7, here) && prodigyFleetOwnSubnet(aggregate, 8, there) &&
+             here.equals(prefix("2001:db8:7:ffff:0:1::", true, 96)) &&
+             prodigyFleetReservedSubnet(aggregate, 7, reserved) && reserved.containsAddress(here.network) &&
+             prodigyFleetGatewayAddress(aggregate, 7, gateway) && prodigyFleetLinkAddress(aggregate, 7, link) &&
+             !here.containsAddress(gateway) && !here.containsAddress(link),
+         "own_address_avoids_gateway_and_link");
+
+  RoutableResourceLeaseOwner owner = {};
+  owner.applicationID = owner.lineageID = 42;
+  Wormhole wormhole = {};
+  wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+  wormhole.routablePrefixUUID = prodigyFleetOwnAddressUUID(1);
+  String failure = {};
+  Vector<DistributableExternalSubnet> entries;
+  expect(!resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner) &&
+             failure.equals("a wormhole with fleetAddress \"cluster\" needs a cluster in a fleet"_ctv),
+         "outside_a_fleet_it_is_refused");
+
+  auto& entry = entries.emplace_back();
+  entry.uuid = prodigyFleetOwnIPv6UUID;
+  entry.usage = ExternalSubnetUsage::fleetOwn;
+  entry.subnet = here;
+  wormhole.routablePrefixUUID = prodigyFleetOwnIPv6UUID;
+  bool resolved = resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved) &&
+                  wormhole.externalAddress.equals(IPAddress("2001:db8:7:ffff:0:1:0:2a", true));
+  entry.subnet = there;
+  wormhole.externalAddress = {};
+  expect(resolved && resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner) &&
+             wormhole.externalAddress.equals(IPAddress("2001:db8:8:ffff:0:1:0:2a", true)),
+         "each_cluster_gets_its_own_address");
+
+  entry.subnet = here;
+  bool indexed = true;
+  for (uint32_t index = 0; index < prodigyFleetSharedAddressCount; ++index)
+  {
+    wormhole.externalAddress = {};
+    wormhole.routablePrefixUUID = prodigyFleetOwnAddressUUID(index);
+    IPAddress expected = here.network;
+    expected.v6[13] = uint8_t(index);
+    expected.v6[15] = 42;
+    indexed = indexed && !prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID) &&
+              findRegisteredRoutablePrefix(entries, wormhole.routablePrefixUUID) == &entry &&
+              resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved) &&
+              wormhole.routablePrefixUUID == prodigyFleetOwnIPv6UUID && wormhole.externalAddress.equals(expected) &&
+              resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved) &&
+              wormhole.externalAddress.equals(expected);
+  }
+  expect(indexed, "own_address_keeps_the_index_in_the_address_and_the_base_uuid_in_the_wormhole");
+  entry.usage = ExternalSubnetUsage::wormholes;
+  entry.uuid = wormhole.routablePrefixUUID = 123;
+  expect(!resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved),
+         "an_operator_prefix_cannot_allocate_the_reserved_cluster_address");
+}
+
 // The further shared addresses of one application, "fleetAddressIndex".
 static void indexes(void)
 {
@@ -950,6 +1010,7 @@ static void plans(void)
 int main(void)
 {
   prefixes();
+  clusterAddresses();
   indexes();
   starting();
   joiningAFleet();

@@ -1005,7 +1005,9 @@ enum class ExternalSubnetUsage : uint8_t {
   // A client prefix that every cluster of a fleet shares. Each Brain derives
   // it from the fleet's roster (prodigy/fleet.client.h). It serves wormholes,
   // and a machine announces it only while fleetRouting says so.
-  fleetShared = 4
+  fleetShared = 4,
+  // Derived from the cluster slice. The slice already covers it on BGP.
+  fleetOwn = 5
 };
 
 enum class RoutableIngressScope : uint8_t {
@@ -9801,7 +9803,7 @@ static inline bool distributableExternalSubnetCanAllocateAddresses(const Distrib
 static inline bool distributableExternalSubnetAllowsWormholes(const DistributableExternalSubnet& subnet)
 {
   return subnet.usage == ExternalSubnetUsage::wormholes || subnet.usage == ExternalSubnetUsage::both ||
-      subnet.usage == ExternalSubnetUsage::fleetShared;
+      subnet.usage == ExternalSubnetUsage::fleetShared || subnet.usage == ExternalSubnetUsage::fleetOwn;
 }
 
 static inline bool distributableExternalSubnetAllowsWhiteholes(const DistributableExternalSubnet& subnet)
@@ -9820,7 +9822,7 @@ static inline bool interClusterRoutableSubnetValid(const DistributableExternalSu
 static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
   return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
-      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared;
+      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared || usage == ExternalSubnetUsage::fleetOwn;
 }
 
 // Any machine of the fleet can receive the replies to a whitehole on a fleet
