@@ -49,6 +49,10 @@ public:
   bool shareQuicKeys(const DeploymentPlan& plan, Wormhole& wormhole, const Vector<const Wormhole *>& live,
                      const Vector<const Wormhole *>& proposed, int64_t wallMs, bool allowRotation, bool& changed);
 
+  enum class OwnValue { wait, present, absent };
+  OwnValue ownValue(void) const;
+  void retiredValuesFailed(String& failure);
+
   ProdigyFleetSharedDNS retirement(const RoutableResourceLease& lease, int64_t nowMs) const;
 
 private:
@@ -77,6 +81,12 @@ private:
   bool prefixCommitAgain = false;
   String prefixProblem;
   int64_t nextDNSReviewMs = 0;
+  static constexpr int64_t hourMs = 3'600'000;
+  OwnValue lastOwnValue = OwnValue::wait;
+  int64_t nextOwnReviewMs = 0;
+  uint64_t retiredGeneration = 0;
+  int64_t nextRetiredReviewMs = 0;
+  int64_t retiredReviewMs = 0;
   ProdigyFleetClientReason saidReason = ProdigyFleetClientReason::notInFleet;
   bytell_hash_map<uint128_t, ProdigyFleetAnnouncing> announcing; // by machine
   Vector<ProdigyFleetClientLocalApplication> applications;

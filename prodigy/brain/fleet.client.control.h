@@ -87,6 +87,7 @@ inline void BrainFleetClients::fleetTick(int64_t nowMs)
   if (!control.inFleet() && !leftovers())
   {
     if (control.tick(nowMs) && resendRouting) resendRouting();
+    if (lastOwnValue != OwnValue::absent || nowMs >= nextOwnReviewMs) reviewDNS(nowMs);
     return;
   }
   control.setPeersTried(links->fleetPeersTried());
@@ -121,6 +122,9 @@ inline void BrainFleetClients::reset(void)
   rosterGeneration = 0;
   prefixProblem.clear();
   nextDNSReviewMs = 0;
+  lastOwnValue = OwnValue::wait;
+  nextOwnReviewMs = nextRetiredReviewMs = retiredReviewMs = 0;
+  retiredGeneration = 0;
   saidReason = ProdigyFleetClientReason::notInFleet;
 }
 
@@ -261,6 +265,31 @@ inline void BrainFleetClients::refreshQuicKeys(void)
 // has to run in all of them.
 inline bool BrainFleetClients::admits(const DeploymentPlan& plan, String& failure) const
 {
+  // Resolved wormholes have only A or AAAA records. Each cluster adds its
+  // own value, while other addresses require exclusive use of the record.
+  auto conflict = [&] {
+    failure.assign("the DNS name moves between fleetAddress \"cluster\" and another address; use a new name"_ctv);
+    return false;
+  };
+  for (const Wormhole& wormhole : plan.wormholes)
+  {
+    if (!wormhole.hasDNSConfig) continue;
+    const bool own = prodigyFleetOwnPrefixUUID(wormhole.routablePrefixUUID);
+    if (own)
+    {
+      for (const Wormhole& other : plan.wormholes)
+        if (other.hasDNSConfig && other.externalAddress.is6 == wormhole.externalAddress.is6 &&
+            (!prodigyFleetOwnPrefixUUID(other.routablePrefixUUID) || !other.externalAddress.equals(wormhole.externalAddress)) &&
+            routableResourceDNSPartEquals(other.dns.name, wormhole.dns.name, true)) return conflict();
+    }
+    String type = {};
+    if (!wormholeDNSRecordType(wormhole, type, &failure)) return false;
+    // A pending removal still owns the name until the provider confirms it.
+    for (const RoutableResourceLease& lease : brain.routableResourceLeaseRuntimeState)
+      if (lease.kind == RoutableResourceLeaseKind::dnsRecord && prodigyFleetOwnPrefixUUID(lease.registeredPrefixUUID) != own &&
+          routableResourceDNSPartEquals(lease.dnsType, type, false) &&
+          routableResourceDNSPartEquals(lease.dnsName, wormhole.dns.name, true)) return conflict();
+  }
   if (plan.fleet.scope == DeploymentFleetScope::every || !usesSharedAddress(plan)) return true;
   failure.assign(prodigyFleetSharedAddressNeedsEveryCluster);
   return false;
@@ -435,18 +464,49 @@ inline ProdigyFleetSharedDNS BrainFleetClients::retirement(const RoutableResourc
   return control.retireDNS(lease.owner.applicationID, nowMs);
 }
 
+inline BrainFleetClients::OwnValue BrainFleetClients::ownValue(void) const
+{
+  if (!rosterGiven || !master || masterEpoch != brain.masterAuthorityEpoch) return OwnValue::wait;
+  const auto *roster = links->fleetRoster();
+  const auto *here = roster ? roster->find(rosterTag) : nullptr;
+  return here && here->state == ProdigyFleetClusterState::serving && brain.environmentBGPEnabled() ?
+      OwnValue::present : OwnValue::absent;
+}
+
+inline void BrainFleetClients::retiredValuesFailed(String& failure)
+{
+  basics_log("dns retired fleet values failed failure=%s\n", failure.c_str());
+  const int64_t retry = std::max<int64_t>(retiredReviewMs, Time::msSinceBoot()) + hourMs;
+  nextRetiredReviewMs = std::min(nextRetiredReviewMs, retry);
+}
+
 inline void BrainFleetClients::reviewDNS(int64_t nowMs)
 {
   Vector<uint16_t> applicationIDs;
   control.takeDNSReassertions(nowMs, applicationIDs);
   bool review = false;
-  if (!applicationIDs.empty())
+  const OwnValue desired = ownValue();
+  const bool refreshOwn = desired != lastOwnValue || nowMs >= nextOwnReviewMs;
+  if (refreshOwn)
+  {
+    lastOwnValue = desired;
+    // Pick a minute once per term. Reassert hourly even if a simultaneous
+    // replacement of a whole record set silently lost this cluster's value.
+    if (!nextOwnReviewMs)
+      nextOwnReviewMs = nowMs + (1 + Random::generateNumberWithNBits<32, uint32_t>() % 60) * 60'000;
+    else if (nowMs >= nextOwnReviewMs) nextOwnReviewMs = nowMs + hourMs;
+    // A new master may have no applied leases at all.
+    review = std::any_of(brain.routableResourceLeaseRuntimeState.begin(), brain.routableResourceLeaseRuntimeState.end(),
+        [](const auto& lease) { return lease.kind == RoutableResourceLeaseKind::dnsRecord && lease.registeredPrefixUUID == prodigyFleetOwnIPv6UUID; });
+  }
+  if (refreshOwn || !applicationIDs.empty())
   {
     auto& applied = brain.appliedDNSRecordLeases;
     for (auto it = applied.begin(); it != applied.end();)
     {
-      const bool again = sharedPrefix(it->registeredPrefixUUID) != nullptr &&
-          std::find(applicationIDs.begin(), applicationIDs.end(), it->owner.applicationID) != applicationIDs.end();
+      const bool again = (refreshOwn && it->registeredPrefixUUID == prodigyFleetOwnIPv6UUID) ||
+          (sharedPrefix(it->registeredPrefixUUID) != nullptr &&
+           std::find(applicationIDs.begin(), applicationIDs.end(), it->owner.applicationID) != applicationIDs.end());
       review = review || again;
       it = again ? applied.erase(it) : it + 1;
     }
@@ -460,4 +520,19 @@ inline void BrainFleetClients::reviewDNS(int64_t nowMs)
                           retirement(lease, nowMs) != ProdigyFleetSharedDNS::wait);
   }
   if (review) brain.reconcileAuthoritativeDNSState();
+
+  if (control.inFleet() && (retiredGeneration != rosterGeneration || nowMs >= nextRetiredReviewMs))
+  {
+    retiredGeneration = rosterGeneration;
+    retiredReviewMs = nowMs;
+    nextRetiredReviewMs = nowMs + 24 * hourMs;
+    const auto *roster = links->fleetRoster();
+    if (!roster || std::none_of(roster->retiredTags.begin(), roster->retiredTags.end(), [](uint8_t byte) { return byte != 0; })) return;
+    for (const auto& lease : brain.routableResourceLeaseRuntimeState)
+    {
+      if (lease.kind != RoutableResourceLeaseKind::dnsRecord || lease.registeredPrefixUUID != prodigyFleetOwnIPv6UUID) continue;
+      String failure;
+      if (!brain.removeRetiredFleetValues(lease, *roster, failure)) retiredValuesFailed(failure);
+    }
+  }
 }

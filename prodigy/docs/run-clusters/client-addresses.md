@@ -2,8 +2,8 @@
 
 Every cluster of a fleet can answer clients at the same addresses. Each cluster
 announces them over BGP while it is fit to serve, so a client reaches the
-nearest one, and reaches another when that one stops. No cluster owns an
-address, and none waits for another before it serves.
+nearest one, and reaches another when that one stops. No cluster owns a
+shared address, and none waits for another before it serves.
 
 A cluster announces two kinds of prefixes:
 
@@ -82,6 +82,45 @@ room for. `fleetAddressIndex` needs `fleetAddress`, and excludes
 
 A plan with a shared address that does not go to every cluster is refused:
 clients would reach clusters that do not have the application.
+
+## Give each cluster its own address
+
+A provider can keep announcing a shared address even when it drops every
+packet. Give clients a second name and let them try each of its IPv6
+addresses until a cluster answers. First update every cluster as described
+in [Update the clusters](fleet.md#update-the-clusters). Then add a wormhole
+like this one to the plan.
+
+```json
+{
+  "name": "direct",
+  "fleetAddress": "cluster",
+  "externalPort": 443,
+  "containerPort": 8446,
+  "layer4": "TCP",
+  "dns": { "zone": "example.com", "name": "direct.example.com", "ttl": 60 }
+}
+```
+
+Each cluster that runs the application gets a different address. For example,
+application 42 at index 0 in the slice `2001:db8:7::/48` gets
+`2001:db8:7:ffff:0:1:0:2a`. You can set `fleetAddressIndex` from 0 to 15.
+Leave out `externalAddress`. If the application also has a shared IPv6
+wormhole for the same protocol, use a different container port. A connection
+to a cluster's own address stays there, even over QUIC.
+
+Use one DNS name for all these addresses. Choose a fresh name if another
+kind of address already has an AAAA record there. Each serving cluster with
+BGP enabled adds its own AAAA value, even if it has withdrawn the shared
+prefix. It removes its value when it drains or disables BGP. Each cluster
+checks its value again every hour in case two updates crossed.
+
+A cluster that is out of reach keeps its value. When you remove the cluster
+from the fleet, the others clean up its value using their own records. Remove
+the cluster before retiring the application, name or index. Otherwise a stale
+address can remain in DNS. No other cluster inherits it.
+
+## DNS, certificates and QUIC for shared addresses
 
 **DNS.** `dns` works as with any registered prefix. All clusters write the same
 record. A cluster that stops running the application leaves the record to the
@@ -181,6 +220,12 @@ had one of them registered before it joined, that registration becomes the
 shared one and addresses in use stay as they are. Another registered prefix
 that overlaps a shared one keeps it out of that cluster; unregister the other
 prefix.
+
+Prodigy also registers `fleet-own-ipv6` with usage `fleetOwn` in each cluster.
+This `/96` lies inside the cluster's last `/64`. The cluster already announces
+its `/48`, so it sends no separate announcement for the `/96`. An overlapping
+operator prefix can stay registered. Only `"fleetAddress": "cluster"` allocates
+addresses from this entry. You cannot register or remove it by hand.
 
 When a cluster leaves the fleet, its machines stop announcing the shared
 prefixes at once. The entries go when the last address in them is released.

@@ -2862,7 +2862,8 @@ public:
   enum class PendingDNSOperationKind : uint8_t
   {
     lease,
-    challenge
+    challenge,
+    retiredFleetValues
   };
   class PendingDNSOperation
   {
@@ -5584,13 +5585,24 @@ public:
     }
   }
 
-  bool dnsRecordLeaseOperationPending(const RoutableResourceLease& lease,
-                                      ProdigyBrainDNSOperationCoordinator::Action action) const
+  using DNSAction = ProdigyBrainDNSOperationCoordinator::Action;
+
+  std::optional<DNSAction> dnsRecordLeaseAction(const RoutableResourceLease& lease) const
+  {
+    if (lease.registeredPrefixUUID != prodigyFleetOwnIPv6UUID)
+      return lease.dnsDeletePending ? DNSAction::remove : DNSAction::upsert;
+    if (lease.dnsDeletePending) return DNSAction::removeValues;
+    const auto value = fleetClients.ownValue();
+    if (value == BrainFleetClients::OwnValue::wait) return std::nullopt;
+    return value == BrainFleetClients::OwnValue::present ? DNSAction::addValue : DNSAction::removeValues;
+  }
+
+  bool dnsRecordLeaseOperationPending(const RoutableResourceLease& lease, std::optional<DNSAction> action = std::nullopt) const
   {
     for (const auto& [owner, pending] : pendingDNSOperations)
     {
       (void)owner;
-      if (pending.kind == PendingDNSOperationKind::lease && pending.action == action && pending.lease == lease)
+      if (pending.kind == PendingDNSOperationKind::lease && (!action || pending.action == *action) && pending.lease == lease)
       {
         return true;
       }
@@ -5915,8 +5927,15 @@ public:
       return true;
     }
 
-    const ProdigyFleetSharedDNS retirement =
-        lease.dnsDeletePending ? fleetClients.retirement(lease, Time::msSinceBoot()) : ProdigyFleetSharedDNS::remove;
+    const auto action = dnsRecordLeaseAction(lease);
+    if (!action)
+    {
+      if (!controlID) return true;
+      failure.assign("waiting for the fleet roster"_ctv);
+      return false;
+    }
+    const ProdigyFleetSharedDNS retirement = *action == DNSAction::remove ?
+        fleetClients.retirement(lease, Time::msSinceBoot()) : ProdigyFleetSharedDNS::remove;
     if (retirement == ProdigyFleetSharedDNS::forget)
     {
       // Other clusters keep the record. Only this cluster's claim ends.
@@ -5946,6 +5965,45 @@ public:
       return false;
     }
 
+    if (dnsRecordLeaseOperationPending(lease, action))
+    {
+      if (!controlID) return true;
+      failure.assign("DNS operation is already pending; retry the control request"_ctv);
+      return false;
+    }
+    return submitDNSLeaseOperation(lease, binding, *action, PendingDNSOperationKind::lease, controlID, failure);
+  }
+
+  // Tags of removed clusters are never reused. The application and index
+  // stay in the low bytes even if this cluster has a different tag.
+  bool removeRetiredFleetValues(const RoutableResourceLease& lease, const ProdigyFleetRoster& roster, String& failure)
+  {
+    ProdigyDNSRecordBinding binding;
+    if (!prodigyBuildDNSRecordBinding(lease, binding, &failure)) return false;
+    if (!lease.address.is6)
+    {
+      failure.assign("a cluster address must be IPv6"_ctv);
+      return false;
+    }
+    binding.values.clear();
+    IPAddress address = lease.address;
+    for (unsigned tag = 1; tag <= UINT8_MAX; ++tag)
+    {
+      if (!roster.retired(uint8_t(tag))) continue;
+      address.v6[5] = uint8_t(tag);
+      if (!ClusterMachine::renderIPAddressLiteral(address, binding.values.emplace_back()))
+      {
+        failure.assign("could not render a retired cluster address"_ctv);
+        return false;
+      }
+    }
+    return binding.values.empty() || submitDNSLeaseOperation(lease, binding, DNSAction::removeValues,
+                                                             PendingDNSOperationKind::retiredFleetValues, 0, failure);
+  }
+
+  bool submitDNSLeaseOperation(const RoutableResourceLease& lease, const ProdigyDNSRecordBinding& binding, DNSAction action,
+                               PendingDNSOperationKind kind, uint64_t controlID, String& failure)
+  {
     const ApiCredential *credential = findDNSCredential(lease.owner.applicationID, lease.dnsCredentialName);
     if (credential == nullptr)
     {
@@ -5965,18 +6023,6 @@ public:
       return false;
     }
 
-    const ProdigyBrainDNSOperationCoordinator::Action action = lease.dnsDeletePending ?
-                                                                   ProdigyBrainDNSOperationCoordinator::Action::remove :
-                                                                   ProdigyBrainDNSOperationCoordinator::Action::upsert;
-    if (dnsRecordLeaseOperationPending(lease, action))
-    {
-      if (controlID == 0)
-      {
-        return true;
-      }
-      failure.assign("DNS operation is already pending; retry the control request"_ctv);
-      return false;
-    }
     if (dnsOperations.canEnqueue() == false)
     {
       failure.assign("DNS operation queue is full; authoritative intent remains pending"_ctv);
@@ -5985,7 +6031,7 @@ public:
 
     const uint64_t owner = mintDNSOperationOwner();
     PendingDNSOperation pending;
-    pending.kind = PendingDNSOperationKind::lease;
+    pending.kind = kind;
     pending.action = action;
     pending.controlID = controlID;
     ownDNSRecordLease(pending.lease, lease);
@@ -8290,10 +8336,7 @@ public:
       }
 
       if (dnsRecordLeaseApplied(lease) ||
-          dnsRecordLeaseOperationPending(lease,
-                                         lease.dnsDeletePending ?
-                                             ProdigyBrainDNSOperationCoordinator::Action::remove :
-                                             ProdigyBrainDNSOperationCoordinator::Action::upsert))
+          dnsRecordLeaseOperationPending(lease, dnsRecordLeaseAction(lease)))
       {
         applied += dnsRecordLeaseApplied(lease) ? 1 : 0;
         continue;
@@ -27888,10 +27931,7 @@ public:
     {
       if (lease.kind == RoutableResourceLeaseKind::dnsRecord &&
           (lease.dnsDeletePending || dnsRecordLeaseApplied(lease) == false) &&
-          dnsRecordLeaseOperationPending(lease,
-                                         lease.dnsDeletePending ?
-                                             ProdigyBrainDNSOperationCoordinator::Action::remove :
-                                             ProdigyBrainDNSOperationCoordinator::Action::upsert) == false)
+          dnsRecordLeaseOperationPending(lease, dnsRecordLeaseAction(lease)) == false)
       {
         return true;
       }
@@ -28743,6 +28783,11 @@ public:
       failure.assign("this Brain is no longer the master"_ctv);
     }
 
+    if (pending.kind == PendingDNSOperationKind::retiredFleetValues)
+    {
+      if (!success) fleetClients.retiredValuesFailed(failure);
+      return;
+    }
     if (pending.kind == PendingDNSOperationKind::challenge)
     {
       AcmeDNS01ChallengeResponse response;
@@ -28842,7 +28887,10 @@ public:
     }
     if (terminalSuccess)
     {
-      if (action == ProdigyBrainDNSOperationCoordinator::Action::upsert && current->dnsDeletePending == false)
+      // The roster can change while an address is being written, even
+      // changing back while the opposite operation waits behind this one.
+      if (!current->dnsDeletePending && (action == DNSAction::upsert ||
+          (action == dnsRecordLeaseAction(*current) && !dnsRecordLeaseOperationPending(*current))))
       {
         if (dnsRecordLeaseApplied(*current) == false)
         {
@@ -28851,7 +28899,7 @@ public:
           appliedDNSRecordLeases.push_back(std::move(applied));
         }
       }
-      else if (action == ProdigyBrainDNSOperationCoordinator::Action::remove && current->dnsDeletePending)
+      else if ((action == DNSAction::remove || action == DNSAction::removeValues) && current->dnsDeletePending)
       {
         const RoutableResourceLease addressLease = dnsBindingAddressLease(*current);
         const RoutableResourceLease deleted = *current;
@@ -65064,8 +65112,7 @@ public:
         continue;
       }
       if (lease.kind == RoutableResourceLeaseKind::dnsRecord &&
-          (lease.dnsDeletePending || dnsRecordLeaseOperationPending(lease, ProdigyBrainDNSOperationCoordinator::Action::upsert) ||
-           dnsRecordLeaseOperationPending(lease, ProdigyBrainDNSOperationCoordinator::Action::remove)))
+          (lease.dnsDeletePending || dnsRecordLeaseOperationPending(lease)))
       {
         return false;
       }

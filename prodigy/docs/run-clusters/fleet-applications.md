@@ -28,7 +28,7 @@ Add a `fleet` section to the deployment plan:
 
 `historyPercent` is how much of its storage a store uses to keep writes for a cluster that is away, from 1 to 75. The default is 25. Past it, that cluster takes a fresh copy when it returns. A store that cannot merge a copy into its own data, because it keeps sums, may keep more history for some clusters. Such a store says so in its own documentation.
 
-A wormhole with `fleetAddress` leads each client to any one of the clusters, so the application must run in `"every"` cluster.
+A shared wormhole with `"fleetAddress": "ipv6"` or `"fleetAddress": "ipv4"` leads each client to any one of the clusters, so the application must run in `"every"` cluster. With `"fleetAddress": "cluster"`, each selected cluster gets [its own IPv6 address](client-addresses.md#give-each-cluster-its-own-address). An application with only these addresses can run in a subset of the fleet.
 
 A plan without a `fleet` section belongs to one cluster. Deploy it with that cluster's name, as before.
 
