@@ -11453,6 +11453,7 @@ private:
       if (admission != BrainBase::StatefulServingResourceAdjustmentAdmission::rejected)
       {
         if (grantsCores) coresWithoutRoom = {};
+        if (whole && roomWaits.sinceMs && !memberMoves() && !otherStoresChange()) roomWaits = {};
         deferredStepMask |= blocked;
       }
       if (whole) return;
@@ -11496,12 +11497,16 @@ private:
         {
           if (!memberMoves())
           {
+            // Check before admission opens our own move. Another store may
+            // still be consuming the same wait even when our move fits.
+            const bool endWait = roomWaits.sinceMs && !otherStoresChange();
             const auto uuid = source->uuid;
             const std::weak_ptr<uint8_t> alive = lifetime;
             const bool accepted = thisBrain->prepareMemberRelocations(this, source, destination, size, pending);
             if (alive.expired()) return;
             if (accepted)
             {
+              if (endWait) roomWaits = {};
               committed = true;
               return;
             }

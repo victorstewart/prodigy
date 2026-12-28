@@ -6904,6 +6904,28 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(grew && f.brain.requestedMoves.size() == moves && f.brain.scaleRequests == 0, "a_later_change_gets_the_whole_wait");
   }
 
+  {
+    // A grant separates two incidents even within the ordinary scaler pause.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    ContainerView *changing = *f.others[0].containers.begin();
+    changing->state = ContainerState::crashedRestarting;
+    f.stayHigh({memory}, 24);
+    changing->state = ContainerState::healthy;
+    for (Machine& machine : f.machines) machine.memoryMB_available = 4096;
+    f.high(memory);
+    f.tick();
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 2, 640 + f.overhead, f.deployment.plan.config.totalStorageMB(), f.tickMs);
+    for (Machine& machine : f.machines) machine.memoryMB_available = 0;
+    changing->state = ContainerState::crashedRestarting;
+    f.stayHigh({memory}, 12);
+    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 640 && f.brain.scaleRequests == 0,
+                 "a_new_change_after_a_grant_has_its_own_wait");
+    f.stayHigh({memory}, 22);
+    suite.expect(f.brain.scaleRequests > 0, "the_new_wait_is_also_bounded");
+  }
+
   for (const int openAtMinute : {-1, 0, 28})
   {
     // No provider can add a machine. A store that never settles delays the
