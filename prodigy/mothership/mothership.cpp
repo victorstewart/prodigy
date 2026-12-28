@@ -16168,6 +16168,8 @@ private:
       (void)mothershipFollowMovedAdoptedMachines(controlCluster.machines, live, &record);
       followMovedDeclaredMachines(desiredCluster.machines, live, record);
     }
+    // Reject an invalid list before even asking a new machine for its identity.
+    if (admitted && !local) admitted = MothershipClusterRegistry::validateClusterWithoutProvider(desiredCluster, &failure);
     if (admitted == false || mothershipRefuseOwnMachine(desiredCluster.machines, controlCluster.machines, &failure) == false)
     {
       basics_log("%s success=0 name=%s failure=%s\n", operation, controlCluster.name.c_str(), failure.c_str());

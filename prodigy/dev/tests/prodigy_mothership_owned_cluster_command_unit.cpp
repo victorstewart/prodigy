@@ -246,6 +246,7 @@ int main(void)
     cloud.replace(cloud.find("\"backing\":\"owned\""), 17, "\"backing\":\"cloud\"");
     output = set(brains + "," + cloud, operatorKey);
     expect(exitCode != 0 && has(output, "backing=owned and lifetime=owned"), "a_cloud_machine_is_refused", output);
+    expect(std::filesystem::file_size(scratch + "/asked") == 0, "a_cloud_machine_is_refused_before_first_contact");
     output = set("");
     expect(exitCode != 0 && has(output, "at least one machine that you own"), "one_machine_stays", output);
     for (const char *command : {"upsertMachineSchemas homelab '[{\"schema\":\"vm\",\"budget\":1}]'", "deltaMachineBudget homelab '{\"schema\":\"vm\",\"delta\":1}'",

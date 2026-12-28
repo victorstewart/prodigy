@@ -2303,6 +2303,7 @@ private:
     return false;
   }
 
+public:
   // Every machine of such a cluster is declared, reachable over SSH and owned
   // by somebody. Anything that only a provider could honour is refused here,
   // by name, instead of being stored and ignored.
@@ -2326,6 +2327,7 @@ private:
     return true;
   }
 
+private:
   // `declared` holds the machines that this cluster's stored record declares.
   static bool normalizeClusterForStorage(MothershipProdigyCluster& cluster, String *failure, const Vector<MothershipProdigyClusterMachine>& declared = {})
   {
