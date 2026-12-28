@@ -622,6 +622,14 @@ run_check rust-test \
    cargo \
    test \
    --manifest-path "${SDK_DIR}/rust/Cargo.toml"
+run_check rust-mesh-test \
+   env \
+   CARGO_TARGET_DIR="${TMP_DIR}/cargo-target" \
+   RUSTFLAGS="-C target-cpu=native" \
+   cargo \
+   test \
+   --manifest-path "${SDK_DIR}/rust/Cargo.toml" \
+   --features tokio --example mesh_pingpong
 run_check rust-example \
    env \
    CARGO_TARGET_DIR="${TMP_DIR}/cargo-target" \
