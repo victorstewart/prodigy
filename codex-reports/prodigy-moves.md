@@ -1,8 +1,8 @@
 # Moving a member to make room
 
-**Result** — Partly done. Source and regression changes pushed, Linux proof pending.
+**Result** — Partly done. Linux checks complete. The fixed-fleet deadline decision remains open.
 
-**Branch** — prodigy `codex/prodigy-moves`, base `f9d60773887a095f9006aa9f2bc92050ebc841cf`, last code commit `cfe28ece`.
+**Branch** — prodigy `codex/prodigy-moves`, base `f9d60773887a095f9006aa9f2bc92050ebc841cf`, last code commit `701ebeca`.
 
 ## Findings
 
@@ -27,14 +27,139 @@ Checked against the feature and its parent 0e3aa595. All rows below concern beha
 
 ## Verification and remaining work
 
-macOS arm64. `container list --quiet | wc -l` printed `1` before editing. The only Linux slot belonged to another session. `git diff --check f9d60773 HEAD` exited 0 with no output. No Linux tests ran, including the pre-edit combined scaler baseline, failure proofs, full deployments and replication suites. No comparison against known failures is available. The new Crowd cases model an aborted seed by closing the test relocation with its healthy source still in place. No external services used.
+macOS arm64. `git diff --check f9d60773 HEAD` exited 0 without output. The new Crowd cases model an aborted seed by closing the test relocation with its healthy source still in place. No external services used.
 
 Recommended feature description — Move one healthy replica at a time to unblock vertical growth, retain constructive serving guarantees, price feasible moves, and keep other stores' changes from postponing capacity indefinitely.
 
-No further design decision identified. Run the combined scaler cases on the base and branch before integration. No unrelated defects observed.
+The fixed-fleet question below remains open. No unrelated defects observed.
+
+## Linux verification
+
+On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. Each revision used a separate source archive under `$B/src` and a separate build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
+
+```sh
+export CC=clang CXX=clang++ CMAKE_BUILD_PARALLEL_LEVEL=6 CARGO_BUILD_JOBS=6 MAKEFLAGS=-j6 DEPOS_LINUX_ISOLATION=host
+cmake -S "$B/src/prodigy/dev" -B "$B/build" -GNinja \
+  -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics \
+  -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$B/lb" -DDEPOS_ROOT="$B/depos-root" \
+  -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$B/release-depofiles" \
+  -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release -DPROJECT_ENABLE_TESTS=ON \
+  -DPRODIGY_DEV_BASICS_SOURCE_MODE=RELEASE
+# In each test namespace, from "$B/build", with the unit name in $unit.
+# A suffix after ".unit" or "_unit" gives PRODIGY_TEST_ONLY. Otherwise it was unset.
+bash "$B/src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$B/build/$unit"
+```
+
+```sh
+suite="prodigy_deployments_unit prodigy_brain_replication_credentials_unit prodigy_mothership_pricing_unit prodigy_brain_machine_lifecycle_unit prodigy_brain_master_uuid_unit prodigy_brain_retirement_authority_ack_unit"
+# b1base f9d60773 before running stateful-combined-scalers
+ninja -C "$B/build" -j6 -k0 prodigy_deployments_unit
+# b1base and b1 4ca77bef
+ninja -C "$B/build" -j6 -k0 $suite prodigy_pingpong_container_artifact
+# After the pristine suites, on the temporary base copy only
+python3 movesproof.py /root/build/b1base/src /root/build/b1/src
+ninja -C "$B/build" -j6 -k0 prodigy_deployments_unit
+# Repeated the proof with corrected CPU initialization, then rebuilt the branch
+ninja -C "$B/build" -j6 -k0 prodigy_deployments_unit
+ninja -C "$B/build" -j6 -k0 prodigy_pingpong_container_artifact $suite
+```
+
+Both configurations and all builds exited 0. The proof prefix identifies the new Crowd checks transplanted into the old deployment test. The temporary script retained the old refusal API and counted calls through its per-member hook. The original base file was restored afterwards. All six original suites passed. On the old planner the added cases reported 18 failures. Pricing printed `base_pricing fits=1 roomChecks=9 storeChecks=9`. These are calls, with no timing inferred.
+
+The corrected fixture reproduced the same 18 failures and nine calls on the old planner (updated-proof). The branch now asserts one check of the Brain and three store checks across the three moves. All 598 checks and all six suites passed in the final runs. No failures were dismissed as environmental.
+
+- Fixture, f9d60773 (2026-12-27), exposed by cfe28ece (2026-12-27), fixed in ca5e7017 (fix prefix). The eight free cores had zero shared availability. Simulating an isolated core then took shared CPU below zero. Kept the negative-capacity guard and populated both counters with the production helper.
+- Regression, cfe28ece (2026-12-27), fixed in 701ebeca (wait and final prefixes). The first fixture failure returned early, hiding `a_later_change_gets_the_whole_wait`. A scratch rerun of the same selector with a diagnostic in the test reproduced the failure, exit 1, and printed `later grew=1 moves=2 was=2 scale=1`. The prior change had remained on the clock for 5,642,000 ms of simulated time, even though the neighbor had recovered before a direct move and grant. Growth now rechecks previously timed stores even when the ordinary wait path is bypassed. A store that remains unsettled keeps its original timestamp.
+
+```text
+b1base prodigy_deployments_unit.stateful-combined-scalers exit=0
+stateful_combined_scalers passed=491 failed=0
+b1base prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=526 failed=0
+b1base prodigy_deployments_unit exit=0
+b1base prodigy_brain_replication_credentials_unit exit=0
+b1base prodigy_mothership_pricing_unit exit=0
+b1base prodigy_brain_machine_lifecycle_unit exit=0
+b1base prodigy_brain_master_uuid_unit exit=0
+b1base prodigy_brain_retirement_authority_ack_unit exit=0
+b1base proof-prodigy_deployments_unit.stateful-combined-scalers exit=1
+FAIL: pricing_checks_the_brain_once_and_each_store_once_across_three_moves
+FAIL: pricing_respects_the_placement_requirements_of_other_stores
+FAIL: a_copy_without_launch_credentials_cannot_make_room
+FAIL: brain_wide_refusal_is_never_proof_of_saturation
+FAIL: a_refused_direct_move_reaches_supply
+FAIL: an_open_move_blocks_new_moves_but_cannot_block_a_purchase_forever
+FAIL: three_moves_wait_only_once_for_a_store_that_never_settles
+FAIL: two_failed_seeds_exclude_both_destinations_even_at_hourly_evaluations
+FAIL: refusing_every_candidate_reaches_a_purchase_in_the_same_evaluation
+FAIL: repeated_memory_grants_do_not_starve_a_storage_request
+FAIL: a_core_step_on_an_overcommitted_machine_requires_a_real_move
+FAIL: a_low_cpu_rule_does_not_cancel_a_cooling_high_rule
+FAIL: an_in_place_core_grant_ends_the_previous_shortage
+FAIL: cores_stay_short_through_repeated_waits_for_a_neighbour
+FAIL: a_second_memory_step_cannot_send_a_recently_placed_copy_straight_back
+FAIL: an_open_move_cannot_stop_a_new_group_forever
+FAIL: an_open_move_does_not_restart_the_wait_for_a_group
+FAIL: another_copy_moves_when_one_is_refused
+stateful_combined_scalers passed=580 failed=18
+b1base updated-proof-prodigy_deployments_unit.stateful-combined-scalers exit=1
+FAIL: pricing_checks_the_brain_once_and_each_store_once_across_three_moves
+FAIL: pricing_respects_the_placement_requirements_of_other_stores
+FAIL: a_copy_without_launch_credentials_cannot_make_room
+FAIL: brain_wide_refusal_is_never_proof_of_saturation
+FAIL: a_refused_direct_move_reaches_supply
+FAIL: an_open_move_blocks_new_moves_but_cannot_block_a_purchase_forever
+FAIL: three_moves_wait_only_once_for_a_store_that_never_settles
+FAIL: two_failed_seeds_exclude_both_destinations_even_at_hourly_evaluations
+FAIL: refusing_every_candidate_reaches_a_purchase_in_the_same_evaluation
+FAIL: repeated_memory_grants_do_not_starve_a_storage_request
+FAIL: a_core_step_on_an_overcommitted_machine_requires_a_real_move
+FAIL: a_low_cpu_rule_does_not_cancel_a_cooling_high_rule
+FAIL: an_in_place_core_grant_ends_the_previous_shortage
+FAIL: cores_stay_short_through_repeated_waits_for_a_neighbour
+FAIL: a_second_memory_step_cannot_send_a_recently_placed_copy_straight_back
+FAIL: an_open_move_cannot_stop_a_new_group_forever
+FAIL: an_open_move_does_not_restart_the_wait_for_a_group
+FAIL: another_copy_moves_when_one_is_refused
+stateful_combined_scalers passed=580 failed=18
+b1 prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=526 failed=0
+b1 prodigy_deployments_unit.stateful-combined-scalers exit=1
+FAIL: three_moves_wait_only_once_for_a_store_that_never_settles
+FAIL: refusing_every_candidate_reaches_a_purchase_in_the_same_evaluation
+FAIL: one_empty_machine_lets_a_store_on_three_full_ones_grow
+FAIL: every_move_for_room_is_reported
+FAIL: room_is_made_without_a_store_that_never_settles
+stateful_combined_scalers passed=493 failed=5
+b1 prodigy_deployments_unit exit=1
+FAIL: three_moves_wait_only_once_for_a_store_that_never_settles
+FAIL: refusing_every_candidate_reaches_a_purchase_in_the_same_evaluation
+FAIL: one_empty_machine_lets_a_store_on_three_full_ones_grow
+FAIL: every_move_for_room_is_reported
+FAIL: room_is_made_without_a_store_that_never_settles
+b1 prodigy_brain_replication_credentials_unit exit=0
+b1 prodigy_mothership_pricing_unit exit=0
+b1 prodigy_brain_machine_lifecycle_unit exit=0
+b1 prodigy_brain_master_uuid_unit exit=0
+b1 prodigy_brain_retirement_authority_ack_unit exit=0
+b1 fix-prodigy_deployments_unit.stateful-combined-scalers exit=1
+FAIL: a_later_change_gets_the_whole_wait
+stateful_combined_scalers passed=597 failed=1
+b1 wait-prodigy_deployments_unit.stateful-combined-scalers exit=0
+stateful_combined_scalers passed=598 failed=0
+b1 final-prodigy_deployments_unit.deployment-audit exit=0
+deployment_audit passed=526 failed=0
+b1 final-prodigy_deployments_unit exit=0
+b1 final-prodigy_brain_replication_credentials_unit exit=0
+b1 final-prodigy_mothership_pricing_unit exit=0
+b1 final-prodigy_brain_machine_lifecycle_unit exit=0
+b1 final-prodigy_brain_master_uuid_unit exit=0
+b1 final-prodigy_brain_retirement_authority_ack_unit exit=0
+```
 
 ## Second reading
 
-The independent reviewer found a direct relocation refusal that skipped supply, an admission gap for drain and resize callers, and a cooldown that could expire during a slow seed. Last implementation commit 422f6180 addresses these f9d60773 (2026-12-27) paths and extends direct refusal and slow-seed coverage. The common admission check also protects pre-feature callers. `git diff --check` exited 0 with no output.
+The independent reviewer found a direct relocation refusal that skipped supply, an admission gap for drain and resize callers, and a cooldown that could expire during a slow seed. The earlier implementation commit 422f6180 addresses these f9d60773 (2026-12-27) paths and extends direct refusal and slow-seed coverage. The common admission check also protects pre-feature callers. `git diff --check` exited 0 with no output.
 
 One conflict remains on a fixed fleet. Where a move demonstrably fits but the only move slot never frees, growing a shard after the deadline would contradict the rule requiring proof no vertical step fits. I kept the proof requirement. Recommend explicitly deciding whether an occupied slot may be treated as permanent after the deadline. The bounded growth tests for fixed fleets cover actual shortfalls, not this case.
