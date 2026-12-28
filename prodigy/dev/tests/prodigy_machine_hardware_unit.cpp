@@ -1679,6 +1679,33 @@ static void testHardwareProbeDeadline(TestSuite& suite)
                "hardware_probe_failure_reports_unknown_inventory");
 }
 
+static void testLateHardwareProbeReaping(TestSuite& suite)
+{
+  prodigyEnsureMachineHardwareCommandSigchldWaitable();
+  for (unsigned run = 0; run < 2; ++run)
+  {
+    const pid_t child = ::fork();
+    if (!child)
+    {
+      ::usleep(300'000);
+      ::_exit(0);
+    }
+    suite.expect(child > 0, "late_probe_child_started");
+    if (child < 0) return;
+    prodigyReapHardwareCommandLater(child);
+    const int64_t deadline = prodigyMonotonicNs() + 2'000'000'000;
+    while (::kill(child, 0) == 0 && prodigyMonotonicNs() < deadline) ::usleep(10'000);
+    // A zombie still answers signal zero.
+    const bool gone = ::kill(child, 0) < 0 && errno == ESRCH;
+    suite.expect(gone, run == 0 ? "late_probe_is_reaped" : "late_probe_reaper_restarts");
+    if (!gone)
+    {
+      (void)::waitpid(child, nullptr, WNOHANG);
+      return;
+    }
+  }
+}
+
 static void testUnansweredProbeKeepsInventoryIncomplete(TestSuite& suite)
 {
   namespace fs = std::filesystem;
@@ -1754,6 +1781,7 @@ int main(int argc, char *argv[])
   TestSuite suite;
 
   testHardwareProbeDeadline(suite);
+  testLateHardwareProbeReaping(suite);
   testInternetBenchmarkPolicyEnvironment(suite);
   testInternetBenchmarkSchedule(suite);
   testInternetBenchmarkMeasurement(suite);
