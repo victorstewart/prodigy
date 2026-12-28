@@ -185,6 +185,59 @@ static bool cleanupPersistentStateRoots(const String& dbPath)
   return !cleanupError;
 }
 
+static void testMissingSecretsStore(TestSuite& suite,
+                                    const ProdigyPersistentBootState& boot,
+                                    const ProdigyPersistentBrainSnapshot& snapshot,
+                                    const ProdigyPersistentLocalBrainState& local)
+{
+  std::string dir = prodigyTestScratchTemplate("prodigy-missing-secrets-XXXXXX");
+  // Only remove the sidecar of this fresh fixture, never a configured store.
+  const char *overridePath = std::getenv("PRODIGY_STATE_SECRETS_DB");
+  const bool created = (!overridePath || !*overridePath) && mkdtemp(dir.data());
+  suite.expect(created, "missing_secrets_create_fixture");
+  if (!created) return;
+  String path, failure, before, after;
+  path.assign(dir.c_str());
+  ProdigyPersistentStateStore store(path);
+  ProdigyPersistentBrainSnapshot loaded;
+  suite.expect(!store.loadBrainSnapshot(loaded, &failure) && failure == "record not found"_ctv,
+               "absent_snapshot_is_still_a_fresh_store");
+  suite.expect(store.saveBootState(boot, &failure) && store.saveBrainSnapshot(snapshot, &failure) &&
+                   store.saveLocalBrainState(local, &failure),
+               "missing_secrets_save_fixture");
+  store.close();
+  suite.expect(readRawTidesDBRecord(path, "brain"_ctv, "snapshot"_ctv, before, &failure),
+               "missing_secrets_read_original_snapshot");
+  std::error_code error;
+  String secretsPath(store.secretsPath());
+  suite.expect(std::filesystem::remove_all(secretsPath.c_str(), error) > 0 && !error,
+               "missing_secrets_remove_only_sidecar");
+
+  auto missing = [&] {
+    return stringContains(failure, "the state is there, but its secrets are missing") &&
+           stringContains(failure, store.secretsPath()) && stringContains(failure, "Restore");
+  };
+  ProdigyPersistentBootState loadedBoot;
+  ProdigyPersistentLocalBrainState loadedLocal;
+  uint128_t uuid = 0;
+  suite.expect(!store.loadBootState(loadedBoot, &failure) && missing(), "missing_boot_secrets_reported");
+  suite.expect(!store.loadBrainSnapshot(loaded, &failure) && missing(), "missing_snapshot_secrets_reported");
+  suite.expect(!store.loadLocalBrainState(loadedLocal, &failure) && missing(), "missing_local_secrets_reported");
+  suite.expect(!store.loadOrCreateLocalBrainUUID(uuid, &failure) && !uuid && missing(),
+               "missing_secrets_refuse_new_identity");
+  suite.expect(!store.saveBootState(boot, &failure) && missing(), "missing_secrets_refuse_boot_save");
+  suite.expect(!store.saveLocalBrainState(local, &failure) && missing(), "missing_secrets_refuse_local_save");
+  auto changed = snapshot;
+  changed.metricSamples[0].value += 1.0f;
+  suite.expect(!store.saveBrainSnapshot(changed, &failure) && missing(), "missing_secrets_refuse_changed_snapshot");
+  suite.expect(!store.saveBrainSnapshot(snapshot, &failure) && missing(), "missing_secrets_refuse_duplicate_snapshot");
+  store.close();
+  suite.expect(readRawTidesDBRecord(path, "brain"_ctv, "snapshot"_ctv, after, &failure) &&
+                   prodigyPersistentRawBytesEqual(before, after),
+               "missing_secrets_preserve_original_snapshot_bytes");
+  suite.expect(cleanupPersistentStateRoots(path), "missing_secrets_cleanup");
+}
+
 static bool equalRuntimeEnvironment(const ProdigyRuntimeEnvironmentConfig& lhs, const ProdigyRuntimeEnvironmentConfig& rhs)
 {
   return lhs == rhs;
@@ -5942,6 +5995,8 @@ int main(void)
                    "brain_snapshot_authority_records_digest_rejects_malformed_referenced_sidecar");
       suite.expect(cleanupPersistentStateRoots(authorityPath), "cleanup_authority_records_digest_fixture");
     }
+
+    testMissingSecretsStore(suite, storedBootState, storedSnapshot, storedLocalBrainState);
 
     bool saveLocalBrainState = store.saveLocalBrainState(storedLocalBrainState, &failure);
     if (!saveLocalBrainState)

@@ -48406,21 +48406,21 @@ static void testInterruptedStorageGrowIsSentAgain(TestSuite& suite)
       const Vector<uint64_t> again = upload(heldMB);
       suite.expect(again.size() == 1 && again[0] == sent[0], "interrupted_storage_grow_reconnect_repeats_the_same_delta");
 
+      machine.totalLogicalCores = 8;
+      machine.totalMemoryMB = machine.ownedMemoryMB = 8192;
+      machine.totalStorageMB = machine.ownedStorageMB = 4096;
+      auto charged = [&](uint32_t volumeMB) {
+        ApplicationConfig held = config;
+        held.storageMB = volumeMB;
+        return machine.storageMB_available == 4096 - int32_t(held.totalStorageMB()) &&
+            deployment.reservedConfigForContainer(member).storageMB == volumeMB;
+      };
       if (!refuses)
       {
         suite.expect(answer(sent[0], ProdigyResizeOutcome::adopted, grantMB).empty() && !waits() &&
                          member->runtime_storageMB == config.totalStorageMB() && machine.storageMB_available == available,
                      "interrupted_storage_grow_finishes");
         suite.expect(upload(grantMB).empty() && !waits(), "interrupted_storage_grow_finished_is_not_sent_again");
-        machine.totalLogicalCores = 8;
-        machine.totalMemoryMB = machine.ownedMemoryMB = 8192;
-        machine.totalStorageMB = machine.ownedStorageMB = 4096;
-        auto charged = [&](uint32_t volumeMB) {
-          ApplicationConfig held = config;
-          held.storageMB = volumeMB;
-          return machine.storageMB_available == 4096 - int32_t(held.totalStorageMB()) &&
-              deployment.reservedConfigForContainer(member).storageMB == volumeMB;
-        };
         // A replica's volume is larger than the plan's grant: a former master
         // stepped the storage down.
         (void)upload(grantMB + 512);
@@ -48453,6 +48453,8 @@ static void testInterruptedStorageGrowIsSentAgain(TestSuite& suite)
                      "interrupted_storage_grow_refused_charges_what_the_member_holds");
         suite.expect(upload(heldMB).empty() && upload(heldMB).empty() && !waits(),
                      "interrupted_storage_grow_refused_is_not_sent_again");
+        (void)upload(grantMB);
+        suite.expect(charged(grantMB), "interrupted_storage_grow_upload_after_refusal_charges_the_grant");
       }
     }
 
