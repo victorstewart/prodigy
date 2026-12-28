@@ -1,6 +1,6 @@
 # Brain snapshots and metric history
 
-**Result** — Partly done. All seven Linux suites passed after the fixture fixes. All seven rule reversals failed as expected. Tick timing remains deferred.
+**Result** — Done. All seven Linux suites passed after the fixture fixes. All seven rule reversals failed as expected. Tick timing is recorded below.
 
 **Branch** — prodigy `codex/scale-prodigy-metrics`, base `2142fe61378ff58065106170e8e5b00d5acb2c89`, last production commit `1e6635ad`, last test commit `e5cb239b`.
 
@@ -22,7 +22,7 @@ On macOS arm64, `git diff --check 2142fe61` exited 0 with no output. `git grep -
 
 ## Not done and recommendation
 
-Tick timings at 1,000 and 10,000 containers are reserved for a separate idle-machine turn. Use them to decide whether to replace the scan. No performance claim or unrelated issue.
+The follow-up below records the tick timing at both sizes.
 
 ## Linux verification
 
@@ -173,6 +173,35 @@ The final replication program exited 0 with three Neuron wormhole checks skipped
 ```text
 SKIP: neuron wormhole checks refused (running in the host network namespace); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them
 ```
+
+### Follow-up on the skipped checks
+
+On Prodigy `7da5ca92`, the dedicated runner completed the checks skipped by the general replication program. The Mac's pinned Apple guest ran Linux 7.1.3-appledev on aarch64, Clang 22.1.6, six CPUs and 24 GiB. The outer runner verified a separate network and mount namespace, mounted a private BPF filesystem and entered a PID namespace and delegated scope. The repository runner then created its own private namespaces and test interface. The two allocator symbols shared an address.
+
+```text
+$ cmake -S "$src/prodigy/dev" -B "$build" -GNinja -DPRODIGY_DEV_BASICS_SOURCE_MODE=LOCAL -DPRODIGY_BASICS_LOCAL_REPO_DIR=/mnt/basics -DPRODIGY_BASICS_LOCAL_BUILD_ROOT="$top/lb" -DPROJECT_ENABLE_TESTS=ON -DCMAKE_JOB_POOLS=compilers=2 -DCMAKE_JOB_POOL_COMPILE=compilers -DPRODIGY_DEPOS_GIT_URL=file:///root/depos -DDEPOS_ROOT="$DEPOS_ROOT" -DPRODIGY_RELEASE_DEPOFILE_CACHE_DIR="$top/release" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+-- Configuring done (61.7s)
+$ ninja -C "$build" -j6 -k0 prodigy_brain_replication_credentials_unit
+build rc=0
+$ PRODIGY_DEV_ALLOW_BPF_ATTACH=1 bash "$src/prodigy/dev/tests/prodigy_brain_neuron_wormholes_isolated_unit.sh" "$build/prodigy_brain_replication_credentials_unit"
+NEURON_WORMHOLES_RESULT passed=76 failed=0
+exit=0
+```
+
+### Tick timing
+
+In a disposable copy of the Release persistence fixture I added a private selector. It initializes healthy, ready containers, records their state, warms up for 100 scans and times 2,000 calls to `recordContainerRuntimeStateChanges` with a steady clock. It checks that the full set was visited without creating a pending save. One guest was running. Three consecutive host samples saw just this job in the build slots, with no other process above 20% CPU apart from the guest. This is a steady-state scan measurement.
+
+```text
+$ ninja -j6 -C "$build" prodigy_runtime_persistence_unit
+[9/10] Linking CXX executable prodigy_runtime_persistence_unit
+$ PRODIGY_TEST_ONLY=private-tick-scan bash "$src/prodigy/dev/tests/prodigy_test_pid_namespace.sh" "$build/prodigy_runtime_persistence_unit"
+TICK_SCAN containers=1000 warmup=100 ticks=2000 minNs=2250 p50Ns=2334 p95Ns=2542 p99Ns=2958 maxNs=17584 over1ms=0
+TICK_SCAN containers=10000 warmup=100 ticks=2000 minNs=41958 p50Ns=45542 p95Ns=45792 p99Ns=52916 maxNs=76250 over1ms=0
+exit=0
+```
+
+At 10,000 containers even the slowest measured tick took only 0.07625 ms. This is below the 1 ms threshold for changing the implementation. The snapshot charges above already cover both sizes.
 
 ## Second reading
 
