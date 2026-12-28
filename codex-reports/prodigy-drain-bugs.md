@@ -466,6 +466,14 @@ stateful_combined_scalers passed=386 failed=0
 b2 verified-prodigy_deployments_unit exit=0
 ```
 
+### Replication test coverage
+
+The final replication program exited 0 with three Neuron wormhole checks skipped. The PID wrapper creates a private init inside the test's network namespace. The guard compares against that init and prints the message below. The outer runner separately verified that the test namespace differed from the guest parent. The dedicated XDP attachment fixture is outside this task's test list.
+
+```text
+SKIP: neuron wormhole checks refused (running in the host network namespace); prodigy_brain_neuron_wormholes_isolated_unit.sh runs them
+```
+
 ## Second reading
 
 The independent reviewer found sparse aliases overwriting billing details (1c138f55, 2026-12-27, fixed ea914234), an unrepeatable surplus stop and a test assuming the old master's compaction flag survived (4cb51087, 2026-12-27, addressed e4c9bfca), and stale capacity holds after withdrawal (a0f428b3, 2026-12-27, fixed 95d126cb). Updated tests and ran `bash .run/checks.sh {1..8} | diff -u .run/end.out -` and `git diff --check 0e3aa595`. Both exited 0 with no output.
