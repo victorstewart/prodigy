@@ -267,3 +267,97 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
                  "async_credential_authority_change_does_not_stale_rollback");
   }
 }
+
+// A new application's ID is confirmed once every peer holds it, and a repeated
+// request no sooner. A peer without a receipt ends the wait with a failure.
+static void testApplicationIDReservationReceipts(TestSuite& suite, StreamingTestBrain& brain, Mothership& mothership, BrainView (&peers)[2])
+{
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  auto reserve = [&](uint16_t id, bool createIfMissing = true) {
+    ApplicationIDReserveRequest request = {};
+    request.applicationName.assign("ReceiptApp"_ctv);
+    request.requestedApplicationID = id;
+    request.createIfMissing = createIfMissing;
+    String serialized, frame;
+    BitseryEngine::serialize(serialized, request);
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::reserveApplicationID, serialized));
+  };
+  auto acknowledge = [&](BrainView& peer) {
+    String bytes = {}, digest = {};
+    suite.require(brain.serializeCurrentMasterAuthorityTransition(bytes, digest), "application_id_receipt_serializes_authority");
+    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
+    ProdigyMasterAuthorityStateTransitionAck receipt = {};
+    receipt.generation = brain.masterAuthorityRuntimeState.generation;
+    receipt.peerUUID = peer.uuid;
+    receipt.peerBootNs = peer.boottimens;
+    receipt.transitionDigest.assign(digest);
+    brain.acknowledgeMasterAuthorityTransition(&peer, receipt);
+  };
+  auto answer = [&](ApplicationIDReserveResponse& response) {
+    response = {};
+    return extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::reserveApplicationID, response);
+  };
+  // How often the ID was sent, and whether each time a revision followed it.
+  auto sent = [&](BrainView& peer) {
+    uint32_t copies = 0;
+    bool followed = true;
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) == BrainTopic::replicateApplicationIDReservation)
+      {
+        uint8_t *args = message->args;
+        uint16_t sentID = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, sentID);
+        if (sentID != 36'301) return;
+        ++copies;
+        followed = false;
+      }
+      else if (BrainTopic(message->topic) == BrainTopic::replicateMasterAuthorityState) followed = true;
+    });
+    peer.wBuffer.clear();
+    return followed ? copies : UINT32_MAX;
+  };
+  ApplicationIDReserveResponse response = {};
+  constexpr uint16_t id = 36'301;
+  for (uint32_t index = 0; index < 2; ++index) peers[index].wBuffer.clear();
+  const int64_t started = Time::msSinceBoot();
+  reserve(id);
+  if (!suite.require(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
+                     "application_id_reply_waits_for_peer_receipts")) return;
+  suite.expect(sent(peers[0]) == 1 && sent(peers[1]) == 1, "application_id_goes_ahead_of_the_revision_that_confirms_it");
+  acknowledge(peers[0]);
+  suite.expect(!answer(response), "application_id_reply_waits_for_every_peer_receipt");
+
+  if (!suite.require(brain.pendingApplicationIDReplies.size() == 1, "application_id_is_still_pending")) return;
+  const int64_t deadline = brain.pendingApplicationIDReplies[0].deadlineMs;
+  suite.expect(deadline >= started + 30'000 && deadline <= Time::msSinceBoot() + 30'000,
+               "application_id_receipt_deadline_is_thirty_seconds");
+  brain.pendingApplicationIDReplies[0].deadlineMs = 1;
+  brain.flushCommittedAuthorityReplies();
+  suite.expect(answer(response) && !response.success && !response.created && response.applicationID == 0 && !response.failure.empty() &&
+                   brain.pendingApplicationIDReplies.empty(),
+               "application_id_reply_fails_when_a_receipt_stays_out");
+  reserve(id, false);
+  suite.expect(answer(response) && response.success && response.applicationID == id && brain.pendingApplicationIDReplies.empty(),
+               "application_id_lookup_waits_for_no_receipt");
+  reserve(id);
+  suite.expect(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
+               "repeated_application_id_request_waits_for_the_same_receipts");
+  brain.noteMasterAuthorityRuntimeStateChanged();
+  suite.expect(sent(peers[0]) == 0 && sent(peers[1]) == 1, "application_id_is_repeated_until_a_receipt_covers_it");
+  acknowledge(peers[1]);
+  suite.expect(answer(response) && response.success && !response.created && response.applicationID == id,
+               "application_id_reply_follows_the_final_peer_receipt");
+
+  // A later reservation of the same name waits for the current revision
+  // even if a previous revision was acknowledged.
+  brain.noteMasterAuthorityRuntimeStateChanged();
+  acknowledge(peers[0]);
+  reserve(id);
+  suite.expect(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
+               "application_id_retry_waits_for_current_revision");
+  acknowledge(peers[1]);
+  suite.expect(answer(response) && response.success && !response.created && response.applicationID == id,
+               "application_id_retry_returns_after_current_receipts");
+}

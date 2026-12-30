@@ -2450,6 +2450,7 @@ public:
     };
     bytell_hash_map<uint16_t, SentCredentials> sentTlsVaults;
     bytell_hash_map<uint16_t, SentCredentials> sentApiCredentialSets;
+    bytell_hash_map<uint16_t, SentCredentials> sentApplicationIDs;
     // Whether to send this version ahead of `revision`, and notes it if so.
     bool owesCredentials(SentCredentials& sent, uint64_t generation, int64_t updatedAtMs, uint64_t revision, bool includeCovered) const
     {
@@ -3153,6 +3154,7 @@ public:
     int64_t deadlineMs = 0;
   };
 
+  Vector<PendingAuthorityReply<ApplicationIDReserveResponse>> pendingApplicationIDReplies;
   using PendingDeploymentVersionReservationReply = PendingAuthorityReply<DeploymentVersionReserveResponse>;
   Vector<PendingDeploymentVersionReservationReply> pendingDeploymentVersionReservationReplies;
   // A purchase resolution is confirmed only once any later master holds it,
@@ -3419,17 +3421,60 @@ public:
     {
       auto kept = reservedApplicationNamesByID.find(id);
       if (kept != reservedApplicationNamesByID.end() && kept->second.equals(name)) continue;
-      Vector<ApplicationServiceIdentity> services;
-      for (const auto& [service, identity] : reservedApplicationServicesByID)
-        if (identity.applicationID == id) services.push_back(identity);
-      for (const ApplicationServiceIdentity& identity : services)
-      {
-        reservedApplicationServicesByID.erase(materializeReservedService(identity));
-        reservedApplicationServicesByNameKey.erase(makeReservedServiceNameKey(id, identity.serviceName));
-        reservedApplicationServiceNamesBySlotKey.erase(makeReservedServiceSlotKey(id, identity.serviceSlot));
-      }
-      nextReservableServiceSlotByApplication.erase(id);
+      forgetReservedApplicationServices(id);
     }
+  }
+
+  void forgetReservedApplicationServices(uint16_t id)
+  {
+    Vector<ApplicationServiceIdentity> services;
+    for (const auto& [service, identity] : reservedApplicationServicesByID)
+      if (identity.applicationID == id) services.push_back(identity);
+    for (const ApplicationServiceIdentity& identity : services)
+    {
+      reservedApplicationServicesByID.erase(materializeReservedService(identity));
+      reservedApplicationServicesByNameKey.erase(makeReservedServiceNameKey(id, identity.serviceName));
+      reservedApplicationServiceNamesBySlotKey.erase(makeReservedServiceSlotKey(id, identity.serviceSlot));
+    }
+    nextReservableServiceSlotByApplication.erase(id);
+  }
+
+  // A follower can get every ID at once, right ahead of a revision whose own
+  // write needs a place in the writer. That write saves the IDs as well, so
+  // they share one of their own, for a master that sends no revision.
+  bool replicatedApplicationIDsWriteQueued = false;
+  void saveReplicatedApplicationIDs()
+  {
+    if (replicatedApplicationIDsWriteQueued) return;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    replicatedApplicationIDsWriteQueued = deferPersistenceBackpressureContinuation([this, lifetime] {
+      if (lifetime.expired()) return;
+      replicatedApplicationIDsWriteQueued = false;
+      persistLocalRuntimeStateAsync();
+    });
+  }
+
+  // Installs a mapping that the master sent. The master holds every ID that was
+  // ever confirmed, so one of this Brain's own that disagrees never was: a
+  // former master saved it and lost its term before anyone else had it.
+  bool takeReplicatedApplicationID(const String& applicationName, uint16_t applicationID, String *failure)
+  {
+    if (applicationID != 0 && isValidReservedApplicationName(applicationName))
+    {
+      const auto forget = [this](uint16_t id) {
+        auto held = reservedApplicationNamesByID.find(id);
+        if (held == reservedApplicationNamesByID.end()) return;
+        basics_log("application ID %u of %s replaced by the master's mapping\n", unsigned(id), held->second.c_str());
+        reservedApplicationIDsByName.erase(held->second);
+        reservedApplicationNamesByID.erase(held);
+        forgetReservedApplicationServices(id);
+      };
+      if (auto byName = reservedApplicationIDsByName.find(applicationName);
+          byName != reservedApplicationIDsByName.end() && byName->second != applicationID) forget(byName->second);
+      if (auto byID = reservedApplicationNamesByID.find(applicationID);
+          byID != reservedApplicationNamesByID.end() && !byID->second.equals(applicationName)) forget(applicationID);
+    }
+    return reserveApplicationIDMapping(applicationName, applicationID, failure);
   }
 
   bool captureApplicationIDFrontier(ProdigyApplicationIDFrontier& out) const
@@ -12568,6 +12613,7 @@ public:
       if (appendBytes > brainPeerReplicationBufferedBytesLimit ||
           brainPeerBufferedBytes(peer) > brainPeerReplicationBufferedBytesLimit - appendBytes) continue;
       if (topologyFirst) appendClusterTopology(peer, topology, serializedTopology);
+      appendApplicationIDs(peer, false);
       appendTlsVaults(peer, false);
       appendApiCredentialSets(peer, false);
       Message::construct(peer->wBuffer, BrainTopic::replicateMasterAuthorityState, serialized);
@@ -12716,6 +12762,21 @@ public:
       String serialized = {};
       BitseryEngine::serialize(serialized, factory);
       Message::construct(peer->wBuffer, BrainTopic::replicateTlsVaultFactory, serialized);
+    }
+  }
+
+  // Application IDs too: a receipt for a revision proves that its Brain holds
+  // every ID that was reserved before it. With a commit deadline the revision
+  // itself carries them.
+  void appendApplicationIDs(BrainView *peer, bool includeCovered)
+  {
+    if (authorityCommitTimeoutMs) return;
+    auto& tracking = authorityReplicationPeer(peer);
+    for (const auto& [applicationName, applicationID] : reservedApplicationIDsByName)
+    {
+      if (pendingReservedApplicationIDs.contains(applicationID) ||
+          !tracking.owesCredentials(tracking.sentApplicationIDs[applicationID], 1, 0, masterAuthorityRuntimeState.generation, includeCovered)) continue;
+      Message::construct(peer->wBuffer, BrainTopic::replicateApplicationIDReservation, applicationID, applicationName);
     }
   }
 
@@ -24137,8 +24198,8 @@ public:
         }, {}, requireAll);
   }
 
-  // Who has to hold a change before its reply. Only a master uses a version
-  // number, a purchase or the end of a freeze, so it is enough that
+  // Only a master allocates an application ID or a version number, resolves
+  // a purchase or ends a freeze. For those changes it is enough that
   // every later master holds them. A freeze must also stop a former master
   // that has not heard of a newer one; a device and the credentials of a
   // machine that is gone are judged by every Brain that they connect to.
@@ -24146,7 +24207,8 @@ public:
   static bool onlySuccessorsNeed(const Response& response)
   {
     if constexpr (std::is_same_v<Response, FreezeProvisioning>) return response.action == FreezeProvisioning::unfreeze;
-    return std::is_same_v<Response, DeploymentVersionReserveResponse> || std::is_same_v<Response, ResolveMachinePurchase> ||
+    return std::is_same_v<Response, ApplicationIDReserveResponse> ||
+           std::is_same_v<Response, DeploymentVersionReserveResponse> || std::is_same_v<Response, ResolveMachinePurchase> ||
            std::is_same_v<Response, GrowMachines>;
   }
 
@@ -24177,7 +24239,13 @@ public:
             continue;
           }
           String failure = {};
-          if constexpr (std::is_same_v<Response, FreezeProvisioning>)
+          if constexpr (std::is_same_v<Response, ApplicationIDReserveResponse>)
+          {
+            failure.assign("application ID indeterminate, awaiting Brain receipts; repeat the command"_ctv);
+            pending.response.applicationID = 0;
+            pending.response.created = false;
+          }
+          else if constexpr (std::is_same_v<Response, FreezeProvisioning>)
             failure.assign("provisioning change indeterminate, awaiting Brain receipts"_ctv);
           else if constexpr (std::is_same_v<Response, OperatorDeviceAccess>)
             failure.assign("device change indeterminate, awaiting Brain receipts"_ctv);
@@ -24196,8 +24264,19 @@ public:
     }
   }
 
+  // A new reservation advances the revision before queuing its reply.
+  // A retry waits for the current revision, including after a change of master.
+  void awaitApplicationIDReceipts(Mothership *mothership, uint64_t streamIncarnation, ApplicationIDReserveResponse&& response)
+  {
+    pendingApplicationIDReplies.push_back(PendingAuthorityReply<ApplicationIDReserveResponse>{
+        mothership, streamIncarnation, masterAuthorityEpoch, masterAuthorityRuntimeState.generation, std::move(response),
+        Time::msSinceBoot() + 30'000});
+    flushCommittedAuthorityReplies();
+  }
+
   void flushCommittedAuthorityReplies()
   {
+    flushAuthorityReplies(pendingApplicationIDReplies, MothershipTopic::reserveApplicationID, "application-id-reserved");
     flushAuthorityReplies(pendingDeploymentVersionReservationReplies,
                           MothershipTopic::reserveDeploymentVersionID, "deployment-version-reserved");
     flushAuthorityReplies(pendingMachinePurchaseResolutionReplies,
@@ -59739,13 +59818,14 @@ public:
         queueBrainCloseIfActive(bv, "retired-transport-credential", -EACCES);
         return;
       }
-      // The API credential sets, the TLS vaults and the cluster topology belong
-      // to the authority state that a receipt covers, so they are taken with it.
+      // The application IDs, the API credential sets, the TLS vaults and the
+      // cluster topology belong to the authority state that a receipt covers,
+      // so they are taken with it.
       // The master does not repeat them once this stream has caught up.
       if (incomingTopic != BrainTopic::registration && incomingTopic != BrainTopic::advertiseCapabilities &&
           incomingTopic != BrainTopic::acknowledgeCapabilities && incomingTopic != BrainTopic::replicateMasterAuthorityState &&
           incomingTopic != BrainTopic::replicateApiCredentialSet && incomingTopic != BrainTopic::replicateTlsVaultFactory &&
-          incomingTopic != BrainTopic::replicateClusterTopology &&
+          incomingTopic != BrainTopic::replicateClusterTopology && incomingTopic != BrainTopic::replicateApplicationIDReservation &&
           incomingTopic != BrainTopic::observeAuthorityElection)
       {
         // The peer may already have completed the rotation and queued ordinary
@@ -60476,12 +60556,8 @@ public:
             Message::construct(bv->wBuffer, BrainTopic::replicateDeploymentCancellation, serializedRetain);
           }
           refreshMasterAuthorityRuntimeStateFromLiveFields();
-          if (!authorityCommitTimeoutMs)
-          {
-            for (const auto& [applicationName, applicationID] : reservedApplicationIDsByName)
-              Message::construct(bv->wBuffer, BrainTopic::replicateApplicationIDReservation, applicationID, applicationName);
-            appendReservedApplicationServices(bv);
-          }
+          appendApplicationIDs(bv, true);
+          if (!authorityCommitTimeoutMs) appendReservedApplicationServices(bv);
           appendTlsVaults(bv, true);
           appendApiCredentialSets(bv, true);
           // If the cursor changed while the disk write is pending, the
@@ -61231,7 +61307,7 @@ public:
         {
           // A one-way legacy update cannot authorize an opt-in mapping.
           if (authorityCommitTimeoutMs) break;
-          if (!peerIsCurrentMasterAuthority(bv)) break;
+          if (!peerIsCurrentMasterAuthority(bv) && !peerIsHandoffAuthoritySource(bv)) break;
           // applicationID(2) applicationName{4}
           uint16_t applicationID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, applicationID);
@@ -61239,8 +61315,12 @@ public:
           String applicationName;
           Message::extractToString(args, applicationName);
 
+          // A master repeats what no receipt covers yet.
+          if (auto held = reservedApplicationIDsByName.find(applicationName);
+              held != reservedApplicationIDsByName.end() && held->second == applicationID) break;
+
           String reserveFailure;
-          if (reserveApplicationIDMapping(applicationName, applicationID, &reserveFailure) == false)
+          if (takeReplicatedApplicationID(applicationName, applicationID, &reserveFailure) == false)
           {
             basics_log("replicateApplicationIDReservation reject appID=%u name=%s reason=%s\n",
                        unsigned(applicationID),
@@ -61249,7 +61329,7 @@ public:
           }
           else
           {
-            persistLocalRuntimeStateAsync();
+            saveReplicatedApplicationIDs();
           }
 
           break;
@@ -69220,6 +69300,13 @@ public:
               {
                 response.success = true;
                 response.created = false;
+                // A repeated request may not confirm sooner than the first,
+                // whose master may be gone. A lookup reserves nothing.
+                if (request.createIfMissing && nBrains > 1)
+                {
+                  awaitApplicationIDReceipts(mothership, mothership->connectionIncarnation, std::move(response));
+                  break;
+                }
               }
             }
             else
@@ -69289,10 +69376,24 @@ public:
                             response.created = false;
                             response.failure.assign("failed to persist application reservation"_ctv);
                           }
-                          else if (candidateCurrent && nBrains > 1)
+                          else if (!candidateCurrent)
                           {
-                            queueBrainReplication(BrainTopic::replicateApplicationIDReservation,
-                                                  assignedApplicationID, candidateName);
+                            response.success = false;
+                            response.created = false;
+                            response.applicationID = 0;
+                            response.failure.assign("application reservation superseded"_ctv);
+                          }
+                          else if (nBrains > 1)
+                          {
+                            // The reservation goes ahead of the next authority
+                            // revision, whose receipt covers both: the answer
+                            // waits until every later master holds the ID.
+                            commitMasterAuthorityStateChangeAsync([this, lifetime](bool) {
+                              if (!lifetime.expired()) flushCommittedAuthorityReplies();
+                            });
+                            if (!lifetime.expired() && masterAuthorityEpoch == authorityEpoch)
+                              awaitApplicationIDReceipts(mothership, streamIncarnation, std::move(response));
+                            return;
                           }
 
                           if (activeMotherships.contains(mothership) == false ||
