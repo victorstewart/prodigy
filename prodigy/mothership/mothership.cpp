@@ -11487,16 +11487,21 @@ private:
     return ran && ok;
   }
 
-  bool offlineDNSRecoveryInventoryFromMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, bool allowUnconfiguredSnapshot, MothershipOfflineDNSCleanupInventory& inventory, String& failure)
+  bool resolveMothershipForOfflineDNSRecovery(const MothershipProdigyCluster& cluster, String& executable, String& failure)
+  {
+    String own = {};
+    failure.assign("cannot resolve Mothership executable for offline DNS recovery"_ctv);
+    if (prodigyResolveCurrentExecutablePath(own) == false ||
+        prodigyResolveMothershipForMachines(own, cluster.architecture, executable, &failure) == false) return false;
+    failure.clear();
+    return true;
+  }
+
+  bool offlineDNSRecoveryInventoryFromMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, const String& executable, bool allowUnconfiguredSnapshot, MothershipOfflineDNSCleanupInventory& inventory, String& failure)
   {
     inventory = {};
     LIBSSH2_SESSION *session = nullptr; int fd = -1;
     if (mothershipConnectSSHSession(machine, session, fd, &failure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) == false) return false;
-    String executable = {};
-    if (prodigyResolveCurrentExecutablePath(executable) == false)
-    {
-      mothershipCloseSSHSession(session, fd); failure.assign("cannot resolve Mothership executable for offline DNS recovery"_ctv); return false;
-    }
     String stage = {}, output = {};
     if (prodigyRunBlockingSSHCommand(session, fd, "set -eu; d=$(mktemp -d /tmp/prodigy-mothership-offline.XXXXXX); chmod 700 \"$d\"; printf '%s' \"$d\""_ctv, &stage, &failure, 30'000) == false)
     { mothershipCloseSSHSession(session, fd); return false; }
@@ -11691,16 +11696,30 @@ private:
   public:
     OfflineDNSRecoveryHooks(Mothership *owner, const MothershipProdigyCluster& cluster, bool allowUnconfiguredSnapshot)
       : owner(owner), cluster(cluster), allowUnconfiguredSnapshot(allowUnconfiguredSnapshot) {}
+    bool prepare(const MothershipProdigyClusterMachine& machine, String *failure) override {
+      String localFailure = {}, reported = {};
+      bool ok = owner->resolveMothershipForOfflineDNSRecovery(cluster, executable, localFailure);
+      if (ok)
+      {
+        LIBSSH2_SESSION *session = nullptr; int fd = -1;
+        ok = mothershipConnectSSHSession(machine, session, fd, &localFailure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) &&
+             prodigyRunBlockingSSHCommand(session, fd, "uname -m"_ctv, &reported, &localFailure, 30'000) &&
+             mothershipMachineReportsArchitecture(reported, cluster.architecture, &localFailure);
+        mothershipCloseSSHSession(session, fd);
+      }
+      if (failure) *failure = localFailure;
+      return ok;
+    }
     bool quiesce(const MothershipProdigyClusterMachine& machine, String *failure) override {
       String command = {}; mothershipBuildProdigyStopAndDrainCommand(command);
       LIBSSH2_SESSION *session = nullptr; int fd = -1; String localFailure = {};
       bool ok = mothershipConnectSSHSession(machine, session, fd, &localFailure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) && prodigyRunBlockingSSHCommand(session, fd, command, &localFailure, 120'000);
       mothershipCloseSSHSession(session, fd); if (failure) *failure = localFailure; return ok;
     }
-    bool exportInventory(const MothershipProdigyClusterMachine& machine, MothershipOfflineDNSCleanupInventory& inventory, String *failure) override { String localFailure = {}; bool ok = owner->offlineDNSRecoveryInventoryFromMachine(cluster, machine, allowUnconfiguredSnapshot, inventory, localFailure); if (failure) *failure = localFailure; return ok; }
+    bool exportInventory(const MothershipProdigyClusterMachine& machine, MothershipOfflineDNSCleanupInventory& inventory, String *failure) override { String localFailure = {}; bool ok = owner->offlineDNSRecoveryInventoryFromMachine(cluster, machine, executable, allowUnconfiguredSnapshot, inventory, localFailure); if (failure) *failure = localFailure; return ok; }
     bool removeDNS(const MothershipOfflineDNSCleanupInventory& inventory, uint32_t& removed, String *failure) override { String localFailure = {}; bool ok = owner->removeClusterDNSBindingsOffline(cluster, inventory, removed, localFailure); if (failure) *failure = localFailure; return ok; }
     bool wipe(const MothershipProdigyClusterMachine& machine, String *failure) override { String localFailure = {}; bool ok = owner->stopAndWipeRemoteProdigyInstance(cluster, machine, localFailure); if (failure) *failure = localFailure; return ok; }
-  private: Mothership *owner; const MothershipProdigyCluster& cluster; bool allowUnconfiguredSnapshot = false;
+  private: Mothership *owner; const MothershipProdigyCluster& cluster; bool allowUnconfiguredSnapshot = false; String executable;
   };
 
   bool providerCredentialReferencedByClusters(const String& name, String& failure, String *referencingClusterName = nullptr)
@@ -18223,8 +18242,9 @@ REMOTE_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    String executable = {}, executableSHA = {};
-    if (!prodigyResolveCurrentExecutablePath(executable) ||
+    String own = {}, executable = {}, executableSHA = {};
+    if (!prodigyResolveCurrentExecutablePath(own) ||
+        !prodigyResolveMothershipForMachines(own, cluster.architecture, executable, &failure) ||
         !prodigyComputeFileSHA256Hex(executable, executableSHA, &failure))
     {
       basics_log("captureBrainState success=0 failure=%s\n",
@@ -32648,32 +32668,6 @@ LOCAL_RUNTIME
       {
         basics_log("removeCluster offline DNS recovery requires registered adopted SSH machines\n");
         exit(EXIT_FAILURE);
-      }
-      char localArchitecture[128] = {};
-      FILE *localArchitecturePipe = ::popen("uname -m", "r");
-      if (localArchitecturePipe == nullptr || std::fgets(localArchitecture, sizeof(localArchitecture), localArchitecturePipe) == nullptr || ::pclose(localArchitecturePipe) != 0)
-      {
-        basics_log("removeCluster offline DNS recovery could not determine Mothership executable architecture\n");
-        exit(EXIT_FAILURE);
-      }
-      localArchitecture[std::strcspn(localArchitecture, "\r\n")] = '\0';
-      for (const MothershipProdigyClusterMachine& machine : adopted)
-      {
-        LIBSSH2_SESSION *session = nullptr; int fd = -1; String remoteArchitecture = {};
-        if (mothershipConnectSSHSession(machine, session, fd, &failure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) == false ||
-            prodigyRunBlockingSSHCommand(session, fd, "uname -m"_ctv, &remoteArchitecture, &failure, 30'000) == false)
-        {
-          mothershipCloseSSHSession(session, fd);
-          basics_log("removeCluster offline DNS recovery architecture probe failed: %s\n", failure.c_str());
-          exit(EXIT_FAILURE);
-        }
-        mothershipCloseSSHSession(session, fd);
-        while (remoteArchitecture.size() > 0 && (remoteArchitecture[remoteArchitecture.size() - 1] == '\n' || remoteArchitecture[remoteArchitecture.size() - 1] == '\r')) remoteArchitecture.resize(remoteArchitecture.size() - 1);
-        if (remoteArchitecture.equals(localArchitecture) == false)
-        {
-          basics_log("removeCluster offline DNS recovery refuses incompatible staged Mothership architecture\n");
-          exit(EXIT_FAILURE);
-        }
       }
       for (const MothershipProdigyClusterMachine& machine : adopted)
         if (machine.ssh.address.size() == 0 || machine.ssh.user.size() == 0) { basics_log("removeCluster offline DNS recovery requires complete adopted SSH registration\n"); exit(EXIT_FAILURE); }
