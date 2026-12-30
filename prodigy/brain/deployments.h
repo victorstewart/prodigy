@@ -11669,20 +11669,24 @@ private:
       if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed) continue;
       containersPerMachine[container->machine] += 1;
     }
+    const Machine *successor = successorMachine();
+    uint32_t both = 0;
+    int64_t takeoverGrowthMB = 0;
     for (const auto& [machine, count] : containersPerMachine)
-      if (!verticalStepFits(machine, nextConfig, count)) return false;
-    if (const Machine *successor = successorMachine(); successor != nullptr)
     {
-      uint32_t both = 0;
-      for (const auto& [machine, count] : containersPerMachine)
-        if (machine == successor || machine->uuid == successor->keepsRoomForUUID) both += count;
-      return takeoverHolds(successor, nextConfig, both);
+      int64_t growthMB = 0;
+      if (!verticalStepFits(machine, nextConfig, count, &growthMB)) return false;
+      if (successor != nullptr && (machine == successor || machine->uuid == successor->keepsRoomForUUID))
+      {
+        both += count;
+        takeoverGrowthMB += growthMB;
+      }
     }
-    return true;
+    return successor == nullptr || takeoverHolds(successor, nextConfig, both, takeoverGrowthMB);
   }
 
   // The machine has the room for this step of its `count` members.
-  bool verticalStepFits(const Machine *machine, const ApplicationConfig& nextConfig, uint32_t count) const
+  bool verticalStepFits(const Machine *machine, const ApplicationConfig& nextConfig, uint32_t count, int64_t *growthMB = nullptr) const
   {
     const auto& live = plan.config;
     const bool sharedCPUs = applicationUsesSharedCPUs(live);
@@ -11699,6 +11703,7 @@ private:
     const int64_t requiredSharedCPUMillis = (sharedCPUs && deltaSharedCPUMillis > 0) ? deltaSharedCPUMillis * count : 0;
     const int64_t requiredMemoryMB = deltaMemoryMB > 0 ? deltaMemoryMB * count : 0;
     const int64_t requiredStorageMB = deltaStorageMB > 0 ? deltaStorageMB * growing : 0;
+    if (growthMB != nullptr) *growthMB = requiredStorageMB;
     // A shared step that does not fit its machine's shared pool is
     // refused whole, as a dedicated step that does not fit is.
     return requiredCores <= machine->nLogicalCores_available &&
@@ -14739,7 +14744,7 @@ public:
   // The machine that takes over from another one has to hold what both of them
   // run, so neither can grow by more than that leaves. `count` members of this
   // deployment on the two of them take `next`.
-  bool takeoverHolds(const Machine *successor, const ApplicationConfig& next, uint32_t count) const
+  bool takeoverHolds(const Machine *successor, const ApplicationConfig& next, uint32_t count, int64_t growthMB) const
   {
     Machine *leaving = nullptr;
     for (Machine *machine : thisBrain->machines)
@@ -14748,14 +14753,16 @@ public:
     MachineResourcesDelta free = {};
     uint32_t slots = 0;
     (void)planAllOf(leaving, this, {}, free, slots);
+    // planAllOf reserves the departing volumes at their retained size. The
+    // successor already pays for its own. Only actual growth needs more room.
+    if (next.totalStorageMB() > plan.config.totalStorageMB() && successor->storageMB_available + int64_t(free.nStorageMB) < growthMB) return false;
     prodigyApplyPlannedMachineScalarDelta(free, plan.config, -int64_t(count));
     prodigyApplyPlannedMachineScalarDelta(free, next, count);
     // Whole cores and shared ones come out of one pool.
     const int64_t cores = int64_t(successor->ownedLogicalCores) - successor->isolatedLogicalCoresCommitted + free.nLogicalCores;
     const int64_t sharedMillis = cores * prodigyActiveSharedCPUOvercommitPermille() - successor->sharedCPUMillisCommitted + free.sharedCPUMillis;
     if (applicationRequestedCPUMillis(next) > applicationRequestedCPUMillis(plan.config) && (cores < 0 || sharedMillis < 0)) return false;
-    if (next.totalMemoryMB() > plan.config.totalMemoryMB() && successor->memoryMB_available + int64_t(free.nMemoryMB) < 0) return false;
-    return next.totalStorageMB() <= plan.config.totalStorageMB() || successor->storageMB_available + int64_t(free.nStorageMB) >= 0;
+    return next.totalMemoryMB() <= plan.config.totalMemoryMB() || successor->memoryMB_available + int64_t(free.nMemoryMB) >= 0;
   }
 
   // The machine that takes over from another one, if there is one.
@@ -22804,10 +22811,11 @@ public:
 
   bool memberGrowthFits(Machine *machine, const ApplicationConfig& target, uint32_t count)
   {
+    const int64_t growthMB = (int64_t(target.totalStorageMB()) - plan.config.totalStorageMB()) * count;
     if (const Machine *successor = successorMachine();
-        successor != nullptr && (machine == successor || machine->uuid == successor->keepsRoomForUUID) && !takeoverHolds(successor, target, count)) return false;
+        successor != nullptr && (machine == successor || machine->uuid == successor->keepsRoomForUUID) && !takeoverHolds(successor, target, count, growthMB)) return false;
     return (int64_t(target.totalMemoryMB()) - plan.config.totalMemoryMB()) * count <= machine->memoryMB_available &&
-           (int64_t(target.totalStorageMB()) - plan.config.totalStorageMB()) * count <= machine->storageMB_available &&
+           growthMB <= machine->storageMB_available &&
            machine->storageGrowthFits(plan.config, target, count);
   }
 
