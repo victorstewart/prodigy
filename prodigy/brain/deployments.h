@@ -30,7 +30,10 @@ static inline uint32_t prodigyStaticPlacementMaximum(uint32_t replicas, float ra
     return 0;
   }
 
-  const double allowed = std::ceil(static_cast<double>(replicas) * static_cast<double>(ratio));
+  // Allow for six-decimal rounding and float storage at integral boundaries.
+  // Keep a full share exact even for large replica counts.
+  const double share = ratio < 1.0f ? double(ratio) - 0.000001 : double(ratio);
+  const double allowed = std::ceil(double(replicas) * share);
   return static_cast<uint32_t>(std::max(1.0, std::min(allowed, static_cast<double>(UINT32_MAX))));
 }
 
