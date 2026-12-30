@@ -22,6 +22,7 @@
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/brain/metrics.h>
 #include <prodigy/transport.artifact.h>
+#include <prodigy/brain/peer.address.proof.h>
 #include <prodigy/artifact.io.h>
 #include <functional>
 #include <memory>
@@ -115,6 +116,7 @@ public:
   bool osUpdateStopCapabilityAcknowledged = false;
   bool shardGrowthCapabilityAcknowledged = false;
   bool clientTrustCapabilityAcknowledged = false;
+  bool statefulCopiesCapabilityAcknowledged = false;
   bool transportCredentialCompactionCapabilityAcknowledged = false;
   bool retainedContainersCapabilityAcknowledged = false;
   // It reconciled with this master and has not been told which containers exist.
@@ -191,6 +193,7 @@ public:
   String peerAddressText;
   Vector<ClusterMachinePeerAddress> peerAddresses;
   uint32_t peerAddressIndex = 0;
+  BrainPeerAddressProof addressProof;
 
   uint128_t existingMasterUUID = 0; // that master's persistent brain UUID
   int64_t masterClaimMs = 0; // when the peer last registered with that claim
@@ -246,6 +249,7 @@ public:
     osUpdateStopCapabilityAcknowledged = false;
     shardGrowthCapabilityAcknowledged = false;
     clientTrustCapabilityAcknowledged = false;
+    statefulCopiesCapabilityAcknowledged = false;
     transportCredentialCompactionCapabilityAcknowledged = false;
     retainedContainersCapabilityAcknowledged = false;
     retainedContainersDue = false;
@@ -887,7 +891,11 @@ public:
   {
     (void)delayMs;
   }
-  virtual int64_t singleHolderNowMs(void) const { return Time::now<TimeResolution::ms>(); }
+  // Measures how long a holder's stream has been lost. A step of the wall
+  // clock must neither demote a holder early nor keep a lost one in the role.
+  virtual int64_t singleHolderNowMs(void) const { return Time::msSinceBoot(); }
+  // The silence of the others may be this Brain's own, and nobody can tell it.
+  virtual bool loneBrainMayBeCutOff(void) const { return false; }
   // Reserved application names by ID.  Pairings name each peer from here.
   bytell_hash_map<uint16_t, String> reservedApplicationNamesByID;
   // The name a container is told for an application, or empty when none is
@@ -956,6 +964,7 @@ public:
   // A subscriber is told of a pairing once the advertiser can send to it.
   static bool confirmsPairingForwarding(const Machine *machine);
   void askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress);
+  void retryLaunchesAwaitingForwarding(uint64_t deploymentID);
   void notePairingForwarding(const Machine *machine, uint128_t advertiser, uint128_t subscriberAddress);
   void releasePairingsAwaiting(const Machine *machine);
   void demoteSingleHolderForStreamLoss(ContainerView *holder);
@@ -1172,6 +1181,15 @@ public:
     (void)uuid;
     return false;
   }
+  // Peers whose topology names no gateway are taken to share this machine's.
+  void noteLocalGatewayChange(uint32_t previous4, uint32_t current4)
+  {
+    for (BrainView *peer : brains)
+    {
+      if (peer != nullptr && peer->gatewayPrivate4 == previous4) peer->gatewayPrivate4 = current4;
+    }
+  }
+
   virtual void adoptLocalMachineHardwareProfile(const MachineHardwareProfile& hardware)
   {
     (void)hardware;
@@ -1392,6 +1410,18 @@ public:
   // view is finally destroyed, and delivers outstanding notices to a member
   // once it is runtime ready.
   virtual void recordStatefulMemberRetirement(ContainerView *) {}
+  // Healthy, reporting to this master, and with a complete store. No member
+  // is healthy before it has recovered, but for one that started a new store.
+  virtual bool statefulMemberHoldsData(const ContainerView *) const { return false; }
+  // The store of this group, or of the whole application, starts empty,
+  // though earlier members may have had data.
+  static constexpr uint32_t everyShardGroup = UINT32_MAX;
+  virtual void noteStatefulStoreStartsEmpty(uint16_t, uint32_t) {}
+  // This version serves the data of the other one now: its rollout is over.
+  virtual void noteStatefulVersionReplaced(uint64_t, uint64_t) {}
+  // Sends the stop of a member that failed for good. What a member that was
+  // healthy had stored stays on its machine.
+  virtual void stopFailedMember(ContainerView *) {}
   // A member with a same-container update in flight keeps its UUID through
   // it; no destruction during that update is reported as a retirement.
   bool statefulInPlaceUpdateOwnsMember(uint128_t containerUUID, bool receiptPending) const
@@ -1516,7 +1546,44 @@ public:
 
 protected:
 
-  static bool installNeuronControlSocket(NeuronView *neuron)
+  // Where the machine's own Brain answers now, if the topology does not
+  // record that address yet.
+  virtual ScopedPeerAddress unrecordedMachineAddress(const Machine& machine) const
+  {
+    (void)machine;
+    return {};
+  }
+
+  // A machine that lost its recorded address answers where its Brain does, or
+  // else at a link-local address of its NICs, which every second dial after
+  // two that failed tries. Its Neuron proves itself there as anywhere, and
+  // reports the new address, which the master then records. A provider keeps
+  // the addresses of its own machines.
+  void redirectNeuronDial(NeuronView *neuron) const
+  {
+    const Machine& machine = *neuron->machine;
+    if (thisNeuron == nullptr || machine.uuid == 0 || machine.uuid == thisNeuron->uuid || neuron->isFixedFile) return;
+    ScopedPeerAddress target = unrecordedMachineAddress(machine);
+    if (target.known() == false && neuron->dialsUnanswered >= 2 && neuron->dialsUnanswered % 2 == 0 &&
+        machine.cloudID.empty() && thisNeuron->eth.ifidx > 0)
+    {
+      Vector<IPAddress> linkLocal = {};
+      prodigyCollectMachineLinkLocalAddresses(machine.hardware, linkLocal);
+      if (linkLocal.empty() == false)
+        target = {linkLocal[(neuron->dialsUnanswered / 2 - 1) % linkLocal.size()], uint32_t(thisNeuron->eth.ifidx)};
+    }
+    if (target.known() == false) return;
+    const int family = target.address.is6 ? AF_INET6 : AF_INET;
+    neuron->setIPVersion(family);
+    neuron->setDatacenterCongestion();
+    if (const uint32_t maxSegmentSize = thisNeuron->controlPlaneTCPMaxSegmentSize(family); maxSegmentSize > 0 && neuron->fd >= 0)
+      (void)prodigySetTCPMaxSegmentSize(neuron->fd, maxSegmentSize);
+    neuron->saddrLen = 0;
+    neuron->setDaddr(target.address, uint16_t(ReservedPorts::neuron));
+    if (target.scope != 0) neuron->daddr<struct sockaddr_in6>()->sin6_scope_id = target.scope;
+  }
+
+  bool installNeuronControlSocket(NeuronView *neuron) const
   {
     if (neuron == nullptr || neuron->fd < 0)
     {
@@ -1530,7 +1597,9 @@ protected:
     if (neuron->machine != nullptr)
     {
       prodigyConfigureMachineNeuronEndpoint(*neuron->machine, thisNeuron);
+      redirectNeuronDial(neuron);
     }
+    neuron->dialsUnanswered += 1;
 
     if (neuron->daddrLen == 0)
     {
@@ -1539,6 +1608,8 @@ protected:
           (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
           neuron->fd, unsigned(neuron->saddrLen), unsigned(neuron->daddrLen));
       PRODIGY_DEBUG_FLUSH();
+      ::close(neuron->fd);
+      neuron->fd = -1;
       return false;
     }
 
@@ -1550,8 +1621,19 @@ protected:
           (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
           neuron->fd, unsigned(neuron->saddrLen), unsigned(neuron->daddrLen), bindErrno);
       PRODIGY_DEBUG_FLUSH();
+      ::close(neuron->fd);
+      neuron->fd = -1;
+      // This machine may have another address by now. The next dial needs it.
+      if (thisNeuron != nullptr) thisNeuron->refreshPrivate4();
       return false;
     }
+
+    // A machine that loses its power or its network closes nothing. The kernel
+    // notices that after a quarter of an hour, and never while nothing is sent.
+    neuron->setKeepaliveTimeoutSeconds(prodigyBrainNeuronSilenceSeconds);
+    const int probeSeconds = int(prodigyBrainNeuronProbeSeconds);
+    setsockopt(neuron->fd, SOL_TCP, TCP_KEEPIDLE, &probeSeconds, sizeof(probeSeconds));
+    setsockopt(neuron->fd, SOL_TCP, TCP_KEEPINTVL, &probeSeconds, sizeof(probeSeconds));
 
     if (neuron->isNonBlocking == false)
     {
@@ -1569,6 +1651,7 @@ protected:
           processFD, unsigned(neuron->saddrLen), unsigned(neuron->daddrLen), adoptErrno);
       PRODIGY_DEBUG_FLUSH();
       ::close(processFD);
+      neuron->fd = -1;
       return false;
     }
 
@@ -1599,16 +1682,17 @@ protected:
     }
 
     RingDispatcher::installMultiplexee(&machine->neuron, this);
+    // Freshly provisioned cloud machines can take minutes before the
+    // control socket is accepting. Give neuron-control reconnect the
+    // same creation-aware grace window as brain-peer bootstrap so the
+    // master does not reset/delete brand-new machines immediately. A setup
+    // that fails is retried within the same window.
+    machine->neuron.attemptForMs(machineInitialConnectAttemptTimeMs(
+        machine->creationTimeMs,
+        machine->neuron.connectTimeoutMs,
+        machine->neuron.nDefaultAttemptsBudget));
     if (installNeuronControlSocket(&machine->neuron))
     {
-      // Freshly provisioned cloud machines can take minutes before the
-      // control socket is accepting. Give neuron-control reconnect the
-      // same creation-aware grace window as brain-peer bootstrap so the
-      // master does not reset/delete brand-new machines immediately.
-      machine->neuron.attemptForMs(machineInitialConnectAttemptTimeMs(
-          machine->creationTimeMs,
-          machine->neuron.connectTimeoutMs,
-          machine->neuron.nDefaultAttemptsBudget));
       machine->neuron.attemptConnect();
       PRODIGY_DEBUG_LOG(
                    "prodigy debug neuron-control-connect-submit source=base-arm uuid=%llu private4=%u fd=%d fslot=%d pendingConnect=%d pendingSend=%d pendingRecv=%d daddrLen=%u\n",
@@ -2279,6 +2363,10 @@ public:
   // False while a new master still collects the machines' inventories.
   virtual bool knowsEveryWormholeContainer(void) const { return true; }
   void appendNeuronWormholeContainers(Machine *machine);
+  static bool acceptsSwitchboardReplay(const Machine *machine);
+  static bool acceptsStatefulCopies(const Machine *machine);
+  static uint8_t keptSwitchboardRoutes(const ContainerView *container, const Machine *machine);
+  bool appendNeuronSwitchboardReplay(Machine *machine, bool begin);
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

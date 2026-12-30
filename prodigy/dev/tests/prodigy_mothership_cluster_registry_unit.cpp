@@ -1089,9 +1089,30 @@ static void testSecretStoreInterruptedRemoval(TestSuite& suite, const std::strin
   suite.expect(store.open(failure) && store.remove(record.key, [&] { return removed = true; }, kept, failure) && removed && kept && items.size() == 1, "secret_store_removal_keeps_anothers_item");
 }
 
+// A wipe that is on record proves nothing about a twin, now or later.
+static void testCleanupTwins(TestSuite& suite)
+{
+  MothershipLocalMembershipCleanupRecord record = {};
+  for (const uint128_t uuid : {uint128_t(0xA1), uint128_t(0xB1), uint128_t(0xC1)})
+  {
+    MothershipProdigyClusterMachine& machine = record.machines.emplace_back().machine;
+    machine.uuid = uuid;
+    machine.ssh.port = 22;
+    machine.ssh.address.assign("10.0.0.10"_ctv);
+    machine.ssh.hostPublicKeyOpenSSH.assign(uuid == 0xC1 ? "ssh-ed25519 AAAAc" : "ssh-ed25519 AAAAa");
+  }
+  const auto twin = [&](uint32_t index, const Vector<uint128_t>& wiped) { return mothershipCleanupTwin(record, record.machines[index].machine, wiped) != nullptr; };
+  suite.expect(twin(0, {}) && twin(1, {}) && !twin(2, {}) && twin(0, {0xA1}) && !twin(0, {0xA1, 0xB1}), "cleanup_never_wipes_one_of_two_clones_at_one_address");
+  record.machines[1].cleaned = true;
+  suite.expect(twin(0, {0xA1}), "cleanup_never_credits_a_clone_with_the_wipe_of_the_confirmed_one");
+  record.machines[1].machine.ssh.port = 2222;
+  suite.expect(!twin(0, {}), "cleanup_tells_machines_at_different_ports_apart");
+}
+
 int main(void)
 {
   TestSuite suite;
+  testCleanupTwins(suite);
 
   suite.expect(mothershipTestClusterPublicIngressSourcePreservingIPv4Valid("198.18.0.2"_ctv) &&
                    mothershipTestClusterPublicIngressSourcePreservingIPv4Valid("198.18.0.1,198.18.0.2"_ctv) &&
@@ -1876,6 +1897,23 @@ int main(void)
     storedLocalAdopted.datacenterFragment = createdCluster.datacenterFragment;
     suite.expect(equalClusters(storedLocalAdopted, createdCluster), "create_local_adopted_normalized");
 
+    // Its machines are other ones than Mothership's, so their architecture can differ.
+    MothershipProdigyCluster otherArchitecture = localAdopted, createdOther = {};
+    otherArchitecture.name = "local-other-architecture"_ctv;
+    otherArchitecture.controls[0].path = "/run/prodigy/local-other-architecture.sock"_ctv;
+    otherArchitecture.bgp = {};
+    otherArchitecture.nBrains = 1;
+    while (otherArchitecture.machines.size() > 1) otherArchitecture.machines.pop_back();
+    otherArchitecture.machines[0].ssh.address = "192.168.77.11"_ctv;
+    otherArchitecture.machines[0].addresses = {};
+    prodigyAppendUniqueClusterMachineAddress(otherArchitecture.machines[0].addresses.privateAddresses, "192.168.77.11"_ctv, 24);
+    otherArchitecture.architecture = prodigyCurrentBuildMachineArchitecture() == MachineCpuArchitecture::x86_64 ? MachineCpuArchitecture::aarch64 : MachineCpuArchitecture::x86_64;
+    const bool createOther = registry.createCluster(otherArchitecture, &createdOther, &failure);
+    if (!createOther) basics_log("detail create_local_adopted_of_another_architecture: %s\n", failure.c_str());
+    suite.expect(createOther && createdOther.architecture == otherArchitecture.architecture,
+                 "create_local_adopted_of_another_architecture");
+    suite.expect(registry.removeCluster(otherArchitecture.name, &failure), "remove_local_adopted_of_another_architecture");
+
     bool createRemoteAdopted = registry.createCluster(remoteAdopted, &createdCluster, &failure);
     if (!createRemoteAdopted)
     {
@@ -2493,6 +2531,120 @@ int main(void)
     suite.expect(createDuplicateTopologyClaim == false, "create_duplicate_topology_claim_rejected");
     suite.expect(stringContains(failure, "already belongs to cluster 'topology-owner'"), "create_duplicate_topology_claim_reason");
 
+    {
+      // Two clusters on one network. A machine of each gets the address that
+      // is on record for one of the other, or for another one of its own.
+      const auto site = [&](const char *name, std::initializer_list<std::pair<const char *, const char *>> machines) {
+        MothershipProdigyCluster cluster = localAdopted;
+        cluster.name = String(name);
+        cluster.controls[0].path = {};
+        cluster.controls[0].path.snprintf<"/run/prodigy/{}.sock"_ctv>(cluster.name);
+        cluster.bgp = {};
+        cluster.nBrains = 1;
+        cluster.machines.clear();
+        for (const auto& [address, key] : machines)
+        {
+          MothershipProdigyClusterMachine machine = localAdopted.machines[0];
+          machine.ssh.address = String(address);
+          machine.ssh.hostPublicKeyOpenSSH = String(key);
+          machine.addresses = {};
+          prodigyAppendUniqueClusterMachineAddress(machine.addresses.privateAddresses, machine.ssh.address, 24);
+          cluster.machines.push_back(machine);
+        }
+        return cluster;
+      };
+      const auto observe = [&](MothershipProdigyCluster& cluster, std::initializer_list<const char *> addresses, uint64_t version) {
+        MothershipProdigyCluster observed = cluster;
+        observed.topology = {};
+        observed.topology.version = version;
+        uint32_t index = 0;
+        for (const char *address : addresses)
+        {
+          MothershipProdigyClusterMachine moved = cluster.machines[index];
+          moved.ssh.address = String(address);
+          moved.addresses = {};
+          prodigyAppendUniqueClusterMachineAddress(moved.addresses.privateAddresses, moved.ssh.address, 24);
+          ClusterMachine member = {};
+          mothershipFillAdoptedClusterMachine(moved, member);
+          member.uuid = (uint128_t(cluster.datacenterFragment) << 64) | uint128_t(++index);
+          observed.topology.machines.push_back(member);
+        }
+        failure.clear();
+        const bool stored = registry.persistClusterObservation(observed, true, &cluster, &failure);
+        if (!stored) basics_log("detail moved machines of %s: %s\n", cluster.name.c_str(), failure.c_str());
+        return stored;
+      };
+      MothershipProdigyCluster home = {}, office = {};
+      const bool created = registry.createCluster(site("moving-home", {{"192.168.88.10", "ssh-ed25519 AAAAhome1"}, {"192.168.88.11", "ssh-ed25519 AAAAhome2"}}), &home, &failure) &&
+                           registry.createCluster(site("moving-office", {{"192.168.88.20", "ssh-ed25519 AAAAoffice1"}}), &office, &failure);
+      if (!created) basics_log("detail create moving clusters: %s\n", failure.c_str());
+      const bool observed = created && observe(home, {"192.168.88.10", "192.168.88.11"}, 1) && observe(office, {"192.168.88.20"}, 1);
+      suite.expect(observed, "create_clusters_whose_machines_move");
+      if (observed)
+      {
+        suite.expect(observe(home, {"192.168.88.20", "192.168.88.11"}, 2) && home.machines[0].ssh.address.equals("192.168.88.20"_ctv), "record_a_machine_at_an_address_on_record_in_another_cluster");
+        suite.expect(observe(office, {"192.168.88.10"}, 2) && office.machines[0].ssh.address.equals("192.168.88.10"_ctv), "record_machines_of_two_clusters_that_swapped_addresses");
+        // The second machine is declared under a new host key, which its cluster
+        // does not have. Then both move, the first to the second one's address.
+        const auto move = [&](MothershipProdigyCluster& cluster, uint32_t index, const char *address) {
+          ClusterMachine& member = cluster.topology.machines[index];
+          member.ssh.address = String(address);
+          member.addresses = {};
+          prodigyAppendUniqueClusterMachineAddress(member.addresses.privateAddresses, member.ssh.address, 24);
+        };
+        MothershipProdigyCluster changed = home;
+        changed.machines[1].ssh.hostPublicKeyOpenSSH = "ssh-ed25519 AAAAhome2new"_ctv;
+        failure.clear();
+        const bool repinned = registry.upsertCluster(changed, &home, &failure);
+        changed = home;
+        changed.topology.version = 3;
+        move(changed, 0, "192.168.88.11");
+        move(changed, 1, "192.168.88.22");
+        const bool both = repinned && registry.persistClusterObservation(changed, true, &home, &failure);
+        if (!both) basics_log("detail machine with a new host key moved: %s\n", failure.c_str());
+        suite.expect(both && home.machines[0].ssh.address.equals("192.168.88.11"_ctv) && home.machines[1].ssh.address.equals("192.168.88.22"_ctv) &&
+                         home.machines[1].ssh.hostPublicKeyOpenSSH.equals("ssh-ed25519 AAAAhome2new"_ctv),
+                     "record_a_moved_machine_that_was_declared_under_a_new_host_key");
+        MothershipProdigyCluster reloaded = {};
+        suite.expect(registry.getCluster(home.name, reloaded, &failure) && registry.upsertCluster(reloaded, nullptr, &failure), "store_that_record_again");
+
+        {
+          // The machines of one cluster are clones with one host key. The first
+          // moves to the second one's address, which is on record until that
+          // one is back, at a new address.
+          MothershipProdigyCluster clones = {};
+          const auto held = [&](const char *first, const char *second) {
+            return clones.machines.size() == 2 && clones.machines[0].ssh.address.equals(String(first)) && clones.machines[1].ssh.address.equals(String(second));
+          };
+          failure.clear();
+          bool stored = registry.createCluster(site("moving-clones", {{"192.168.88.30", "ssh-ed25519 AAAAclone"}, {"192.168.88.31", "ssh-ed25519 AAAAclone"}}), &clones, &failure);
+          if (!stored) basics_log("detail create clones: %s\n", failure.c_str());
+          stored = stored && observe(clones, {"192.168.88.30", "192.168.88.31"}, 1);
+          suite.expect(stored && observe(clones, {"192.168.88.31", "192.168.88.31"}, 2) && held("192.168.88.30", "192.168.88.31"), "record_a_clone_at_the_address_of_its_twin");
+          MothershipProdigyCluster before = clones;
+          suite.expect(observe(clones, {"192.168.88.31", "192.168.88.32"}, 3) && held("192.168.88.32", "192.168.88.31"), "record_two_clones_after_both_moved");
+
+          // A command that listed them at the addresses that they have now does
+          // not have them replaced by an older record.
+          MothershipProdigyCluster desired = clones;
+          clones = before;
+          clones.topology.version = 4;
+          failure.clear();
+          bool reverted = registry.mutateCluster(before.clusterUUID, before.name, [&](MothershipProdigyCluster& record, String *) { record = before; record.topology.version = 4; return true; }, &clones, &failure);
+          desired.topology.version = 5;
+          reverted = reverted && held("192.168.88.30", "192.168.88.31") && registry.persistClusterMutation(desired, &clones, &failure);
+          if (!reverted) basics_log("detail store clones: %s\n", failure.c_str());
+          suite.expect(reverted && held("192.168.88.32", "192.168.88.31"), "store_clones_at_the_addresses_that_the_command_listed");
+          suite.expect(registry.removeCluster(clones.name, &failure), "remove_the_cluster_of_clones");
+        }
+
+        suite.expect(observe(home, {"192.168.88.11", "192.168.88.11"}, 4) && home.machines[0].ssh.address.equals("192.168.88.11"_ctv), "record_two_members_with_one_address");
+        suite.expect(registry.createCluster(site("moving-third", {{"192.168.88.11", "ssh-ed25519 AAAAthird"}}), nullptr, &failure) == false && stringContains(failure, "already belongs to cluster 'moving-home'"),
+                     "create_still_refuses_an_address_on_record_in_another_cluster");
+        suite.expect(registry.removeCluster(home.name, &failure) && registry.removeCluster(office.name, &failure), "remove_clusters_whose_machines_moved");
+      }
+    }
+
     bool createLocalProvider = registry.createCluster(invalidLocalProvider, nullptr, &failure);
     suite.expect(createLocalProvider == false, "create_local_provider_rejected");
     suite.expect(failure.equals("local clusters must not include provider"_ctv), "create_local_provider_reason");
@@ -2503,7 +2655,7 @@ int main(void)
 
     bool createLocalAdoptedMissingMachines = registry.createCluster(invalidLocalAdoptedMissingMachines, nullptr, &failure);
     suite.expect(createLocalAdoptedMissingMachines == false, "create_local_adopted_missing_machines_rejected");
-    suite.expect(failure.equals("local clusters without includeLocalMachine require adopted machines"_ctv), "create_local_adopted_missing_machines_reason");
+    suite.expect(failure.equals("list the cluster's machines in machines, each with an SSH address; the machine that runs Mothership is never one of them"_ctv), "create_local_adopted_missing_machines_reason");
 
     bool createLocalAdoptedBootstrapUser = registry.createCluster(invalidLocalAdoptedBootstrapUser, nullptr, &failure);
     suite.expect(createLocalAdoptedBootstrapUser == false, "create_local_adopted_bootstrap_user_rejected");
@@ -3168,13 +3320,38 @@ int main(void)
     }
     suite.expect(removeLocalAdopted, "remove_local_adopted");
 
+    // A removal reads where the members are before it is committed.
+    MothershipProdigyCluster removing = {};
+    ClusterMachine member = {};
+    mothershipFillAdoptedClusterMachine(loadedRemoteAdopted.machines[0], member);
+    member.uuid = 0xA11CE;
+    removing = loadedRemoteAdopted;
+    removing.topology.version += 1;
+    removing.topology.machines.clear();
+    removing.topology.machines.push_back(member);
+    failure.clear();
+    const bool placed = registry.persistClusterObservation(removing, true, &removing, &failure);
+    if (!placed) basics_log("detail place the member of a removed cluster: %s\n", failure.c_str());
+    if (placed)
+    {
+      loadedRemoteAdopted = removing;
+      removing.topology.version += 1;
+      ClusterMachine& moved = removing.topology.machines[0];
+      moved.ssh.address = "192.168.88.25"_ctv;
+      moved.addresses = {};
+      prodigyAppendUniqueClusterMachineAddress(moved.addresses.privateAddresses, moved.ssh.address, 24);
+    }
+
     MothershipProdigyCluster committed = {};
     const Vector<String> removalIDs = {"live"_ctv, "retiring"_ctv};
-    suite.expect(registry.commitFrozenRemoval(loadedRemoteAdopted, removalIDs, &failure) &&
+    suite.expect(registry.commitFrozenRemoval(removing, removalIDs, &failure) &&
                      registry.getCluster(loadedRemoteAdopted.name, committed, &failure) &&
                      committed.removalCommitted && committed.removalCloudIDs == removalIDs &&
                      !registry.upsertCluster(loadedRemoteAdopted, nullptr, &failure),
                  "frozen_removal_survives_registry_roundtrip_and_rejects_stale_writers");
+    suite.expect(placed && committed.topology.machines.size() == 1 && committed.topology.machines[0].ssh.address.equals("192.168.88.25"_ctv) &&
+                     committed.topology.version == loadedRemoteAdopted.topology.version,
+                 "committed_removal_has_the_address_of_a_machine_that_just_moved");
 
     // Only a removal that names addresses uses the newer record.
     String plainRemoval = {}, addressRemoval = {};

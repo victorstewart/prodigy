@@ -24,6 +24,7 @@
 #include <simdjson.h>
 #include <signal.h>
 #include <string_view>
+#include <sys/utsname.h>
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -70,12 +71,15 @@
 #include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
+#include <prodigy/kernel.version.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
 #include <prodigy/mothership/mothership.test.internet.h>
+#include <prodigy/mothership/mothership.test.machine.remove.h>
 #include <prodigy/mothership/mothership.deployment.selector.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
 #include <prodigy/mothership/mothership.ssh.h>
+#include <prodigy/mothership/mothership.stateful.copies.h>
 #include <prodigy/mothership/mothership.cluster.bootstrap.key.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/mothership/mothership.fleet.deploy.h>
@@ -85,6 +89,7 @@
 #include <prodigy/mothership/mothership.pricing.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
 #include <prodigy/mothership/mothership.acme.accounts.h>
+#include <prodigy/mothership/mothership.secret.records.h>
 #include <prodigy/mothership/mothership.daemon.hooks.h>
 #include <prodigy/mothership/mothership.acme.account.rollout.h>
 #include <prodigy/mothership/mothership.provider.machine.destroy.h>
@@ -2426,6 +2431,16 @@ static void mothershipHydrateTopologyRemoteCandidateSSH(const MothershipProdigyC
   }
 }
 
+static bool mothershipUpgradeKernelSupported(const String& machine, std::string_view release, String& failure)
+{
+  while (!release.empty() && (release.back() == '\n' || release.back() == '\r')) release.remove_suffix(1);
+  if (prodigyKernelReleaseSupported(release)) return true;
+  String found = {};
+  found.assign(release.data(), release.size());
+  failure.snprintf<"machine {} runs kernel {}, but this Prodigy requires " PRODIGY_SUPPORTED_KERNELS "; update its kernel first"_ctv>(machine, found);
+  return false;
+}
+
 static void printManagedCluster(const MothershipProdigyCluster& cluster)
 {
   String name = cluster.name;
@@ -3581,6 +3596,8 @@ static bool resolveLocalProdigyExecutablePath(String& localProdigyPath, String *
 // machine Mothership itself runs on. Everything else controls remote clusters.
 static bool mothershipOperationNeedsLinuxHost(std::string_view operation)
 {
+  // Its members are reached over SSH; this machine cannot be one of them.
+  if (operation == "setLocalClusterMembership") return false;
   for (std::string_view part : {"TestCluster", "TestWorker", "LocalVM", "LocalCluster", "KvmMachine", "LocalBundle"})
     if (operation.find(part) != std::string_view::npos) return true;
   // Sent over SSH to run on a cluster machine.
@@ -6760,6 +6777,20 @@ static bool mothershipFaultVirtualDatacenterProvider(
   return mothershipRunVirtualDatacenterProvider(std::move(arguments), failure);
 }
 
+static bool mothershipEndVirtualDatacenterMachine(const MothershipProdigyCluster& cluster, const MothershipTestMachineSlot& slot,
+                                                  String *failure = nullptr)
+{
+  if (!mothershipRequireOwnedTestClusterWorkspace(cluster, failure)) return false;
+  Vector<String> arguments = {};
+  arguments.emplace_back("--remove-machine"_ctv);
+  arguments.push_back(cluster.test.workspaceRoot);
+  arguments.emplace_back();
+  arguments.back().assignItoa(slot.index);
+  arguments.emplace_back();
+  arguments.back().assignItoh(slot.uuid);
+  return mothershipRunVirtualDatacenterProvider(std::move(arguments), failure);
+}
+
 // Arms a bounded post-exec bundle digest mismatch on the named machines,
 // holds it for durationMs, then clears it. Only the provider writes or
 // removes the descriptors; a cleared Neuron re-registers on its own.
@@ -8220,7 +8251,7 @@ private:
       return false;
     }
     std::snprintf(address.sun_path, sizeof(address.sun_path), "%s", socketPath.c_str());
-    socklen_t addressLen = socklen_t(sizeof(address.sun_family) + std::strlen(address.sun_path));
+    socklen_t addressLen = socklen_t(offsetof(sockaddr_un, sun_path) + std::strlen(address.sun_path));
 
     // A wedged Brain that stops accepting fills its backlog, and a blocking
     // unix connect then waits for room forever. SO_SNDTIMEO bounds that wait.
@@ -8718,9 +8749,9 @@ private:
         {
           return false;
         }
-        flags |= MSG_DONTWAIT;
       }
-      ssize_t rc = ::send(transportFD, buffer + sent, len - sent, flags);
+      ssize_t rc = budgeted ? prodigySendWithoutWaiting(transportFD, buffer + sent, len - sent)
+                            : ::send(transportFD, buffer + sent, len - sent, flags);
       if (rc < 0 && budgeted && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
       {
         continue;
@@ -9083,6 +9114,27 @@ public:
         candidate.isBrain = true;
         mothershipHydrateTopologyRemoteCandidateSSH(cluster, candidate);
         appendCandidate(candidate);
+      }
+
+      // After a new router, no machine may be left at the address recorded
+      // here. One that answers on this network then reports the new ones.
+      Vector<ProdigyInterfaceAddress> interfaces = {};
+      Vector<String> addresses = {};
+      (void)prodigyCollectInterfaceAddresses(interfaces);
+      for (const ClusterMachine& machine : cluster.topology.machines)
+      {
+        if (machine.isBrain == false) continue;
+        MothershipProdigyClusterMachine candidate = {};
+        candidate.ssh = machine.ssh;
+        candidate.addresses = machine.addresses;
+        candidate.isBrain = true;
+        mothershipHydrateTopologyRemoteCandidateSSH(cluster, candidate);
+        mothershipLinkLocalSSHAddresses(machine, candidate.ssh, interfaces, addresses);
+        for (const String& address : addresses)
+        {
+          candidate.ssh.address = address;
+          appendCandidate(candidate);
+        }
       }
     }
 
@@ -10117,30 +10169,18 @@ private:
     return MothershipACMEAccountRegistry();
   }
 
-  // Every record 1Password should hold. Test clusters are disposable.
+  // The registries whose records the vault keeps.
+  struct SecretRecordStores {
+    MothershipClusterRegistry clusters = openClusterRegistry();
+    MothershipProviderCredentialRegistry credentials = openProviderCredentialRegistry();
+    MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+    MothershipSecretRecords records {clusters, credentials, accounts};
+  };
+
   static bool collectSecretRecords(std::vector<MothershipSecretRecord>& records, String& failure)
   {
-    Vector<MothershipProviderCredential> credentials;
-    MothershipProviderCredentialRegistry credentialRegistry = openProviderCredentialRegistry();
-    if (credentialRegistry.listCredentials(credentials, &failure) == false) return false;
-    for (const MothershipProviderCredential& credential : credentials)
-    {
-      if (mothershipCredentialSecretRecord(credential, records.emplace_back()) == false) return false;
-    }
-    Vector<MothershipProdigyCluster> clusters;
-    MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-    if (clusterRegistry.listClusters(clusters, &failure) == false) return false;
-    for (const MothershipProdigyCluster& cluster : clusters)
-    {
-      if (cluster.deploymentMode == MothershipClusterDeploymentMode::test || cluster.removalCommitted) continue;
-      if (mothershipClusterSecretRecord(cluster, records.emplace_back()) == false) return false;
-    }
-    MothershipFleetRecord fleet = {};
-    String fleetFailure = {};
-    if (clusterRegistry.loadFleet(fleet, &fleetFailure)) return mothershipFleetSecretRecord(fleet, records.emplace_back());
-    if (fleetFailure.equal("record not found"_ctv)) return true;
-    failure = fleetFailure;
-    return false;
+    SecretRecordStores stores;
+    return stores.records.collect(records, failure);
   }
 
   static void printSecretOutcomes(const char *operation, const std::vector<MothershipSecretStore::Outcome>& outcomes)
@@ -10152,32 +10192,219 @@ private:
     }
   }
 
+  // Where the copies of this machine's records stand.
+  struct SecretStatus {
+    // notNeeded: there is no cluster but test clusters, which are disposable.
+    const char *state = "notNeeded"; // or missing, current, behind
+    std::vector<std::string> uncopied;
+  };
+
+  static SecretStatus readSecretStatus(void)
+  {
+    SecretStatus status;
+    MothershipSecretStore store(secretWaitLimit);
+    std::string failure;
+    String registryFailure = {};
+    if (store.configured() == false)
+    {
+      // Some commands run on a cluster's machines, which have no registry.
+      MothershipClusterRegistry registry = openClusterRegistry();
+      String path = registry.path();
+      Vector<MothershipProdigyCluster> clusters;
+      if (::access(path.c_str(), F_OK) == 0 && registry.listClusters(clusters, &registryFailure))
+        for (const MothershipProdigyCluster& cluster : clusters)
+          if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) status.state = "missing";
+      return status;
+    }
+    std::vector<MothershipSecretRecord> records;
+    status.state = "behind";
+    if (store.open(failure) == false || collectSecretRecords(records, registryFailure) == false) return status;
+    for (const MothershipSecretRecord *record : store.uncopied(records)) status.uncopied.push_back(record->key);
+    if (status.uncopied.empty()) status.state = "current";
+    return status;
+  }
+
+  static std::string secretKeyList(const std::vector<std::string>& keys, const char *separator)
+  {
+    std::string text;
+    for (const std::string& key : keys) text += (text.empty() ? "" : separator) + key;
+    return text;
+  }
+
+  // Warnings go to standard error, once per command, so that what scripts read
+  // stays the same.
+  static void warnMissingSecretStore(bool creating = false)
+  {
+    static bool warned = false;
+    if (warned || (creating ? MothershipSecretStore().configured() : std::strcmp(readSecretStatus().state, "missing") != 0)) return;
+    warned = true;
+    std::fprintf(stderr, "warning: No vault is linked. Mothership's cluster keys and credentials exist only on this machine: if you lose it, you may lose control of your clusters and their data. "
+                         "Link a vault with `mothership configureSecretStore <vault>` (1Password is the only one supported for now).\n");
+  }
+
+  static void warnUncopiedSecrets(const std::vector<std::string>& keys, const std::string& reason)
+  {
+    static bool warned = false;
+    if (warned || (keys.empty() && reason.empty())) return;
+    warned = true;
+    const std::string why = reason.empty() ? std::string() : " (" + reason + ")";
+    if (keys.empty()) std::fprintf(stderr, "warning: The vault is not up to date%s. Run `mothership syncSecretStore`.\n", why.c_str());
+    else
+      std::fprintf(stderr, "warning: The vault does not hold the current copy of %s%s. If you lose this machine, you may lose what only it knows. Run `mothership syncSecretStore`.\n",
+                   secretKeyList(keys, ", ").c_str(), why.c_str());
+  }
+
+  // Some credentials only name a login or a file of this machine, which no
+  // vault brings back.
+  static void warnReferenceCredential(const MothershipProviderCredential& credential)
+  {
+    if (const char *reference = mothershipCredentialReference(credential))
+      std::fprintf(stderr, "warning: Credential %s only refers to %s, which the vault cannot hold. A machine that takes over needs it set up again, or a credential with static material.\n",
+                   mothershipSecretText(credential.name).c_str(), reference);
+  }
+
+  static void warnVaultLimits(void)
+  {
+    String failure = {};
+    Vector<MothershipProviderCredential> credentials;
+    Vector<MothershipProdigyCluster> clusters;
+    if (openProviderCredentialRegistry().listCredentials(credentials, &failure))
+      for (const MothershipProviderCredential& credential : credentials) warnReferenceCredential(credential);
+    if (openClusterRegistry().listClusters(clusters, &failure))
+      for (const MothershipProdigyCluster& cluster : clusters)
+        if (cluster.deploymentMode != MothershipClusterDeploymentMode::test && cluster.bootstrapSshPrivateKeyPath.size() > 0 &&
+            prodigyBootstrapSSHKeyPackageConfigured(cluster.bootstrapSshKeyPackage) == false)
+          std::fprintf(stderr, "warning: Cluster %s is reached with an SSH key file of this machine, which the vault does not hold. Keep a copy of that key.\n",
+                       mothershipSecretText(cluster.name).c_str());
+  }
+
 #include "mothership.fleet.commands.inc"
 #include "mothership.fleet.releases.inc"
 
   // Copies what a command changed. The command already succeeded, so trouble
   // here is only a warning, and the next command tries again, by default after
-  // a pause.
-  static void copySecretsAfterCommand(bool pause = true)
+  // a pause. Until then `remind` names what is not copied.
+  static void copySecretsAfterCommand(bool pause = true, bool remind = true)
   {
     std::string failure;
     MothershipSecretStore store;
     if (store.configured() == false) return;
     std::vector<MothershipSecretRecord> records;
     std::vector<MothershipSecretStore::Outcome> outcomes;
+    std::vector<std::string> uncopied;
     String registryFailure = {};
-    if (store.open(failure) && (pause == false || store.retryAfterMs <= Time::now<TimeResolution::ms>()))
+    if (store.open(failure))
     {
+      const bool wait = pause && store.retryAfterMs > Time::now<TimeResolution::ms>();
+      if (wait && remind == false) return;
       if (collectSecretRecords(records, registryFailure) == false) failure = "cannot read the registry";
-      else if (store.push(records, {}, outcomes, failure)) return;
+      else if (wait == false && store.push(records, {}, outcomes, failure)) return;
       else
       {
         std::string ignored;
-        store.retryAfterMs = Time::now<TimeResolution::ms>() + 10 * 60 * 1000;
-        (void)store.save(ignored);
+        if (wait == false)
+        {
+          store.retryAfterMs = Time::now<TimeResolution::ms>() + 10 * 60 * 1000;
+          (void)store.save(ignored);
+        }
+        for (const MothershipSecretRecord *record : store.uncopied(records)) uncopied.push_back(record->key);
       }
     }
-    if (failure.size() > 0) std::fprintf(stderr, "warning: 1Password is not up to date (%s); run syncSecretStore\n", failure.c_str());
+    warnUncopiedSecrets(uncopied, failure);
+  }
+
+  // The last line of a report. Programs read it, and people the warnings.
+  static void printSecretStatus(void)
+  {
+    warnMissingSecretStore();
+    copySecretsAfterCommand();
+    const SecretStatus status = readSecretStatus();
+    std::printf("secretStore=%s uncopied=%s\n", status.state, secretKeyList(status.uncopied, ",").c_str());
+    std::fflush(stdout);
+  }
+
+  // How long an operation waits for the vault before it goes on without it.
+  constexpr static std::chrono::seconds secretWaitLimit {20};
+
+  // Set by --resume-restored: the machine that started the operation no longer
+  // runs it.
+  bool resumeRestored = false;
+
+  // Unfinished operations come along when this machine takes over from another
+  // one, which may still be running them. This machine continues one only when
+  // it is told to.
+  bool claimRestoredOperations(const MothershipProdigyCluster& cluster, std::initializer_list<const char *> kinds, String& failure)
+  {
+    MothershipSecretStore store(secretWaitLimit);
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::test || store.configured() == false) return true;
+    std::string reason;
+    if (store.open(reason) == false)
+    {
+      if (resumeRestored) return true;
+      failure.snprintf<"cannot tell whether another machine runs an operation of this cluster ({}); repeat the command, or pass --resume-restored if none does"_ctv>(String(reason.c_str()));
+      return false;
+    }
+    SecretRecordStores stores;
+    std::vector<MothershipSecretRecord> records;
+    for (const char *kind : kinds)
+    {
+      const std::string clusterKey = mothershipClusterSecretKey(cluster.clusterUUID), key = kind + clusterKey.substr(clusterKey.find('/'));
+      const auto known = store.entries.find(key);
+      if (known == store.entries.end() || known->second.restored == false) continue;
+      if (records.empty() && stores.records.collect(records, failure) == false) return false;
+      const auto record = std::find_if(records.begin(), records.end(), [&](const auto& candidate) { return candidate.key == key; });
+      if (record == records.end() || record->operation == false) continue;
+      if (resumeRestored == false)
+      {
+        failure.snprintf<"{} started an unfinished operation of this cluster ({}) at {}, and this machine restored it from the vault. Make sure that it no longer runs there, then repeat the command with --resume-restored"_ctv>(
+            String(known->second.startedOn.c_str()), String(key.c_str()), String(known->second.startedAt.c_str()));
+        return false;
+      }
+      bool ended = false, reached = false;
+      if (store.takeOver(*record, ended, reached, reason) == false)
+      {
+        failure.snprintf<"{}: {}"_ctv>(String(key.c_str()), String(reason.c_str()));
+        if (ended && stores.records.drop(key, reason))
+        {
+          store.entries.erase(key);
+          if (store.save(reason)) failure.append("; its record is removed here too"_ctv);
+        }
+        return false;
+      }
+      if (reached == false)
+        std::fprintf(stderr, "warning: this machine continues %s, but the vault could not be told (%s); run syncSecretStore\n", key.c_str(), reason.c_str());
+    }
+    return true;
+  }
+
+  // Copies an operation before its first step that cannot be undone, so that a
+  // lost machine does not strand it. A vault that cannot be reached only
+  // causes a warning. Refuses if another machine has taken the operation over.
+  bool copySecretsBeforeEffect(const MothershipProdigyCluster& cluster, const char *kind, String& failure)
+  {
+    MothershipSecretStore store(secretWaitLimit);
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::test || store.configured() == false) return true;
+    std::vector<MothershipSecretRecord> records;
+    std::vector<MothershipSecretStore::Outcome> outcomes;
+    const std::string clusterKey = mothershipClusterSecretKey(cluster.clusterUUID), key = kind + clusterKey.substr(clusterKey.find('/'));
+    std::string reason;
+    String registryFailure = {};
+    if (collectSecretRecords(records, registryFailure) == false) reason = "cannot read the registry: " + mothershipSecretText(registryFailure);
+    else if (store.open(reason))
+    {
+      // This operation first, in case the time does not suffice for all.
+      std::stable_partition(records.begin(), records.end(), [&](const auto& record) { return record.key == clusterKey || record.key == key; });
+      if (store.push(records, {}, outcomes, reason, key)) return true;
+      for (const auto& outcome : outcomes)
+        // A cluster that another machine finished removing can be removed here too.
+        if (outcome.key == key && outcome.conflict && !(outcome.gone && key == clusterKey))
+        {
+          failure.snprintf<"{}: {}"_ctv>(String(key.c_str()), String(outcome.failure.c_str()));
+          return false;
+        }
+    }
+    std::fprintf(stderr, "warning: the vault does not hold the current state of %s (%s); the operation goes on, and syncSecretStore copies it later\n", key.c_str(), reason.c_str());
+    return true;
   }
 
   // Runs `removeRecord`, which takes a record out of the registry, and deletes
@@ -11408,7 +11635,14 @@ private:
     bool commitFrozenRemoval(const MothershipProdigyCluster& cluster, const Vector<String>& ids, bool& uncertain, String *failure) override
     {
       auto registry = mothership->openClusterRegistry();
-      if (registry.commitFrozenRemoval(cluster, ids, failure)) return true;
+      if (registry.commitFrozenRemoval(cluster, ids, failure))
+      {
+        String refused = {};
+        if (mothership->copySecretsBeforeEffect(cluster, "cluster", refused)) return true;
+        if (failure != nullptr) *failure = refused;
+        uncertain = true;
+        return false;
+      }
       // A forwarded write can succeed and lose its acknowledgement. Only
       // thaw after positively reading the unchanged registration.
       MothershipProdigyCluster current = {};
@@ -11726,6 +11960,82 @@ private:
     return mothershipFindLocalMachineInTopology(topology, probe, storeInUse, localMachine, failure);
   }
 
+  // The included local member was never declared, so it can lack SSH details.
+  // False if that cannot be told. isMember then says nothing.
+  // uuid gets that of the member that this machine is, or 0 if none is it for
+  // certain.
+  bool thisMachineIsLocalMember(const MothershipProdigyCluster& cluster, bool& isMember, String& failure, uint128_t *uuid = nullptr)
+  {
+    isMember = false;
+    if (uuid != nullptr) *uuid = 0;
+    MothershipThisMachine here = {};
+    bool storeInUse = false;
+    if (buildLocalClusterMachineProbe(cluster, here.probe, &failure, &storeInUse) == false) return false;
+    ProdigyPersistentStateStore stateStore;
+    ProdigyPersistentLocalBrainState localState = {};
+    String stateFailure = {};
+    if (storeInUse == false && mothershipLocalProdigyStateStoreExists(stateStore, &stateFailure))
+    {
+      here.hasState = stateStore.loadLocalBrainState(localState, &stateFailure);
+      here.ownerClusterUUID = localState.ownerClusterUUID;
+      if (here.hasState == false && ProdigyInlineTidesDBStore::lockedFailure(stateFailure) == false &&
+          stateFailure.equal("record not found"_ctv) == false)
+      {
+        failure = stateFailure;
+        return false;
+      }
+    }
+    failure.clear();
+    isMember = mothershipThisMachineIsLocalMember(cluster, here);
+    if (uuid != nullptr) *uuid = mothershipThisMachineAmongMembers(cluster.topology.machines, here);
+    return true;
+  }
+
+  // Nothing of this machine may be touched for a cluster whose local member
+  // is another one. Ends that member's part in the removal only if it was
+  // confirmed gone. localMember gets the UUID of this machine, which the wipe
+  // deletes here.
+  bool settleAbsentLocalMember(MothershipProdigyCluster& cluster, uint128_t& localMember, String& failure)
+  {
+    localMember = 0;
+    bool isMember = false;
+    if (mothershipClusterIncludesLocalMachine(cluster) == false) return true;
+    if (thisMachineIsLocalMember(cluster, isMember, failure, &localMember) == false) return false;
+    if (isMember) return true;
+    localMember = 0;
+    ClusterMachine member = {};
+    if (mothershipFindIncludedLocalMember(cluster, member) == false)
+    {
+      cluster.includeLocalMachine = false;
+      basics_log("removeCluster warning: cluster %s includes a local machine that is not this one, and its record does not name it. This machine is left alone, and that member keeps the cluster's keys and data\n", cluster.name.c_str());
+      return true;
+    }
+    String text = {}, recordFailure = {};
+    mothershipDescribeAbsentLocalMember(cluster, member, text);
+    MothershipLocalMembershipCleanupRecord pending = {};
+    auto registry = openClusterRegistry();
+    if (registry.loadLocalMembershipCleanup(cluster.clusterUUID, pending, &recordFailure) &&
+        std::any_of(pending.machines.begin(), pending.machines.end(), [&](const auto& entry) { return entry.cleaned && entry.machine.uuid == member.uuid; }))
+    {
+      cluster.includeLocalMachine = false;
+      basics_log("removeCluster warning: %s. It was confirmed gone and is not wiped\n", text.c_str());
+      return true;
+    }
+    String uuid = {};
+    uuid.assignItoh(member.uuid);
+    failure.snprintf<"{}. Nothing was changed. Run removeCluster on that member, with Mothership and the vault attached there. If it will never return, run confirmMachineGone {} {} and repeat this command"_ctv>(
+        text, cluster.name, uuid);
+    return false;
+  }
+
+  // Older clusters may include the machine that Mothership ran on.
+  static void warnIncludedLocalMachine(const MothershipProdigyCluster& cluster)
+  {
+    if (mothershipClusterIncludesLocalMachine(cluster) == false) return;
+    std::fprintf(stderr, "warning: Cluster %s includes the machine that ran Mothership when it was created. It keeps working, but Mothership's machine should not be part of a cluster: add another machine, then take this one out with setLocalClusterMembership and includeLocalMachine false.\n",
+                 mothershipSecretText(cluster.name).c_str());
+  }
+
   // Local-authority recovery may run beside a live Brain, whose persistent
   // store is exclusively locked by that Brain.  Its durable cluster topology
   // already identifies the owned VM boundaries, so resolve the local seed
@@ -11790,15 +12100,37 @@ private:
     return mothershipLocalMembershipDesiredSpecDigest(desiredCluster, digest, failure);
   }
 
+  // The cluster's record of an address counts, also for a declared one. So the
+  // operator reads which address was replaced.
+  static void followMovedDeclaredMachines(Vector<MothershipProdigyClusterMachine>& machines, const ClusterTopology& topology, const MothershipProdigyCluster& record)
+  {
+    const auto text = [](MothershipProdigyClusterMachine machine) -> std::string {
+      std::string addresses = machine.ssh.address.c_str();
+      for (ClusterMachineAddress& address : machine.addresses.privateAddresses)
+        if (address.address.equals(machine.ssh.address) == false) addresses += std::string(" ") + address.address.c_str();
+      return addresses;
+    };
+    const Vector<MothershipProdigyClusterMachine> declared = machines;
+    if (mothershipFollowMovedAdoptedMachines(machines, topology, &record) == false) return;
+    for (uint32_t index = 0; index < machines.size(); ++index)
+    {
+      const std::string before = text(declared[index]), now = text(machines[index]);
+      if (before != now) basics_log("the machine declared at %s is on record in the cluster at %s, which is used\n", before.c_str(), now.c_str());
+    }
+  }
+
   // Wipes every machine of a committed cleanup that is not done yet. One that
   // cannot be wiped does not keep the others from it; failure then names each
-  // of them. left can already hold machines that this command just tried.
+  // of them. left can already hold machines that this command just tried, and
+  // wiped the members that it wiped.
   bool drainCommittedLocalMembershipCleanup(
       MothershipClusterRegistry& registry,
       const MothershipProdigyCluster& cluster,
+      const ClusterTopology& topology,
       MothershipLocalMembershipCleanupRecord pending,
       String& failure,
-      Vector<MothershipUnwipedMachine> left = {})
+      Vector<MothershipUnwipedMachine> left = {},
+      const Vector<uint128_t>& wiped = {})
   {
     if (!pending.membershipCommitted)
     {
@@ -11811,14 +12143,30 @@ private:
       const MothershipProdigyClusterMachine machine = pending.machines[index].machine;
       if (std::any_of(left.begin(), left.end(), [&](const auto& tried) { return tried.machine.uuid == machine.uuid; })) continue;
       String wipeFailure = {};
-      if (!stopAndWipeRemoteProdigyInstance(cluster, machine, wipeFailure))
+      bool resumed = false;
+      if (mothershipCleanupTwin(pending, machine, wiped) != nullptr)
+      {
+        MothershipUnwipedMachine& unwiped = left.emplace_back();
+        unwiped.machine = machine;
+        unwiped.failure.assign("another machine that left has the same address and SSH host key, so Mothership cannot tell which of the two it would wipe; wipe this one by hand, then run confirmMachineGone"_ctv);
+        continue;
+      }
+      if (std::find(wiped.begin(), wiped.end(), machine.uuid) != wiped.end())
+      {
+        if (!registry.completeLocalMembershipCleanupMachine(cluster.clusterUUID, pending.desiredSpecSHA256, index, pending, resumed, &failure)) return false;
+        continue;
+      }
+      const Vector<ClusterMachine> members = mothershipMembersUnderEveryKey(cluster.machines, topology.machines);
+      const ClusterMachine *twin = mothershipMemberWithHostKeyOf(machine, members, wiped);
+      if (twin != nullptr)
+        wipeFailure.snprintf<"the member at {} has the same SSH host key, so Mothership cannot tell which of the two it would wipe; wipe this one by hand, then run confirmMachineGone"_ctv>(twin->ssh.address);
+      if (twin != nullptr || !stopAndWipeRemoteProdigyInstance(cluster, machine, wipeFailure))
       {
         MothershipUnwipedMachine& unwiped = left.emplace_back();
         unwiped.machine = machine;
         unwiped.failure = wipeFailure;
         continue;
       }
-      bool resumed = false;
       if (!registry.completeLocalMembershipCleanupMachine(
               cluster.clusterUUID, pending.desiredSpecSHA256, index,
               pending, resumed, &failure)) return false;
@@ -11830,6 +12178,23 @@ private:
     }
     return registry.clearCompletedLocalMembershipCleanup(
         cluster.clusterUUID, pending.desiredSpecSHA256, &failure);
+  }
+
+  // A member can have moved or joined since this record was stored, and then
+  // another machine can hold the address on record for it. So the cluster is
+  // asked for its members before any of them is wiped. If no Brain answers,
+  // the record has to do.
+  void readMemberAddressesBeforeRemoval(MothershipProdigyCluster& cluster)
+  {
+    if (cluster.removalCommitted || cluster.deploymentMode == MothershipClusterDeploymentMode::test) return;
+    ClusterTopology live = {};
+    String unanswered = {};
+    if (readLiveClusterTopology(cluster, live, unanswered) == false || mothershipTakeMembersBeforeRemoval(cluster, live) == false) return;
+    // removeCluster holds the cluster's mutation lock, so the whole record is
+    // stored. It can list members now that nothing declared.
+    auto registry = openClusterRegistry();
+    if (registry.persistClusterMutation(cluster, nullptr, &unanswered) == false)
+      basics_log("removeCluster warning: the current members could not be stored: %s\n", unanswered.c_str());
   }
 
   // The machines a cluster still lists that the operator confirmed gone after
@@ -11845,39 +12210,35 @@ private:
       failure = pendingFailure;
       return false;
     }
-    const auto confirmedGone = [&](const auto& machine) {
-      return std::any_of(pending.machines.begin(), pending.machines.end(), [&](const auto& entry) {
-        return entry.cleaned && (machine.uuid != 0 ? machine.uuid == entry.machine.uuid
-                                                   : machine.ssh.address.equals(entry.machine.ssh.address) && machine.ssh.port == entry.machine.ssh.port);
-      });
-    };
-    std::erase_if(cluster.machines, confirmedGone);
-    // Removal of a remote cluster also wipes what its last topology names.
-    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote) std::erase_if(cluster.topology.machines, confirmedGone);
+    Vector<MothershipProdigyClusterMachine> gone = {};
+    for (const MothershipLocalMembershipCleanupMachine& entry : pending.machines)
+      if (entry.cleaned) gone.push_back(entry.machine);
+    mothershipDropSeedsWithoutUUID(cluster);
+    mothershipDropGoneMachines(cluster.machines, gone, cluster.topology.machines);
+    // Removal also wipes what the last topology names.
+    std::erase_if(cluster.topology.machines, [&](const ClusterMachine& member) {
+      return std::any_of(gone.begin(), gone.end(), [&](const auto& machine) { return machine.uuid == member.uuid; });
+    });
     return true;
   }
 
   // unwiped holds the declared machines that the removal just failed to wipe.
   // They join the cleanup record, where confirmMachineGone can settle them.
+  // localMember is this machine, if the removal just wiped it.
   bool finishLocalMembershipCleanupAfterClusterRemoval(
-      const MothershipProdigyCluster& cluster, String& failure, Vector<MothershipUnwipedMachine> unwiped = {})
+      const MothershipProdigyCluster& cluster, const Vector<MothershipProdigyClusterMachine>& wiped, String& failure, Vector<MothershipUnwipedMachine> unwiped = {}, uint128_t localMember = 0)
   {
     MothershipLocalMembershipCleanupRecord pending = {};
     String pendingFailure = {}, digest = {};
     Vector<MothershipProdigyClusterMachine> recordable = {};
     auto registry = openClusterRegistry();
-    for (MothershipUnwipedMachine& entry : unwiped)
-    {
-      if (entry.machine.ssh.user.empty()) entry.machine.ssh.user = cluster.bootstrapSshUser;
-      if (entry.machine.uuid == 0)
-      {
-        ClusterMachine declared = {};
-        mothershipFillAdoptedClusterMachine(entry.machine, declared);
-        for (const ClusterMachine& member : cluster.topology.machines)
-          if (member.sameIdentityAs(declared)) entry.machine.uuid = member.uuid;
-      }
+    Vector<MothershipProdigyClusterMachine> tried = {};
+    for (const MothershipUnwipedMachine& entry : unwiped) tried.push_back(entry.machine);
+    Vector<uint128_t> wipedMembers = mothershipMembersOf(wiped, cluster.topology.machines, tried);
+    if (localMember != 0) wipedMembers.push_back(localMember);
+    mothershipIdentifyUnwipedMachines(cluster, wiped, unwiped);
+    for (const MothershipUnwipedMachine& entry : unwiped)
       if (entry.machine.uuid != 0) recordable.push_back(entry.machine);
-    }
     if (recordable.empty() && !registry.loadLocalMembershipCleanup(cluster.clusterUUID, pending, &pendingFailure))
     {
       if (!pendingFailure.equal("record not found"_ctv)) { failure = pendingFailure; return false; }
@@ -11889,7 +12250,7 @@ private:
     // whose request never committed is due as well.
     if (!mothershipLocalMembershipDesiredSpecDigest(cluster, digest, failure) ||
         !registry.recordUnwipedLocalClusterMachines(cluster.clusterUUID, digest, recordable, pending, &failure)) return false;
-    return drainCommittedLocalMembershipCleanup(registry, cluster, pending, failure, std::move(unwiped));
+    return drainCommittedLocalMembershipCleanup(registry, cluster, cluster.topology, pending, failure, std::move(unwiped), wipedMembers);
   }
 
   bool reconcileClusterToDesiredSpec(
@@ -11922,6 +12283,7 @@ private:
       failure.assign("cluster did not return topology"_ctv);
       return false;
     }
+    followMovedDeclaredMachines(desiredCluster.machines, currentState.topology, controlCluster);
 
     // A membership removal crosses the Brain and remote-host boundaries.  Its
     // exact adopted-machine inventory is admitted before the Brain mutation,
@@ -11932,7 +12294,8 @@ private:
     MothershipLocalMembershipCleanupRecord pendingLocalCleanup = {};
     if (mothershipClusterListsItsMachines(desiredCluster))
     {
-      if (!localMembershipDesiredSpecDigest(desiredCluster, desiredDigest, failure)) return false;
+      if (!localMembershipDesiredSpecDigest(desiredCluster, desiredDigest, failure) ||
+          !claimRestoredOperations(controlCluster, {"cleanup"}, failure)) return false;
       // An earlier request can have failed, or ended without an answer, and
       // still have removed its machines, also later: the Brain retries one that
       // adds machines. So its cleanup is settled here, by the topology as it is
@@ -11942,7 +12305,7 @@ private:
               controlCluster.clusterUUID, currentState.topology,
               pendingLocalCleanup, open, &failure)) return false;
       if (open && !drainCommittedLocalMembershipCleanup(
-              registry, controlCluster, pendingLocalCleanup, failure)) return false;
+              registry, controlCluster, currentState.topology, pendingLocalCleanup, failure)) return false;
     }
 
     if (desiredCluster.deploymentMode == MothershipClusterDeploymentMode::test)
@@ -11984,8 +12347,9 @@ private:
       return false;
     }
 
+    // The registry may have moved here from the machine that is the member.
     ClusterMachine localMachine = {};
-    bool localMachineKnown = false;
+    bool localMachineKnown = false, localMachineIsThis = false;
     if (desiredCluster.deploymentMode == MothershipClusterDeploymentMode::local && (desiredCluster.includeLocalMachine || mothershipClusterIncludesLocalMachine(controlCluster)))
     {
       localMachineKnown = findLocalClusterMachineInTopology(desiredCluster, currentState.topology, localMachine, &failure);
@@ -11993,10 +12357,26 @@ private:
       {
         return false;
       }
+      localMachineIsThis = localMachineKnown;
+      MothershipProdigyCluster recorded = controlCluster;
+      recorded.topology = currentState.topology;
+      (void)mothershipFollowMovedAdoptedMachines(recorded.machines, recorded.topology, &controlCluster);
+      mothershipAddRedeclaredMachines(recorded.machines, desiredCluster.machines);
+      if (localMachineKnown && !thisMachineIsLocalMember(recorded, localMachineIsThis, failure)) return false;
+      if (!localMachineIsThis) localMachineKnown = mothershipFindIncludedLocalMember(recorded, localMachine);
     }
 
     const bool listsMachines = mothershipClusterListsItsMachines(desiredCluster);
+    // A member can get another address while this command waits for others.
+    ClusterTopology lastTopology = currentState.topology;
+    auto followMembers = [&](const ClusterTopology& topology) {
+      MothershipProdigyCluster before = desiredCluster;
+      before.topology = lastTopology;
+      followMovedDeclaredMachines(desiredCluster.machines, topology, before);
+      lastTopology = topology;
+    };
     auto buildRequest = [&](const ClusterTopology& topology, AddMachines& built, bool& needed, String& buildFailure) -> bool {
+      followMembers(topology);
       return mothershipBuildDesiredClusterReconcileRequest(
           controlCluster, desiredCluster, topology, built, needed, &buildFailure,
           (desiredCluster.includeLocalMachine || mothershipClusterIncludesLocalMachine(controlCluster)) ? &localMachine : nullptr,
@@ -12021,19 +12401,18 @@ private:
       admitted.clusterUUID = controlCluster.clusterUUID; admitted.desiredSpecSHA256 = desiredDigest;
       for (const ClusterMachine& removed : request.removedMachines)
         if (removed.source == ClusterMachineSource::adopted && removed.backing == ClusterMachineBacking::owned &&
-            (!localMachineKnown || !removed.sameIdentityAs(localMachine)))
+            (!localMachineIsThis || !removed.sameIdentityAs(localMachine)))
         {
           MothershipLocalMembershipCleanupMachine entry = {};
-          mothershipPopulateRemoveMachineFromTopology(removed, entry.machine);
-          entry.machine.uuid = removed.uuid;
-          entry.machine.rackUUID = removed.rackUUID;
+          mothershipPopulateCleanupMachine(controlCluster, removed, entry.machine);
           admitted.machines.push_back(std::move(entry));
         }
       if (!admitted.machines.empty())
       {
         bool resumed = false;
         if (!registry.admitLocalMembershipCleanup(
-                admitted, pendingLocalCleanup, resumed, &failure)) return false;
+                admitted, pendingLocalCleanup, resumed, &failure) ||
+            !copySecretsBeforeEffect(controlCluster, "cleanup", failure)) return false;
         hasPendingLocalCleanup = true;
       }
     }
@@ -12070,7 +12449,7 @@ private:
     }
     if (applied == false) return false;
 
-    if (request.removedMachines.empty() == false && mothershipClusterIncludesLocalMachine(controlCluster) && desiredCluster.includeLocalMachine == false)
+    if (request.removedMachines.empty() == false && localMachineIsThis && desiredCluster.includeLocalMachine == false)
     {
       String stopFailure = {};
       if (stopLocalProdigyInstance(stopFailure) == false && stopFailure.size() > 0)
@@ -12087,6 +12466,7 @@ private:
               pendingLocalCleanup, resumed, &failure)) return false;
     }
 
+    followMembers(finalState.topology);
     desiredCluster.topology = finalState.topology;
     return true;
   }
@@ -12240,6 +12620,69 @@ private:
     return true;
   }
 
+  // A machine whose kernel the target refuses would install it, fail to start
+  // it, and never return to the old release. No release reports its kernel to
+  // Mothership, so ask every member before anything is dispatched. A member
+  // that does not answer stops the upgrade as well.
+  bool requireSupportedUpgradeKernels(const MothershipProdigyCluster *cluster, String& failure)
+  {
+    failure.clear();
+    struct utsname local = {};
+    if (::uname(&local) != 0)
+    {
+      failure.assign("failed to read this machine's Linux kernel version"_ctv);
+      return false;
+    }
+    // The machines of a test cluster, and a local one that no registry names,
+    // run on this machine's kernel.
+    if (cluster == nullptr || cluster->deploymentMode == MothershipClusterDeploymentMode::test)
+    {
+      return mothershipUpgradeKernelSupported("this machine"_ctv, local.release, failure);
+    }
+
+    ClusterTopology topology = {};
+    if (!readLiveClusterTopology(*cluster, topology, failure)) return false;
+    if (topology.machines.empty())
+    {
+      failure.assign("cluster returned no machines to check for a supported kernel"_ctv);
+      return false;
+    }
+
+    Vector<ClusterMachinePeerAddress> localCandidates = {};
+    prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, localCandidates);
+    ClusterMachine probe = {};
+    prodigyAssignClusterMachineAddressesFromPeerCandidates(probe.addresses, localCandidates);
+
+    for (const ClusterMachine& member : topology.machines)
+    {
+      String name = {}, release = {};
+      name.assignItoh(member.uuid);
+      if (!localCandidates.empty() && member.sameIdentityAs(probe))
+      {
+        release.assign(local.release);
+      }
+      else
+      {
+        MothershipProdigyClusterMachine machine = {};
+        mothershipPopulateRemoveMachineFromTopology(member, machine);
+        mothershipHydrateTopologyRemoteCandidateSSH(*cluster, machine);
+        LIBSSH2_SESSION *session = nullptr;
+        int fd = -1;
+        String sshFailure = {};
+        const bool read = mothershipConnectSSHSession(machine, session, fd, &sshFailure, &cluster->bootstrapSshKeyPackage, &cluster->bootstrapSshPrivateKeyPath) &&
+                          mothershipRunSSHCommandCaptureOutput(session, fd, "uname -r"_ctv, release, &sshFailure);
+        mothershipCloseSSHSession(session, fd);
+        if (!read)
+        {
+          failure.snprintf<"cannot read the kernel version of machine {} at {}: {}"_ctv>(name, machine.ssh.address, sshFailure);
+          return false;
+        }
+      }
+      if (!mothershipUpgradeKernelSupported(name, std::string_view(reinterpret_cast<const char *>(release.data()), release.size()), failure)) return false;
+    }
+    return true;
+  }
+
   static constexpr int64_t masterHandoffWaitMs = 60'000;
 
   bool requestAddMachines(const AddMachines& request, AddMachines& response, String& failure)
@@ -12362,8 +12805,8 @@ private:
 
     Message *responseMessage = nullptr;
     if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning> ||
-                  std::is_same_v<Response, OperatorMonitoring> || std::is_same_v<Response, ProdigyFleetStatus> ||
-                  std::is_same_v<Response, ProdigyReservedApplications>)
+                  std::is_same_v<Response, OperatorMonitoring> || std::is_same_v<Response, StatefulCopies> ||
+                  std::is_same_v<Response, ProdigyFleetStatus> || std::is_same_v<Response, ProdigyReservedApplications>)
       // As with clusterReport, a valid large report can exceed the default
       // number of receive calls. The payload bound is checked separately.
       responseMessage = socket.recvExpectedTopic(topic, 1024);
@@ -14407,6 +14850,7 @@ private:
          !sourceBundle.contract.supportsRuntimeBPFHandoff(bpfDelta.kind) ||
          !targetBundle.contract.supportsRuntimeBPFHandoff(bpfDelta.kind)))
       failure.assign("runtime BPF handoff requires compatible receivers in an admitted private runtime"_ctv);
+    if (failure.empty()) (void)requireSupportedUpgradeKernels(hasUpgradeCluster ? &upgradeCluster : nullptr, failure);
     MothershipUpgradePlan plan = mothershipPlanUpgrade(targetBundle.contract, input);
     if (!failure.empty())
     {
@@ -14517,6 +14961,26 @@ private:
     }
     String failure = {};
     if (!configureControlTarget(argv[0], &failure)) exit(EXIT_FAILURE);
+    MothershipProdigyCluster journalCluster = {};
+    String journalFailure = {};
+    const bool journaled = tryLoadStoredClusterTarget(argv[0], journalCluster, &journalFailure);
+    const uint64_t sampleID = upgradeQualificationObservationID();
+    auto journal = [&](const char *name, const String& record) {
+      if (appendUpgradeQualificationJournal(journalCluster, name, record, journalFailure)) return;
+      basics_log("upgradeRolloutReport success=0 failure=%s\n", journalFailure.c_str());
+      exit(EXIT_FAILURE);
+    };
+    if (journaled)
+    {
+      String start = {};
+      prodigyUpgradeQualificationStartRecord(sampleID, upgradeQualificationRealtimeMs(), start);
+      journal("master", start);
+    }
+    else if (std::strcmp(argv[0], "local") != 0)
+    {
+      basics_log("upgradeRolloutReport success=0 failure=%s\n", journalFailure.empty() ? "cluster is unavailable" : journalFailure.c_str());
+      exit(EXIT_FAILURE);
+    }
     ProdigyUpgradeRolloutReport report = {};
     const bool pulled = pullUpgradeRolloutReport(report, failure);
     const int64_t sampledAtMs = upgradeQualificationRealtimeMs();
@@ -14524,19 +14988,20 @@ private:
     // of the cluster now. The control socket belongs to the master, so a
     // failed connect or a non-master answer is a sample with no reachable
     // master. The serial-upgrade gate bounds the longest such interval.
-    MothershipProdigyCluster journalCluster = {};
-    const bool journaled = tryLoadStoredClusterTarget(argv[0], journalCluster);
     const bool masterReached = pulled && report.master && report.clusterUUID == journalCluster.clusterUUID;
-    if (journaled)
-    {
+    // Written last: it also says that everything else this sample observed is
+    // in the journals.
+    auto finishSample = [&](void) {
+      if (!journaled) return;
       String coordinatorText = {}, record = {};
       coordinatorText.assignItoh(masterReached ? report.coordinatorUUID : uint128_t(0));
-      record.snprintf<"master observedAtMs={itoa} reachable={itoa} coordinator={}"_ctv>(
-          uint64_t(sampledAtMs), uint64_t(masterReached ? 1 : 0), coordinatorText);
-      appendUpgradeQualificationJournal(journalCluster, "master", record);
-    }
+      record.snprintf<"master id={itoa} observedAtMs={itoa} reachable={itoa} coordinator={}"_ctv>(
+          sampleID, uint64_t(sampledAtMs), uint64_t(masterReached ? 1 : 0), coordinatorText);
+      journal("master", record);
+    };
     if (!pulled)
     {
+      finishSample();
       basics_log("upgradeRolloutReport success=0 failure=%s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
@@ -14558,7 +15023,7 @@ private:
             receipt.sequence, uint64_t(receipt.kind), member, machine, uint64_t(receipt.memberBootNs),
             receipt.authorityGeneration, receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256,
             resumedFromText, uint64_t(report.resumedFromCoordinatorBootNs));
-        appendUpgradeQualificationJournal(journalCluster, "rollout", record);
+        journal("rollout", record);
       }
       // Completion evidence: whether every Brain is runtime-ready on one
       // uniform approved bundle, as the same master reports it now.
@@ -14591,7 +15056,7 @@ private:
             uint64_t(upgradeQualificationRealtimeMs()), brains, brainsReady,
             (uniform && prodigyIsSHA256HexDigest(uniformBundle)) ? uniformBundle : String("-"_ctv),
             uint64_t(workloads.complete && workloads.baselineHealthy ? 1 : 0));
-        appendUpgradeQualificationJournal(journalCluster, "cluster", record);
+        journal("cluster", record);
         basics_log("upgradeRolloutCluster %s\n", record.c_str());
         if (!(workloads.complete && workloads.baselineHealthy))
         {
@@ -14605,6 +15070,7 @@ private:
         }
       }
     }
+    finishSample();
     String validationFailure = {}, completionFailure = {};
     const bool valid = !report.master || report.receipts.empty() ||
         prodigyValidateSerialRolloutReceipts(report, false, &validationFailure);
@@ -14718,27 +15184,42 @@ private:
     }
   }
 
-  static void journalUpgradeQualificationContinuity(const MothershipProdigyCluster& cluster,
-                                                    const ClusterStatusReport& report)
+  // The update record names the same dispatch, so an observation left by
+  // another update never passes for the baseline of this one.
+  [[nodiscard]] static bool journalUpgradeQualificationContinuity(const MothershipProdigyCluster& cluster,
+                                                                  const ClusterStatusReport& report,
+                                                                  uint64_t dispatch, String& failure)
   {
     const uint64_t observedAtMs = uint64_t(upgradeQualificationRealtimeMs());
     Vector<ProdigyUpgradeQualificationRuntime> runtimes = {};
-    String failure = {};
-    if (observeUpgradeQualificationRuntimes(cluster, runtimes, failure))
-      for (const ProdigyUpgradeQualificationRuntime& runtime : runtimes)
-      {
-        String record = {};
-        record.snprintf<"runtime observedAtMs={itoa} machine={itoa} pid={itoa} start={itoa} mnt={itoa} net={itoa} cgroup={itoa} exe={}"_ctv>(
-            observedAtMs, uint64_t(runtime.machineIndex), runtime.pid, runtime.startTime, runtime.mountNamespace,
-            runtime.networkNamespace, runtime.cgroupNamespace, runtime.executableSHA256);
-        appendUpgradeQualificationJournal(cluster, "continuity", record);
-      }
-    else
-      basics_log("upgrade qualification continuity runtime unobserved: %s\n", failure.c_str());
+    if (!observeUpgradeQualificationRuntimes(cluster, runtimes, failure)) return false;
+    for (const ProdigyUpgradeQualificationRuntime& runtime : runtimes)
+    {
+      String record = {};
+      record.snprintf<"runtime dispatch={itoa} observedAtMs={itoa} machine={itoa} pid={itoa} start={itoa} mnt={itoa} net={itoa} cgroup={itoa} exe={}"_ctv>(
+          dispatch, observedAtMs, uint64_t(runtime.machineIndex), runtime.pid, runtime.startTime, runtime.mountNamespace,
+          runtime.networkNamespace, runtime.cgroupNamespace, runtime.executableSHA256);
+      if (!appendUpgradeQualificationJournal(cluster, "continuity", record, failure)) return false;
+    }
     String set = {}, record = {};
     upgradeQualificationContainerSet(report, set);
-    record.snprintf<"containers observedAtMs={itoa} set={}"_ctv>(observedAtMs, set.empty() ? String("-"_ctv) : set);
-    appendUpgradeQualificationJournal(cluster, "continuity", record);
+    record.snprintf<"containers dispatch={itoa} observedAtMs={itoa} set={}"_ctv>(dispatch, observedAtMs,
+                                                                                set.empty() ? String("-"_ctv) : set);
+    return appendUpgradeQualificationJournal(cluster, "continuity", record, failure);
+  }
+
+  // A qualification case must have probed the application before the dispatch,
+  // so without a probe journal this is an ordinary update that no receipt can
+  // follow from. A journal that cannot be examined counts as kept.
+  static bool upgradeQualificationKept(const MothershipProdigyCluster& cluster)
+  {
+    if (cluster.deploymentMode != MothershipClusterDeploymentMode::test || !cluster.test.specified) return false;
+    String path = {};
+    path.assign(cluster.test.workspaceRoot);
+    path.append("/upgrade-qualification/probes.log"_ctv);
+    struct stat metadata = {};
+    if (::lstat(path.c_str(), &metadata) != 0) return errno != ENOENT;
+    return !S_ISREG(metadata.st_mode) || metadata.st_size != 0;
   }
 
   // A test machine's durable primary-balancer handoff journal, read from the
@@ -15296,16 +15777,35 @@ private:
       persistClusterRefreshSuccess(storedCluster, report.hasTopology ? &report.topology : nullptr);
     }
 
+    String certificates = {};
+    appendPublicTlsCertificateReports(response, args, certificates);
+    socket.close();
+
+    String copiesElsewhere = {};
+    if (mothershipMasterKnowsStatefulCopies(report))
+    {
+      StatefulCopies listed = {};
+      String failure = {};
+      // The report is there already. A Brain that says nothing more must not
+      // hold it back.
+      socket.setRemoteIOTimeoutMs(15'000);
+      if (!requestTopicRoundTrip(MothershipTopic::statefulCopies, StatefulCopies {}, listed, failure) || !listed.success)
+        copiesElsewhere.snprintf<"statefulCopies unavailable: {}\n"_ctv>(failure.empty() ? listed.failure : failure);
+      else copiesElsewhere = mothershipAttachStatefulCopies(report, listed);
+    }
+
     String stringified = {};
     report.stringify(stringified);
-    appendPublicTlsCertificateReports(response, args, stringified);
-
-    socket.close();
+    stringified.append(copiesElsewhere);
+    stringified.append(certificates);
 
     if (stringified.size() > 0)
     {
       std::fwrite(stringified.c_str(), 1, stringified.size(), stdout);
+      if (stringified[stringified.size() - 1] != '\n') std::fputc('\n', stdout);
     }
+    if (hasStoredClusterTarget) warnIncludedLocalMachine(storedCluster);
+    printSecretStatus();
     exit(EXIT_SUCCESS);
   }
 
@@ -15459,7 +15959,7 @@ private:
       if (clusterRegistry.loadLocalMembershipCleanup(controlCluster.clusterUUID, pending, &pendingFailure))
       {
         if (!drainCommittedLocalMembershipCleanup(
-                clusterRegistry, normalizedDesiredCluster, pending, failure)) return false;
+                clusterRegistry, normalizedDesiredCluster, normalizedDesiredCluster.topology, pending, failure)) return false;
       }
       else if (!pendingFailure.equal("record not found"_ctv))
       { failure = pendingFailure; return false; }
@@ -15613,9 +16113,10 @@ private:
       }
     }
 
-    if (local && sawIncludeLocalMachine == false)
+    // Omitting it must not take a member out of an older cluster.
+    if (local && sawIncludeLocalMachine == false && controlCluster.includeLocalMachine)
     {
-      basics_log("%s.includeLocalMachine required\n", operation);
+      basics_log("%s.includeLocalMachine required: this cluster includes its local machine; true keeps it and false removes it\n", operation);
       exit(EXIT_FAILURE);
     }
 
@@ -15625,11 +16126,38 @@ private:
       exit(EXIT_FAILURE);
     }
 
+    bool admitted = desiredCluster.includeLocalMachine == false || controlCluster.includeLocalMachine;
+    if (admitted == false)
+      failure.assign("includeLocalMachine cannot add a machine to a cluster: the machine that runs Mothership is never part of one. List other machines in machines"_ctv);
+    // The stored record can be older than a machine's move. Its address would
+    // then name the wrong machine, so the cluster's own record is read first.
+    ClusterTopology live = {};
+    if (admitted && (admitted = readLiveClusterTopology(controlCluster, live, failure)) == false)
+    {
+      persistClusterRefreshFailure(controlCluster, failure);
+    }
+    if (admitted)
+    {
+      const MothershipProdigyCluster record = controlCluster;
+      admitted = mothershipRefuseAddressOfTwoMembers(desiredCluster.machines, live, record.topology, &failure);
+      controlCluster.topology = live;
+      desiredCluster.topology = live;
+      (void)mothershipFollowMovedAdoptedMachines(controlCluster.machines, live, &record);
+      followMovedDeclaredMachines(desiredCluster.machines, live, record);
+    }
+    if (admitted == false || mothershipRefuseOwnMachine(desiredCluster.machines, controlCluster.machines, &failure) == false)
+    {
+      basics_log("%s success=0 name=%s failure=%s\n", operation, controlCluster.name.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    warnIncludedLocalMachine(desiredCluster);
+
     Vector<MothershipFirstContactKey> firstContacts = {};
     if (mothershipPrepareLocalMembershipBootstrapSSHKey(controlCluster, desiredCluster, operatorKeyPath, firstContacts, &failure) == false ||
         mothershipInstallClusterBootstrapKeys(firstContacts, desiredCluster.bootstrapSshKeyPackage, &failure) == false)
     {
       basics_log("%s success=0 name=%s failure=%s\n", operation, controlCluster.name.c_str(), failure.c_str());
+      copySecretsAfterCommand();
       exit(EXIT_FAILURE);
     }
 
@@ -15638,6 +16166,7 @@ private:
     if (applyAndPersistScopedClusterMutation(controlCluster, desiredCluster, request, changed, failure) == false)
     {
       basics_log("%s success=0 name=%s failure=%s\n", operation, controlCluster.name.c_str(), failure.c_str());
+      copySecretsAfterCommand();
       exit(EXIT_FAILURE);
     }
 
@@ -15939,6 +16468,103 @@ private:
     basics_log("adoptTestClusterSpare submitted=%u target=%s failure=%s\n",
         unsigned(sent), spare.ssh.address.c_str(), failure.c_str());
     if (!sent) exit(EXIT_FAILURE);
+  }
+
+  // The real cluster, provider and registry behind a test machine's removal.
+  class TestMachineRemovalHooks final : public MothershipTestMachineRemovalHooks {
+  public:
+
+    TestMachineRemovalHooks(Mothership *requestedOwner, MothershipProdigyCluster& requestedCluster)
+        : owner(requestedOwner), cluster(requestedCluster)
+    {
+    }
+
+    bool findSlot(uint128_t machineUUID, MothershipTestMachineSlot& slot, String& failure) override
+    {
+      if (!mothershipRequireOwnedTestClusterWorkspace(cluster, &failure)) return false;
+      if (!mothershipVirtualDatacenterRemovesMachines(cluster.test.workspaceRoot))
+      {
+        failure.assign("the running virtual datacenter cannot remove a machine; it was created by an older Mothership or is not running"_ctv);
+        return false;
+      }
+      return mothershipFindTestMachineSlot(cluster.test.workspaceRoot, cluster.clusterUUID, machineUUID, slot, failure);
+    }
+
+    bool readTopology(ClusterTopology& topology, String& failure) override
+    {
+      return owner->readLiveClusterTopology(cluster, topology, failure);
+    }
+
+    bool removeMember(const ClusterMachine& member, ClusterTopology& topology, String& failure) override
+    {
+      AddMachines request = {}, response = {};
+      if (!mothershipBuildClusterBootstrapRequest(cluster, request, &failure) ||
+          !owner->socket.configureCluster(cluster, &failure)) return false;
+      request.removedMachines.push_back(member);
+      if (!owner->requestAddMachines(request, response, failure)) return false;
+      if (!response.hasTopology)
+      {
+        failure.assign("cluster addMachines response missing topology"_ctv);
+        return false;
+      }
+      topology = std::move(response.topology);
+      return true;
+    }
+
+    bool endMachine(const MothershipTestMachineSlot& slot, String& failure) override
+    {
+      return mothershipEndVirtualDatacenterMachine(cluster, slot, &failure);
+    }
+
+    // A count that did not follow would make the next scoped change rebuild
+    // the whole datacenter to its old size.
+    bool store(const ClusterTopology& topology, String& failure) override
+    {
+      MothershipClusterRegistry registry = owner->openClusterRegistry();
+      return registry.mutateCluster(cluster.clusterUUID, cluster.name, [&](MothershipProdigyCluster& record, String *) {
+        record.test.machineCount = uint32_t(topology.machines.size());
+        record.nBrains = clusterTopologyBrainCount(topology);
+        record.topology = topology;
+        record.lastRefreshMs = Time::now<TimeResolution::ms>();
+        record.lastRefreshFailure.clear();
+        return true;
+      }, &cluster, &failure);
+    }
+
+  private:
+
+    Mothership *owner;
+    MothershipProdigyCluster& cluster;
+  };
+
+  void runRemoveTestClusterMachine(int argc, char *argv[])
+  {
+    String identity = argc > 0 ? String(argv[0]) : String();
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    MothershipTestMachineSlot slot = {};
+    ClusterTopology topology = {};
+    TestClusterLifecycleLock lifecycleLock;
+    uint128_t machineUUID = 0;
+    if (argc != 2 || prodigyParseCanonicalHex128(String(argv[1]), machineUUID) == false)
+    {
+      failure.assign("usage: removeTestClusterMachine [name|clusterUUID] [machineUUID]"_ctv);
+    }
+    else if (loadClusterForScopedMutation("removeTestClusterMachine", identity, cluster, failure) &&
+             mothershipTestMachineRemovalAllowed(cluster, machineUUID, failure) &&
+             lockTestClusterLifecycle(lifecycleLock, failure))
+    {
+      TestMachineRemovalHooks hooks(this, cluster);
+      if (mothershipRemoveTestClusterMachine(machineUUID, hooks, slot, topology, failure))
+      {
+        basics_log("removeTestClusterMachine success=1 name=%s machineUUID=%s machineIndex=%u machineCount=%u nBrains=%u topologyVersion=%llu\n",
+                   cluster.name.c_str(), argv[1], unsigned(slot.index), unsigned(cluster.test.machineCount), unsigned(cluster.nBrains),
+                   (unsigned long long)topology.version);
+        return;
+      }
+    }
+    basics_log("removeTestClusterMachine success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
+    exit(EXIT_FAILURE);
   }
 
   // Submit exactly one registered cloud-machine reboot. Qualification owns
@@ -16607,6 +17233,7 @@ REMOTE_RUNTIME
         basics_log("recoverRemoteClusterRuntime success=1 checked=1 dispatched=0 operationID=%s phase=%u\n",operationText.c_str(),unsigned(record.phase));
         return;
       }
+      require(claimRestoredOperations(cluster,{"recovery"},failure),"another machine may still run this recovery");
       if(!recorded) {
         auto registry=openClusterRegistry(); MothershipRemoteRuntimeRecoveryCohortRecord saved={}; bool resumed=false;
         if(parentOperation) {
@@ -16634,6 +17261,7 @@ REMOTE_RUNTIME
       String requestFile=text((localRoot/"request.bin").string());
       if(fs::exists(localRoot/"request.bin")) require(read(localRoot/"request.bin")==str(requestBytes),"local recovery request conflicts");
       else require(mothershipVDCDurableWrite(text(localRoot.string()),"request.bin",requestBytes,&failure),"local recovery request publication failed");
+      require(copySecretsBeforeEffect(cluster,"recovery",failure),"another machine continues this recovery");
       const auto identityGuard=[&](const auto& member) {
         return "test \"$(cat /etc/machine-id)\" = "+quote(str(member.linuxMachineID))+"; test \"$(cat /proc/sys/kernel/random/boot_id)\" = "+quote(str(member.bootID))+"; ";
       };
@@ -16916,6 +17544,7 @@ REMOTE_RUNTIME
                  operationText.c_str(),record.targetProdigySHA256.c_str(),record.targetMothershipSHA256.c_str());
     } catch(const std::exception& error) {
       basics_log("recoverRemoteClusterRuntime success=0 phase=%u preserved=1 failure=%s detail=%s\n",unsigned(record.phase),error.what(),failure.c_str());
+      copySecretsAfterCommand();
       exit(EXIT_FAILURE);
     }
   }
@@ -16942,6 +17571,8 @@ REMOTE_RUNTIME
       String registryPath={}; {auto registry=openClusterRegistry();registryPath=registry.path();}
       MothershipRemoteRuntimeRecoveryExecutionLock lock;
       require(lock.acquire(registryPath),"another runtime recovery executor is active");
+      require(claimRestoredOperations(cluster,{"recovery"},failure) && copySecretsBeforeEffect(cluster,"recovery",failure),
+              "another machine may still run this recovery");
       MothershipRemoteRuntimeRecoveryCohortRecord record={};
       MothershipClusterRegistry::RemoteRuntimeRecoveryAuthority authority={};
       ClusterTopology recoveryTopology=cluster.topology;
@@ -17121,7 +17752,9 @@ REMOTE_RUNTIME
       }
       basics_log("abortRemoteRuntimeRecoveryBeforeInstall success=1 operationID=%s sourceCohortHealthy=1 bootIdentitiesPreserved=1 originalProofsPreserved=1\n",operationText.c_str());
     } catch(const std::exception& error) {
-      basics_log("abortRemoteRuntimeRecoveryBeforeInstall success=0 preserved=1 failure=%s detail=%s\n",error.what(),failure.c_str());exit(EXIT_FAILURE);
+      basics_log("abortRemoteRuntimeRecoveryBeforeInstall success=0 preserved=1 failure=%s detail=%s\n",error.what(),failure.c_str());
+      copySecretsAfterCommand();
+      exit(EXIT_FAILURE);
     }
   }
 
@@ -17147,6 +17780,8 @@ REMOTE_RUNTIME
       String registryPath={}; {auto registry=openClusterRegistry();registryPath=registry.path();}
       MothershipRemoteRuntimeRecoveryExecutionLock lock;
       require(lock.acquire(registryPath),"another runtime recovery executor is active or lock ownership is invalid");
+      require(check || (claimRestoredOperations(cluster,{"recovery"},failure) && copySecretsBeforeEffect(cluster,"recovery",failure)),
+              "another machine may still run this recovery");
       MothershipRemoteRuntimeRecoveryCohortRecord record={};
       MothershipClusterRegistry::RemoteRuntimeRecoveryAuthority authority={};
       {auto registry=openClusterRegistry();
@@ -17232,7 +17867,9 @@ REMOTE_RUNTIME
       basics_log("withdrawRemoteRuntimeRecovery success=1 checked=%u operationID=%s sourceProcessesUnchanged=%u restartedSources=%u evidencePreserved=1\n",
                  unsigned(check),operationText.c_str(),unsigned(restartedSources==0),restartedSources);
     } catch(const std::exception& error) {
-      basics_log("withdrawRemoteRuntimeRecovery success=0 preserved=1 failure=%s detail=%s\n",error.what(),failure.c_str());exit(EXIT_FAILURE);
+      basics_log("withdrawRemoteRuntimeRecovery success=0 preserved=1 failure=%s detail=%s\n",error.what(),failure.c_str());
+      copySecretsAfterCommand();
+      exit(EXIT_FAILURE);
     }
   }
 
@@ -17812,7 +18449,7 @@ REMOTE_RUNTIME
       reject("faultTestCluster requires deploymentMode=test");
     MothershipTestContainerKillRequest request = {};
     if (!mothershipParseTestContainerKillRequest(argv[2], argv[3], argc == 5 ? std::string_view(argv[4]) : std::string_view(),
-                                                 cluster.test.machineCount, request, failure))
+                                                 mothershipVirtualDatacenterMachineSlots(cluster), request, failure))
       reject("invalid kill request");
     const auto machine = std::find_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
         [&](const ClusterMachine& value) { return value.rackUUID == request.machineIndex; });
@@ -17845,18 +18482,22 @@ REMOTE_RUNTIME
     std::fflush(stdout);
     Vector<String> arguments = {};
     mothershipBuildTestContainerKillProviderArguments(cluster.test.workspaceRoot, request, containerUUID, arguments);
-    String receipt = {};
+    String receipt = {}, journalFailure = {};
     const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
+    const uint64_t faultID = upgradeQualificationObservationID();
+    if (!startUpgradeQualificationObservation(cluster, "faults", faultID, faultStartedMs, failure)) reject("fault is not recorded");
     const bool faulted = mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 4096, 30'000, true) &&
         std::string_view(reinterpret_cast<const char *>(receipt.data()), receipt.size()).find("faultKill success=1 ") != std::string_view::npos;
-    {
-      String record = {}, indexText = {};
-      indexText.assignItoa(request.machineIndex);
-      record.snprintf<"fault mode=kill indices={} container={} startMs={itoa} endMs={itoa} success={itoa}"_ctv>(
-          indexText, containerText, uint64_t(faultStartedMs), uint64_t(upgradeQualificationRealtimeMs()), uint64_t(faulted ? 1 : 0));
-      appendUpgradeQualificationJournal(cluster, "faults", record);
-    }
+    String indexText = {};
+    indexText.assignItoa(request.machineIndex);
+    const bool recorded = finishUpgradeQualificationFault(cluster, faultID, "kill"_ctv, indexText, faultStartedMs, faulted,
+                                                          faulted, journalFailure, containerText);
     if (!faulted) reject("provider container kill failed");
+    if (!recorded)
+    {
+      failure = journalFailure;
+      reject("fault is not recorded");
+    }
     std::fwrite(receipt.data(), 1, receipt.size(), stdout);
     basics_log("faultTestCluster success=1 identity=%s mode=kill machineIndex=%u containerUUID=%s signal=%s\n",
                identity.c_str(), unsigned(request.machineIndex), containerText.c_str(),
@@ -17891,8 +18532,22 @@ REMOTE_RUNTIME
     arguments.back().assignItoa(cluster.managementEndpoint.port);
     arguments.emplace_back();
     arguments.back().assignItoa(durationMs);
-    String providerOutput = {};
-    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &providerOutput, &failure, 4096, durationMs + 15'000, true))
+    String providerOutput = {}, journalFailure = {};
+    const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
+    const uint64_t faultID = upgradeQualificationObservationID();
+    bool faulted = false;
+    if (startUpgradeQualificationObservation(cluster, "faults", faultID, faultStartedMs, failure))
+    {
+      faulted = mothershipRunVirtualDatacenterProvider(std::move(arguments), &providerOutput, &failure, 4096, durationMs + 15'000, true);
+      // It cuts the way to the cluster, not to one machine.
+      if (!finishUpgradeQualificationFault(cluster, faultID, "management-endpoint"_ctv, "-"_ctv, faultStartedMs, faulted,
+                                           faulted, journalFailure) && faulted)
+      {
+        failure = journalFailure;
+        faulted = false;
+      }
+    }
+    if (!faulted)
     {
       basics_log("faultTestCluster success=0 identity=%s mode=management-endpoint failure=%s\n", identity.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -17961,7 +18616,7 @@ REMOTE_RUNTIME
     }
     if (argc != 7)
     {
-      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs] | faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
+      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|renumber|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs] | faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
       exit(EXIT_FAILURE);
     }
 
@@ -17984,14 +18639,15 @@ REMOTE_RUNTIME
     uint64_t downMs = 0;
     uint64_t upMs = 0;
     bool validMode = mode.equals("link"_ctv) || mode.equals("crash"_ctv) || mode.equals("flap"_ctv) ||
-        mode.equals("digest"_ctv);
-    if (validMode == false || mothershipTestMachineIndicesValid(machineIndices, cluster.test.machineCount) == false ||
+        mode.equals("digest"_ctv) || mode.equals("renumber"_ctv);
+    if (validMode == false || mothershipTestMachineIndicesValid(machineIndices, mothershipVirtualDatacenterMachineSlots(cluster)) == false ||
         mothershipParseUnsignedArgument(argv[3], 3'600'000, durationMs) == false ||
         mothershipParseUnsignedArgument(argv[4], 1'000, cycles) == false ||
         mothershipParseUnsignedArgument(argv[5], 3'600'000, downMs) == false ||
         mothershipParseUnsignedArgument(argv[6], 3'600'000, upMs) == false ||
         (mode.equals("flap"_ctv) && (cycles == 0 || downMs == 0 || upMs == 0)) ||
         (mode.equals("flap"_ctv) == false && cycles != 0) ||
+        (mode.equals("renumber"_ctv) && (durationMs != 0 || downMs != 0 || upMs != 0)) ||
         (mode.equals("digest"_ctv) && (durationMs == 0 || downMs != 0 || upMs != 0)))
     {
       basics_log("faultTestCluster success=0 identity=%s failure=invalid fault specification\n", identity.c_str());
@@ -18005,7 +18661,8 @@ REMOTE_RUNTIME
     {
       String updates = {};
       Vector<String> lines = {};
-      if (readUpgradeQualificationJournal(cluster, "update", updates)) prodigyUpgradeQualificationSplitLines(updates, lines);
+      if (readUpgradeQualificationJournal(cluster, "update", updates) && prodigyUpgradeQualificationJournalWhole(updates))
+        prodigyUpgradeQualificationSplitLines(updates, lines);
       if (!lines.empty() && prodigyUpgradeQualificationJournalRecord(lines.back(), "update"))
       {
         (void)prodigyUpgradeQualificationJournalField(lines.back(), "sourceBundleSHA256", digestSource);
@@ -18019,28 +18676,35 @@ REMOTE_RUNTIME
       }
     }
 
+    const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
+    const uint64_t faultID = upgradeQualificationObservationID();
+    if (!startUpgradeQualificationObservation(cluster, "faults", faultID, faultStartedMs, failure))
+    {
+      basics_log("faultTestCluster success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+
     // The scoped registry read is closed before provider execution. Test
     // observers may now open the registry without racing fault admission;
     // they must still independently observe the requested outage.
     std::printf("faultTestCluster admitted=1 identity=%s mode=%s machineIndices=%s\n",
                 identity.c_str(), mode.c_str(), machineIndices.c_str());
     std::fflush(stdout);
-    const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
     const bool faulted = mode.equals("digest"_ctv)
         ? mothershipPostExecDigestFaultVirtualDatacenterProvider(cluster, machineIndices, digestSource, digestTarget,
                                                                  uint32_t(durationMs), &failure)
         : mothershipFaultVirtualDatacenterProvider(cluster, mode, machineIndices, uint32_t(durationMs), uint32_t(cycles),
                                                    uint32_t(downMs), uint32_t(upMs), &failure);
-    {
-      // Record even a failed fault: the outage window is excused only for the
-      // machines named here and only while the provider owned the fault.
-      String record = {};
-      record.snprintf<"fault mode={} indices={} startMs={itoa} endMs={itoa} success={itoa}"_ctv>(
-          mode, machineIndices, uint64_t(faultStartedMs), uint64_t(upgradeQualificationRealtimeMs()),
-          uint64_t(faulted ? 1 : 0));
-      appendUpgradeQualificationJournal(cluster, "faults", record);
-    }
-    if (faulted == false)
+    // Record even a failed fault: the outage window is excused only for the
+    // machines named here and only while the provider owned the fault. A link or
+    // a machine taken down without a duration stays down. New addresses are
+    // there at once, and the cluster has to follow them.
+    String journalFailure = {};
+    const bool ended = faulted && (durationMs != 0 || mode.equals("flap"_ctv) || mode.equals("renumber"_ctv));
+    const bool recorded = finishUpgradeQualificationFault(cluster, faultID, mode, machineIndices, faultStartedMs, ended,
+                                                          faulted, journalFailure);
+    if (faulted && !recorded) failure = journalFailure;
+    if (!faulted || !recorded)
     {
       basics_log("faultTestCluster success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -18068,7 +18732,7 @@ REMOTE_RUNTIME
     uint128_t machineUUID = 0, operationUUID = 0;
     if (!loadClusterForScopedMutation("armTestWorkerExecFault", identity, cluster, failure) ||
         cluster.deploymentMode != MothershipClusterDeploymentMode::test ||
-        !mothershipParseUnsignedArgument(argv[2], cluster.test.initialMachineCount(), machineIndex) || machineIndex == 0 ||
+        !mothershipParseUnsignedArgument(argv[2], mothershipVirtualDatacenterMachineSlots(cluster), machineIndex) || machineIndex == 0 ||
         !parseUUID(machineText, machineUUID) || !parseUUID(operationText, operationUUID) ||
         !prodigyIsSHA256HexDigest(source) || !prodigyIsSHA256HexDigest(target) || source == target ||
         (mode != "late-revocation"_ctv && mode != "target-exec-failed"_ctv))
@@ -18090,8 +18754,21 @@ REMOTE_RUNTIME
     indexText.assignItoa(machineIndex); clusterText.assignItoh(cluster.clusterUUID); workerText.assignItoh(machineUUID);
     Vector<String> arguments = {"--arm-worker-exec-fault"_ctv, cluster.test.workspaceRoot, indexText, clusterText,
         workerText, operationText, source, target, mode};
-    String receipt;
-    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 1024, 30'000, true))
+    String receipt = {}, journalFailure = {};
+    const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
+    const uint64_t faultID = upgradeQualificationObservationID();
+    bool armed = false;
+    if (startUpgradeQualificationObservation(cluster, "faults", faultID, faultStartedMs, failure))
+    {
+      armed = mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 1024, 30'000, true);
+      // It stays armed until the worker's next transition, whenever that is.
+      if (!finishUpgradeQualificationFault(cluster, faultID, mode, indexText, faultStartedMs, false, armed, journalFailure) && armed)
+      {
+        failure = journalFailure;
+        armed = false;
+      }
+    }
+    if (!armed)
     {
       basics_log("armTestWorkerExecFault success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -18131,7 +18808,7 @@ REMOTE_RUNTIME
       reject("invalid stateful member fault identity");
     if (!loadClusterForScopedMutation("faultTestClusterMemberStorage", identity, cluster, failure) ||
         cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.test.storageDeviceCount != 0 ||
-        !mothershipParseUnsignedArgument(argv[2], cluster.test.initialMachineCount(), machineIndex) || machineIndex == 0)
+        !mothershipParseUnsignedArgument(argv[2], mothershipVirtualDatacenterMachineSlots(cluster), machineIndex) || machineIndex == 0)
       reject("requires a disposable VDC with direct container storage and an exact machine");
     if (!resolveDeploymentSelector(cluster, argv[3], deploymentID, failure))
       reject("deployment selector is unresolved");
@@ -18155,20 +18832,31 @@ REMOTE_RUNTIME
     if (member == view.statefulRuntimeCohort.end())
       reject("target UUID is not a live stateful member on the admitted VDC machine");
 
-    String indexText, memberText, operationText;
+    String indexText, memberText, operationText, containerText;
     indexText.assignItoa(machineIndex);
     memberText.assignItoa(memberUUID);
+    containerText.assignItoh(memberUUID);
     operationText.assignItoh(operationUUID);
     Vector<String> arguments;
     arguments.emplace_back("--fault-member-storage"_ctv);
     arguments.push_back(cluster.test.workspaceRoot);
     arguments.push_back(action);
-    arguments.push_back(std::move(indexText));
+    arguments.push_back(indexText);
     arguments.push_back(std::move(memberText));
     arguments.push_back(operationText);
-    String receipt;
-    if (!mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 4096, 70000, true))
-      reject("VDC member storage fault was rejected");
+    String receipt = {}, journalFailure = {};
+    const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
+    const uint64_t faultID = upgradeQualificationObservationID();
+    if (!startUpgradeQualificationObservation(cluster, "faults", faultID, faultStartedMs, failure)) reject("fault is not recorded");
+    const bool faulted = mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 4096, 70000, true);
+    const bool recorded = finishUpgradeQualificationFault(cluster, faultID, "member-storage"_ctv, indexText, faultStartedMs,
+                                                          faulted, faulted, journalFailure, containerText);
+    if (!faulted) reject("VDC member storage fault was rejected");
+    if (!recorded)
+    {
+      failure = journalFailure;
+      reject("fault is not recorded");
+    }
     if (action == "restore"_ctv &&
         std::string_view(reinterpret_cast<const char *>(receipt.data()), receipt.size()).find("memberRestartVerified=1 ") == std::string_view::npos)
       reject("VDC member restore did not prove a same-UUID process restart");
@@ -18701,7 +19389,7 @@ REMOTE_RUNTIME
     uint64_t index = 0;
     if (!loadClusterForScopedMutation("repairTestClusterStorageMounts", argv[0], cluster, failure) ||
         cluster.deploymentMode != MothershipClusterDeploymentMode::test ||
-        !mothershipParseUnsignedArgument(argv[1], cluster.test.machineCount, index) || index == 0)
+        !mothershipParseUnsignedArgument(argv[1], mothershipVirtualDatacenterMachineSlots(cluster), index) || index == 0)
     {
       basics_log("repairTestClusterStorageMounts success=0 failure=%s\n",
                  failure.empty() ? "expected a registered test machine" : failure.c_str());
@@ -21515,6 +22203,7 @@ LOCAL_RUNTIME
         failure.assign(mothershipStatefulReseedControlTransportFailure);
         return false;
       }
+      if (!claimRestoredOperations(target, {"reseed"}, failure)) return false;
       if (!registry.loadStatefulReseed(intent.stale.targetContainerUUID, existing, resumed, &failure)) return false;
       if (resumed && !(existing.intent == intent) && mothershipStatefulReseedSameOperation(existing.intent, intent) &&
           !registry.renewStatefulReseed(intent, existing, &failure)) return false;
@@ -21715,6 +22404,7 @@ LOCAL_RUNTIME
       auto registry = openClusterRegistry();
       if (!registry.persistStatefulReseed(record, &failure)) return false;
     }
+    if (!copySecretsBeforeEffect(target, "reseed", failure)) return false;
     const auto deadline = intent.source.retainUntilMilliseconds;
     const bool verifiedRoster = record.carriesDonorEvidence();
     const size_t donorCount = verifiedRoster ? record.donors.size() : 1;
@@ -21862,6 +22552,7 @@ LOCAL_RUNTIME
     else {
       if (failure.empty()) failure.assign("reseedStatefulStore requires an exact typed reseed intent and a held replacement"_ctv);
       basics_log("reseedStatefulStore failed: %s\n", failure.c_str());
+      copySecretsAfterCommand();
       exit(EXIT_FAILURE);
     }
   }
@@ -21883,6 +22574,7 @@ LOCAL_RUNTIME
         failure.assign(mothershipStatefulReseedControlTransportFailure);
         return false;
       }
+      if (!claimRestoredOperations(target, {"reseed"}, failure)) return false;
       MothershipStatefulReseedStageRecord stored; bool found = false;
       if (!registry.loadStatefulReseedStage(intent.stale.targetContainerUUID, stored, found, &failure)) return false;
       // Another operation may follow a repair that lost its replacement. Only
@@ -21938,6 +22630,7 @@ LOCAL_RUNTIME
       auto registry = openClusterRegistry();
       if (!registry.persistStatefulReseedStage(record, resumed, &failure)) return false;
     }
+    if (!copySecretsBeforeEffect(target, "reseed", failure)) return false;
     auto request = intent.stale;
     request.protocolVersion = request.memberStageVersion;
     request.bootstrapSourceClusterUUID = intent.source.sourceClusterUUID;
@@ -22013,6 +22706,7 @@ LOCAL_RUNTIME
     }
     if (failure.empty()) failure.assign("reseed staging requires an exact typed intent and authenticated quarantine"_ctv);
     basics_log("stageStatefulReseedReplacement failed: %s\n", failure.c_str());
+    copySecretsAfterCommand();
     exit(EXIT_FAILURE);
   }
 
@@ -22186,13 +22880,12 @@ LOCAL_RUNTIME
 
   // Mothership-observed evidence for the serial-upgrade release gate. Only a
   // registered disposable test cluster has a journal; production clusters
-  // never write one. Journal failures never change the operation's outcome,
-  // but a missing journal makes sealUpgradeQualification fail closed.
-  static void appendUpgradeQualificationJournal(const MothershipProdigyCluster& cluster,
-                                                const char *journal, const String& line)
+  // never write one. An operation whose record cannot be written fails.
+  [[nodiscard]] static bool appendUpgradeQualificationJournal(const MothershipProdigyCluster& cluster,
+                                                              const char *journal, const String& line, String& failure)
   {
     if (cluster.deploymentMode != MothershipClusterDeploymentMode::test || !cluster.test.specified ||
-        cluster.test.workspaceRoot.empty() || cluster.test.workspaceRoot.data()[0] != '/') return;
+        cluster.test.workspaceRoot.empty() || cluster.test.workspaceRoot.data()[0] != '/') return true;
     String directory = {}, path = {};
     directory.assign(cluster.test.workspaceRoot);
     directory.append("/upgrade-qualification"_ctv);
@@ -22201,12 +22894,44 @@ LOCAL_RUNTIME
     path.append('/');
     path.append(journal);
     path.append(".log"_ctv);
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) return;
-    String record = line;
-    record.append('\n');
-    (void)!::write(fd, record.data(), record.size());
-    (void)::close(fd);
+    String reason = {};
+    if (prodigyAppendUpgradeQualificationJournal(path, line, reason)) return true;
+    failure.snprintf<"cannot record upgrade qualification evidence in the {} journal: {}"_ctv>(String(journal), reason);
+    return false;
+  }
+
+  // Names one observation in its start and in its result.
+  static uint64_t upgradeQualificationObservationID(void)
+  {
+    struct timespec now = {};
+    ::clock_gettime(CLOCK_REALTIME, &now);
+    return uint64_t(now.tv_sec) * 1'000'000'000 + uint64_t(now.tv_nsec);
+  }
+
+  // Recorded before the observation: if its result is lost, this remains.
+  [[nodiscard]] static bool startUpgradeQualificationObservation(const MothershipProdigyCluster& cluster, const char *journal,
+                                                                 uint64_t id, int64_t atMs, String& failure)
+  {
+    String record = {};
+    prodigyUpgradeQualificationStartRecord(id, atMs, record);
+    return appendUpgradeQualificationJournal(cluster, journal, record, failure);
+  }
+
+  // The result of a fault. Without `ended`, nothing says when the fault ends:
+  // it has no limit of its own, or the provider failed somewhere on the way.
+  [[nodiscard]] static bool finishUpgradeQualificationFault(const MothershipProdigyCluster& cluster, uint64_t id,
+                                                            const String& mode, const String& machineIndices,
+                                                            int64_t startedMs, bool ended, bool success, String& failure,
+                                                            const String& container = {})
+  {
+    String record = {};
+    record.snprintf<"fault id={itoa} mode={} indices={}"_ctv>(id, mode, machineIndices);
+    if (!container.empty()) record.snprintf_add<" container={}"_ctv>(container);
+    record.snprintf_add<" startMs={itoa} endMs="_ctv>(uint64_t(startedMs));
+    if (ended) record.snprintf_add<"{itoa}"_ctv>(uint64_t(upgradeQualificationRealtimeMs()));
+    else record.append("open"_ctv);
+    record.snprintf_add<" success={itoa}"_ctv>(uint64_t(success ? 1 : 0));
+    return appendUpgradeQualificationJournal(cluster, "faults", record, failure);
   }
 
   void runProbeTestCluster(int argc, char *argv[])
@@ -22241,22 +22966,30 @@ LOCAL_RUNTIME
     if (validAddress == false || payload.size() > 4'096 || expected.size() > 4'096 ||
         mothershipParseUnsignedArgument(argv[2], UINT16_MAX, port) == false || port == 0 ||
         mothershipParseUnsignedArgument(argv[5], 60'000, timeoutMs) == false || timeoutMs == 0 ||
-        mothershipParseUnsignedArgument(argv[6], cluster.test.machineCount, sourceMachineIndex) == false)
+        mothershipParseUnsignedArgument(argv[6], mothershipVirtualDatacenterMachineSlots(cluster), sourceMachineIndex) == false)
     {
       basics_log("probeTestCluster success=0 identity=%s failure=invalid probe specification\n", identity.c_str());
       exit(EXIT_FAILURE);
     }
 
     const int64_t probeStartedMs = upgradeQualificationRealtimeMs();
+    const uint64_t probeID = upgradeQualificationObservationID();
+    if (sourceMachineIndex == 0 && !startUpgradeQualificationObservation(cluster, "probes", probeID, probeStartedMs, failure))
+    {
+      basics_log("probeTestCluster success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    bool recorded = true;
     const bool probed = mothershipProbeVirtualDatacenterProvider(cluster, address, uint16_t(port), payload, expected, uint32_t(timeoutMs), uint32_t(sourceMachineIndex), &failure);
     if (sourceMachineIndex == 0)
     {
-      String record = {};
-      record.snprintf<"probe atMs={itoa} address={} port={itoa} success={itoa}"_ctv>(
-          uint64_t(probeStartedMs), address, port, uint64_t(probed ? 1 : 0));
-      appendUpgradeQualificationJournal(cluster, "probes", record);
+      String record = {}, journalFailure = {};
+      record.snprintf<"probe id={itoa} atMs={itoa} address={} port={itoa} success={itoa}"_ctv>(
+          probeID, uint64_t(probeStartedMs), address, port, uint64_t(probed ? 1 : 0));
+      recorded = appendUpgradeQualificationJournal(cluster, "probes", record, journalFailure);
+      if (probed && !recorded) failure = journalFailure;
     }
-    if (probed == false)
+    if (!probed || !recorded)
     {
       basics_log("probeTestCluster success=0 identity=%s failure=%s\n", identity.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -22287,7 +23020,7 @@ LOCAL_RUNTIME
         payload.size() <= 4096 && expected.size() <= 4096 &&
         mothershipParseUnsignedArgument(argv[2], UINT16_MAX, port) && port != 0 &&
         mothershipParseUnsignedArgument(argv[5], 5000, requestTimeoutMs) && requestTimeoutMs != 0 &&
-        mothershipParseUnsignedArgument(argv[6], cluster.test.machineCount, sourceMachineIndex) &&
+        mothershipParseUnsignedArgument(argv[6], mothershipVirtualDatacenterMachineSlots(cluster), sourceMachineIndex) &&
         mothershipParseUnsignedArgument(argv[7], 4, clients) && clients == 4 &&
         mothershipParseUnsignedArgument(argv[8], 15000, requestsPerClient) && requestsPerClient != 0 &&
         mothershipParseUnsignedArgument(argv[9], 1000, intervalMs) &&
@@ -22787,6 +23520,21 @@ LOCAL_RUNTIME
       failure = pendingFailure;
       return false;
     }
+    // The local member of a cluster that Mothership now manages from elsewhere.
+    // If it was the last Brain, none can answer below.
+    ClusterMachine member = {};
+    bool isMember = false;
+    if (mothershipFindIncludedLocalMember(cluster, member) && member.uuid == machineUUID && machineUUID != 0)
+    {
+      if (!thisMachineIsLocalMember(cluster, isMember, failure)) return false;
+      if (isMember) { failure.assign("that is this machine; removeCluster wipes it"_ctv); return false; }
+      Vector<MothershipProdigyClusterMachine> gone = {};
+      MothershipProdigyClusterMachine& machine = gone.emplace_back();
+      mothershipPopulateCleanupMachine(cluster, member, machine);
+      String digest = {};
+      return mothershipLocalMembershipDesiredSpecDigest(cluster, digest, failure) &&
+          registry.recordUnwipedLocalClusterMachines(cluster.clusterUUID, digest, gone, pending, &failure, true);
+    }
     if (open && !pending.membershipCommitted)
     {
       AddMachines current = {};
@@ -22831,7 +23579,8 @@ LOCAL_RUNTIME
         basics_log("confirmMachineGone success=0 failure=a machine that waits to be wiped takes no number of Brains\n");
         exit(EXIT_FAILURE);
       }
-      if (!lockClusterForMutation(cluster, failure) || !confirmListedMachineGone(cluster, request.machineUUID, failure))
+      if (!lockClusterForMutation(cluster, failure) || !claimRestoredOperations(cluster, {"cleanup"}, failure) ||
+          !confirmListedMachineGone(cluster, request.machineUUID, failure))
       {
         basics_log("confirmMachineGone success=0 failure=%s\n", failure.c_str());
         exit(EXIT_FAILURE);
@@ -22857,6 +23606,131 @@ LOCAL_RUNTIME
     }
     basics_log("confirmMachineGone success=0 failure=%s\n", failure.c_str());
     exit(EXIT_FAILURE);
+  }
+
+  // Asks the current master about one copy. Fails if an older one leads.
+  bool requestStatefulCopy(const StatefulCopies& request, StatefulCopies& response, String& failure)
+  {
+    if (!requestTopicRoundTrip(MothershipTopic::statefulCopies, request, response, failure)) return false;
+    if (!prodigyStatefulCopiesResponseValid(request, response)) failure.assign("invalid statefulCopies response"_ctv);
+    else if (!response.success) failure = response.failure;
+    else return true;
+    return false;
+  }
+
+  bool loadStatefulCopyTarget(const char *operation, const char *identity, MothershipProdigyCluster& cluster, String& failure)
+  {
+    ClusterStatusReport report = {};
+    if (!loadClusterForObservation(operation, String(identity), cluster, failure) || !socket.configureCluster(cluster, &failure) ||
+        !pullMachineResizeClusterReport(report, failure)) return false;
+    if (report.hasTopology) cluster.topology = report.topology;
+    if (cluster.clusterUUID && mothershipMasterKnowsStatefulCopies(report)) return true;
+    failure.assign("the cluster's master runs an older Prodigy; update the cluster first"_ctv);
+    return false;
+  }
+
+  void runDeleteStatefulCopy(int argc, char *argv[])
+  {
+    String failure = {};
+    MothershipStatefulCopyArguments arguments = {};
+    MothershipProdigyCluster cluster = {};
+    if (!mothershipParseStatefulCopyArguments(argc, argv, false, arguments))
+    {
+      basics_log("ex: deleteStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [optional acceptLastCopy]\n");
+      exit(EXIT_FAILURE);
+    }
+    StatefulCopies request = {}, response = {};
+    if (loadStatefulCopyTarget("deleteStatefulCopy", argv[0], cluster, failure))
+    {
+      request.clusterUUID = cluster.clusterUUID;
+      request.action = StatefulCopies::remove;
+      request.machineUUID = arguments.machineUUID;
+      request.containerUUID = arguments.containerUUID;
+      request.acceptLastCopy = arguments.acceptLastCopy;
+      if (requestStatefulCopy(request, response, failure))
+      {
+        request.action = StatefulCopies::list;
+        request.acceptLastCopy = false;
+        // The machine checks the copy once more, and answers the next list.
+        for (uint32_t attempt = 0; attempt < 30; ++attempt)
+        {
+          ::usleep(1'000'000);
+          if (!requestStatefulCopy(request, response, failure) || !response.current) continue;
+          const bool listed = !response.copies.empty() && response.copies[0].onMachine;
+          if (!listed || response.copies[0].deleting)
+          {
+            basics_log("deleteStatefulCopy success=1 container=%s state=%s\n", argv[2], listed ? "deleting" : "deleted");
+            return;
+          }
+          failure.assign("the machine did not delete the copy: it is in use, or an extract of it runs"_ctv);
+          break;
+        }
+        if (failure.empty()) failure.assign("the machine has not answered yet; clusterReport shows whether it still lists the copy"_ctv);
+      }
+    }
+    basics_log("deleteStatefulCopy success=0 failure=%s\n", failure.c_str());
+    exit(EXIT_FAILURE);
+  }
+
+  bool extractStatefulCopy(const MothershipProdigyCluster& cluster, const StatefulCopyReport& copy, MothershipStatefulCopyFile& file, String& failure)
+  {
+    MothershipProdigyClusterMachine target = {};
+    for (const ClusterMachine& machine : cluster.topology.machines)
+      if (machine.uuid == copy.machineUUID)
+      {
+        mothershipPopulateRemoveMachineFromTopology(machine, target);
+        mothershipHydrateTopologyRemoteCandidateSSH(cluster, target);
+      }
+    if (target.ssh.address.empty())
+    {
+      failure.assign("Mothership has no SSH address of that machine"_ctv);
+      return false;
+    }
+    LIBSSH2_SESSION *session = nullptr;
+    int fd = -1;
+    if (!mothershipConnectSSHSession(target, session, fd, &failure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath)) return false;
+    String command = {};
+    mothershipBuildStatefulCopyExtractCommand(copy.containerUUID, copy.deploymentID, copy.shardGroup, command);
+    ProdigySSHOutputSink sink = {};
+    sink.take = [&](const uint8_t *bytes, uint64_t size, String& refusal) { return file.receive(bytes, size, refusal); };
+    sink.stallMs = 300'000;
+    sink.name.assign("extract of the copy"_ctv);
+    const bool sent = prodigyRunBlockingSSHCommandUntil(session, fd, command, nullptr, &failure, prodigySSHDeadlineAfter(sink.stallMs), &sink);
+    mothershipCloseSSHSession(session, fd);
+    return sent && file.finish(failure);
+  }
+
+  void runExtractStatefulCopy(int argc, char *argv[])
+  {
+    String failure = {};
+    MothershipStatefulCopyArguments arguments = {};
+    MothershipProdigyCluster cluster = {};
+    MothershipStatefulCopyFile file;
+    if (!mothershipParseStatefulCopyArguments(argc, argv, true, arguments))
+    {
+      basics_log("ex: extractStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [new file.tar]\n");
+      exit(EXIT_FAILURE);
+    }
+    StatefulCopies request = {}, response = {};
+    bool ok = file.open(arguments.file, failure) && loadStatefulCopyTarget("extractStatefulCopy", argv[0], cluster, failure);
+    request.clusterUUID = cluster.clusterUUID;
+    request.machineUUID = arguments.machineUUID;
+    request.containerUUID = arguments.containerUUID;
+    ok = ok && requestStatefulCopy(request, response, failure);
+    if (ok && (response.copies.size() != 1 || !response.copies[0].onMachine || response.copies[0].deleting))
+    {
+      ok = false;
+      if (response.copies.size() == 1 && !response.copies[0].deleting) failure = response.copies[0].reason;
+      else failure.assign(response.copies.empty() ? "that machine lists no such copy" : "the machine is deleting the copy");
+    }
+    ok = ok && extractStatefulCopy(cluster, response.copies[0], file, failure);
+    if (!ok)
+    {
+      file.discard(); // exit runs no destructor of this frame
+      basics_log("extractStatefulCopy success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("extractStatefulCopy success=1 container=%s bytes=%llu file=%s\n", argv[2], (unsigned long long)file.bytes(), arguments.file.c_str());
   }
 
   static bool parseMachineGrowth(int argc, const char *const argv[], GrowMachines& request)
@@ -27787,6 +28661,7 @@ LOCAL_RUNTIME
 
     basics_log("createProviderCredential success=1 created=1\n");
     printProviderCredential(stored);
+    warnReferenceCredential(stored);
   }
 
   void runPullProviderCredential(int argc, char *argv[])
@@ -27918,11 +28793,10 @@ LOCAL_RUNTIME
     runSyncSecretStore(0, nullptr);
   }
 
-  // A cluster by name or UUID, or credential/<name>, as a record key.
+  // A cluster by name or UUID, or a key as syncSecretStore prints it.
   static bool resolveSecretKey(const char *argument, std::string& key)
   {
-    if (std::string_view(argument).starts_with("credential/") || std::string_view(argument).starts_with("cluster/") ||
-        std::string_view(argument).starts_with("fleet/"))
+    if (mothershipSecretKind(argument) != nullptr)
     {
       key = argument;
       return true;
@@ -27944,7 +28818,7 @@ LOCAL_RUNTIME
     std::string replaceKey;
     if ((argc != 0 && replace == false) || (replace && resolveSecretKey(argv[1], replaceKey) == false))
     {
-      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
+      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|item]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
@@ -27958,6 +28832,14 @@ LOCAL_RUNTIME
       failure = "cannot read the registry: " + mothershipSecretText(registryFailure);
       ok = false;
     }
+    if (ok)
+    {
+      SecretRecordStores stores;
+      const auto drop = [&](const std::string& key, std::string& reason) { return stores.records.drop(key, reason); };
+      ok = store.dropEnded(records, drop, outcomes, failure) &&
+           (outcomes.empty() || collectSecretRecords(records, registryFailure));
+      if (ok == false && failure.empty()) failure = "cannot read the registry: " + mothershipSecretText(registryFailure);
+    }
     if (ok) ok = store.push(records, replaceKey, outcomes, failure);
     if (ok)
     {
@@ -27965,9 +28847,34 @@ LOCAL_RUNTIME
       ok = store.save(failure);
     }
     printSecretOutcomes("syncSecretStore", outcomes);
+    warnVaultLimits();
     basics_log("syncSecretStore success=%u records=%zu copied=%zu%s%s\n", unsigned(ok), records.size(), outcomes.size(),
                ok ? "" : " failure=", ok ? "" : failure.c_str());
     if (ok == false) exit(EXIT_FAILURE);
+  }
+
+  // Brings the selected records from the vault into the registries.
+  static bool restoreSecretRecords(MothershipSecretStore& store, const std::string& onlyKey, bool replace,
+                                   std::vector<MothershipSecretStore::Outcome>& outcomes, std::string& failure)
+  {
+    SecretRecordStores stores;
+    std::vector<MothershipSecretRecord> records;
+    String registryFailure = {};
+    if (stores.records.collect(records, registryFailure) == false)
+    {
+      failure = "cannot read the registry: " + mothershipSecretText(registryFailure);
+      return false;
+    }
+    std::string restoreFailure;
+    const auto drop = [&](const std::string& key, std::string& reason) { return stores.records.drop(key, reason); };
+    const bool dropped = store.dropEnded(records, drop, outcomes, failure, replace ? onlyKey : std::string());
+    if (std::any_of(outcomes.begin(), outcomes.end(), [&](const auto& outcome) { return outcome.key == onlyKey; })) return dropped;
+    const bool restored = store.restore(
+        onlyKey, replace, [&](const std::string& key) { return stores.records.digest(key); },
+        [&](const std::string& key, const std::string& bytes, std::string& reason) { return stores.records.import(key, bytes, reason); },
+        outcomes, restoreFailure);
+    if (failure.empty()) failure = restoreFailure;
+    return dropped && restored;
   }
 
   void runRestoreSecretStore(int argc, char *argv[])
@@ -27982,63 +28889,69 @@ LOCAL_RUNTIME
     }
     if (usable == false || (replace && onlyKey.empty()))
     {
-      basics_log("usage: restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
+      basics_log("usage: restoreSecretStore [optional clusterUUID|item] [optional --replace]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
     MothershipSecretStore store;
     std::vector<MothershipSecretStore::Outcome> outcomes;
-    const auto local = [](const std::string& key) -> std::string {
-      std::vector<MothershipSecretRecord> records;
-      String ignored = {};
-      if (collectSecretRecords(records, ignored) == false) return "unreadable";
-      for (const auto& record : records)
-        if (record.key == key) return record.digest;
-      return {};
-    };
-    const auto import = [](const std::string& key, const std::string& text, std::string& reason) {
-      String bytes = {}, storeFailure = {};
-      bytes.assign(reinterpret_cast<const uint8_t *>(text.data()), text.size());
-      bool ok = false;
-      if (key.starts_with("cluster/"))
-      {
-        MothershipProdigyCluster cluster = {};
-        MothershipClusterRegistry registry = openClusterRegistry();
-        ok = MothershipClusterRegistry::parseClusterRecord(bytes, cluster, &storeFailure);
-        if (ok && mothershipClusterSecretKey(cluster.clusterUUID) != key)
-        {
-          storeFailure.assign("the item holds another cluster's record"_ctv);
-          ok = false;
-        }
-        ok = ok && registry.restoreClusterRecord(cluster, &storeFailure);
-      }
-      else if (key.starts_with("fleet/"))
-      {
-        MothershipFleetRecord fleet = {};
-        ok = mothershipDecodeFleetRecord(bytes, fleet, &storeFailure);
-        if (ok && mothershipFleetSecretKey(fleet.roster.fleetUUID) != key)
-        {
-          storeFailure.assign("the item holds another fleet's record"_ctv);
-          ok = false;
-        }
-        ok = ok && openClusterRegistry().restoreFleet(fleet, &storeFailure);
-      }
-      else
-      {
-        MothershipProviderCredential credential = {};
-        MothershipProviderCredentialRegistry registry = openProviderCredentialRegistry();
-        ok = BitseryEngine::deserializeSafe(bytes, credential) && "credential/" + mothershipSecretText(credential.name) == key;
-        if (ok == false) storeFailure.assign("the item holds an unreadable credential"_ctv);
-        ok = ok && registry.restoreCredentialRecord(credential, &storeFailure);
-      }
-      OPENSSL_cleanse(bytes.data(), bytes.size());
-      if (ok == false) reason = mothershipSecretText(storeFailure);
-      return ok;
-    };
-    const bool ok = store.open(failure) && store.restore(onlyKey, replace, local, import, outcomes, failure);
+    const bool ok = store.open(failure) && restoreSecretRecords(store, onlyKey, replace, outcomes, failure);
     printSecretOutcomes("restoreSecretStore", outcomes);
+    warnVaultLimits();
     basics_log("restoreSecretStore success=%u items=%zu%s%s\n", unsigned(ok), outcomes.size(), ok ? "" : " failure=", ok ? "" : failure.c_str());
     if (ok == false) exit(EXIT_FAILURE);
+  }
+
+  // Everything a new machine needs to manage the clusters of a lost one.
+  void runAttachSecretStore(int argc, char *argv[])
+  {
+    if (argc < 1 || argc > 2 || argv[0][0] == '\0')
+    {
+      basics_log("usage: attachSecretStore [1Password vault] [optional 1Password account]\n");
+      exit(EXIT_FAILURE);
+    }
+    std::string failure;
+    std::vector<MothershipSecretStore::Outcome> outcomes;
+    std::map<std::string, MothershipSecretStore::Entry> entries;
+    bool ignored = false, ok = false;
+    {
+      MothershipSecretStore store;
+      ok = store.configure(argv[0], argc == 2 ? argv[1] : "", ignored, failure, true) && restoreSecretRecords(store, {}, false, outcomes, failure);
+      entries = store.entries;
+    }
+    printSecretOutcomes("attachSecretStore", outcomes);
+    warnVaultLimits();
+    for (const auto& [key, entry] : entries)
+      if (entry.restored)
+        basics_log("attachSecretStore unfinished=%s startedOn=%s startedAt=%s; its command needs --resume-restored here\n", key.c_str(), entry.startedOn.c_str(), entry.startedAt.c_str());
+
+    Vector<MothershipProdigyCluster> clusters;
+    String registryFailure = {};
+    if (openClusterRegistry().listClusters(clusters, &registryFailure) == false)
+    {
+      ok = false;
+      if (failure.empty()) failure = "cannot read the registry: " + mothershipSecretText(registryFailure);
+    }
+    uint32_t known = 0, reachable = 0;
+    for (const MothershipProdigyCluster& cluster : clusters)
+    {
+      if (cluster.deploymentMode == MothershipClusterDeploymentMode::test) continue;
+      ++known;
+      ClusterTopology topology = {};
+      String clusterFailure = {}, name = cluster.name, uuid = {};
+      uuid.assignItoh(cluster.clusterUUID);
+      if (cluster.removalCommitted) clusterFailure.assign("its removal was not finished; repeat removeCluster"_ctv);
+      const bool answers = cluster.removalCommitted == false && readLiveClusterTopology(cluster, topology, clusterFailure);
+      reachable += answers;
+      if (answers == false && clusterFailure.empty()) clusterFailure.assign("no Brain answered"_ctv);
+      basics_log("attachSecretStore cluster=%s clusterUUID=%s reachable=%u%s%s\n", name.c_str(), uuid.c_str(), unsigned(answers),
+                 answers ? "" : " reason=", answers ? "" : clusterFailure.c_str());
+    }
+    basics_log("attachSecretStore success=%u vault=%s items=%zu clusters=%u reachable=%u%s%s\n", unsigned(ok), argv[0], outcomes.size(), known, reachable,
+               ok ? "" : " failure=", ok ? "" : failure.c_str());
+    if (ok == false) exit(EXIT_FAILURE);
+    // Clusters that only this machine knew.
+    copySecretsAfterCommand(false);
   }
 
   bool parseACMEAccountArgument(const char *operation, const char *argument, MothershipACMEAccount& account)
@@ -28224,13 +29137,13 @@ LOCAL_RUNTIME
     name.assign(argv[0]);
     String failure = {};
     Vector<MothershipProdigyCluster> clusters = {};
-    MothershipClusterRegistry registry = openClusterRegistry();
-    MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
-    if (registry.listClusters(clusters, &failure) == false || accounts.removeAccount(name, clusters, &failure) == false)
-    {
+    removeRecordAndSecret("acme-account/" + mothershipSecretText(name), [&]() -> bool {
+      MothershipClusterRegistry registry = openClusterRegistry();
+      MothershipACMEAccountRegistry accounts = openACMEAccountRegistry();
+      if (registry.listClusters(clusters, &failure) && accounts.removeAccount(name, clusters, &failure)) return true;
       basics_log("removeACMEAccount success=0 removed=0 name=%s failure=%s\n", name.c_str(), failure.c_str());
-      exit(EXIT_FAILURE);
-    }
+      return false;
+    });
     basics_log("removeACMEAccount success=1 removed=1 name=%s\n", name.c_str());
   }
 
@@ -29693,6 +30606,7 @@ LOCAL_RUNTIME
     }
 
     MothershipProdigyCluster request = {};
+    request.includeLocalMachine = false;
     MothershipProviderCredential providerCredentialOverride = {};
     MothershipProviderCredential dnsProviderCredentialOverride = {};
     bool hasProviderCredentialOverride = false;
@@ -29759,9 +30673,9 @@ LOCAL_RUNTIME
           exit(EXIT_FAILURE);
         }
 #ifndef __linux__
-        if (request.deploymentMode != MothershipClusterDeploymentMode::remote)
+        if (request.deploymentMode == MothershipClusterDeploymentMode::test)
         {
-          basics_log("createCluster success=0 failure=local and test clusters run on the machine Mothership runs on and need Linux\n");
+          basics_log("createCluster success=0 failure=a test cluster runs on the machine Mothership runs on and needs Linux\n");
           exit(EXIT_FAILURE);
         }
 #endif
@@ -30456,6 +31370,20 @@ LOCAL_RUNTIME
     {
       basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
+    }
+    if (request.deploymentMode != MothershipClusterDeploymentMode::test)
+    {
+      failure.clear();
+      if (request.includeLocalMachine)
+        failure.assign("includeLocalMachine is no longer accepted: the machine that runs Mothership is never part of a cluster. List the cluster's machines in machines"_ctv);
+      else if (request.deploymentMode == MothershipClusterDeploymentMode::local && request.machines.empty())
+        failure.assign("list the cluster's machines in machines, each with an SSH address; the machine that runs Mothership is never one of them"_ctv);
+      if (failure.size() > 0 || mothershipRefuseOwnMachine(request.machines, {}, &failure) == false)
+      {
+        basics_log("%s success=0 failure=%s\n", checkProviderPlan ? "checkClusterProviderPlan" : "createCluster", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      if (checkProviderPlan == false) warnMissingSecretStore(true);
     }
     if (checkProviderPlan)
     {
@@ -31610,7 +32538,9 @@ LOCAL_RUNTIME
     for (const MothershipProdigyCluster& cluster : clusters)
     {
       printManagedCluster(cluster);
+      warnIncludedLocalMachine(cluster);
     }
+    printSecretStatus();
   }
 
   void runRemoveCluster(int argc, char *argv[])
@@ -31655,7 +32585,8 @@ LOCAL_RUNTIME
     // Removal waits, for a bounded time, for a scoped mutation already
     // running on this cluster and holds its lock to the end, so no mutation
     // reads the record before removal and writes it back after.
-    if (!lockClusterForMutation(cluster, failure, true))
+    if (!lockClusterForMutation(cluster, failure, true) || !claimRestoredOperations(cluster, {"cluster", "cleanup", "recovery"}, failure) ||
+        (cluster.removalCommitted && !copySecretsBeforeEffect(cluster, "cluster", failure)))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -31756,7 +32687,7 @@ LOCAL_RUNTIME
         basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 dnsTeardownCompleted=%u wipedAdoptedMachines=%u failure=%s\n", name.c_str(), unsigned(summary.dnsTeardownCompleted), unsigned(summary.wipedAdoptedMachines), failure.c_str());
         exit(EXIT_FAILURE);
       }
-      if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, failure))
+      if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure))
       {
         basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 failure=%s\n",
                    name.c_str(), failure.c_str());
@@ -31787,7 +32718,10 @@ LOCAL_RUNTIME
       }
     }
 
-    if (mothershipClusterListsItsMachines(cluster) && !dropConfirmedGoneMachines(cluster, failure))
+    uint128_t localMember = 0;
+    readMemberAddressesBeforeRemoval(cluster);
+    if ((cluster.deploymentMode == MothershipClusterDeploymentMode::local && !settleAbsentLocalMember(cluster, localMember, failure)) ||
+        (mothershipClusterListsItsMachines(cluster) && !dropConfirmedGoneMachines(cluster, failure)))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -31795,7 +32729,8 @@ LOCAL_RUNTIME
 
     MothershipClusterRemoveSummary summary = {};
     RemoveClusterHooks hooks(this);
-    const bool removed = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr, brainsUnreachable);
+    const bool removed = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr, brainsUnreachable, localMember);
+    if (summary.stoppedLocalMachine == false) localMember = 0;
     String clusterTag = {};
     clusterTag.assignItoh(cluster.clusterUUID);
     if (summary.removedWithoutBrains)
@@ -31830,7 +32765,7 @@ LOCAL_RUNTIME
     }
     if (summary.unwipedAdoptedMachines.empty() == false)
     {
-      (void)finishLocalMembershipCleanupAfterClusterRemoval(cluster, failure, summary.unwipedAdoptedMachines);
+      (void)finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure, summary.unwipedAdoptedMachines, localMember);
       if (cluster.dnsProvider != MothershipClusterProvider::unknown)
         failure.append("; its DNS records are removed already, so repeat it with the cluster UUID and --resume-after-dns-teardown"_ctv);
     }
@@ -31841,6 +32776,7 @@ LOCAL_RUNTIME
                  summary.liveTopologyFailure.c_str(), unsigned(summary.stoppedBrainMachines), unsigned(summary.unconfirmedBrainStops),
                  unsigned(summary.cleanupSweeps), unsigned(summary.convergedBySweep), unsigned(summary.sweepUnavailable),
                  unsigned(summary.lastSweepDestroyed), (failure.size() ? failure.c_str() : ""));
+      copySecretsAfterCommand();
       exit(EXIT_FAILURE);
     }
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && summary.liveTopologyRead == false &&
@@ -31849,10 +32785,11 @@ LOCAL_RUNTIME
       basics_log("removeCluster liveTopologyRead=0 identity=%s failure=%s\n", name.c_str(), summary.liveTopologyFailure.c_str());
     }
 
-    if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, failure))
+    if (!finishLocalMembershipCleanupAfterClusterRemoval(cluster, summary.wipedMachines, failure, {}, localMember))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n",
                  name.c_str(), failure.c_str());
+      copySecretsAfterCommand();
       exit(EXIT_FAILURE);
     }
 
@@ -32111,6 +33048,11 @@ LOCAL_RUNTIME
       basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
+    if (!requireSupportedUpgradeKernels(hasUpgradeCluster ? &upgradeCluster : nullptr, failure))
+    {
+      basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
     // Read only the retained, locally approved snapshot.  Re-check both the
     // pathname and copied bytes immediately before the typed admission frame.
     String targetBundleBytes = {}, copiedDigest = {};
@@ -32178,16 +33120,26 @@ LOCAL_RUNTIME
     }
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
+    // Incomplete evidence stops a qualification case before its dispatch. An
+    // ordinary update goes on.
+    const bool qualifying = hasUpgradeCluster && upgradeQualificationKept(upgradeCluster);
+    const uint64_t dispatchID = upgradeQualificationObservationID();
     if (hasUpgradeCluster && upgradeCluster.deploymentMode == MothershipClusterDeploymentMode::test &&
         upgradeCluster.test.specified)
     {
       // Continuity baseline, observed immediately before the dispatch.
       ClusterStatusReport baseline = {};
       String baselineFailure = {};
-      if (pullMachineResizeClusterReport(baseline, baselineFailure))
-        journalUpgradeQualificationContinuity(upgradeCluster, baseline);
-      else
+      if (!pullMachineResizeClusterReport(baseline, baselineFailure) ||
+          !journalUpgradeQualificationContinuity(upgradeCluster, baseline, dispatchID, baselineFailure))
+      {
         basics_log("upgrade qualification continuity baseline unobserved: %s\n", baselineFailure.c_str());
+        if (qualifying)
+        {
+          basics_log("updateProdigy success=0 failure=the qualification baseline is not recorded\n");
+          exit(EXIT_FAILURE);
+        }
+      }
     }
     if (socket.connect() != 0)
     {
@@ -32197,10 +33149,20 @@ LOCAL_RUNTIME
     if (hasUpgradeCluster)
     {
       String record = {};
-      record.snprintf<"update operationID={} targetBundleSHA256={} sourceBundleSHA256={} atMs={itoa}"_ctv>(
-          operationText, approvedBundle.bundleSHA256, admission.sourceBundleSHA256,
+      record.snprintf<"update dispatch={itoa} operationID={} targetBundleSHA256={} sourceBundleSHA256={} atMs={itoa}"_ctv>(
+          dispatchID, operationText, approvedBundle.bundleSHA256, admission.sourceBundleSHA256,
           uint64_t(upgradeQualificationRealtimeMs()));
-      appendUpgradeQualificationJournal(upgradeCluster, "update", record);
+      String journalFailure = {};
+      if (!appendUpgradeQualificationJournal(upgradeCluster, "update", record, journalFailure))
+      {
+        basics_log("upgrade qualification dispatch unrecorded: %s\n", journalFailure.c_str());
+        if (qualifying)
+        {
+          socket.close();
+          basics_log("updateProdigy success=0 failure=the qualification dispatch is not recorded\n");
+          exit(EXIT_FAILURE);
+        }
+      }
     }
     Message::construct(socket.wBuffer, MothershipTopic::updateProdigyAdmitted, serializedRequest, targetBundleBytes);
     if (!socket.send())
@@ -34861,6 +35823,7 @@ public:
         {"applicationReport",               &Mothership::runApplicationReport              },
         {"approveDevice",                   &Mothership::runApproveDevice                  },
         {"armTestWorkerExecFault",          &Mothership::runArmTestWorkerExecFault         },
+        {"attachSecretStore",               &Mothership::runAttachSecretStore              },
         {"authorizeBGPOriginPrefix",        &Mothership::runAuthorizeBGPOriginPrefix       },
         {"bootstrapTestClusterLegacyController", &Mothership::runBootstrapTestClusterLegacyController},
         {"cancelDeployment",                &Mothership::runCancelDeployment               },
@@ -34884,6 +35847,7 @@ public:
         {"credentialExpiryNotifications",   &Mothership::runCredentialExpiryNotifications },
         {"deleteDNSBinding",                &Mothership::runDeleteDNSBinding               },
         {"deleteMachineSchema",             &Mothership::runDeleteMachineSchema            },
+        {"deleteStatefulCopy",              &Mothership::runDeleteStatefulCopy             },
         {"deltaMachineBudget",              &Mothership::runDeltaMachineBudget             },
         {"deploy",                          &Mothership::runDeploy                         },
         {"deploymentIdentity",              &Mothership::runDeploymentIdentity             },
@@ -34892,6 +35856,7 @@ public:
         {"drainFleetCluster",               &Mothership::runDrainFleetCluster              },
         {"enableClusterDNSACME",            &Mothership::runEnableClusterDNSACME           },
         {"estimateClusterHourlyCost",       &Mothership::runEstimateClusterHourlyCost      },
+        {"extractStatefulCopy",             &Mothership::runExtractStatefulCopy            },
         {"faultLocalClusterMachine",       &Mothership::runFaultLocalClusterMachine      },
         {"faultRemoteCloudMachine",         &Mothership::runFaultRemoteCloudMachine        },
         {"faultTestCluster",                &Mothership::runFaultTestCluster               },
@@ -34942,6 +35907,7 @@ public:
         {"removeFleetCluster",              &Mothership::runRemoveFleetCluster             },
         {"removeLocalVM",                   &Mothership::runRemoveLocalVM                  },
         {"removeProviderCredential",        &Mothership::runRemoveProviderCredential       },
+        {"removeTestClusterMachine",        &Mothership::runRemoveTestClusterMachine       },
         {"repairLocalBundleRecoveryWitness", &Mothership::runRepairLocalBundleRecoveryWitness},
         {"repairRegistryStore",             &Mothership::runRepairRegistryStore            },
         {"repairRemoteCloudMachineRuntime", &Mothership::runRepairRemoteCloudMachineRuntime},
@@ -34988,6 +35954,32 @@ public:
         {"withdrawRemoteRuntimeRecovery", &Mothership::runWithdrawRemoteRuntimeRecovery},
     };
 
+    // The commands that can continue an operation which another machine started.
+    constexpr static std::string_view resumingCommands[] = {
+        "abortRemoteRuntimeRecoveryBeforeInstall", "confirmMachineGone", "recoverRemoteClusterRuntime", "removeCluster",
+        "reseedStatefulStore", "setClusterMachines", "setLocalClusterMembership", "stageStatefulReseedReplacement", "withdrawRemoteRuntimeRecovery"};
+
+    // Commands that change no cluster or record, or that run on a cluster's
+    // machines, or that need the stores closed. They say nothing about the
+    // vault, except for the reports, which do it themselves.
+    constexpr static std::string_view quietCommands[] = {
+        "acme-cleanup-dns-01", "acme-import-lineage", "acme-present-dns-01", "applicationMetrics", "applicationReport",
+        "captureBrainState", "captureBrainStateLocal", "checkClusterProviderPlan", "clusterLoad", "clusterReport",
+        "compareDeploymentPlan", "containerLogs", "credentialExpiryNotifications", "deploymentIdentity",
+        "estimateClusterHourlyCost", "fleetBudgets", "fleetStatus", "inspectLocalVMBoundaries", "inspectUpgradeBundle", "listBGPOriginPrefixes",
+        "listDevices", "listIssues", "listMachinePurchases", "migrateTidesDB9To10", "observeStatefulStoreSourceCut",
+        "offlineDNSCleanupInventory", "printClusters", "probeTestCluster", "probeTestClusterTraffic", "pullACMEAccount",
+        "pullACMEAccounts", "pullDNSBindings", "pullProviderCredential", "pullProviderCredentials",
+        "pullRoutableResourceLeases", "pullRoutableSubnets", "queryDelegatedPublicIPv6Origin", "queryPublicIPv6FleetPool",
+        "recommendClusterForApplications", "remoteRuntimeRecoveryLocal", "repairRegistryStore", "resumeBrainStateCaptureLocal",
+        "retireAdditionalIngressLocal", "sealUpgradeQualification", "surveyProviderMachineOffers", "taskReport", "upgradeRolloutReport"};
+
+    static_assert([] {
+      for (std::string_view name : quietCommands)
+        if (std::none_of(std::begin(commands), std::end(commands), [&](const Command& command) { return name == command.name; })) return false;
+      return true;
+    }(), "every quiet command must exist");
+
     static_assert([] {
       for (size_t index = 1; index < std::size(commands); ++index)
         if (std::string_view(commands[index - 1].name) >= std::string_view(commands[index].name)) return false;
@@ -34998,6 +35990,12 @@ public:
 
     argc -= 1;
     argv += 1;
+    if (argc > 0 && std::strcmp(argv[argc - 1], "--resume-restored") == 0 &&
+        std::find(std::begin(resumingCommands), std::end(resumingCommands), operationText) != std::end(resumingCommands))
+    {
+      resumeRestored = true;
+      argc -= 1;
+    }
 
     size_t lower = 0;
     size_t upper = sizeof(commands) / sizeof(commands[0]);
@@ -35024,10 +36022,13 @@ public:
         exit(EXIT_FAILURE);
       }
 #endif
+      const bool aboutSecrets = std::string_view(operationText).ends_with("SecretStore");
+      const bool quiet = aboutSecrets || std::find(std::begin(quietCommands), std::end(quietCommands), operationText) != std::end(quietCommands);
+      if (quiet == false) warnMissingSecretStore();
       (this->*commands[lower].handler)(argc, argv);
       resumeFleetAfterCommand();
       resumeFleetReleasesAfterCommand();
-      if (std::string_view(operationText).ends_with("SecretStore") == false) copySecretsAfterCommand();
+      if (aboutSecrets == false) copySecretsAfterCommand(true, quiet == false);
       return;
     }
 
@@ -35055,7 +36056,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, growMachines, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, fleetBudgets, withdrawFleetApplication, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, removeTestClusterMachine, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, growMachines, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, deleteStatefulCopy, extractStatefulCopy, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, fleetBudgets, withdrawFleetApplication, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -35089,9 +36090,11 @@ int main(int argc, char *argv[])
     message.append("\tremoves one provider credential if no managed cluster still references it\n");
     message.append("configureSecretStore [1Password vault] [optional 1Password account]\n");
     message.append("\tkeeps a copy of every cluster's keys and provider credential in 1Password, creating the vault if needed; needs the 1Password CLI (op)\n");
-    message.append("syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
+    message.append("attachSecretStore [1Password vault] [optional 1Password account]\n");
+    message.append("\ton a new machine, links an existing vault, restores every cluster and credential from it, and says which clusters answer\n");
+    message.append("syncSecretStore [optional --replace cluster|clusterUUID|item]\n");
     message.append("\tcopies changed records to 1Password now and finishes deletions; --replace overwrites a copy another Mothership stored\n");
-    message.append("restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
+    message.append("restoreSecretStore [optional clusterUUID|item] [optional --replace]\n");
     message.append("\tbrings clusters and credentials from 1Password into this Mothership\n");
     message.append("createACMEAccount [json|-|@path]\n");
     message.append("\tcreates a named ACME account {name, accountEmail, termsAgreed}; rerunning with the identical contact succeeds\n");
@@ -35119,7 +36122,7 @@ int main(int argc, char *argv[])
     message.append("createCluster [json|-|@path] [optional test initial bundle]\n");
     message.append("\tcreates a managed Prodigy cluster record, assigns a clusterUUID, and uses providerCredentialName or an inline providerCredentialOverride secret block\n");
     message.append("\toptionally enables one cluster DNS provider and ACME with dnsProvider plus acmeAccountName (a createACMEAccount name); see prodigy/docs/dns-providers.md\n");
-    message.append("\tdeploymentMode=test creates a Mothership-managed virtual datacenter\n");
+    message.append("\tdeploymentMode=remote runs on machines of a cloud provider, bought or adopted; deploymentMode=local runs on other machines that you list and that Mothership reaches over SSH, without a provider. Neither runs on the machine that runs Mothership. deploymentMode=test creates a Mothership-managed virtual datacenter, isolated on this machine\n");
     message.append("\tan optional test initial bundle is a transient, approved explicit .zst archive used only to seed a test virtual datacenter\n");
     message.append("enableClusterDNSACME [name|clusterUUID] [json|-|@path]\n");
     message.append("\tenables complete DNS credential and ACME configuration exactly once on an existing unconfigured cluster through the durable configure acknowledgement; it does not restart or recreate machines\n");
@@ -35130,8 +36133,8 @@ int main(int argc, char *argv[])
     message.append("printClusters\n");
     message.append("\tlists all managed Prodigy cluster records with their clusterUUIDs\n");
     message.append("setLocalClusterMembership [name|clusterUUID] [json] [--wait=seconds|--now|--accept-data-loss]\n");
-    message.append("\trequires deploymentMode=local and atomically replaces the stored local membership spec with includeLocalMachine, machines, optional nBrains, and bootstrapSshUser/bootstrapSshPrivateKeyPath for adopted-machine bootstrap before reconciling and persisting on live success\n");
-    message.append("\tincludeLocalMachine cannot add this machine to an existing cluster; list it in machines instead, with an SSH address the Brains can reach. A machine that leaves is emptied first: machines that join do so before it, its containers move, and it is removed once nothing runs on it. --wait=seconds sets how long that may take (default 1800); then nothing is removed. --now removes it at once, unless a database would lose its majority; --accept-data-loss removes it even then. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
+    message.append("\tfor a deploymentMode=local cluster: atomically replaces the stored local membership spec with includeLocalMachine, machines, optional nBrains, and bootstrapSshUser/bootstrapSshPrivateKeyPath for adopted-machine bootstrap before reconciling and persisting on live success\n");
+    message.append("\tthe machine that runs Mothership is never part of a cluster; only an older cluster that includes it takes includeLocalMachine, which then is required. A machine that leaves is emptied first: machines that join do so before it, its containers move, and it is removed once nothing runs on it. --wait=seconds sets how long that may take (default 1800); then nothing is removed. --now removes it at once, unless a database would lose its majority; --accept-data-loss removes it even then. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
     message.append("setClusterMachines [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]\n");
     message.append("\tfor a remote cluster without a provider: replaces its list of machines with machines, and takes optional nBrains and bootstrapSshUser/bootstrapSshPrivateKeyPath to reach new ones. A machine that leaves is emptied first: machines that join do so before it, its containers move, and it is removed once nothing runs on it. --wait=seconds sets how long that may take (default 1800); then nothing is removed. --now removes it at once, unless a database would lose its majority; --accept-data-loss removes it even then. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
     message.append("updateAdoptedMachineRacks [remote name|clusterUUID] [json|-|@path]\n");
@@ -35139,6 +36142,8 @@ int main(int argc, char *argv[])
     message.append("setTestClusterMachineCount [name|clusterUUID] [json]\n");
     message.append("\trequires deploymentMode=test and updates only test.machineCount through exact json field machineCount before restarting/reconciling and persisting on live success\n");
     message.append("adoptTestClusterSpare [name|clusterUUID]\n\tsubmits the configured SSH spare to ordinary Brain AddMachines and exits; observe native durable acceptance and cluster readiness separately\n");
+    message.append("removeTestClusterMachine [name|clusterUUID] [machineUUID]\n");
+    message.append("\trequires deploymentMode=test; removes one machine from the live cluster as an ordinary cluster would, then ends that fake machine and stores the new machine and Brain counts. Repeat an interrupted command to finish it\n");
     message.append("migrateTidesDB9To10 [private versioned plan JSON path] [optional rollback before activation]\n");
     message.append("stop\n\tdrains the on-demand Mothership daemon that owns the control stores: it finishes its connected commands, admits no new one, and exits\n");
     message.append("repairRegistryStore [optional --rewrite]\n\tkeeps every Mothership cluster-registry, provider-credential, and ACME account column family inline and rewrites a store carrying value-log history, including one locked out at TidesDB's 4096-segment cap; the old store is kept as <store>.pre-inline-*\n");
@@ -35168,7 +36173,7 @@ int main(int argc, char *argv[])
     message.append("\trecovers the admitted runtime cohort on unchanged machines; a separately approved controller may resume the immutable target after a controller fix\n");
     message.append("withdrawRemoteRuntimeRecovery [cluster] [original approved target bundle] [operationUUID] [--check]\n");
     message.append("\tretires an untouched recovery admission only while every original source process and unfenced machine identity still match\n");
-    message.append("faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
+    message.append("faultTestCluster [name|clusterUUID] [link|crash|flap|renumber] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
     message.append("faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|NAME[@VERSION]/shardGroup|deploymentID/shardGroup] [KILL|TERM]\n");
     message.append("faultTestCluster [name|clusterUUID] management-endpoint [durationMs: 1..60000]\n");
     message.append("\trequests a bounded virtual-datacenter machine fault through the Mothership-owned test provider\n");
@@ -35201,6 +36206,12 @@ int main(int argc, char *argv[])
     message.append("\tWithout the last argument it only reports how many voting Brains remain. It never deletes a machine at the provider.\n");
     message.append("\tIn a local cluster it takes no last argument and settles a removed machine that could not be wiped. That machine keeps the\n");
     message.append("\tcluster's keys and state, so it must not come back without being wiped\n");
+    message.append("deleteStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [optional acceptLastCopy]\n");
+    message.append("\tdeletes the data that a stateful member left on a machine, as clusterReport lists it. Prodigy does this by itself once every\n");
+    message.append("\tmember of the shard group has the data. Otherwise this may be the last copy, and the command asks for acceptLastCopy.\n");
+    message.append("\tData that a container uses is never deleted\n");
+    message.append("extractStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [new file.tar]\n");
+    message.append("\tcopies that data over SSH into one new tar on this computer that only you can read, verifies it, and leaves the machine's copy as it is\n");
     message.append("unfreezeProvisioning [name|clusterUUID]\n");
     message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
     message.append("resumeOSUpdates [name|clusterUUID]\n");
@@ -35229,6 +36240,7 @@ int main(int argc, char *argv[])
     message.append("\tremote clusters only; rents machines of one managed type until the cluster owns that many, within the type's budget. The count is the total, not a change.\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");
     message.append("\tremote clusters only; removes one machine schema budget row by schema and reconciles any excess created machines away\n");
+    message.append("--resume-restored, as the last argument of a command that continues an operation which another machine started, says that it no longer runs there\n");
     message.append("removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--brains-unreachable|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
     message.append("\tremoves one managed Prodigy cluster record\n");
     message.append("resizeKvmMachine [clusterUUID] [json|-|@path]\n");
@@ -35256,7 +36268,7 @@ int main(int argc, char *argv[])
     message.append("\ta cluster that is away gets the release by itself when it returns; see prodigy/docs/run-clusters/fleet-applications.md\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
     message.append("\tfetches the state of each deployment of the application\n");
-    message.append("\tex: applicationReport local Inventory\n");
+    message.append("\tex: applicationReport production Inventory\n");
     message.append("applicationReport fleet [optional application name]\n");
     message.append("\tshows how far each cluster is with an application of the fleet, or with all of them\n");
     message.append("taskReport [target: local|clusterName|clusterUUID] [application name] [versionID]\n");

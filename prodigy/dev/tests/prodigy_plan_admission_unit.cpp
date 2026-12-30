@@ -1019,10 +1019,21 @@ static void testFleetSection(TestSuite& suite, Mothership& mothership, FakeBrain
   suite.expect(!stateless && !task && !prodigyValidateDeploymentPlanFleet(admitted, failure), "brain_refuses_a_fleet_section_that_cannot_hold");
 }
 
+static void testUpgradeKernelVerdict(TestSuite& suite)
+{
+  String failure = {};
+  suite.expect(mothershipUpgradeKernelSupported("m1"_ctv, "7.3.8-arch1-1\n", failure) && failure.empty(), "upgrade_accepts_a_supported_kernel_read_over_ssh");
+  suite.expect(mothershipUpgradeKernelSupported("m1"_ctv, "7.0.12\n", failure) == false &&
+                   std::strstr(failure.c_str(), "machine m1 runs kernel 7.0.12, but this Prodigy requires") != nullptr,
+               "upgrade_names_the_machine_and_its_unsupported_kernel");
+  suite.expect(mothershipUpgradeKernelSupported("m1"_ctv, "", failure) == false, "upgrade_refuses_a_missing_kernel_version");
+}
+
 int main(int argc, char **argv)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
+  testUpgradeKernelVerdict(suite);
 
   // The generic role plans resolve "local" by checking the socket path.
   // Their Brain requests use the in-memory callbacks below.

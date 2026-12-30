@@ -553,6 +553,55 @@ static void startsReleases(void)
   brain.servedDeploymentIDs.insert(first);
   expect(fx.until([&] { return fx.row()->state == ProdigyFleetReleaseState::healthy && fx.row()->runningGeneration == 1; }), "it_is_healthy_once_it_has_served");
 
+  // A new master has a deployment of its own, and no longer the plan.
+  brain.deploymentPlans.clear();
+  Vector<String> needed;
+  needed.push_back(sha256);
+  brain.fleetReleases->keepOnlyImages(needed);
+  expect(brain.fleetReleases->holdsImage(sha256, image.size()), "the_image_of_a_running_release_stays_at_hand");
+  bool read = false;
+  String copy = {};
+  brain.fleetReleases->readImage(sha256, 0, image.size(), [&](bool ok, String&& bytes) {
+    read = ok;
+    copy.assign(bytes);
+  });
+  expect(fx.until([&] { return read; }) && copy.equals(image), "for_the_other_clusters_too");
+
+  // The copy that every Brain keeps goes only once the deployment's own copy
+  // would survive this master.
+  auto outlives = [&] { return brain.fleetReleases->deployedImageOutlivesMaster(sha256, image.size()); };
+  ApplicationDeployment *deployment = brain.deployments.begin()->second;
+  expect(outlives(), "a_brain_that_is_alone_needs_one_copy");
+  brain.nBrains = 3;
+  expect(!outlives() && brain.fleetReleases->holdsImage(sha256, image.size()), "an_image_that_no_other_brain_stored_yet_is_kept");
+  deployment->recoveredFromEarlierMaster = true;
+  expect(outlives(), "one_that_survived_a_master_is_not_kept_twice");
+  deployment->recoveredFromEarlierMaster = false;
+  brain.nBrains = 1;
+  brain.authorityCommitTimeoutMs = 1000;
+  auto admission = std::make_shared<Brain::PendingMothershipSpinArtifact>();
+  admission->phase = Brain::PendingMothershipSpinArtifact::Phase::awaitingCommit;
+  brain.pendingMothershipSpinArtifacts.insert_or_assign(first, admission);
+  expect(!outlives(), "nor_is_one_dropped_during_the_admission");
+  brain.pendingMothershipSpinArtifacts.erase(first);
+  brain.authorityCommitTimeoutMs = 0;
+
+  // What a new master does not know yet is not gone.
+  String detail = {};
+  const uint64_t missing = first + 1;
+  expect(brain.fleetReleases->knowsWhatRuns(app) && brain.fleetReleases->outcome(missing, detail) == ProdigyFleetReleasesHost::Outcome::unknown,
+         "a_master_knows_what_runs");
+  brain.copiesLackedAtPromotion.insert(missing);
+  expect(!brain.fleetReleases->knowsWhatRuns(app) && brain.fleetReleases->knowsWhatRuns(other) &&
+         brain.fleetReleases->outcome(missing, detail) == ProdigyFleetReleasesHost::Outcome::rolling, "but_not_while_it_fetches_a_plan");
+  brain.copiesLackedAtPromotion.clear();
+  brain.copiesLackedAtPromotion.insert(first - 1);
+  expect(brain.fleetReleases->knowsWhatRuns(app), "a_replaced_version_that_nobody_fetches_is_no_gap");
+  brain.copiesLackedAtPromotion.clear();
+  brain.recoveringPersistedNeuronInventory = true;
+  expect(!brain.fleetReleases->knowsWhatRuns(app), "nor_before_its_machines_answered");
+  brain.recoveringPersistedNeuronInventory = false;
+
   // Another master finds it and starts nothing twice.
   fx.start();
   expect(!fx.until([&] { return brain.deployments.size() != 1; }) && fx.row()->state == ProdigyFleetReleaseState::healthy, "a_restarted_brain_starts_nothing_twice");

@@ -218,7 +218,8 @@ impl FrameDecoder
       self.buffer.clear();
    }
 
-   /// Adds bytes, and takes every frame that is now whole. The rest waits for more.
+   /// Adds bytes, and takes every frame that is now whole. The rest waits for more. Each call copies the rest, so read a
+   /// stream in large pieces.
    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<MessageFrame>, WireError>
       ensures {
          (frames : _) → result ≡ Ok frames →

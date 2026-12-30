@@ -171,12 +171,17 @@ impl Dispatch for MeshDispatch
 async fn main() -> io::Result<()>
 {
    let mut reactor = TokioReactor::new();
+   let parameters = ContainerParameters::from_process()?;
+   // A later delta changes the identities that the startup bundle delivered.
    let dispatch = MeshDispatch {
       sink: reactor.sink(),
-      tls_identities: Vec::new(),
+      tls_identities: parameters
+         .credential_bundle
+         .as_ref()
+         .map(|bundle| bundle.tls_identities.clone())
+         .unwrap_or_default(),
    };
-   let mut neuron = reactor.attach_neuron(TokioNeuron::from_process(dispatch)?);
-   let parameters = neuron.parameters().clone();
+   let mut neuron = reactor.attach_neuron(TokioNeuron::new(parameters.clone(), dispatch)?);
    let role = role_from_parameters(&parameters)?;
    let private6 = private6_addr(&parameters)?;
 

@@ -167,6 +167,170 @@ static void peersCount(void)
   expect(routing.sharedDecided && !routing.sharedPrefixes.empty(), "and_then_decides");
 }
 
+// A new master whose predecessor's machine is still away.
+static void recovers(void)
+{
+  Fixture f;
+  f.links.tag = 1;
+  f.links.setRoster(2);
+  f.links.connected[2] = true;
+  f.deploy();
+  BrainView holder = {};
+  holder.uuid = 13;
+  Machine gone = {};
+  gone.uuid = 12;
+  gone.fragment = 12;
+  gone.hardware.inventoryComplete = true;
+  ContainerView lost = {};
+  lost.uuid = 22;
+  lost.machine = &gone;
+  lost.state = ContainerState::healthy;
+  lost.runtimeReady = true;
+  f.machine.neuron.connected = f.machine.neuron.isFixedFile = true;
+  f.machine.neuron.fslot = 1;
+  f.machine.fragment = 11;
+  f.brain.machines.insert(&f.machine);
+  f.brain.machines.insert(&gone);
+  ProdigyFleetClientControl& control = f.brain.fleetClients.control;
+  auto takeover = [&](bool heardFrom) {
+    ++f.brain.masterAuthorityEpoch;
+    f.brain.recoveringPersistedNeuronInventory = true;
+    f.brain.persistedMachineInventoryUploaded.clear();
+    if (heardFrom) f.brain.persistedMachineInventoryUploaded.insert(f.machine.uuid);
+    f.links.sent = 0;
+    f.links.user->fleetPeerUp(2);
+    (void)control.peerReport(2, peerReport(true, true, true), f.nowMs);
+    f.run(1000);
+    ProdigyFleetAnnouncing announcing = {};
+    announcing.sharedPrefixes.push_back(f.shared()->subnet);
+    f.brain.fleetClients.machineAnnounces(f.machine.uuid, std::move(announcing));
+  };
+  const Vector<std::pair<uint8_t, ProdigyFleetClientReport>> peer = {{2, peerReport(true, true, true)}};
+
+  takeover(true);
+  f.run(3000, peer);
+  expect(control.advertises() && control.reason() == ProdigyFleetClientReason::ready && f.links.last.applications.size() == 1 &&
+         f.links.last.ready, "a_master_whose_machines_serve_everything_need_not_wait_for_the_last_one");
+  expect(f.brain.recoveringPersistedNeuronInventory, "while_it_still_recovers");
+
+  // The new master publishes the routes again, to the crashed machine too.
+  f.deployment.containers.insert(&lost);
+  f.container.runtimeReady = false;
+  f.container.wormholeRuntimeFailureSuppressedReady = true;
+  f.container.wormholeRuntimePendingMachines.insert(gone.fragment);
+  takeover(true);
+  f.run(20000, peer);
+  expect(control.advertises() && control.reason() == ProdigyFleetClientReason::ready, "a_route_that_an_absent_machine_owes_does_not_count_against_a_copy");
+  f.container.wormholeRuntimePendingMachines.clear();
+  f.container.wormholeRuntimeFailedMachines.insert(gone.fragment);
+  f.run(20000, peer);
+  expect(control.advertises() && control.reason() == ProdigyFleetClientReason::ready, "nor_once_its_acknowledgement_is_overdue");
+  f.container.wormholeRuntimeFailedMachines.insert(f.machine.fragment);
+  f.run(20000, peer);
+  expect(!control.advertises() && control.reason() == ProdigyFleetClientReason::nothingHealthy, "one_that_a_connected_machine_refuses_does");
+  f.container.wormholeRuntimeFailedMachines.clear();
+  f.container.wormholeRuntimeFailureSuppressedReady = false;
+  f.run(120000, peer);
+  expect(!control.advertises(), "and_a_process_that_is_not_ready_never_counts");
+  f.container.runtimeReady = true;
+  f.run(120000, peer);
+  expect(control.advertises(), "until_it_is_ready");
+  f.deployment.containers.erase(&lost);
+
+  // Only the crashed machine ran it, as far as anybody told.
+  f.deployment.containers.erase(&f.container);
+  f.deployment.containers.insert(&lost);
+  takeover(true);
+  f.run(3000, peer);
+  expect(control.advertises() && !control.decided() && f.links.sent == 0, "a_master_that_does_not_know_leaves_all_as_it_is_and_reports_nothing");
+  f.run(3000, peer);
+  expect(!control.advertises() && control.reason() == ProdigyFleetClientReason::nothingHealthy && f.links.sent > 0,
+         "a_site_where_nothing_answers_does_not_keep_its_clients");
+  takeover(false);
+  f.run(20000, peer);
+  expect(control.advertises() && !control.decided(), "a_connected_machine_has_longer_to_say_what_it_runs");
+  f.run(15000, peer);
+  expect(!control.advertises() && control.reason() == ProdigyFleetClientReason::nothingHealthy, "but_not_for_ever");
+
+  // A machine that said it no longer runs it, and a plan that is still fetched.
+  f.deployment.containers.erase(&lost);
+  f.deployment.containers.insert(&f.container);
+  f.brain.persistedInventoryConfirmedAbsentContainers.insert(f.container.uuid);
+  takeover(true);
+  f.run(10000, peer);
+  expect(!control.advertises() && control.reason() == ProdigyFleetClientReason::nothingHealthy, "a_container_that_its_machine_lacks_does_not_count");
+  f.brain.persistedInventoryConfirmedAbsentContainers.clear();
+  takeover(false);
+  f.run(10000, peer);
+  expect(!control.decided(), "nor_one_whose_machine_said_nothing_yet");
+  // Another Brain has it and is sending it.
+  f.brain.copiesLackedAtPromotion.insert(77);
+  f.brain.copyFetches[77].holders.push_back(holder.uuid);
+  f.brain.brains.insert(&holder);
+  f.brain.copyFetchProgressAtMs = Time::msSinceBoot();
+  takeover(true);
+  f.run(60000, peer);
+  expect(!control.decided() && f.links.sent == 0, "an_incomplete_list_is_no_basis");
+  f.brain.copiesLackedAtPromotion.clear();
+  f.brain.copyFetches.clear();
+  f.run(1000, peer);
+  expect(control.decided() && control.advertises(), "until_it_is_complete");
+  f.brain.brains.erase(&holder);
+  f.brain.copiesLackedAtPromotion.insert(77);
+  takeover(true);
+  f.run(3000, peer);
+  expect(!control.decided(), "a_plan_that_nobody_has_is_given_some_time");
+  f.run(3000, peer);
+  expect(control.decided() && control.advertises(), "but_does_not_hold_up_the_rest");
+  f.brain.copiesLackedAtPromotion.clear();
+
+  // The former master restarts for an update.
+  f.deployment.containers.erase(&f.container);
+  f.deployment.containers.insert(&lost);
+  ProdigyPersistentUpdateSelfMachineRecoveryWitness restarting = {};
+  restarting.machineUUID = gone.uuid;
+  f.brain.updateSelfMachineRecoveryWitnesses.push_back(restarting);
+  takeover(true);
+  f.run(20000, peer);
+  expect(control.advertises() && !control.decided(), "a_machine_that_restarts_for_an_update_is_waited_for");
+  f.brain.updateSelfMachineRecoveryWitnesses.clear();
+  f.run(1000, peer);
+  expect(!control.advertises() && control.reason() == ProdigyFleetClientReason::nothingHealthy, "one_that_crashed_is_not");
+
+  // A second application that is well does not hide the loss of the first.
+  ApplicationDeployment second;
+  second.plan = f.deployment.plan;
+  second.plan.config.applicationID = Fixture::applicationID + 1;
+  second.containers.insert(&f.container);
+  f.brain.deploymentsByApp[Fixture::applicationID + 1] = &second;
+  takeover(true);
+  f.run(3000, peer);
+  expect(control.advertises() && !control.decided(), "a_site_that_lost_one_of_two_applications_waits_for_it");
+  f.run(3000, peer);
+  expect(!control.advertises() && control.reason() == ProdigyFleetClientReason::applicationUnhealthy, "and_then_sends_its_clients_to_where_both_run");
+  f.brain.deploymentsByApp.erase(Fixture::applicationID + 1);
+  second.containers.clear();
+  f.deployment.containers.erase(&lost);
+  f.deployment.containers.insert(&f.container);
+
+  // A master that knew everything collects the inventory again before it
+  // updates itself, which may take longer than any patience here.
+  f.brain.recoveringPersistedNeuronInventory = false;
+  f.run(120000, peer);
+  expect(control.advertises() && control.reason() == ProdigyFleetClientReason::ready, "a_settled_master_serves");
+  f.brain.recollectPersistedNeuronInventory();
+  expect(f.brain.recoveringPersistedNeuronInventory && f.brain.persistedMachineInventoryUploaded.empty(), "it_collects_the_inventory_again");
+  f.run(60000, peer);
+  expect(control.advertises() && control.reason() == ProdigyFleetClientReason::ready, "and_serves_on_meanwhile");
+
+  f.brain.recoveringPersistedNeuronInventory = false;
+  f.deployment.containers.clear();
+  f.brain.machines.erase(&f.machine);
+  f.brain.machines.erase(&gone);
+  f.machine.neuron.connected = false;
+  f.machine.neuron.fslot = -1;
+}
+
 static void records(void)
 {
   Fixture f;
@@ -490,6 +654,7 @@ int main(void)
   joiningServes();
   machinesReport();
   peersCount();
+  recovers();
   records();
   leaving();
   certificates();

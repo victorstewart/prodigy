@@ -5,9 +5,11 @@
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/dns.providers.h>
 #include <prodigy/host.control.network.h>
+#include <prodigy/kernel.version.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/startup.inputs.h>
+#include <prodigy/systemd.unit.renewal.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/persistent.writer.h>
 #include <prodigy/iaas/runtime/runtime.h>
@@ -151,13 +153,9 @@ static bool prodigyEnforceSupportedKernel(String& failure)
     return false;
   }
 
-  errno = 0;
-  char *terminal = nullptr;
-  unsigned long major = std::strtoul(kernel.release, &terminal, 10);
-  if (errno != 0 || terminal == kernel.release || terminal == nullptr ||
-      (terminal[0] != '.' && terminal[0] != '\0') || major < 7)
+  if (prodigyKernelReleaseSupported(kernel.release) == false)
   {
-    failure.snprintf<"Prodigy requires Linux kernel 7.0 or newer; found {}"_ctv>(String(kernel.release));
+    failure.snprintf<"Prodigy requires " PRODIGY_SUPPORTED_KERNELS "; found {}"_ctv>(String(kernel.release));
     return false;
   }
 
@@ -2675,6 +2673,40 @@ public:
 };
 
 #ifndef PRODIGY_RUNTIME_PERSISTENCE_UNIT
+// False when the process was told to end meanwhile.
+static bool awaitPrimaryNetwork(void)
+{
+  const bool alone = effectiveBootstrapConfig.nodeRole == ProdigyBootstrapNodeRole::brain &&
+      effectiveBootstrapConfig.bootstrapPeers.size() <= 1 && persistedBrainSnapshot.topology.machines.size() <= 1;
+  // Blocked since prepareManagedSignalMask, so the wait has to take them.
+  sigset_t ending = {};
+  sigemptyset(&ending);
+  sigaddset(&ending, SIGINT);
+  sigaddset(&ending, SIGTERM);
+  bool announced = false;
+  const ProdigyPrimaryNetworkWait outcome = prodigyAwaitPrimaryNetwork(
+      []() -> ProdigyPrimaryNetworkProbe {
+        String device = {};
+        ProdigyPrimaryNetworkProbe state = {};
+        state.addressed = prodigyResolvePrimaryNetworkDevice(device, &state.routed);
+        return state;
+      },
+      [&]() -> uint32_t {
+        return prodigyPrimaryNetworkWaitSeconds(alone, !havePersistedBrainSnapshot, prodigyHasGlobalIPv6Address());
+      },
+      [&]() -> bool {
+        if (!announced) std::fprintf(stderr, "prodigy startup waits for an IPv4 address and a default route\n");
+        announced = true;
+        const struct timespec second = {.tv_sec = 1, .tv_nsec = 0};
+        return ::sigtimedwait(&ending, nullptr, &second) < 0;
+      });
+  if (announced)
+    std::fprintf(stderr, "prodigy startup network wait ended: %s\n",
+                 outcome == ProdigyPrimaryNetworkWait::ready ? "ready"
+                 : outcome == ProdigyPrimaryNetworkWait::gaveUp ? "no IPv4 address" : "stopped");
+  return outcome != ProdigyPrimaryNetworkWait::stopped;
+}
+
 int main(int argc, char *argv[])
 {
   // Runtime state holds TLS keys and credentials. Make owner-only the default
@@ -2801,6 +2833,8 @@ int main(int argc, char *argv[])
     return EXIT_SUCCESS;
   }
 
+  if (!awaitPrimaryNetwork()) return EXIT_SUCCESS;
+
   if (!initializeAuthorityEnrollment(startupArguments.authorityCommitTimeoutMs, failure))
   {
     std::fprintf(stderr, "failed to initialize Prodigy authority enrollment: %s\n", failure.c_str());
@@ -2832,6 +2866,7 @@ int main(int argc, char *argv[])
   prodigyTraceMachineStage("runtime-prepare-start", persistentLocalBrainState.uuid);
   prodigy.prepare(argc, argv);
   prodigyTraceMachineStage("runtime-prepared", persistentLocalBrainState.uuid);
+  ProdigySystemdUnitRenewal::start();
   prodigy.start();
   return EXIT_SUCCESS;
 }

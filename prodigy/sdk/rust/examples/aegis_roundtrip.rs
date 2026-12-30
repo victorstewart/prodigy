@@ -29,6 +29,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>>
 
    let writer = AegisSession::from_subscription(&pairing);
    let reader = AegisSession::from_subscription(&pairing);
+   // Fixed only to make this example repeatable. A nonce must never be used
+   // twice with one secret: real code calls `encrypt`, which draws a random
+   // one for each frame.
    let nonce = [
       0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e,
       0x8f,

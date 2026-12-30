@@ -1,6 +1,7 @@
 #include <string_view>
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/remote.bootstrap.h>
+#include <prodigy/systemd.unit.renewal.h>
 #include <prodigy/iaas/bare.metal.user.data.h>
 #include <prodigy/brain.reachability.h>
 #include <prodigy/command.capture.h>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <cerrno>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <string>
 #include <vector>
@@ -1385,10 +1387,201 @@ static void testRemoteBootstrapInstallLockGuards(TestSuite& suite)
   }
 }
 
+static void testSystemdUnitNeverGivesUp(TestSuite& suite)
+{
+  String unit = {};
+  renderProdigySystemdUnit("/root/prodigy/prodigy"_ctv, "/root/prodigy/lib"_ctv, "/run/prodigy"_ctv, unit);
+  const std::string text(reinterpret_cast<const char *>(unit.data()), unit.size());
+  const size_t startLimit = text.find("\nStartLimitIntervalSec=0\n"); // systemd reads it in [Unit] only
+  suite.expect(text.starts_with("[Unit]\n") && startLimit < text.find("[Service]"), "systemd_unit_has_no_start_limit");
+}
+
+// As the releases up to 0.4.4 wrote it.
+static constexpr const char *earlierReleaseSystemdUnit = R"unit([Unit]
+Description=Prodigy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=LD_LIBRARY_PATH=/root/prodigy/lib
+Environment=PRODIGY_HOST_INGRESS_EBPF=/root/prodigy/host.ingress.router.ebpf.o
+Environment=PRODIGY_HOST_EGRESS_EBPF=/root/prodigy/host.egress.router.ebpf.o
+ExecStartPre=/bin/sh -lc 'mkdir -p /var/lib/prodigy /containers; fs=$(stat -f -c %%T /containers 2>/dev/null || true); if [ "$fs" != btrfs ]; then if mountpoint -q /containers; then echo '"'"'/containers must be btrfs'"'"' >&2; exit 1; fi; img=/var/lib/prodigy/containers.btrfs.loop; if [ ! -e "$img" ]; then truncate -s 16G "$img" && mkfs.btrfs -f "$img" >/dev/null; fi; mount -o loop,nosuid,nodev "$img" /containers; fi; mkdir -p /containers/store /containers/storage'
+ExecStartPre=/usr/bin/mkdir -p /run/prodigy /var/lib/prodigy /root/prodigy/lib
+ExecStart=/root/prodigy/prodigy
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+)unit";
+
+static void testUpdatedProdigyRenewsItsSystemdUnit(TestSuite& suite)
+{
+  using Renewal = ProdigySystemdUnitRenewal;
+  using Result = Renewal::Result;
+  // One machine: a unit file, an install root and what systemd reports.
+  class Machine {
+  public:
+    std::filesystem::path directory;
+    String unitPath, executable, detail;
+    std::vector<std::string> calls;
+    std::string process = "4242", needReload = "no";
+    bool reloads = true;
+
+    Machine()
+    {
+      std::string pattern = prodigyTestScratchTemplate("prodigy-systemd-unit.XXXXXX");
+      if (::mkdtemp(pattern.data()) != nullptr) directory = std::filesystem::canonical(pattern);
+      std::filesystem::create_directories(directory / "install");
+      std::filesystem::create_directories(directory / "system");
+      unitPath.assign((directory / "system" / "prodigy.service").c_str());
+      executable.assign((directory / "install" / "prodigy").c_str());
+    }
+    ~Machine()
+    {
+      std::error_code error;
+      if (!directory.empty()) std::filesystem::remove_all(directory, error);
+    }
+    std::string here(std::string text) const
+    {
+      const std::string from = "/root/", to = directory.string() + "/";
+      for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) text.replace(at, from.size(), to);
+      const std::string parent = "'/root'", ownParent = "'" + directory.string() + "'";
+      if (const size_t at = text.find(parent); at != std::string::npos) text.replace(at, parent.size(), ownParent);
+      const std::string install = directory.string() + "/prodigy", own = directory.string() + "/install";
+      for (size_t at = text.find(install); at != std::string::npos; at = text.find(install, at + own.size())) text.replace(at, install.size(), own);
+      return text;
+    }
+    void put(const std::string& text)
+    {
+      std::ofstream file(unitPath.c_str(), std::ios::trunc | std::ios::binary);
+      file << text;
+    }
+    std::string text(void) const
+    {
+      std::ifstream file(const_cast<String&>(unitPath).c_str(), std::ios::binary);
+      return {std::istreambuf_iterator<char>(file), {}};
+    }
+    std::string current(void) const
+    {
+      String libraries = {}, unit = {};
+      libraries.assign((directory / "install" / "lib").c_str());
+      renderProdigySystemdUnit(executable, libraries, "/run/prodigy"_ctv, unit);
+      return {reinterpret_cast<const char *>(unit.data()), unit.size()};
+    }
+    Result renew(void)
+    {
+      calls.clear();
+      return Renewal::renew(unitPath, executable, 4242, [&](const String& arguments, String& output) {
+        calls.emplace_back(reinterpret_cast<const char *>(arguments.data()), arguments.size());
+        if (calls.back() == "daemon-reload") return reloads;
+        output.assign(("NeedDaemonReload=" + needReload + "\nMainPID=" + process + "\nFragmentPath=" + unitPath.c_str() + "\n").c_str());
+        return true;
+      }, detail);
+    }
+    bool only(std::initializer_list<const char *> expected) const
+    {
+      return calls.size() == expected.size() + 1 && calls[0].starts_with("show ") && std::equal(expected.begin(), expected.end(), calls.begin() + 1);
+    }
+  };
+
+  {
+    Machine machine;
+    machine.put(machine.here(earlierReleaseSystemdUnit));
+    (void)::chmod(machine.unitPath.c_str(), 0640);
+    struct stat metadata = {};
+    suite.expect(machine.renew() == Result::renewed && machine.text() == machine.current() && machine.only({"daemon-reload"}),
+                 "unit_of_an_earlier_release_is_renewed_and_only_reread");
+    suite.expect(::stat(machine.unitPath.c_str(), &metadata) == 0 && (metadata.st_mode & 07777) == 0640 &&
+                     std::distance(std::filesystem::directory_iterator(machine.directory / "system"), std::filesystem::directory_iterator {}) == 1,
+                 "renewed_unit_keeps_its_mode_and_leaves_no_other_file");
+    suite.expect(machine.renew() == Result::current && machine.only({}), "current_unit_is_left_alone");
+    machine.needReload = "yes";
+    suite.expect(machine.renew() == Result::current && machine.only({"daemon-reload"}), "renewed_unit_that_systemd_did_not_read_is_reread");
+  }
+  {
+    // One line of an operator is enough, in an old text as in the current one.
+    Machine machine;
+    for (std::string text : {machine.here(earlierReleaseSystemdUnit), machine.current()})
+    {
+      text.insert(text.find("Restart=always"), "MemoryMax=8G\n");
+      machine.put(text);
+      machine.needReload = "yes";
+      suite.expect(machine.renew() == Result::kept && machine.text() == text && machine.only({}) && machine.detail.size() > 0,
+                   "unit_that_an_operator_changed_is_kept");
+    }
+    machine.put(machine.here(earlierReleaseSystemdUnit) + "\n");
+    suite.expect(machine.renew() == Result::kept, "unit_with_other_whitespace_is_kept");
+  }
+  {
+    // The program of a development build, and an install root that the unit
+    // before the start limit names in every way.
+    Machine machine;
+    std::string text = machine.current();
+    const auto drop = [&](const std::string& part) {
+      const size_t at = text.find(part);
+      if (at != std::string::npos) text.erase(at, part.size());
+    };
+    drop("StartLimitIntervalSec=0\n");
+    drop(" [ -e /dev/loop-control ] || modprobe loop || true;");
+    if (const size_t at = text.find("/host.ingress.router.ebpf.o"); at != std::string::npos) text.replace(at, 27, "/host.ingress.router.dev.ebpf.o");
+    machine.put(text);
+    suite.expect(text != machine.current() && machine.renew() == Result::renewed && machine.text() == machine.current(), "unit_of_a_development_build_is_renewed");
+  }
+  {
+    Machine machine;
+    const std::string text = machine.here(earlierReleaseSystemdUnit);
+    suite.expect(machine.renew() == Result::notManaged && machine.calls.empty(), "machine_without_a_unit_asks_systemd_nothing");
+    machine.put(text);
+    machine.process = "4243";
+    suite.expect(machine.renew() == Result::notManaged && machine.text() == text && machine.only({}), "unit_of_another_process_is_not_touched");
+    machine.process = "4242";
+    machine.reloads = false;
+    suite.expect(machine.renew() == Result::failed && machine.text() == machine.current(), "failed_reread_is_reported");
+    const std::string target = std::string(machine.unitPath.c_str()) + ".target";
+    std::filesystem::rename(machine.unitPath.c_str(), target);
+    std::filesystem::create_symlink(target, machine.unitPath.c_str());
+    machine.reloads = true;
+    suite.expect(machine.renew() == Result::kept && std::filesystem::is_symlink(machine.unitPath.c_str()), "linked_unit_is_kept");
+  }
+  {
+    String unit = {};
+    Renewal::Installation installation = {};
+    renderProdigySystemdUnit("/srv/apps/prodigy/prodigy"_ctv, "/srv/apps/prodigy/lib"_ctv, "/run/other"_ctv, unit);
+    suite.expect(Renewal::writtenByARelease(Renewal::digest(unit, installation)) && installation.controlSocketDirectory.equals("/run/other"_ctv),
+                 "current_unit_text_is_listed_for_the_next_release");
+  }
+}
+
+// A machine without the loop module still mounts its image, or fails on the
+// mount itself: loading the module never ends the start.
+static void testLoopModuleNeverStopsAStart(TestSuite& suite)
+{
+  String command = {}, output = {}, failure = {};
+  command.assign("set -e; install() { :; }; mkdir() { :; }; stat() { echo ext4; }; mountpoint() { false; }; modprobe() { echo load $1; false; }; mount() { echo $1; }; "_ctv);
+  prodigyAppendRemoteContainerMountCommand(command, false);
+  std::string text(reinterpret_cast<const char *>(command.data()), command.size());
+  const auto use = [&](std::string_view from, std::string_view to) {
+    const size_t at = text.find(from);
+    suite.expect(at != std::string::npos, "container_mount_command_names_its_paths");
+    if (at != std::string::npos) text.replace(at, from.size(), to);
+  };
+  use("img=/var/lib/prodigy/containers.btrfs.loop", "img=/etc/hosts");
+  use("/dev/loop-control", "/nonexistent/loop-control");
+  command.assign(text.c_str());
+  suite.expect(prodigyRunBlockingLocalCommandCaptureStdout(command, output, nullptr, &failure) && output.equals("load loop\n-o\n"_ctv),
+               "missing_loop_module_does_not_stop_the_start");
+}
+
 int main(void)
 {
   TestSuite suite;
   testRemoteBootstrapInstallLockGuards(suite);
+  testSystemdUnitNeverGivesUp(suite);
+  testUpdatedProdigyRenewsItsSystemdUnit(suite);
+  testLoopModuleNeverStopsAStart(suite);
 
   {
     int fd = 41;
@@ -1398,6 +1591,29 @@ int main(void)
         "blocking_ssh_socket_rejects_hostname");
     suite.expect(fd == -1, "blocking_ssh_socket_rejects_hostname_without_fd");
     suite.expect(errno == EINVAL, "blocking_ssh_socket_rejects_hostname_reason");
+    suite.expect(prodigyOpenNumericConnectedSocket("fe80::1%nosuchif0"_ctv, 22, fd) == false && fd == -1, "blocking_ssh_socket_rejects_an_unknown_interface");
+
+    // This machine answers at a link-local address of its own, if it has one.
+    Vector<ProdigyInterfaceAddress> held = {};
+    (void)prodigyCollectInterfaceAddresses(held);
+    const auto own = std::find_if(held.begin(), held.end(), [](const auto& entry) { return prodigyAddressIsLinkLocal6(entry.address); });
+    if (own != held.end())
+    {
+      const int listener = ::socket(AF_INET6, SOCK_STREAM, 0);
+      struct sockaddr_in6 bound = {};
+      socklen_t length = sizeof(bound);
+      bound.sin6_family = AF_INET6;
+      std::memcpy(&bound.sin6_addr, own->address.v6, 16);
+      bound.sin6_scope_id = own->index;
+      const bool listening = ::bind(listener, reinterpret_cast<struct sockaddr *>(&bound), sizeof(bound)) == 0 && ::listen(listener, 1) == 0 &&
+          ::getsockname(listener, reinterpret_cast<struct sockaddr *>(&bound), &length) == 0;
+      String address = {}, scoped = {};
+      (void)ClusterMachine::renderIPAddressLiteral(own->address, address);
+      scoped.snprintf<"{}%{}"_ctv>(address, own->interface);
+      suite.expect(listening && prodigyOpenNumericConnectedSocket(scoped, ntohs(bound.sin6_port), fd), "blocking_ssh_socket_reaches_a_link_local_address");
+      if (fd >= 0) ::close(fd);
+      ::close(listener);
+    }
   }
   String failure;
 

@@ -151,11 +151,19 @@ private:
     if (topic == MothershipTopic::upsertApiCredentialSet || topic == MothershipTopic::upsertTlsVaultFactory) Vault::secureClearString(frame);
   }
 
+  static bool stores(uint64_t deploymentID, const DeploymentPlan& plan, const String& sha256, uint64_t bytes)
+  {
+    return plan.config.containerBlobBytes == bytes && plan.config.containerBlobSHA256.equals(sha256) && ContainerStore::contains(deploymentID);
+  }
+
   // The deployment that stores an image here, or 0.
   uint64_t deploymentWithImage(const String& sha256, uint64_t bytes) const
   {
+    // A follower has plans, and the master made deployments of its own.
     for (const auto& [deploymentID, plan] : brain.deploymentPlans)
-      if (plan.config.containerBlobBytes == bytes && plan.config.containerBlobSHA256.equals(sha256) && ContainerStore::contains(deploymentID)) return deploymentID;
+      if (stores(deploymentID, plan, sha256, bytes)) return deploymentID;
+    for (const auto& [deploymentID, deployment] : brain.deployments)
+      if (deployment != nullptr && stores(deploymentID, deployment->plan, sha256, bytes)) return deploymentID;
     return 0;
   }
 
@@ -428,7 +436,8 @@ public:
       return Outcome::failed;
     }
     auto held = brain.deployments.find(deploymentID);
-    if (held == brain.deployments.end() || held->second == nullptr) return brain.deploymentAdmissionPending(deploymentID) ? Outcome::rolling : Outcome::unknown;
+    if (held == brain.deployments.end() || held->second == nullptr)
+      return brain.deploymentAdmissionPending(deploymentID) || brain.copiesLackedAtPromotion.contains(deploymentID) ? Outcome::rolling : Outcome::unknown;
     if (held->second->state == DeploymentState::failed) return Outcome::failed;
     return brain.servedDeploymentIDs.contains(deploymentID) ? Outcome::healthy : Outcome::rolling;
   }
@@ -443,6 +452,15 @@ public:
         if (deployment->plan.isStateful) found.shardGroups = std::max(found.shardGroups, std::max(deployment->nShardGroups, brain.desiredStatefulShardGroupCount(deploymentID)));
       }
     return found;
+  }
+
+  bool knowsWhatRuns(uint16_t applicationID) override
+  {
+    // A plan that a newer version replaced may stay lacked for the whole term.
+    return !brain.deploymentLifecycleRecoveryPending() &&
+           std::none_of(brain.copiesLackedAtPromotion.begin(), brain.copiesLackedAtPromotion.end(), [&](uint64_t deploymentID) {
+             return ApplicationConfig::extractApplicationID(deploymentID) == applicationID && !brain.lackedVersionSuperseded(deploymentID);
+           });
   }
 
   const ApplicationApiCredentialSet *credentials(uint16_t applicationID) override
@@ -516,6 +534,16 @@ public:
     const uint64_t deploymentID = deploymentWithImage(sha256, bytes);
     if (deploymentID != 0) path = ContainerStore::pathForContainerImage(deploymentID);
     return deploymentID != 0;
+  }
+
+  // This master stores the artifact before any other Brain is sent it.
+  bool deployedImageOutlivesMaster(const String& sha256, uint64_t bytes) override
+  {
+    return std::any_of(brain.deployments.begin(), brain.deployments.end(), [&](const auto& entry) {
+      const auto& [deploymentID, deployment] = entry;
+      return deployment != nullptr && stores(deploymentID, deployment->plan, sha256, bytes) && !brain.deploymentAdmissionPending(deploymentID) &&
+             (deployment->recoveredFromEarlierMaster || brain.deploymentReplicationSuffices(deployment));
+    });
   }
 };
 

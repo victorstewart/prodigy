@@ -63,6 +63,33 @@ membership changes. If a restart would stop guests, treat it as an explicit
 planned cluster outage; preserve Mothership's ownership of Prodigy lifecycle
 actions. Never restart shared networking as an incidental step in adding a host.
 
+## Formats that clusters of a fleet share
+
+The clusters of a fleet run different versions for as long as an update takes,
+and longer when one of them is away. What one cluster stores or sends must
+therefore be readable by the version before it. This covers the roster, the
+release entries with the deployment plan inside them, and every message
+between clusters.
+
+- Change a format in two releases. The first reads the new version and goes on
+  writing the old one. A later one writes it, and only when every cluster runs
+  the first. Reading the old version stays.
+- In the first of the two, replace the check for one exact version with one for
+  every version that this build reads. Keep the version it writes in a constant
+  of its own. Give a field that the old version lacks its old meaning.
+- Pass a stored or received roster or entry on byte for byte. Mothership signed
+  those bytes.
+- A deployment plan has no version of its own. Write a new setting only when a
+  plan uses it, marked by a flag as the fleet section is, so that every other
+  plan keeps its bytes. A plan of a fleet uses it only when every cluster runs
+  a Prodigy that knows it.
+- The messages of the fleet link have no version either, and one that can't be
+  read closes the link. Never change the body of an existing one. Add a new
+  message with a number at the end of its list, which older versions skip, and
+  keep sending the old one until every cluster knows the new one.
+- While the second step is still to come, say so in the comment beside the
+  constant, with the version that every cluster must run before it.
+
 ## Container Artifact Rule
 
 Discombobulator is the only valid way to produce a Prodigy container artifact.
@@ -109,9 +136,8 @@ automated scenario driver; use Mothership's ordinary operations for interactive
 experiments instead of adding an infrastructure shell or direct machine access
 to the harness.
 
-`deploymentMode: "test"` is the official virtual-datacenter cluster type and is
-distinct from the single local Prodigy/Brain development cluster. Test clusters
-must be created through `mothership createCluster`. Mothership must use its
+`deploymentMode: "test"` is the official virtual-datacenter cluster type. Test
+clusters must be created through `mothership createCluster`. Mothership must use its
 production-equivalent distribution, installation, bootstrap, and configuration
 paths to install Prodigy on every fake machine. The test-cluster provider's
 machine execution/filesystem boundary may support those paths, but the harness
@@ -144,11 +170,12 @@ cluster. Keep a source-contract test that rejects forbidden ownership leakage.
 On this Apple machine, all privileged Linux runtime verification must use Apple
 Containers exclusively. Do not use QEMU, TCG, OrbStack, Docker, or a fallback
 virtualization backend. Inventory Apple Containers before launch, stop stale
-duplicates, and keep at most one bounded Prodigy Linux container
-running. Containers are disposable: create one only when Linux-only or
-privileged verification needs it, through `dev-container run`, and destroy it
-when that work finishes, fails, or is interrupted. Only the immutable image, the
-pinned kernel, and the size-capped host caches under
+duplicates, and keep at most two bounded Linux containers running. While two
+run, one of them stays within 6 CPUs and 24 GiB, they share no writable folder,
+and no speed measurement counts. Containers are disposable: create one only when
+Linux-only or privileged verification needs it, through `dev-container run`, and
+destroy it when that work finishes, fails, or is interrupted. Only the immutable
+image, the pinned kernel, and the size-capped host caches under
 `~/Library/Caches/apple-linux-dev/` persist; keep evidence on host mounts under
 `.run/`, never in the container's own filesystem.
 

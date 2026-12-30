@@ -209,12 +209,12 @@ if (NOT CMAKE_SCRIPT_MODE_FILE AND COMMAND _depos_host_runtime AND NOT PRODIGY_V
   _prodigy_require_depos_branch()
 endif()
 
-# Basics pins its own copies of these network/crypto packages. Prodigy's
+# Basics pins its own copies of these packages. Prodigy's
 # DepoFiles are the single source of truth for their versions, so security
 # bumps in depofiles/ also retarget the Basics DEPENDS lines; otherwise depos
 # would resolve the older Basics pin first and reject Prodigy's request.
 set(PRODIGY_DEPOFILES_ROOT "${CMAKE_CURRENT_LIST_DIR}/depofiles")
-set(PRODIGY_BASICS_PRODIGY_PINNED_DEPENDENCIES openssl zlib cares nghttp2 libcurl libssh2)
+set(PRODIGY_BASICS_PRODIGY_PINNED_DEPENDENCIES openssl zlib cares nghttp2 libcurl libssh2 liburing)
 
 set(
   PRODIGY_RELEASE_DEPOFILE_CACHE_DIR

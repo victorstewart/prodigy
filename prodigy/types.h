@@ -4139,6 +4139,120 @@ static inline bool prodigyConfirmMachineGoneResponseValid(const ConfirmMachineGo
          response.success == response.failure.empty();
 }
 
+// One copy of a stateful member's data that no container uses, and why it is
+// still there.
+struct StatefulCopyReport {
+  static constexpr uint32_t textLimit = 512;
+  uint128_t machineUUID = 0;
+  uint128_t containerUUID = 0;
+  // Zero if nothing says what the copy holds.
+  uint64_t deploymentID = 0;
+  uint32_t shardGroup = 0;
+  uint32_t storageMB = 0;
+  int64_t sinceMs = 0;
+  // Its machine lists it now. Otherwise only the Brains' record names it.
+  bool onMachine = false;
+  bool deleting = false;
+  String applicationName;
+  // Why the master doesn't delete it. Empty if it is about to.
+  String reason;
+
+  void stringify(String& string, uint8_t nTabs = 0) const
+  {
+    String container, since;
+    container.assignItoh(containerUUID);
+    const time_t seconds = time_t(sinceMs / 1000);
+    struct tm utc = {};
+    char text[32] = {};
+    if (sinceMs > 0 && gmtime_r(&seconds, &utc) && std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc)) since.assign(text);
+    else since.assign("unknown"_ctv);
+    string.appendTabs(nTabs);
+    if (deploymentID == 0) string.snprintf_add<"statefulCopy container={} application=unknown"_ctv>(container);
+    else
+      string.snprintf_add<"statefulCopy container={} application={} deploymentID={itoa} shardGroup={itoa}"_ctv>(
+          container, applicationName.empty() ? String("unknown"_ctv) : applicationName, deploymentID, shardGroup);
+    string.snprintf_add<" storageMB={itoa} since={} state={}"_ctv>(storageMB, since,
+        deleting ? String("deleting"_ctv) : onMachine ? String("kept"_ctv) : String("notListed"_ctv));
+    if (!deleting && !reason.empty()) string.snprintf_add<" reason=\"{}\""_ctv>(reason);
+    string.append('\n');
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, StatefulCopyReport& copy)
+{
+  serializer.value16b(copy.machineUUID);
+  serializer.value16b(copy.containerUUID);
+  serializer.value8b(copy.deploymentID);
+  serializer.value4b(copy.shardGroup);
+  serializer.value4b(copy.storageMB);
+  serializer.value8b(copy.sinceMs);
+  serializer.value1b(copy.onMachine);
+  serializer.value1b(copy.deleting);
+  serializer.text1b(copy.applicationName, StatefulCopyReport::textLimit);
+  serializer.text1b(copy.reason, StatefulCopyReport::textLimit);
+}
+
+// One topic and one payload. A list may name one machine, and one copy on it;
+// the Brain then also asks that machine again, for the next list. A removal
+// names both. It is done once a later list doesn't have the copy.
+struct StatefulCopies {
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t failureLimit = 1024;
+  static constexpr uint32_t maximumRequestBytes = 96;
+  static constexpr uint32_t maximumCopies = 4096;
+  enum Action : uint8_t { list = 0, remove = 1 };
+  uint32_t version = currentVersion;
+  uint128_t clusterUUID = 0;
+  uint8_t action = list;
+  uint128_t machineUUID = 0;
+  uint128_t containerUUID = 0;
+  // The operator knows that this may be the last copy of its data.
+  bool acceptLastCopy = false;
+  bool success = false;
+  // The named machine answered after the last request about it. Without a
+  // machine it says nothing.
+  bool current = false;
+  String failure;
+  // Copies that the list has no room for.
+  uint32_t omitted = 0;
+  Vector<StatefulCopyReport> copies;
+};
+
+template <typename S>
+static void serialize(S&& serializer, StatefulCopies& payload)
+{
+  serializer.value4b(payload.version);
+  serializer.value16b(payload.clusterUUID);
+  serializer.value1b(payload.action);
+  serializer.value16b(payload.machineUUID);
+  serializer.value16b(payload.containerUUID);
+  serializer.value1b(payload.acceptLastCopy);
+  serializer.value1b(payload.success);
+  serializer.value1b(payload.current);
+  serializer.text1b(payload.failure, StatefulCopies::failureLimit);
+  serializer.value4b(payload.omitted);
+  serializer.container(payload.copies, StatefulCopies::maximumCopies,
+      [](auto& nested, auto& copy) { nested.object(copy); });
+}
+
+static inline bool prodigyStatefulCopiesRequestValid(const StatefulCopies& request)
+{
+  // A list may leave the cluster out: it changes nothing.
+  return request.version == StatefulCopies::currentVersion && (request.clusterUUID || request.action == StatefulCopies::list) && !request.success && !request.current &&
+         request.failure.empty() && request.omitted == 0 && request.copies.empty() &&
+         (request.containerUUID == 0 || request.machineUUID != 0) &&
+         (request.action == StatefulCopies::list ? !request.acceptLastCopy
+                                                 : request.action == StatefulCopies::remove && request.containerUUID != 0);
+}
+
+static inline bool prodigyStatefulCopiesResponseValid(const StatefulCopies& request, const StatefulCopies& response)
+{
+  return response.version == request.version && response.clusterUUID == request.clusterUUID && response.action == request.action &&
+         response.machineUUID == request.machineUUID && response.containerUUID == request.containerUUID &&
+         response.acceptLastCopy == request.acceptLastCopy && response.success == response.failure.empty();
+}
+
 // One topic and one payload: Mothership states how many machines of one managed
 // type the cluster should own, and the master returns the same payload with
 // success or failure once any later master would hold the order. The count is
@@ -5661,6 +5775,8 @@ static constexpr uint64_t ProdigyIssuedOSUpdatesCapability = uint64_t(1) << 48;
 static constexpr uint64_t ProdigyShardGrowthCapability = uint64_t(1) << 49;
 // The peer decodes a v53 authority snapshot, which says how long minted client certificates need a vault's root.
 static constexpr uint64_t ProdigyClientTrustCapability = uint64_t(1) << 50;
+// Reads the stateful data that members left behind (v54).
+static constexpr uint64_t ProdigyStatefulCopiesCapability = uint64_t(1) << 51;
 // The peer decodes the fleet state and a plan that carries a fleet section.
 static constexpr uint64_t ProdigyFleetCapability = uint64_t(1) << 52;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
@@ -8173,6 +8289,8 @@ public:
   String updateStage;
   String stagedBundleSHA256;
   MachineHardwareProfile hardware;
+  // Not on the wire: Mothership asks for these separately.
+  Vector<StatefulCopyReport> statefulCopies;
 
   void stringify(String& string, uint8_t nTabs = 0) const
   {
@@ -8269,6 +8387,7 @@ public:
         approvedBundleSHA256,
         updateStage,
         stagedBundleSHA256);
+    for (const StatefulCopyReport& copy : statefulCopies) copy.stringify(string, nTabs + 1);
     prodigyStringifyMachineHardwareProfile(hardware, string, nTabs + 1);
   }
 
@@ -9225,6 +9344,125 @@ static void serialize(S&& serializer, SwitchboardLocalWormholeSnapshot& snapshot
         nested.value16b(owner.containerUUID);
         nested.text1b(owner.revision, 64);
       });
+}
+
+struct SwitchboardReplayOwner {
+  static constexpr uint8_t wormholes = 1, whiteholes = 2;
+
+  uint32_t containerID = 0;
+  uint8_t routes = 0; // which of its routes the entry is about
+  uint128_t containerUUID = 0;
+};
+
+template <typename S>
+static void serialize(S&& serializer, SwitchboardReplayOwner& owner)
+{
+  serializer.value4b(owner.containerID);
+  serializer.value1b(owner.routes);
+  serializer.value16b(owner.containerUUID);
+}
+
+// The containers that a NeuronTopic::switchboardReplay frame names.
+struct SwitchboardReplayOwners {
+  static constexpr uint32_t maximumOwners = 1u << 20;
+  Vector<SwitchboardReplayOwner> owners;
+};
+
+template <typename S>
+static void serialize(S&& serializer, SwitchboardReplayOwners& list)
+{
+  serializer.container(list.owners, SwitchboardReplayOwners::maximumOwners,
+      [](auto& nested, auto& owner) { nested.object(owner); });
+}
+
+// Stateful storage that outlived its container on one machine. A copy written
+// by an older Neuron has no record: its deployment is then zero.
+struct ProdigyStatefulCopy {
+  static constexpr uint32_t maximumPaths = 64;
+  static constexpr uint32_t maximumPathBytes = 1024;
+  uint128_t containerUUID = 0;
+  uint64_t deploymentID = 0;
+  uint32_t shardGroup = 0;
+  uint32_t storageMB = 0;
+  // When the machine first saw it without a container.
+  int64_t sinceMs = 0;
+  // The Neuron was told to delete it, and has not finished.
+  bool deleting = false;
+  // Its image files, or the one directory of storage without images.
+  Vector<String> paths;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatefulCopy& copy)
+{
+  serializer.value16b(copy.containerUUID);
+  serializer.value8b(copy.deploymentID);
+  serializer.value4b(copy.shardGroup);
+  serializer.value4b(copy.storageMB);
+  serializer.value8b(copy.sinceMs);
+  serializer.value1b(copy.deleting);
+  serializer.container(copy.paths, ProdigyStatefulCopy::maximumPaths, [](auto& nested, String& path) {
+    nested.text1b(path, ProdigyStatefulCopy::maximumPathBytes);
+  });
+}
+
+// The exact copy to delete. The Neuron deletes nothing if one field differs
+// from its own record.
+struct ProdigyStatefulCopyName {
+  uint128_t containerUUID = 0;
+  uint64_t deploymentID = 0;
+  uint32_t shardGroup = 0;
+  bool operator==(const ProdigyStatefulCopyName&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatefulCopyName& name)
+{
+  serializer.value16b(name.containerUUID);
+  serializer.value8b(name.deploymentID);
+  serializer.value4b(name.shardGroup);
+}
+
+struct ProdigyStatefulCopyRequest {
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t maximumRemovals = 1024;
+  uint32_t version = currentVersion;
+  uint128_t machineUUID = 0;
+  Vector<ProdigyStatefulCopyName> remove;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatefulCopyRequest& request)
+{
+  serializer.value4b(request.version);
+  serializer.value16b(request.machineUUID);
+  serializer.container(request.remove, ProdigyStatefulCopyRequest::maximumRemovals,
+      [](auto& nested, auto& name) { nested.object(name); });
+}
+
+struct ProdigyStatefulCopyList {
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t maximumCopies = 4096;
+  uint32_t version = currentVersion;
+  uint128_t machineUUID = 0;
+  // Every container of the machine is known, and the storage of each stateful
+  // one is in one of the two lists. Only then is storage in neither gone.
+  bool complete = false;
+  Vector<ProdigyStatefulCopy> copies;
+  // The containers whose storage may have a user on the machine.
+  Vector<uint128_t> inUse;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatefulCopyList& list)
+{
+  serializer.value4b(list.version);
+  serializer.value16b(list.machineUUID);
+  serializer.value1b(list.complete);
+  serializer.container(list.copies, ProdigyStatefulCopyList::maximumCopies,
+      [](auto& nested, auto& copy) { nested.object(copy); });
+  serializer.container(list.inUse, ProdigyStatefulCopyList::maximumCopies,
+      [](auto& nested, uint128_t& uuid) { nested.value16b(uuid); });
 }
 
 // Whether two wormholes of a container lead to the same port of it.
@@ -12957,6 +13195,67 @@ static inline bool prodigyClientTrustsValid(const Vector<ProdigyClientTrust>& tr
   return trusts.size() <= prodigyClientTrustMaximumRecords;
 }
 
+// Why a copy may hold data that its shard group no longer has.
+enum class ProdigyStatefulCopyDoubt : uint8_t {
+  none = 0,
+  // At some moment no majority of the group was left to have its data.
+  majorityLost = 1,
+  // The group started again with an empty store.
+  startedEmpty = 2
+};
+
+// The data that a stateful member left on its machine when it ended for good.
+// Only with this record may the master let the machine delete it.
+struct ProdigyStatefulCopyRecord {
+  uint128_t containerUUID = 0;
+  uint128_t machineUUID = 0;
+  uint64_t deploymentID = 0;
+  // The version that serves this data now: its own, or one that took over
+  // from it by a rollout, through every version in between.
+  uint64_t servingDeploymentID = 0;
+  uint32_t shardGroup = 0;
+  uint32_t nShardGroups = 0;
+  uint32_t storageMB = 0;
+  int64_t endedAtMs = 0;
+  // It was healthy, or took over the storage of one that was.
+  bool served = true;
+  ProdigyStatefulCopyDoubt doubt = ProdigyStatefulCopyDoubt::none;
+
+  bool operator==(const ProdigyStatefulCopyRecord&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatefulCopyRecord& record)
+{
+  serializer.value16b(record.containerUUID);
+  serializer.value16b(record.machineUUID);
+  serializer.value8b(record.deploymentID);
+  serializer.value8b(record.servingDeploymentID);
+  serializer.value4b(record.shardGroup);
+  serializer.value4b(record.nShardGroups);
+  serializer.value4b(record.storageMB);
+  serializer.value8b(record.endedAtMs);
+  serializer.value1b(record.served);
+  serializer.value1b(record.doubt);
+}
+
+// A copy beyond this has no record, and stays until an operator deletes it.
+constexpr inline uint32_t prodigyStatefulCopyMaximumRecords = 4096;
+
+// In the order of their containers.
+static inline bool prodigyStatefulCopyRecordsValid(const Vector<ProdigyStatefulCopyRecord>& records)
+{
+  uint128_t last = 0;
+  for (const ProdigyStatefulCopyRecord& record : records)
+  {
+    if (record.containerUUID <= last || record.machineUUID == 0 || record.deploymentID == 0 || record.shardGroup >= record.nShardGroups ||
+        (record.servingDeploymentID >> 48) != (record.deploymentID >> 48) || record.endedAtMs <= 0 ||
+        record.doubt > ProdigyStatefulCopyDoubt::startedEmpty) return false;
+    last = record.containerUUID;
+  }
+  return records.size() <= prodigyStatefulCopyMaximumRecords;
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -13045,6 +13344,8 @@ public:
   Vector<ProdigySupersededMember> supersededMembers;
   // Version-53 tail.
   Vector<ProdigyClientTrust> clientTrusts;
+  // Version-54 tail.
+  Vector<ProdigyStatefulCopyRecord> statefulCopies;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -13068,6 +13369,7 @@ public:
         shardGrowths != other.shardGrowths ||
         supersededMembers != other.supersededMembers ||
         clientTrusts != other.clientTrusts ||
+        statefulCopies != other.statefulCopies ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
@@ -14546,7 +14848,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Version 53 appends how long minted client certificates need the root of
   // their vault, written only while any does. It also carries all of the above.
   constexpr uint64_t clientTrustVersion = 53;
-  constexpr uint64_t explicitVersion = clientTrustVersion;
+  // Version 54 appends the stateful data that members left behind, written
+  // only while there is any. It also carries all of the above.
+  constexpr uint64_t statefulCopiesVersion = 54;
+  constexpr uint64_t explicitVersion = statefulCopiesVersion;
   static_assert(explicitVersion == prodigyMasterAuthorityStateReaderVersion, "the upgrade contract must declare the newest layout");
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -14663,16 +14968,18 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (!operatorDevicesValid(state.operatorDevices) || !operatorIssuesValid(state.operatorIssues) ||
         (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid() ||
         !prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers) ||
-        !prodigyClientTrustsValid(state.clientTrusts)) return;
+        !prodigyClientTrustsValid(state.clientTrusts) || !prodigyStatefulCopyRecordsValid(state.statefulCopies)) return;
+    const bool copiesLeft = !state.statefulCopies.empty();
     const bool clientsTrusted = !state.clientTrusts.empty();
     const bool growing = !state.shardGrowths.empty() || !state.supersededMembers.empty();
     const bool hasDevices = !state.operatorDevices.empty();
     const bool osUpdateStopped = state.osUpdateStop.active();
     const bool compacted = state.transportCredentialsCompactedThrough != 0;
-    if (clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen || !state.machineBudgetReceipts.empty())
+    if (copiesLeft || clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = clientsTrusted ? clientTrustVersion
+      version = copiesLeft ? statefulCopiesVersion
+                : clientsTrusted ? clientTrustVersion
                 : growing ? shardGrowthVersion
                 : compacted ? credentialCompactionVersion
                 : osUpdateStopped ? osUpdateStopVersion
@@ -15465,6 +15772,20 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.clientTrusts.clear();
+  if (version >= statefulCopiesVersion)
+  {
+    serializer.container(state.statefulCopies, prodigyStatefulCopyMaximumRecords,
+        [](auto& nested, ProdigyStatefulCopyRecord& record) { nested.object(record); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v54 record exists only to carry one.
+      if (!prodigyStatefulCopyRecordsValid(state.statefulCopies) || (version == statefulCopiesVersion && state.statefulCopies.empty()))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.statefulCopies.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.
@@ -15699,6 +16020,8 @@ static inline DeploymentIdentityStoreKind prodigyDeploymentStoreKind(const Deplo
   return DeploymentIdentityStoreKind::unknown;
 }
 
+// Part of the releases that clusters of different versions send each other: see
+// "Formats that clusters of a fleet share" in AGENTS.md before you add to it.
 template <typename S>
 static void serialize(S&& serializer, DeploymentPlan& plan)
 {

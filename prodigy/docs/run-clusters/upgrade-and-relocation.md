@@ -61,6 +61,12 @@ contract before publication. It repeats the authority/source check after
 asynchronous artifact proof. Legacy `updateProdigy` is rejected as an admission
 bypass; admitted success and failure replies use `updateProdigyAdmitted`.
 
+Update the kernel of every machine before the upgrade. A release refuses to start
+on a kernel it does not support, and a machine that installed it does not return
+to the old release by itself. `planUpgrade` and `updateProdigy` read `uname -r` on
+every member over SSH, and refuse the upgrade when one runs an unsupported kernel
+or does not answer. [Runtime](../runtime.md) lists the supported kernels.
+
 The generated contract also declares the newest cluster state layout that the
 release reads (`masterAuthorityStateVersion`). A cluster refuses a target that
 declares less than its state needs, before it publishes the bundle. Two things
@@ -207,14 +213,22 @@ journals that Mothership wrote under `<test workspace>/upgrade-qualification/`
 while running its own operations:
 
 - `probeTestCluster` sampled the application's public endpoint;
-- `faultTestCluster` injected a fault;
+- `faultTestCluster`, `faultTestClusterMemberStorage` or `armTestWorkerExecFault`
+  injected a fault;
 - `updateProdigy` dispatched the operation, after journaling every machine's
-  provider runtime and the running container set;
+  provider runtime and the running container set under the id of that dispatch.
+  Once the application was probed, it stops before the dispatch if it cannot
+  record them;
 - `upgradeRolloutReport` observed typed rollout receipts and cluster completion.
 
 At sealing, Mothership observes the provider runtimes and container set again
 and checks each machine's runtime BPF and legacy balancer journals under
 its provider-owned `/var/lib/prodigy`.
+
+Each probe, fault and `upgradeRolloutReport` is journaled once before it starts
+and again with its result. An operation whose record cannot be written fails. A
+start without a result means that evidence was lost, for example to a full disk.
+Free the disk and run the case again on a new test cluster.
 
 The harness schedules these operations and never reads or edits the journals.
 
@@ -237,11 +251,16 @@ A case passes only if all of the following hold:
   the master reports them at sealing. Applications never share the host
   network namespace, so every probe is a fresh client connection through the
   Switchboard balancer on the ingress machine.
+- No journal ends in an incomplete record. Every probe started between dispatch
+  and completion, every `upgradeRolloutReport` started since dispatch, and every
+  fault started before completion has a result.
 - No probe failed, except from the injected fault's start until the
   endpoint's first success after the fault ended.
 - A fault case injected exactly one fault of its mode, after the first
   `followerReady` and before the master transfer. A link flap must hit that
-  first follower. A crash must hit the coordinator.
+  first follower. A crash must hit the coordinator. `serial-normal` contains no
+  fault. A fault from before the dispatch counts too if it was still active, or
+  if nothing says when it ended.
 - Every machine's Prodigy process was upgraded in place: same PID, start
   time and namespaces, now running the target executable. Only the crashed
   coordinator may restart, inside its namespaces.

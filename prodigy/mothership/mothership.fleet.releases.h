@@ -45,9 +45,11 @@ private:
 public:
 
   explicit MothershipFleetReleaseRegistry(const String& path = ""_ctv)
-      : db(path.size() > 0 ? path : defaultPath(), TidesDB::Durability::inherit, {MothershipInlineTidesDBStore::text(entriesColumnFamily)})
+      : db(path.size() > 0 ? path : defaultPath(), TidesDB::Durability::inherit, registryColumnFamilies())
   {
   }
+
+  static std::vector<std::string> registryColumnFamilies(void) { return {MothershipInlineTidesDBStore::text(entriesColumnFamily)}; }
 
   bool prepareStore(MothershipInlineTidesDBReport& report, bool forceRewrite, String *failure = nullptr)
   {

@@ -21,6 +21,7 @@ struct Brain final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks, 
   std::unique_ptr<ProdigyFleetReleases> releases;
   std::unique_ptr<ProdigyFleetReleaseKeeper> keeper;
   std::map<std::string, String> deployed; // digest to path
+  bool onlyHere = false; // no other Brain has the deployment's copy
 
   Brain(Brains& owner, uint128_t id, const std::string& path) : cluster(owner), uuid(id), directory(path) {}
 
@@ -53,6 +54,7 @@ struct Brain final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks, 
   void changed(void) override { keeper->changed(); }
   Outcome outcome(uint64_t, String&) override { return Outcome::unknown; }
   Running running(uint16_t) override { return {}; }
+  bool knowsWhatRuns(uint16_t) override { return true; }
   const ApplicationApiCredentialSet *credentials(uint16_t) override { return nullptr; }
   bool holdsImage(const String& sha256, uint64_t bytes) override { return keeper->holdsImage(sha256, bytes); }
   void readImage(const String&, uint64_t, uint64_t, std::function<void(bool, String&&)>) override {}
@@ -72,6 +74,7 @@ struct Brain final : public ProdigyFleetReleasesHost, public ProdigyFleetLinks, 
     path.assign(it->second);
     return true;
   }
+  bool deployedImageOutlivesMaster(const String& sha256, uint64_t) override { return onlyHere == false && deployed.contains(Cluster::text(sha256)); }
 
   // ProdigyFleetLinks: the cluster is alone in the fleet.
   const ProdigyFleetRoster *fleetRoster(void) const override;
@@ -331,7 +334,15 @@ static void images(void)
   needed.push_back(wanted.artifactSHA256);
   brains[2].keepOnlyImages(needed);
   expect(brains[2].keeper->holdsImage(wanted.artifactSHA256, blob.size()), "a_needed_image_stays");
-  for (uint32_t index : {2, 3}) brains[index].deployed[Cluster::text(wanted.artifactSHA256)].assign("elsewhere"_ctv);
+  brains[2].deployed[Cluster::text(wanted.artifactSHA256)].assign("elsewhere"_ctv);
+  brains[2].onlyHere = true;
+  brains[2].keepOnlyImages(needed);
+  brains.run(1);
+  expect(files(brains[2].directory + "/images") == 1 && files(brains[3].directory + "/images") == 1 &&
+             brains[3].keeper->holdsImage(wanted.artifactSHA256, blob.size()),
+         "every_brain_keeps_the_image_until_the_deployment_would_survive_its_master");
+  brains[2].onlyHere = false;
+  brains[3].deployed[Cluster::text(wanted.artifactSHA256)].assign("elsewhere"_ctv);
   brains[2].keepOnlyImages(needed);
   brains.run(1);
   expect(files(brains[2].directory + "/images") == 0 && files(brains[3].directory + "/images") == 0, "an_image_that_a_deployment_stores_is_kept_once");

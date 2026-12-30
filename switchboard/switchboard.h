@@ -661,6 +661,9 @@ private:
   SwitchboardPortalSet portals;
   bytell_hash_subset<uint32_t, switchboard_runtime::Wormhole *> wormholesByContainer;
   bytell_hash_map<uint32_t, String> wormholeRevisionByContainer;
+  // Whose wormholes these are, where the master said so. A container ID
+  // passes to another container once its first one is gone.
+  bytell_hash_map<uint32_t, uint128_t> wormholeOwnerByContainer;
   bytell_hash_subset<uint32_t, switchboard_runtime::Whitehole *> whiteholesByContainer;
   // Free slots, and the definition that last held each slot used so far.
   Vector<uint32_t> portalSlots;
@@ -4764,6 +4767,50 @@ public:
     // Rescan the maps after either outcome. A surviving hook can still hold
     // stale bindings after withdrawal, even if there is nothing to replay.
     if (reconcile) requestRuntimeRoutingReconciliation();
+    if (anyRingFailed()) retryFailedRings();
+  }
+
+  template <typename Callback>
+  void forEachWormholeContainer(Callback&& callback)
+  {
+    for (const auto& [containerID, wormholes] : wormholesByContainer)
+      if (!wormholes.empty()) callback(containerID);
+  }
+
+  bool servesWormholesOf(uint32_t containerID)
+  {
+    return wormholesByContainer.find(containerID) != wormholesByContainer.end();
+  }
+
+  uint128_t wormholeOwner(uint32_t containerID) const
+  {
+    const auto owner = wormholeOwnerByContainer.find(containerID);
+    return owner == wormholeOwnerByContainer.end() ? uint128_t(0) : owner->second;
+  }
+
+  void noteWormholeOwner(uint32_t containerID, uint128_t containerUUID)
+  {
+    if (containerUUID && servesWormholesOf(containerID)) wormholeOwnerByContainer.insert_or_assign(containerID, containerUUID);
+    else wormholeOwnerByContainer.erase(containerID);
+  }
+
+  bool wormholesDraining(uint32_t containerID)
+  {
+    const auto existing = wormholesByContainer.find(containerID);
+    if (existing == wormholesByContainer.end()) return false;
+    for (const auto *wormhole : existing->second)
+      if (wormhole != nullptr && wormhole->draining) return true;
+    return false;
+  }
+
+  // Whether every endpoint of a local container was opened for this process.
+  bool wormholesOfProcess(uint32_t containerID, uint64_t incarnation)
+  {
+    const auto existing = wormholesByContainer.find(containerID);
+    if (incarnation == 0 || existing == wormholesByContainer.end()) return false;
+    for (const auto *wormhole : existing->second)
+      if (wormhole == nullptr || wormhole->localOwner.incarnation != incarnation) return false;
+    return true;
   }
 
   void setRoutableSubnets(const Vector<DistributableExternalSubnet>& desiredSubnets)
@@ -4871,6 +4918,7 @@ public:
       }
     }
     wormholeRevisionByContainer.erase(containerID);
+    wormholeOwnerByContainer.erase(containerID);
     if (auto it = wormholesByContainer.find(containerID); it != wormholesByContainer.end())
     {
       Vector<switchboard_runtime::Wormhole *> closingWormholes;
@@ -5130,12 +5178,20 @@ public:
         return SwitchboardWormholeOperationStatus::rejected;
     }
     bool restarted = false;
-    if (localOwner.containerUUID)
+    if (localOwner.incarnation)
     {
       if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
         for (const auto *endpoint : existing->second)
         {
-          if (!endpoint || !endpoint->localOwner.containerUUID || endpoint->localOwner.sameRuntimeOwner(localOwner)) continue;
+          if (!endpoint || !endpoint->localOwner.incarnation || endpoint->localOwner.sameRuntimeOwner(localOwner)) continue;
+          if (!localOwner.containerUUID || !endpoint->localOwner.containerUUID)
+          {
+            // One of the two has no proven control connection. The process
+            // still tells them apart, and a later one has a higher number.
+            if (endpoint->localOwner.incarnation > localOwner.incarnation) return SwitchboardWormholeOperationStatus::rejected;
+            restarted = restarted || endpoint->localOwner.incarnation < localOwner.incarnation;
+            continue;
+          }
           // A normal restart presents a newer incarnation of the same
           // container. An unrelated or superseded owner cannot replace it.
           if (endpoint->localOwner.containerUUID != localOwner.containerUUID ||
@@ -5147,16 +5203,31 @@ public:
     }
     if (auto applied = wormholeRevisionByContainer.find(containerID);
         !restarted && applied != wormholeRevisionByContainer.end() && applied->second.equals(desiredRevision))
+    {
+      // The endpoints now belong to the control stream that opened them last.
+      // Those opened while the container had no process have carried nothing
+      // yet, so they belong to the first process that presents itself.
+      if (auto existing = wormholesByContainer.find(containerID); localOwner.incarnation && existing != wormholesByContainer.end())
+        for (auto *endpoint : existing->second)
+          if (endpoint && (endpoint->localOwner.sameRuntimeOwner(localOwner) ||
+                           (!endpoint->localOwner.containerUUID && (!endpoint->localOwner.incarnation || endpoint->localOwner.incarnation == localOwner.incarnation))))
+            endpoint->localOwner = localOwner;
       return SwitchboardWormholeOperationStatus::applied;
+    }
     if (!retained && !retainedWorkerWormholeOwners.empty())
       return SwitchboardWormholeOperationStatus::rejected;
     // A v1 refresh cannot revoke a recorded v2 retirement.  Keep the old
     // endpoint objects (and their established-flow target ownership) absent
     // from new-flow rings until the terminal lifecycle owner closes them.
-    if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end())
-      for (const auto *wormhole : existing->second)
-        if (wormhole != nullptr && wormhole->draining)
-          return SwitchboardWormholeOperationStatus::rejected;
+    if (auto existing = wormholesByContainer.find(containerID); existing != wormholesByContainer.end() &&
+        std::any_of(existing->second.begin(), existing->second.end(), [](const auto *wormhole) { return wormhole && wormhole->draining; }))
+    {
+      // The process that served them is gone. If the drain is called off, they
+      // serve the new one, whose connections nothing may cut later.
+      for (auto *endpoint : existing->second)
+        if (restarted && endpoint) endpoint->localOwner = localOwner;
+      return SwitchboardWormholeOperationStatus::rejected;
+    }
 
     // Once the process is replaced, a failed open must never roll the
     // routing projection back to its superseded owner.
