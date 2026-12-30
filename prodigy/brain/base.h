@@ -1185,6 +1185,9 @@ public:
     reason->snprintf_add<"; this Brain runs version {itoa}"_ctv>(ProdigyBinaryVersion);
     return true;
   }
+  // The machine whose containers are being placed elsewhere right now
+  // (ApplicationDeployment::MovesOff).
+  const Machine *movesOffMachine = nullptr;
   // Set when a container's reservation on a machine ended; the heartbeat
   // offers the room to deployments that wait for some.
   bool machineCapacityFreed = false;

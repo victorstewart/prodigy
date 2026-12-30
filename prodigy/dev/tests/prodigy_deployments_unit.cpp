@@ -2575,6 +2575,7 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     deployment.awaitVerticalResizeObservation(previous, observedAtMs);
   }
+  static uint32_t& machineWaits(ApplicationDeployment& deployment) { return deployment.machineWaits; }
 
   static void stepInPlace(ApplicationDeployment& deployment, const ApplicationConfig& next, const bytell_hash_map<Machine *, uint32_t>& perMachine)
   {
@@ -5581,6 +5582,12 @@ static void testContestedTopologyPlacement(TestSuite& suite)
                    deployment.statefulScaleCapacityFits(target, 1, 2) &&
                    deployment.statefulScaleCapacityFits(target, 2, 1) && !select(),
                "relocation_prices_whole_members_across_groups_without_using_pending_supply");
+  ordered[0]->runtimeReady = true;
+  ordered[0]->leavingUntilMs = INT64_MAX;
+  suite.expect(!prodigyMachineReadyForScheduling(ordered[0]) && !deployment.statefulScaleCapacityFits(target, 1, 1) &&
+                   deployment.statefulScaleCapacityFits(target, 1, 2),
+               "relocation_is_priced_while_a_machine_leaves_the_cluster");
+  ordered[0]->leavingUntilMs = 0;
   deployment.requestStatefulShortfall(target);
   suite.expect(brain.scaleRequests == 1 && brain.minimumMachines == 1 && brain.requestedScale.memoryMB == 768 &&
                    !brain.relocationPreparations && deployment.toSchedule.empty(),
@@ -7979,6 +7986,26 @@ static void testStatelessStorageStepDownKeepsTheVolumesCharged(TestSuite& suite)
   deployment.recordHeldStorage(members[1], 512);
   suite.expect(smaller && unchanged(0), "stateless_answer_charges_the_volume_that_the_replica_has");
 
+  // The successor must fit the departing volumes exactly once. The same
+  // volumes already consume its free space when they are on the successor.
+  Machine other;
+  other.uuid = machine.uuid + 1;
+  brain.machines.insert(&other);
+  other.keepsRoomForUUID = machine.uuid;
+  other.storageMB_available = 2 * (512 + config.filesystemMB) - 1;
+  suite.expect(!step(512), "replacement_needs_room_for_both_retained_volumes");
+  ++other.storageMB_available;
+  suite.expect(step(512) && unchanged(0), "replacement_counts_the_worn_machines_retained_volumes_once");
+  other.keepsRoomForUUID = 0;
+  machine.keepsRoomForUUID = other.uuid;
+  suite.expect(step(256), "replacement_can_reduce_the_grant_inside_retained_volumes");
+  machine.storageMB_available = 0;
+  suite.expect(step(512) && unchanged(chargedMB), "replacement_counts_the_successors_retained_volumes_once");
+  machine.keepsRoomForUUID = 0;
+  brain.machines.erase(&other);
+  machine.storageMB_available = chargedMB;
+  suite.expect(step(256) && unchanged(0), "replacement_leaves_the_retained_volumes_charged");
+
   // Others take the rest of the machine.
   machine.storageMB_available = 0;
   suite.expect(!step(640) && config.storageMB == 256, "stateless_storage_step_above_the_volumes_needs_room");
@@ -9959,6 +9986,81 @@ static void testStatefulMoveWithoutAReplacementKeepsTheMember(TestSuite& suite, 
   suite.expect(replacement != nullptr && countQueuedNeuronTopic(*drained, NeuronTopic::killContainer) == 1 &&
                    f.earlier[0]->state == ContainerState::destroying,
                "stateful_move_without_a_replacement_is_tried_again");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A plan that stops a member before its replacement starts. A machine that
+// hosts members of two groups gives up one of them, and the other one only when
+// the first group is whole again.
+static void testDrainMovesOneShardGroupAtATime(TestSuite& suite)
+{
+  GrowthFixture f(suite, StatefulWriterMode::allMasters);
+  ApplicationDeployment& deployment = *f.deployment;
+  deployment.plan.moveConstructively = false;
+  deployment.nShardGroups = 2;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 6;
+  Machine *drained = f.earlier[0]->machine;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    const uint32_t host = index == 0 ? 0 : index + 2;
+    auto *member = new ContainerView();
+    member->uuid = 0x19701300 + index;
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = deployment.plan.config.applicationID;
+    member->machine = &f.machines[host];
+    member->isStateful = true;
+    member->shardGroup = 1;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    member->fragment = uint8_t(30 + index);
+    member->explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, member->applicationID, 1);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(1, member);
+    deployment.countPerMachine[&f.machines[host]] += 1;
+    deployment.countPerRack[&f.racks[host]] += 1;
+    deployment.racksByShardGroup[1].insert(&f.racks[host]);
+    f.brain.containers.insert_or_assign(member->uuid, member);
+    f.machines[host].upsertContainerIndexEntry(member->deploymentID, member);
+  }
+  const auto serving = [&](uint32_t group) {
+    uint32_t count = 0;
+    deployment.containersByShardGroup.forEntries(group, [&](const ContainerView *member) { count += member->state == ContainerState::healthy; });
+    return count;
+  };
+  const auto whole = [&] { return (serving(0) == 3) + (serving(1) == 3); };
+  drained->state = MachineState::updatingOS;
+  // An earlier move can still wait for a machine.
+  ProdigyDeploymentTargetTestAccess::machineWaits(deployment) = 1;
+  deployment.drainMachine(drained, false);
+  bool inTurn = f.ready && whole() == 2 && f.killsQueued() == 0;
+  ProdigyDeploymentTargetTestAccess::machineWaits(deployment) = 0;
+  for (uint32_t moved = 1; moved <= 2; ++moved)
+  {
+    deployment.drainMachine(drained, false);
+    inTurn = inTurn && f.stopping().size() == 1 && whole() == 1 && serving(0) + serving(1) == 5 && f.killsQueued() == moved;
+    // Asked again before the first one has moved.
+    deployment.drainMachine(drained, false);
+    inTurn = inTurn && f.stopping().size() == 1 && whole() == 1 && f.killsQueued() == moved;
+    for (ContainerView *member : f.stopping()) deployment.containerDestroyed(member);
+    deployment.drainMachine(drained, false);
+    inTurn = inTurn && whole() == 1 && f.killsQueued() == moved && drained->indexedContainerCount() == 2 - moved;
+    for (ContainerView *member : std::vector<ContainerView *>(deployment.containers.begin(), deployment.containers.end()))
+      if (member->state == ContainerState::scheduled) f.healthy(member);
+    inTurn = inTurn && whole() == 2;
+  }
+  suite.expect(inTurn, "drain_moves_one_shard_group_at_a_time");
+  suite.expect(drained->indexedContainerCount() == 0 && deployment.containers.size() == 6 && deployment.nHealthyBase == 6 && deployment.toSchedule.empty() &&
+                   deployment.waitingOnContainers.empty(),
+               "drain_moves_every_shard_group");
+  // A machine that is lost has lost them all.
+  Machine *lost = &f.machines[3];
+  const uint32_t hosted = lost->indexedContainerCount();
+  lost->state = MachineState::hardwareFailure;
+  deployment.drainMachine(lost, true);
+  suite.expect(hosted > 0 && lost->indexedContainerCount() == 0, "lost_machine_is_drained_at_once");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -20160,14 +20262,15 @@ static void testVoluntaryDrainWaitsForPromotion(TestSuite& suite)
 // same with a newer version queued, which also ends a move not started yet.
 enum class LostReplacement { cannotStart, machineLost, cannotStartOneOfTwo, machineOfTwoLost, machineLostNewerVersion, machineOfTwoLostNewerVersion };
 // A new master sees two healthy inventory entries without the move link or queued stop.
-static void testRecoveredStatelessDrainSurplus(TestSuite& suite)
+static void testRecoveredStatelessDrainSurplus(TestSuite& suite, bool leased)
 {
   StatelessAutoscaleHarness h(suite, 31'291);
   ApplicationDeployment& deployment = h.deployment;
   Machine *source = h.addMachine(MachineLifetime::owned, 1);
   h.seedHealthy(source, ApplicationLifetime::base);
   h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
-  source->state = MachineState::updatingOS;
+  if (leased) source->leavingUntilMs = Time::msSinceBoot() + 60'000;
+  else source->state = MachineState::updatingOS;
   deployment.state = DeploymentState::none;
   deployment.recoverAfterReboot();
   suite.expect(h.ready && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&
@@ -24320,7 +24423,8 @@ static void testDeploymentAuditFixes(TestSuite& suite)
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::running); });
   expectChildScenario(suite, "moving_replica_that_fails_in_a_rollout",
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::deploying); });
-  expectChildScenario(suite, "recovered_stateless_drain_surplus", testRecoveredStatelessDrainSurplus);
+  expectChildScenario(suite, "recovered_stateless_drain_surplus", [](TestSuite& child) { testRecoveredStatelessDrainSurplus(child, false); });
+  expectChildScenario(suite, "recovered_leased_drain_surplus", [](TestSuite& child) { testRecoveredStatelessDrainSurplus(child, true); });
   expectChildScenario(suite, "recovered_stateful_drain_surplus", testRecoveredStatefulDrainSurplus);
   for (LostReplacement loss : {LostReplacement::cannotStart, LostReplacement::machineLost, LostReplacement::cannotStartOneOfTwo,
                                LostReplacement::machineOfTwoLost, LostReplacement::machineLostNewerVersion, LostReplacement::machineOfTwoLostNewerVersion})
@@ -24333,6 +24437,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
                         [=](TestSuite& local) { testMoveFollowsAReplacementThatMoves(local, event); });
   expectChildScenario(suite, "failed_replacement_is_gone_before_the_newer_version", testFailedReplacementIsGoneBeforeTheNewerVersionStarts);
   expectChildScenario(suite, "compaction_move_with_a_newer_version", testCompactionMoveWithANewerVersionStillMakesRoom);
+  expectChildScenario(suite, "drain_moves_one_shard_group_at_a_time", testDrainMovesOneShardGroupAtATime);
   for (StatefulMoveLoss loss : {StatefulMoveLoss::cannotStart, StatefulMoveLoss::cannotStartNeuronRestarts, StatefulMoveLoss::cannotStartHostLost,
                                 StatefulMoveLoss::machineLost})
     expectChildScenario(suite, "stateful_move_without_a_replacement_keeps_the_member",

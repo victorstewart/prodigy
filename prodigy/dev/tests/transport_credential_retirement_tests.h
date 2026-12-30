@@ -433,12 +433,14 @@ public:
   {
     const auto *operation = brain.findPendingAddMachinesOperation(operationID);
     if (operation == nullptr) return false;
-    Vector<String> confirmed = {};
+    // The machines that were removed since are not left running.
+    Vector<String> every = {}, bought = {};
     for (const auto& machine : operation->plannedTopology.machines)
-      if (!brain.clusterTopologyContainsMachineIdentity(brain.authoritativeTopology, machine))
-        confirmed.push_back(machine.cloud.cloudID);
+      if (!brain.clusterTopologyContainsMachineIdentity(brain.authoritativeTopology, machine)) every.push_back(machine.cloud.cloudID);
+    for (const auto& machine : operation->machinesToBootstrap) bought.push_back(machine.cloud.cloudID);
     String failure = {};
-    if (!brain.applyAddMachinesAbandon(*operation, confirmed, failure, nullptr)) return false;
+    if (every.size() > bought.size() && brain.applyAddMachinesAbandon(*operation, every, failure, nullptr)) return false;
+    if (!brain.applyAddMachinesAbandon(*operation, bought, failure, nullptr)) return false;
     commit();
     acknowledge();
     return true;
