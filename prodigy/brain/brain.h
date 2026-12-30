@@ -42048,9 +42048,10 @@ public:
     const MothershipManagementEndpointConfig& config = masterAuthorityRuntimeState.mothershipManagementEndpoint;
     if (!config.configured())
     {
-      // Withdrawal: no machine may keep the retired address.
+      // Keep the immediate named withdrawal. A Neuron that was away can
+      // still remove its remembered address when it receives an empty replay.
       delivery.address = managementEndpointView.retiredAddress;
-      return managementEndpointView.removalPending;
+      return managementEndpointView.removalPending || acceptsSwitchboardReplay(machine);
     }
     delivery.address = config.address;
     if (machine->uuid == selfBrainUUID()) delivery.port = config.port;

@@ -2967,6 +2967,30 @@ static void runManagementEndpointLifecycleFixtures(TestSuite& suite)
     brain.machinesByUUID.erase(sibling.uuid);
   }
 
+  // The removal went out while this machine was away, and the master of then
+  // may be gone too. A Neuron that returns is told that there is no endpoint.
+  {
+    TestBrain brain = {};
+    brain.weAreMaster = true;
+    Machine returned = {};
+    returned.uuid = uint128_t(0x79);
+    returned.neuron.ioGeneration = 3;
+    returned.neuron.reportedBinaryVersionIOGeneration = 3;
+    returned.neuron.reportedBinaryVersion = ProdigySwitchboardReplayMinimumVersion;
+    SwitchboardManagementEndpointDelivery delivery = {};
+    delivery.port = 8443;
+    suite.expect(brain.managementEndpointDeliveryFor(&returned, delivery) && !delivery.configured() && delivery.port == 0 &&
+                     delivery.address == SwitchboardManagementEndpointDelivery{}.address,
+                 "management_endpoint_absence_is_told_to_a_returning_neuron");
+    returned.neuron.reportedBinaryVersion = ProdigySwitchboardReplayMinimumVersion - 1;
+    suite.expect(!brain.managementEndpointDeliveryFor(&returned, delivery),
+                 "management_endpoint_absence_is_not_sent_to_an_older_neuron");
+    returned.neuron.reportedBinaryVersion = ProdigySwitchboardReplayMinimumVersion;
+    returned.neuron.ioGeneration = 4;
+    suite.expect(!brain.managementEndpointDeliveryFor(&returned, delivery),
+                 "management_endpoint_absence_waits_for_the_version_of_this_connection");
+  }
+
   // A failed start retries with bounded exponential backoff, not on every
   // heartbeat: 1s, 2s, 4s ... capped at 60s; a config change or a success
   // resets it.
