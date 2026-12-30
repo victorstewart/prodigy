@@ -4,6 +4,8 @@
 #include <cstring>
 #include <string_view>
 #include <sys/utsname.h>
+#include <system_error>
+#include <prodigy/cluster.bootstrap.h>
 #include <prodigy/kernel.version.h>
 #include <prodigy/mothership/mothership.cluster.remove.h>
 #include <prodigy/mothership/mothership.ssh.h>
@@ -58,8 +60,9 @@ static inline bool mothershipRequireSupportedUpgradeKernels(const MothershipProd
   ClusterMachine probe = {};
   prodigyAssignClusterMachineAddressesFromPeerCandidates(probe.addresses, localCandidates);
 
-  for (const ClusterMachine& member : topology.machines)
-  {
+  const auto& members = topology.machines;
+  auto check = [&](uint32_t index, String& error) {
+    const ClusterMachine& member = members[index];
     String name = {}, release = {};
     name.assignItoh(member.uuid);
     if (!darwin && !localCandidates.empty() && member.sameIdentityAs(probe))
@@ -79,11 +82,31 @@ static inline bool mothershipRequireSupportedUpgradeKernels(const MothershipProd
       mothershipCloseSSHSession(session, fd);
       if (!read)
       {
-        failure.snprintf<"cannot read the kernel version of machine {} at {}: {}"_ctv>(name, machine.ssh.address, sshFailure);
+        error.snprintf<"cannot read the kernel version of machine {} at {}: {}"_ctv>(name, machine.ssh.address, sshFailure);
         return false;
       }
     }
-    if (!mothershipUpgradeKernelSupported(name, std::string_view(reinterpret_cast<const char *>(release.data()), release.size()), failure)) return false;
+    return mothershipUpgradeKernelSupported(name, std::string_view(reinterpret_cast<const char *>(release.data()), release.size()), error);
+  };
+
+  // Bound simultaneous SSH sessions. The bootstrap helper joins each batch
+  // and returns its first failure in topology order. Reads need no rollback.
+  constexpr uint32_t batchSize = 4;
+  Vector<uint32_t> batch = {};
+  for (uint32_t i = 0; i < members.size(); ++i)
+  {
+    batch.push_back(i);
+    if (batch.size() < batchSize && i + 1 < members.size()) continue;
+    try
+    {
+      if (!prodigyBootstrapItemsConcurrently<uint32_t>(batch, check, [](uint32_t) {}, nullptr, failure)) return false;
+    }
+    catch (const std::system_error&)
+    {
+      failure.assign("could not start a kernel check worker"_ctv);
+      return false;
+    }
+    batch.clear();
   }
   return true;
 }

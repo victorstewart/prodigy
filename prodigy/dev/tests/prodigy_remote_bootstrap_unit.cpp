@@ -619,6 +619,20 @@ static void testUpgradeKernels(TestSuite& suite, const ScopedSSHD& fixture)
   checkAnswer("", false, "malformed", "upgrade_refuses_empty_kernel");
   checkAnswer("7.1.3\nextra\n", false, "malformed", "upgrade_refuses_second_kernel_line");
 
+  // The second member rejects admission. Finish the four probes already
+  // started but never contact the fifth member in the next batch.
+  for (unsigned i = 0; i < 3; ++i)
+  {
+    ClusterMachine extra = live.machines[0];
+    extra.uuid = 0xc0 + i;
+    live.machines.push_back(extra);
+  }
+  String batchLog = {};
+  suite.expect(writeFileWithMode(firstLog, {}, 0600) && writeFileWithMode(answer, "7.2.13\n"_ctv, 0600) &&
+                   !check(&cluster) && stringContains(failure, machine.c_str()) && stringContains(failure, "7.2.13") &&
+                   readFile(firstLog, batchLog) && batchLog.equals("uname -r\nuname -r\nuname -r\n"_ctv),
+               "upgrade_finishes_only_the_rejected_batch");
+
   live.machines.clear();
   suite.expect(!check(&cluster) && stringContains(failure, "no machines"), "upgrade_refuses_empty_topology");
   live.machines.push_back(member);
