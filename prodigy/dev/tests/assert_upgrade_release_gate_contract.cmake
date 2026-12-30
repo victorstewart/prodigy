@@ -157,3 +157,22 @@ require_text("${MOTHERSHIP_TEXT}"
 require_text("${MOTHERSHIP_TEXT}"
    "!requireSerialUpgradeQualification(argv[0], bundlePath, approvedBundle, admission.sourceBundleSHA256,\n                                           admission.sourceContractSHA256, admission.sourceReleaseID, failure))"
    "exact updateProdigy gate call")
+
+# SSH logs cannot observe the separate admitted-update socket. Keep both
+# callers fail-closed and check the exit precedes construction of the frame.
+require_text("${MOTHERSHIP_TEXT}" [[if (failure.empty()) (void)requireSupportedUpgradeKernels(hasUpgradeCluster ? &upgradeCluster : nullptr, failure);
+    MothershipUpgradePlan plan = mothershipPlanUpgrade(targetBundle.contract, input);
+    if (!failure.empty())
+    {
+      plan.eligible = false;
+      plan.path = MothershipUpgradePath::reject;]] "planUpgrade kernel rejection")
+string(FIND "${MOTHERSHIP_TEXT}" "void runUpdateProdigy(" UPDATE_START)
+string(FIND "${MOTHERSHIP_TEXT}" [[if (!requireSupportedUpgradeKernels(hasUpgradeCluster ? &upgradeCluster : nullptr, failure))
+    {
+      basics_log("updateProdigy rejected by upgrade admission: %s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }]] KERNEL_REJECTION)
+string(FIND "${MOTHERSHIP_TEXT}" "Message::construct(socket.wBuffer, MothershipTopic::updateProdigyAdmitted," UPDATE_FRAME)
+if (UPDATE_START EQUAL -1 OR NOT KERNEL_REJECTION GREATER UPDATE_START OR NOT UPDATE_FRAME GREATER KERNEL_REJECTION)
+   message(FATAL_ERROR "upgrade release gate contract: updateProdigy must reject unsupported kernels before dispatch")
+endif()

@@ -664,7 +664,10 @@ static void testUpgradeKernels(TestSuite& suite, const ScopedSSHD& fixture)
   suite.expect(check(&cluster) && check(nullptr) && failure.empty(), "upgrade_skips_unknown_guest_kernel_on_mac");
   cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
   live.machines[0].ssh.port = first.port;
-  suite.expect(check(&cluster) && failure.empty(), "upgrade_mac_checks_registered_member_by_ssh");
+  String remoteLog = {};
+  suite.expect(writeFileWithMode(firstLog, {}, 0600) && check(&cluster) && failure.empty() &&
+                   readFile(firstLog, remoteLog) && remoteLog.equals("uname -r\n"_ctv),
+               "upgrade_mac_checks_registered_member_by_ssh");
 }
 
 static void appendRootedPath(const String& root, const String& absolutePath, String& rootedPath)
