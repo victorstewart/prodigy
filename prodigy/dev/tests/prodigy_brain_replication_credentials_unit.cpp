@@ -16510,6 +16510,23 @@ static void testLateHardRebootCompletionRespectsAuthenticatedFormerMasterRegistr
     destroy(successor, formerMaster, formerMasterPeer);
   }
 
+  for (MachineState verdict : {MachineState::decommissioning, MachineState::hardwareFailure, MachineState::healthy})
+  {
+    TestBrain successor = {};
+    Machine formerMaster = {};
+    BrainView formerMasterPeer = {};
+    configure(successor, formerMaster, formerMasterPeer);
+
+    // A new boot does not take back the decision to give a machine up.
+    formerMaster.state = verdict;
+    formerMaster.runtimeReady = true;
+    registerFreshFormerMaster(successor, formerMaster, formerMasterPeer);
+    const MachineState expected = verdict == MachineState::healthy ? MachineState::neuronRebooting : verdict;
+    suite.expect(formerMasterPeer.boottimens == 200 && formerMaster.state == expected && !formerMaster.runtimeReady,
+                 "former_master_changed_boot_keeps_a_terminal_verdict");
+    destroy(successor, formerMaster, formerMasterPeer);
+  }
+
   {
     TestBrain successor = {};
     Machine formerMaster = {};

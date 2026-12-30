@@ -60674,7 +60674,10 @@ public:
               // The old control socket and inventory belong to the previous
               // process. Preserve the reconnect state even if they still look
               // healthy until their close completion is delivered.
-              bv->machine->state = MachineState::neuronRebooting;
+              // A machine on its way out keeps its verdict: its new boot is
+              // no reason to serve again.
+              if (bv->machine->state != MachineState::decommissioning && bv->machine->state != MachineState::hardwareFailure)
+                bv->machine->state = MachineState::neuronRebooting;
               bv->machine->runtimeReady = false;
               discardPersistedMachineStateUploadInventory(bv->machine);
               bv->machine->stateUploadRequestPending = false;
