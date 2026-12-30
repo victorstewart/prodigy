@@ -1039,6 +1039,9 @@ static void testContainerRestartWaitsForControlRetirement(TestSuite& suite)
   container.setUnixPairHalf(sockets[0]);
   Ring::installFDIntoFixedFileSlot(&container);
   container.rBuffer.reserve(64);
+  const auto *recvStorage = container.rBuffer.pTail();
+  const auto recvCapacity = container.rBuffer.remainingCapacity();
+  suite.expect(recvStorage != nullptr && recvCapacity >= 64, "container_restart_retirement_reserves_recv_storage");
   container.wBuffer.append("pending", 7);
   Ring::queueRecv(&container);
   Ring::queueSend(&container);
@@ -1047,7 +1050,8 @@ static void testContainerRestartWaitsForControlRetirement(TestSuite& suite)
   suite.expect(container.restartAfterClose, "container_restart_retirement_records_deferred_restart");
   suite.expect(Ring::socketIsClosing(&container), "container_restart_retirement_queues_identity_close");
   suite.expect(container.wBuffer.outstandingBytes() == 7, "container_restart_retirement_preserves_send_storage_until_cqe");
-  suite.expect(container.rBuffer.remainingCapacity() == 64, "container_restart_retirement_preserves_recv_storage_until_cqe");
+  suite.expect(container.rBuffer.pTail() == recvStorage && container.rBuffer.remainingCapacity() == recvCapacity,
+               "container_restart_retirement_preserves_recv_storage_until_cqe");
 
   ::close(sockets[1]);
 }
