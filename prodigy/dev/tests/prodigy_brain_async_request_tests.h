@@ -274,9 +274,9 @@ static void testApplicationIDReservationReceipts(TestSuite& suite, StreamingTest
 {
   while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
   brain.holdRuntimePersistence = false;
-  auto reserve = [&](uint16_t id, bool createIfMissing = true) {
+  auto reserve = [&](uint16_t id, bool createIfMissing = true, const String& name = "ReceiptApp"_ctv) {
     ApplicationIDReserveRequest request = {};
-    request.applicationName.assign("ReceiptApp"_ctv);
+    request.applicationName.assign(name);
     request.requestedApplicationID = id;
     request.createIfMissing = createIfMissing;
     String serialized, frame;
@@ -339,8 +339,12 @@ static void testApplicationIDReservationReceipts(TestSuite& suite, StreamingTest
                    brain.pendingApplicationIDReplies.empty(),
                "application_id_reply_fails_when_a_receipt_stays_out");
   reserve(id, false);
-  suite.expect(answer(response) && response.success && response.applicationID == id && brain.pendingApplicationIDReplies.empty(),
-               "application_id_lookup_waits_for_no_receipt");
+  if (!suite.require(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
+                     "application_id_lookup_cannot_confirm_a_timed_out_reservation")) return;
+  brain.pendingApplicationIDReplies[0].deadlineMs = 1;
+  brain.flushCommittedAuthorityReplies();
+  suite.expect(answer(response) && !response.success && response.applicationID == 0 && !response.failure.empty(),
+               "application_id_lookup_reports_missing_receipts");
   reserve(id);
   suite.expect(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
                "repeated_application_id_request_waits_for_the_same_receipts");
@@ -360,4 +364,13 @@ static void testApplicationIDReservationReceipts(TestSuite& suite, StreamingTest
   acknowledge(peers[1]);
   suite.expect(answer(response) && response.success && !response.created && response.applicationID == id,
                "application_id_retry_returns_after_current_receipts");
+
+  reserve(id + 1, true, "CreatedApp"_ctv);
+  suite.expect(!answer(response), "new_application_id_waits_for_receipts");
+  acknowledge(peers[0]);
+  suite.expect(!answer(response), "new_application_id_waits_for_last_receipt");
+  acknowledge(peers[1]);
+  suite.expect(answer(response) && response.success && response.created && response.applicationID == id + 1 &&
+                   brain.pendingApplicationIDReplies.empty(),
+               "new_application_id_is_confirmed_after_receipts");
 }

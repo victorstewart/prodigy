@@ -69301,9 +69301,9 @@ public:
               {
                 response.success = true;
                 response.created = false;
-                // A repeated request may not confirm sooner than the first,
-                // whose master may be gone. A lookup reserves nothing.
-                if (request.createIfMissing && nBrains > 1)
+                // A lookup must not confirm a reservation that just timed out.
+                // With bounded authority, the committed frontier owns lookups.
+                if (!authorityCommitTimeoutMs && nBrains > 1)
                 {
                   awaitApplicationIDReceipts(mothership, mothership->connectionIncarnation, std::move(response));
                   break;
