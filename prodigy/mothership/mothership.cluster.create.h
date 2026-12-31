@@ -1437,14 +1437,6 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     failure->clear();
   }
 
-  if (cluster.internalTransportProfile == MothershipInternalTransportProfile::aegisX25519V1 &&
-      cluster.deploymentMode == MothershipClusterDeploymentMode::local &&
-      !mothershipClusterIncludesLocalMachine(cluster))
-  {
-    if (failure) failure->assign("a local cluster cannot use internalTransportProfile aegis-x25519-v1; leave it out"_ctv);
-    return false;
-  }
-
   BrainConfig config = {};
   if (mothershipBuildClusterBrainConfig(cluster, credential, config, failure, dnsCredential) == false)
   {
@@ -1650,8 +1642,7 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     if (cluster.internalTransportProfile == MothershipInternalTransportProfile::aegisX25519V1 &&
         cluster.deploymentMode != MothershipClusterDeploymentMode::test)
     {
-      if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
-          mothershipBuildRemoteSeedInitialTransportCredentialProjection(
+      if (mothershipBuildRemoteSeedInitialTransportCredentialProjection(
               cluster.clusterUUID, seedPlan.seedMachine, seedTopology, initialTransportProjection, &localFailure) == false)
       {
         return failWithCleanup(localFailure.empty() ? "remote AEGIS bootstrap projection unavailable"_ctv : localFailure);
