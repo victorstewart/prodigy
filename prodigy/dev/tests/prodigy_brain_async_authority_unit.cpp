@@ -567,6 +567,9 @@ static int runMasterAuthorityReplicationLoad()
   uint64_t pendingNonce = 0;
   uint32_t replicated = 0;
   bool wireValid = true, authorityMutationPending = false, inOrder = true;
+  // This peer never sends a receipt. Every revision must therefore be
+  // preceded by the complete set of unacknowledged application IDs.
+  auto outstandingIDs = brain.reservedApplicationNamesByID;
   uint64_t lastGeneration = 0;
   auto heartbeatStarted = Clock::now();
   auto replicationStarted = heartbeatStarted;
@@ -584,8 +587,26 @@ static int runMasterAuthorityReplicationLoad()
         if (valid) { heartbeatUs.push_back(micros(now - heartbeatStarted)); pendingNonce = 0; }
         return;
       }
+      if (BrainTopic(message->topic) == BrainTopic::replicateApplicationIDReservation)
+      {
+        if (!ProdigyIngressValidation::validateBrainPayload(message->topic, args, message->terminal()))
+        {
+          wireValid = false;
+          return;
+        }
+        uint16_t id = 0;
+        String name;
+        Message::extractArg<ArgumentNature::fixed>(args, id);
+        Message::extractToStringView(args, name);
+        const auto found = outstandingIDs.find(id);
+        wireValid &= found != outstandingIDs.end() && found->second.equals(name);
+        outstandingIDs.erase(id);
+        return;
+      }
       if (BrainTopic(message->topic) == BrainTopic::replicateMasterAuthorityState)
       {
+        wireValid &= outstandingIDs.empty();
+        outstandingIDs = brain.reservedApplicationNamesByID;
         String serialized;
         Message::extractToStringView(args, serialized);
         ProdigyMasterAuthorityStateTransition transition = {};
