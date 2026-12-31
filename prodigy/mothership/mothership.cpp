@@ -71,7 +71,7 @@
 #include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
-#include <prodigy/kernel.version.h>
+#include <prodigy/mothership/mothership.upgrade.kernel.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
 #include <prodigy/mothership/mothership.test.internet.h>
 #include <prodigy/mothership/mothership.test.machine.remove.h>
@@ -2387,60 +2387,6 @@ static void renderMothershipClusterMachineIdentity(const MothershipProdigyCluste
   }
 
   label.assign("unknown-machine"_ctv);
-}
-
-static void mothershipHydrateTopologyRemoteCandidateSSH(const MothershipProdigyCluster& cluster, MothershipProdigyClusterMachine& candidate)
-{
-  if (candidate.ssh.address.size() == 0)
-  {
-    // Managed remote topology machines often do not carry an explicit SSH
-    // address; prefer public reachability for Mothership-originated control.
-    if (const ClusterMachineAddress *publicAddress = prodigyFirstClusterMachineAddress(candidate.addresses.publicAddresses); publicAddress != nullptr)
-    {
-      candidate.ssh.address = publicAddress->address;
-    }
-    else if (const ClusterMachineAddress *privateAddress = prodigyFirstClusterMachineAddress(candidate.addresses.privateAddresses); privateAddress != nullptr)
-    {
-      candidate.ssh.address = privateAddress->address;
-    }
-  }
-
-  if (candidate.ssh.port == 0)
-  {
-    candidate.ssh.port = 22;
-  }
-
-  if (candidate.ssh.user.size() == 0)
-  {
-    if (cluster.bootstrapSshUser.size() > 0)
-    {
-      candidate.ssh.user = cluster.bootstrapSshUser;
-    }
-    else
-    {
-      candidate.ssh.user.assign(defaultMothershipClusterSSHUser());
-    }
-  }
-
-  if (candidate.ssh.privateKeyPath.size() == 0)
-  {
-    candidate.ssh.privateKeyPath = cluster.bootstrapSshPrivateKeyPath;
-  }
-
-  if (candidate.ssh.hostPublicKeyOpenSSH.size() == 0)
-  {
-    candidate.ssh.hostPublicKeyOpenSSH = cluster.bootstrapSshHostKeyPackage.publicKeyOpenSSH;
-  }
-}
-
-static bool mothershipUpgradeKernelSupported(const String& machine, std::string_view release, String& failure)
-{
-  while (!release.empty() && (release.back() == '\n' || release.back() == '\r')) release.remove_suffix(1);
-  if (prodigyKernelReleaseSupported(release)) return true;
-  String found = {};
-  found.assign(release.data(), release.size());
-  failure.snprintf<"machine {} runs kernel {}, but this Prodigy requires " PRODIGY_SUPPORTED_KERNELS "; update its kernel first"_ctv>(machine, found);
-  return false;
 }
 
 static void printManagedCluster(const MothershipProdigyCluster& cluster)
@@ -12660,54 +12606,13 @@ private:
       failure.assign("failed to read this machine's Linux kernel version"_ctv);
       return false;
     }
-    // The machines of a test cluster, and a local one that no registry names,
-    // run on this machine's kernel.
-    if (cluster == nullptr || cluster->deploymentMode == MothershipClusterDeploymentMode::test)
-    {
-      return mothershipUpgradeKernelSupported("this machine"_ctv, local.release, failure);
-    }
-
-    ClusterTopology topology = {};
-    if (!readLiveClusterTopology(*cluster, topology, failure)) return false;
-    if (topology.machines.empty())
-    {
-      failure.assign("cluster returned no machines to check for a supported kernel"_ctv);
-      return false;
-    }
-
-    Vector<ClusterMachinePeerAddress> localCandidates = {};
-    prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, localCandidates);
-    ClusterMachine probe = {};
-    prodigyAssignClusterMachineAddressesFromPeerCandidates(probe.addresses, localCandidates);
-
-    for (const ClusterMachine& member : topology.machines)
-    {
-      String name = {}, release = {};
-      name.assignItoh(member.uuid);
-      if (!localCandidates.empty() && member.sameIdentityAs(probe))
-      {
-        release.assign(local.release);
-      }
-      else
-      {
-        MothershipProdigyClusterMachine machine = {};
-        mothershipPopulateRemoveMachineFromTopology(member, machine);
-        mothershipHydrateTopologyRemoteCandidateSSH(*cluster, machine);
-        LIBSSH2_SESSION *session = nullptr;
-        int fd = -1;
-        String sshFailure = {};
-        const bool read = mothershipConnectSSHSession(machine, session, fd, &sshFailure, &cluster->bootstrapSshKeyPackage, &cluster->bootstrapSshPrivateKeyPath) &&
-                          mothershipRunSSHCommandCaptureOutput(session, fd, "uname -r"_ctv, release, &sshFailure);
-        mothershipCloseSSHSession(session, fd);
-        if (!read)
-        {
-          failure.snprintf<"cannot read the kernel version of machine {} at {}: {}"_ctv>(name, machine.ssh.address, sshFailure);
-          return false;
-        }
-      }
-      if (!mothershipUpgradeKernelSupported(name, std::string_view(reinterpret_cast<const char *>(release.data()), release.size()), failure)) return false;
-    }
-    return true;
+    return mothershipRequireSupportedUpgradeKernels(cluster, local, failure,
+        [&](const MothershipProdigyCluster& target, ClusterTopology& topology,
+            Vector<ClusterMachinePeerAddress>& localCandidates, String& error) {
+          if (!readLiveClusterTopology(target, topology, error)) return false;
+          prodigyCollectLocalPeerAddressCandidates(""_ctv, {}, localCandidates);
+          return true;
+        });
   }
 
   static constexpr int64_t masterHandoffWaitMs = 60'000;
