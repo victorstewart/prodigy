@@ -1399,7 +1399,7 @@ int main(void)
 
   {
     MothershipProdigyCluster cluster = {};
-    cluster.name = "local-adopted-aegis-rejected"_ctv;
+    cluster.name = "local-adopted-aegis"_ctv;
     cluster.clusterUUID = 0x1001;
     cluster.deploymentMode = MothershipClusterDeploymentMode::local;
     cluster.includeLocalMachine = false;
@@ -1407,12 +1407,29 @@ int main(void)
     cluster.machines.push_back(makeAdoptedMachine(
         "local-adopted"_ctv, "fd00:61::1"_ctv, true,
         ClusterMachineBacking::owned));
+    cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    cluster.controls.push_back(makeUnixControl("/run/prodigy/local-adopted.sock"_ctv));
     FakeClusterCreateHooks hooks;
+    hooks.fetchedTopology.machines.push_back(makeTopologyMachine(
+        "local-adopted"_ctv, cluster.machines[0].ssh.address, true, ClusterMachineSource::adopted));
     String failure;
-    suite.expect(!mothershipStandUpCluster(cluster, nullptr, hooks, nullptr, &failure) &&
-                     failure == "a local cluster cannot use internalTransportProfile aegis-x25519-v1; leave it out"_ctv &&
-                     hooks.localBootstrapCalls == 0 && hooks.remoteBootstrapCalls == 0,
-                 "create_local_adopted_aegis_rejected_without_private_seed_path");
+    suite.expect(mothershipStandUpCluster(cluster, nullptr, hooks, nullptr, &failure) && failure.empty(),
+                 "create_local_adopted_aegis_bootstrap_succeeds");
+    suite.expect(hooks.localBootstrapCalls == 0 && hooks.resolveLocalSeedCalls == 0 &&
+                     hooks.createSeedCalls == 0 && hooks.remoteBootstrapCalls == 1 &&
+                     hooks.lastRemoteSeedMachine.isBrain && hooks.lastRemoteSeedMachine.source == ClusterMachineSource::adopted &&
+                     hooks.lastRemoteSeedMachine.ssh.address.equals(cluster.machines[0].ssh.address) &&
+                     hooks.lastRemoteSeedClusterUUID == cluster.clusterUUID,
+                 "create_local_adopted_aegis_bootstraps_only_the_adopted_brain");
+    const auto& projection = hooks.lastRemoteInitialTransportProjection;
+    suite.expect(hooks.remoteBootstrapReceivedInitialTransportProjection && projection.authority.valid() &&
+                     projection.committedAuthorityGeneration == 1 && projection.ledger.size() == 2 &&
+                     projection.ledger[0].clusterUUID == cluster.clusterUUID &&
+                     projection.ledger[1].clusterUUID == cluster.clusterUUID &&
+                     projection.ledger[0].nodeUUID != 0 && projection.ledger[1].nodeUUID == projection.ledger[0].nodeUUID &&
+                     projection.ledger[0].role == ProdigyTransportCredentialNodeRole::brain &&
+                     projection.ledger[1].role == ProdigyTransportCredentialNodeRole::neuron,
+                 "create_local_adopted_aegis_seeds_the_brain_and_its_neuron");
   }
 
   {
