@@ -10967,7 +10967,52 @@ static void testBrainHandlerReplicationPaths(TestSuite& suite)
   }
   auto replicatedReservationIt = brain.reservedApplicationIDsByName.find("ReplicaApp"_ctv);
   suite.expect(replicatedReservationIt != brain.reservedApplicationIDsByName.end() && replicatedReservationIt->second == 40'001, "replicate_application_id_reservation_applies_payload");
+  brain.retryDeferredPersistenceBackpressureContinuations();
   suite.expect(brain.persistCalls == 5, "replicate_application_id_reservation_persists_on_apply");
+  {
+    // IDs that only this Brain holds, from a term that ended before anyone
+    // else had them. The master has since given both to others.
+    String failure = {}, frame = {};
+    ApplicationServiceIdentity service = {};
+    service.applicationID = 40'003;
+    service.serviceName.assign("lost"_ctv);
+    service.serviceSlot = 1;
+    service.kind = ApplicationServiceIdentity::Kind::stateful;
+    suite.require(brain.reserveApplicationIDMapping("LostApp"_ctv, 40'003, &failure) && brain.reserveApplicationServiceMapping(service, &failure) &&
+                      brain.reserveApplicationIDMapping("MovedApp"_ctv, 40'004, &failure),
+                  "replicate_application_id_conflict_fixture");
+    const uint32_t persistsBefore = brain.persistCalls;
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation, uint16_t(40'003), "MasterApp"_ctv));
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation, uint16_t(40'005), "MovedApp"_ctv));
+    auto holds = [&](const auto& name, uint16_t id) {
+      auto byName = brain.reservedApplicationIDsByName.find(name);
+      auto byID = brain.reservedApplicationNamesByID.find(id);
+      return byName != brain.reservedApplicationIDsByName.end() && byName->second == id &&
+             byID != brain.reservedApplicationNamesByID.end() && byID->second.equals(name);
+    };
+    ApplicationServiceIdentity resolved = {};
+    suite.expect(holds("MasterApp"_ctv, 40'003) && !brain.reservedApplicationIDsByName.contains("LostApp"_ctv) &&
+                     !brain.resolveReservedApplicationService(40'003, "lost"_ctv, resolved),
+                 "replicated_application_id_replaces_one_that_no_master_confirmed");
+    suite.expect(holds("MovedApp"_ctv, 40'005) && !brain.reservedApplicationNamesByID.contains(40'004),
+                 "replicated_application_id_moves_a_name_to_the_id_of_the_master");
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation, uint16_t(0), "MasterApp"_ctv));
+    suite.expect(holds("MasterApp"_ctv, 40'003), "invalid_replicated_application_id_replaces_nothing");
+    // Many IDs ahead of a revision must leave the writer to the revision.
+    for (uint16_t id = 40'010; id < 40'030; ++id)
+    {
+      String name = {};
+      name.snprintf<"Repeated{itoa}"_ctv>(uint64_t(id));
+      brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation, id, name));
+    }
+    suite.expect(brain.reservedApplicationNamesByID.contains(40'029) && brain.persistCalls == persistsBefore, "replicated_application_ids_leave_the_writer_free");
+    brain.retryDeferredPersistenceBackpressureContinuations();
+    suite.expect(brain.persistCalls == persistsBefore + 1, "replicated_application_ids_share_one_write");
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation, uint16_t(40'003), "MasterApp"_ctv));
+    brain.retryDeferredPersistenceBackpressureContinuations();
+    suite.expect(brain.persistCalls == persistsBefore + 1, "a_repeated_replicated_application_id_writes_nothing");
+    brain.persistCalls = persistsBefore;
+  }
 
   DeploymentPlan plan = makeDeploymentPlan(40'001, 101);
   {
@@ -16653,6 +16698,23 @@ static void testLateHardRebootCompletionRespectsAuthenticatedFormerMasterRegistr
     successor.dispatchTimeout(watchdog);
     suite.expect(iaas.reportHardwareFailureCalls == 0 && formerMaster.state == MachineState::neuronRebooting,
                  "former_master_terminal_watchdog_defers_current_authenticated_return");
+    destroy(successor, formerMaster, formerMasterPeer);
+  }
+
+  for (MachineState verdict : {MachineState::decommissioning, MachineState::hardwareFailure, MachineState::healthy})
+  {
+    TestBrain successor = {};
+    Machine formerMaster = {};
+    BrainView formerMasterPeer = {};
+    configure(successor, formerMaster, formerMasterPeer);
+
+    // A new boot does not take back the decision to give a machine up.
+    formerMaster.state = verdict;
+    formerMaster.runtimeReady = true;
+    registerFreshFormerMaster(successor, formerMaster, formerMasterPeer);
+    const MachineState expected = verdict == MachineState::healthy ? MachineState::neuronRebooting : verdict;
+    suite.expect(formerMasterPeer.boottimens == 200 && formerMaster.state == expected && !formerMaster.runtimeReady,
+                 "former_master_changed_boot_keeps_a_terminal_verdict");
     destroy(successor, formerMaster, formerMasterPeer);
   }
 
@@ -67326,6 +67388,15 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(holdsVault() && follower.masterAuthorityRuntimeState.generation == 53,
                  "handoff_successor_stores_a_tls_vault_before_the_receipt_that_covers_it");
 
+    // And the application IDs.
+    follower.brains.insert(&wrongPeer);
+    follower.brainHandler(&wrongPeer, buildBrainMessage(credentialFrame, BrainTopic::replicateApplicationIDReservation, uint16_t(57'112), "HandoffApp"_ctv));
+    follower.brains.erase(&wrongPeer);
+    suite.expect(!follower.reservedApplicationIDsByName.contains("HandoffApp"_ctv), "handoff_rejects_an_application_id_of_another_peer");
+    follower.brainHandler(&oldMaster, buildBrainMessage(credentialFrame, BrainTopic::replicateApplicationIDReservation, uint16_t(57'112), "HandoffApp"_ctv));
+    suite.expect(follower.reservedApplicationIDsByName.contains("HandoffApp"_ctv) && follower.masterAuthorityRuntimeState.generation == 53,
+                 "handoff_successor_stores_an_application_id_before_the_receipt_that_covers_it");
+
     const bool asynchronous = handoffScenario != 0;
     follower.asyncMasterAuthorityPersistence = asynchronous;
     follower.holdRuntimePersistence = asynchronous;
@@ -68758,10 +68829,21 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
           !lagging.internalControlStreamCredentialCurrent(&leader, ProdigyTransportCredentialNodeRole::brain),
           "brain_transport_lifecycle_reconnect_is_restricted_before_authority_catchup");
       const auto before = lagging.masterAuthorityRuntimeState;
+      // A catchup stream alone cannot authorize an application ID. Only the
+      // selected master may send a reservation ahead of its authority state.
       const auto reservationsBefore = lagging.reservedApplicationIDsByName.size();
       String deniedApplication("unqualified-lifecycle-app");
       suite.require(!lagging.reservedApplicationIDsByName.contains(deniedApplication),
           "brain_transport_lifecycle_application_frame_is_a_new_reservation");
+      leader.isMasterBrain = false;
+      leader.existingMasterUUID = 0;
+      lagging.brainHandler(&leader, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation,
+          uint16_t(177), deniedApplication));
+      suite.expect(lagging.reservedApplicationIDsByName.size() == reservationsBefore &&
+          !lagging.reservedApplicationIDsByName.contains(deniedApplication),
+          "brain_transport_lifecycle_ordinary_startup_frames_do_not_reserve_applications");
+      leader.isMasterBrain = true;
+      leader.existingMasterUUID = leader.uuid;
       Vector<ClusterMachinePeerAddress> addresses;
       ClusterMachinePeerAddress address;
       address.address.assign("10.99.0.3"_ctv);
@@ -68770,15 +68852,10 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       String addressBytes;
       BitseryEngine::serialize(addressBytes, addresses);
       lagging.brainHandler(&leader, buildBrainMessage(frame, BrainTopic::peerAddressCandidates, addressBytes));
-      lagging.brainHandler(&leader, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation,
-          uint16_t(177), deniedApplication));
       suite.expect(!Ring::socketIsClosing(&leader),
           "brain_transport_lifecycle_ordinary_startup_frames_preserve_catchup_stream");
       suite.expect(leader.peerAddresses.empty(),
           "brain_transport_lifecycle_ordinary_startup_frames_do_not_change_peer_addresses");
-      suite.expect(lagging.reservedApplicationIDsByName.size() == reservationsBefore &&
-          !lagging.reservedApplicationIDsByName.contains(deniedApplication),
-          "brain_transport_lifecycle_ordinary_startup_frames_do_not_reserve_applications");
       suite.expect(lagging.masterAuthorityRuntimeState == before,
           "brain_transport_lifecycle_ordinary_startup_frames_do_not_change_authority");
 
@@ -68804,7 +68881,13 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       remote.rBuffer.clear();
       suite.require(leader.nBytesToSend() == 0,
           "brain_transport_lifecycle_catchup_starts_without_queued_response");
-      // The receipt below covers the API credential sets sent ahead of it.
+      // The receipt below covers the application IDs and the API credential
+      // sets sent ahead of it.
+      String catchupApplication("lifecycle-catchup-app");
+      lagging.brainHandler(&leader, buildBrainMessage(frame, BrainTopic::replicateApplicationIDReservation, uint16_t(177), catchupApplication));
+      auto caughtUpID = lagging.reservedApplicationIDsByName.find(catchupApplication);
+      suite.expect(caughtUpID != lagging.reservedApplicationIDsByName.end() && caughtUpID->second == 177 && !Ring::socketIsClosing(&leader),
+          "brain_transport_lifecycle_catchup_takes_the_application_ids_its_receipt_covers");
       ApplicationApiCredentialSet credentialSet = {};
       credentialSet.applicationID = 57'112;
       credentialSet.setGeneration = 4;

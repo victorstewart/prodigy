@@ -558,6 +558,7 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite, b
   delete inFlight;
   if (fixtureReady && !frontierElection) testLateLaunchHealthGraceReplication(suite, brain, peers);
   if (fixtureReady && !frontierElection) testManagementEndpointReplication(suite, brain, peers);
+  if (fixtureReady && !frontierElection) testApplicationIDReservationReceipts(suite, brain, mothership, peers);
   for (BrainView& peer : peers) brain.brains.erase(&peer);
   thisBrain = savedBrain;
   thisNeuron = savedNeuron;
