@@ -50,3 +50,47 @@ static inline bool mothershipRunSSHCommandCaptureOutput(LIBSSH2_SESSION *& sessi
 {
   return prodigyRunBlockingSSHCommand(session, fd, command, &output, failure, timeoutMs);
 }
+
+static inline void mothershipHydrateTopologyRemoteCandidateSSH(const MothershipProdigyCluster& cluster, MothershipProdigyClusterMachine& candidate)
+{
+  if (candidate.ssh.address.size() == 0)
+  {
+    // Managed remote topology machines often do not carry an explicit SSH
+    // address; prefer public reachability for Mothership-originated control.
+    if (const ClusterMachineAddress *publicAddress = prodigyFirstClusterMachineAddress(candidate.addresses.publicAddresses); publicAddress != nullptr)
+    {
+      candidate.ssh.address = publicAddress->address;
+    }
+    else if (const ClusterMachineAddress *privateAddress = prodigyFirstClusterMachineAddress(candidate.addresses.privateAddresses); privateAddress != nullptr)
+    {
+      candidate.ssh.address = privateAddress->address;
+    }
+  }
+
+  if (candidate.ssh.port == 0)
+  {
+    candidate.ssh.port = 22;
+  }
+
+  if (candidate.ssh.user.size() == 0)
+  {
+    if (cluster.bootstrapSshUser.size() > 0)
+    {
+      candidate.ssh.user = cluster.bootstrapSshUser;
+    }
+    else
+    {
+      candidate.ssh.user.assign(defaultMothershipClusterSSHUser());
+    }
+  }
+
+  if (candidate.ssh.privateKeyPath.size() == 0)
+  {
+    candidate.ssh.privateKeyPath = cluster.bootstrapSshPrivateKeyPath;
+  }
+
+  if (candidate.ssh.hostPublicKeyOpenSSH.size() == 0)
+  {
+    candidate.ssh.hostPublicKeyOpenSSH = cluster.bootstrapSshHostKeyPackage.publicKeyOpenSSH;
+  }
+}
