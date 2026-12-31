@@ -1254,6 +1254,7 @@ public:
   Vector<Machine *> inventorySnapshots;
   String inventoryReadFailure;
   Vector<String> destroyedCloudIDs;
+  String destroyFailure;
   ResumableAddMachinesBrain *observedBrain = nullptr;
   const Vector<ClusterMachine> *observedAsyncQueuedMachines = nullptr;
   bool sawPendingOperationDuringSpin = false;
@@ -1454,7 +1455,8 @@ public:
   void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
   {
     (void)coro;
-    failure.clear();
+    failure.assign(destroyFailure);
+    if (!failure.empty()) return;
     destroyCalls += 1;
     if (cloudID.empty() == false)
     {
@@ -14138,6 +14140,9 @@ static void testFailedStorageRetiresOneSpareMachineAtATime(TestSuite& suite)
     suite.expect(fx.machines[1].state == MachineState::healthy && iaas.reportHardwareFailureCalls == 0 &&
                      fx.says(fx.machines[1].hardwareFailureReport, "may be lost too"),
                  "failed_storage_does_not_count_a_copy_on_another_failed_machine");
+    suite.expect(fx.says(fx.brain.statefulDrainRefusal(&fx.machines[2], true), "not in service") &&
+                     fx.brain.statefulDrainRefusal(&fx.machines[2], false).empty(),
+                 "no_move_starts_beside_a_copy_on_a_failed_machine");
     fx.brain.iaas = nullptr;
   }
   {
@@ -14483,9 +14488,39 @@ static void testMachinesLeave(TestSuite& suite)
 
     suite.expect(fx.brain.leavingMachinesRecheckArmed && fx.brain.recheckLeavingMachines(), "leaving_machine_is_rechecked");
     fx.machines[0].leavingUntilMs = Time::msSinceBoot() - 1;
-    suite.expect(!fx.brain.recheckLeavingMachines() && prodigyMachineReadyForScheduling(&fx.machines[0]), "machine_nobody_asks_about_returns_to_work");
+    // Through the timer, which nothing else drives.
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(!fx.brain.leavingMachinesRecheckArmed && prodigyMachineReadyForScheduling(&fx.machines[0]), "machine_nobody_asks_about_returns_to_work");
+    suite.expect(fx.ask({0}) && fx.brain.leavingMachinesRecheckArmed, "machine_that_leaves_again_is_rechecked");
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(fx.brain.leavingMachinesRecheckArmed && !prodigyMachineReadyForScheduling(&fx.machines[0]), "machine_that_leaves_is_rechecked_until_its_time_is_up");
+    suite.expect(fx.ask({0, 1}, ProdigyMachineLeaveAction::abandon), "machines_leave_before_the_role_is_lost");
+    fx.brain.endMachineRecoveriesWithoutRole();
+    suite.expect(fx.machines[0].leavingUntilMs == 0 && !fx.machines[0].leavesWithLoss && fx.machines[1].leavingUntilMs == 0 && !fx.machines[1].leavesWithLoss,
+                 "a_former_master_holds_no_machine_free");
     suite.expect(fx.ask({0}) && !prodigyMachineReadyForScheduling(&fx.machines[0]) && fx.ask({0}, ProdigyMachineLeaveAction::keep) &&
                      prodigyMachineReadyForScheduling(&fx.machines[0]), "kept_machine_returns_to_work_at_once");
+  }
+
+  // Nobody asks any more once the removal was sent, however long it takes.
+  {
+    MachineLeaveFixture fx;
+    ProdigyPendingAddMachinesOperation operation = {};
+    operation.operationID = 900;
+    operation.request.removedMachines.emplace_back().uuid = fx.machines[0].uuid;
+    auto& pending = fx.brain.masterAuthorityRuntimeState.pendingAddMachinesOperations;
+    pending.push_back(operation);
+    suite.require(fx.ask({0, 1}, ProdigyMachineLeaveAction::abandon), "machines_leave_with_accepted_loss");
+    fx.machines[0].leavingUntilMs = fx.machines[1].leavingUntilMs = 1;
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(fx.machines[0].leavingUntilMs > Time::msSinceBoot() && fx.machines[0].leavesWithLoss && fx.brain.leavingMachinesRecheckArmed &&
+                     fx.machines[1].leavingUntilMs == 0 && !fx.machines[1].leavesWithLoss,
+                 "machine_that_is_being_removed_stays_free");
+    pending.clear();
+    fx.machines[0].leavingUntilMs = 1;
+    fx.brain.dispatchTimeout(&fx.brain.leavingMachinesRecheck);
+    suite.expect(prodigyMachineReadyForScheduling(&fx.machines[0]) && !fx.machines[0].leavesWithLoss && !fx.brain.leavingMachinesRecheckArmed,
+                 "machine_whose_removal_ended_returns_to_work");
   }
 
   // A shard group gives up one member at a time, and none while it is weak.
@@ -26211,6 +26246,25 @@ static void testLostManagedBrainIsReplacedOnceItsRetirementSettles(TestSuite& su
                  "lost_brain_replacement_restores_the_required_count");
     for (int tick = 0; tick < 5; ++tick) { f.lifecycleTick(); f.brain.settleRetiredMachineIdentities(); }
     suite.expect(f.iaas.spinCalls == 1, "lost_brain_is_bought_once");
+  }
+  // Its place in the budget stays taken until the provider has deleted it, also
+  // under a master that has only the journal.
+  {
+    LostManagedBrainFixture f;
+    f.brain.authoritativeTopology.machines.push_back(f.member(f.lostMachine.uuid, f.lostMachine.cloudID, "10.6.0.10"_ctv));
+    const bool lost = f.lose();
+    std::erase_if(f.brain.authoritativeTopology.machines, [&](const ClusterMachine& machine) { return machine.uuid == f.lostMachine.uuid; });
+    ProdigyMachineRetirementJournal journal = {};
+    const bool journaled = f.brain.decodeMachineRetirementJournal(f.brain.masterAuthorityRuntimeState, journal) && journal.retirements.size() == 1 &&
+        f.brain.managedMachineSchemaMatchesClusterMachine(journal.retirements.front().machine, f.brain.masterAuthorityRuntimeState.machineSchemas.front());
+    const auto used = [&] {
+      uint64_t machines = 0, brains = 0;
+      return f.brain.managedMachineSchemaUsage(f.brain.authoritativeTopology, f.brain.masterAuthorityRuntimeState.machineSchemas.front(), machines, brains)
+          ? machines : UINT64_MAX;
+    };
+    const uint64_t before = used();
+    f.brain.retiredMachineIdentities[f.retirementID].destroySucceeded = true;
+    suite.expect(lost && journaled && before == 3 && used() == 2, "retired_machine_holds_its_budget_until_it_is_deleted");
   }
   // Whatever held the replacement when the retirement settled, the lifecycle
   // timer buys it once that has passed.
@@ -47847,6 +47901,11 @@ struct ProdigyDeploymentTargetTestAccess {
     deployment.verticalResizeUnobservedMembers.insert(uuid);
   }
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
+  static bool canGrowInPlace(const ApplicationDeployment& deployment, const ApplicationConfig& next)
+  {
+    bytell_hash_map<Machine *, uint32_t> perMachine = {};
+    return deployment.verticalHeadroom(next, perMachine);
+  }
   static void beginDecommissioning(ApplicationDeployment& deployment) { deployment.beginDecommissioningForRollForward(); }
   static bool finishRollout(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
 };
@@ -59857,7 +59916,7 @@ static void testBrainKeepsDiskWearInMemory(TestSuite& suite)
   hardware.disks[0].captures.push_back(MachineToolCapture {.tool = "fio"_ctv, .phase = "benchmark"_ctv, .output = "raw"_ctv, .attempted = true, .succeeded = true});
   brain.applyMachineHardwareProfile(&machine, hardware);
   const auto unchanged = [&] { return brain.authoritativeTopology.version == version && machine.state == MachineState::healthy && machine.memoryMB_available == held; };
-  suite.expect(told(worn).equals("Nearly worn out: sda has 85% of its rated writes used. Replace the machine"_ctv) && told(failing).size() == 0, "brain_disk_wear_opens_an_issue");
+  suite.expect(told(worn).equals("Nearly worn out: sda has 85% of its rated writes used. Replace the machine. Prodigy can't: the cluster has no machine type for it"_ctv) && told(failing).size() == 0, "brain_disk_wear_opens_an_issue");
   suite.expect(unchanged(), "brain_disk_wear_leaves_the_machine_alone");
   suite.expect(brain.authoritativeTopology.machines.size() == 1 && brain.authoritativeTopology.machines[0].hardware.disks.size() == 1 &&
                    brain.authoritativeTopology.machines[0].hardware.disks[0].captures.empty(), "brain_disk_wear_is_not_durable");
@@ -59894,7 +59953,7 @@ static void testBrainKeepsDiskWearInMemory(TestSuite& suite)
   wear.unreliable = true;
   prodigySetDiskWear(restarted.disks[0], wear);
   brain.applyMachineHardwareProfile(&machine, restarted);
-  suite.expect(told(worn).size() > 0 && told(failing).equals("Failing: sda has 85% of its rated writes used, the drive warns that it is no longer reliable. Replace the machine"_ctv),
+  suite.expect(told(worn).size() > 0 && told(failing).equals("Failing: sda has 85% of its rated writes used, the drive warns that it is no longer reliable. Replace the machine. Prodigy can't: the cluster has no machine type for it"_ctv),
                "brain_disk_wear_failing_is_an_issue_of_its_own");
 
   // Another master restores the machine without its wear. The open issues
@@ -65380,6 +65439,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/launch_failure_tests.h>
 #include <prodigy/dev/tests/async_cleanup_tests.h>
 #include <prodigy/dev/tests/async_add_machines_tests.h>
+#include <prodigy/dev/tests/machine_replacement_tests.h>
 #include <prodigy/dev/tests/async_add_machines_recovery_tests.h>
 #include <prodigy/dev/tests/bundle_update_membership_tests.h>
 #include <prodigy/dev/tests/async_tls_lifecycle_tests.h>
@@ -72626,6 +72686,7 @@ int main(void)
         "machine-inventory-topology-reconciliation",
         "machine-loss-remediation",
         "machine-purchase-status",
+        "machine-replacement",
         "machine-schema-persistence",
         "machine-clock",
         "machine-leave",
@@ -74179,6 +74240,13 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "machine-replacement") == 0)
+  {
+    testMachineReplacement(suite);
+    if (createdRing) Ring::shutdownForExec();
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "disk-wear") == 0)
   {
     testNeuronPublishesDiskWear(suite);
@@ -74479,6 +74547,7 @@ int main(void)
   testSuspendableAddMachinesStreamsCreatedBootstrapDuringSpin(suite);
   testSuspendableResumeQueuesAdoptedBootstrapOnOwner(suite);
   testLostManagedBrainIsReplacedOnceItsRetirementSettles(suite);
+  testMachineReplacement(suite);
   testElectionDuringARetirementKeepsTheProvider(suite);
   testReconcileManagedMachineSchemasSkipsEmptySchemaState(suite);
   testImportedTlsFactoryValidationRejectsBrokenPem(suite);
