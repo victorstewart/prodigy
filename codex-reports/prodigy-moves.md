@@ -249,3 +249,19 @@ b1review last-prodigy_brain_machine_lifecycle_unit exit=0
 b1review last-prodigy_brain_master_uuid_unit exit=0
 b1review last-prodigy_brain_retirement_authority_ack_unit exit=0
 ```
+
+## A move can fit while the slot is occupied
+
+The bounded wait in `cfe28ece` (2026-12-27) made the no-room report from
+`f9d60773` reachable when an open move prevents another useful move.
+`fb5b72a9` carries that finding from the existing probes to the progress
+message. The scheduler and the provider deadline are unchanged.
+
+With `PRODIGY_TEST_ONLY=stateful-combined-scalers`, the expanded
+`prodigy_deployments_unit` suite passed 629 checks and failed three on
+`109be03b`. The failures covered a fixed fleet, a simulated provider and direct
+relocation. All 632 passed after the fix. The fixture reports the occupied
+slot once at minute 30, stays at one group and starts the move when the slot
+clears at minute 124. The provider stub receives the 640 MiB request on time.
+A fleet with no useful move still reports a lack of room. No capacity was
+purchased. The long-term fixed-fleet policy remains open.
