@@ -1,8 +1,48 @@
 # Placement by machine type
 
-**Result** — Partly done. Linux placement, supply and plan compatibility tests pass. Updating only the type policy of an existing release still needs a design decision.
+**Result** — Partly done. Linux placement, supply and plan compatibility tests pass. A change to just the type lists on a running release is refused. The proposed revision mechanism below is unimplemented.
 
 **Branch** — prodigy `codex/prodigy-placement`, base `0e3aa5958d53128a0fab3860ccb63ddbd760c509`, last code commit `0f9b576d`. Version 82.
+
+## Running release check on 2027-01-01 UTC
+
+The focused reproduction on x86-64 Linux ran only a synthetic
+`machine-type-legacy-submit` case in a temporary copy of the Brain
+unit. The tested source at `3b8603ab` differs from `3c90e2d3`
+only in the report. The unprivileged offline build used Clang
+23.1.7, GNU C++26 and mimalloc. This was a focused build.
+No provider, deployed application or real cluster was involved.
+
+The fixture started with one running release and submitted the
+same artifact with only a machine type added to its allowed list
+and the normal successor version. Detection succeeded. Brain
+refused the edit with invalidPlan and started no rollout. The
+existing release remained in place. Five assertions passed. The
+required acceptance assertion failed and the test exited 1.
+This supersedes the earlier detection-only evidence. No production
+or protocol changes are included.
+
+### Proposed policy revision
+
+Classify the request before reserving a new release version.
+The reservation path runs before the Brain spin check and could
+displace the original reservation. Compare the submitted plan with
+the original lists restored against the immutable release identity.
+A resized running plan alone cannot establish that identity.
+
+Keep a monotonic policy revision in the existing replicated
+authority, keyed to the original release. Preserve the original
+reservation. Handle explicit clears, reverts and duplicate requests
+and reject stale heads. Expose a committed revision only to future
+placement decisions. Restore it before scheduling after restart
+or promotion. A missing binding must block the edit.
+
+Version 82 identifies list support alone. Require distinct support
+for revisions on every eligible reader, even when clearing a list.
+Before enabling edits, verify the old encoding with no revisions,
+mixed readers, concurrent submits, lost replies, leader changes
+and restart on both sides of the commit. Check that existing
+containers and release bytes stay unchanged.
 
 ## Changes
 
