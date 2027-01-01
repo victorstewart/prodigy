@@ -180,3 +180,14 @@ The independent review found a gap between checking and sending a drain or remov
 The search in 23eb7c52 (2026-12-27) could spend its entire budget enumerating interchangeable free hosts. d377298b proves a lower bound for one unavoidable rental and includes a twelve-member regression. More complex cases can still be inconclusive. Repeated the documentation and gate commands above with identical output. `git diff --check 32186daf HEAD` exited 0.
 
 An independent review of the Linux follow-up matched the restored-master test to its built source hash, checked focused and complete replication results and confirmed the simulated boundaries in the report. No further changes requested.
+
+## joint membership test results · 2027-01-01
+
+A test-only prototype at e48f4f2d passed 18 checks with the real authority
+and topology types. Membership ABC remained authoritative while D caught
+up as a nonvoter. Both ABC and ABD must agree before the transition. The
+replacement must also be ready, since A and B alone can form both majorities.
+After restart, the fixture requested fresh consent. An independent version
+79 reader checked the old layout. Capability and catch-up evidence were
+test inputs. No live Brain or provider was used. The active protocol still
+needs durable joint agreement, retirement records and stale-voter fencing.
