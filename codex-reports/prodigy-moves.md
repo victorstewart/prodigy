@@ -1,6 +1,6 @@
 # Moving a member to make room
 
-**Result** — All 15 findings addressed. The fixed-fleet deadline is settled. The expanded selector passed 639 checks and the full deployment unit passed. Full replication verification is pending.
+**Result** — All 15 findings addressed. The fixed-fleet deadline is settled. The expanded selector passed 639 checks and the full deployment unit passed. The full replication unit exited 1 with five known failures from the assignment and no others.
 
 **Branch** — prodigy `codex/prodigy-moves`, base `f9d60773887a095f9006aa9f2bc92050ebc841cf`, last production change `fb5b72a9`. The multi-day fixture extends `caff9d87`.
 
@@ -291,3 +291,41 @@ and `prodigy_pingpong_container_artifact`. The upgrade bundle requires
 a DNS resolver artifact. Its packaging stopped with
 `discombobulator: discombobulator must run as root`, so this run has no
 replication result. No live resolver is required.
+
+## Offline replication follow-up on 2027-01-01 UTC
+
+The full replication unit ran on the same source as the multi-day
+fixture in `58dd9ec8`. Its replication binary was built with Clang
+and the mimalloc object first. The SHA-256 of the executable was
+`689049f6d9686a73a86187564fffa19378c21e4f0db1d98040efd33db3ffbaf9`.
+The original selector passed 639 assertions and the full deployment
+unit exited 0. The replication command exited 1.
+
+In an offline x86-64 guest, Discombobulator produced the DNS resolver
+package and upgrade bundle. The unit used the resolver package as the
+real application artifact through the supported fixture override.
+The application and Prodigy did not run. The test had guest root in
+private namespaces with loopback only, no NIC or external disks,
+synthetic fixture files and a filter denying the BPF syscall.
+The separate wormhole checks were skipped.
+
+```sh
+unset PRODIGY_TEST_ONLY
+export PRODIGY_TEST_APP_ARTIFACT="$PWD/prodigy-dns-resolver.x86_64.container.zst"
+./prodigy_brain_replication_credentials_unit
+```
+
+All five failures exactly match names in the assignment's baseline
+of thirteen. The run meets its known-failures criterion.
+
+- `worker_neuron_retires_the_rebound_carrier`
+- `promoted_master_credits_the_fresh_target_state`
+- `inherited_worker_phase_completes_and_hands_off_to_the_followers`
+- `follower_neuron_retires_its_carrier`
+- `follower_carrier_retires_on_the_master`
+
+An early attempt lacked loopback. A later attempt hit the PID 1 guard.
+The restricted single-UID run also failed nine ingress and seven
+mapped-root tests. Those 16 failures cleared with the required
+guest root environment. The final guest shut down and released its
+memory.
