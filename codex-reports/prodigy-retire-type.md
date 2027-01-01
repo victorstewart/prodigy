@@ -191,3 +191,18 @@ After restart, the fixture requested fresh consent. An independent version
 79 reader checked the old layout. Capability and catch-up evidence were
 test inputs. No live Brain or provider was used. The active protocol still
 needs durable joint agreement, retirement records and stale-voter fencing.
+
+## Replacement after a partial publication · 2027-01-01
+
+An offline model covered 3,405 combinations of acknowledged votes,
+restarts, partial delivery and loss of at most one voter. With a
+persistent promise from both majorities and the replacement ready, no
+cut allowed a new majority and a stale old majority at the same time.
+Forgetting promises during restart allowed 28 such cuts. Counting only
+new voters allowed eight. Accepting a partial decision allowed twelve.
+
+For example, A, B and D agree to replace C with D. If A restarts and
+forgets its promise while only B and D install the change, A and C can
+still elect an old leader. A replacement therefore needs durable
+fencing before a vote is acknowledged. This is a bounded model, with
+no live election, placement, recovery or provider claim.
