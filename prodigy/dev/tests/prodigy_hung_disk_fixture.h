@@ -65,12 +65,16 @@ static int testHungDisk(TestSuite& suite)
   ContainerManager::collectConfiguredContainerStorageMountPaths(mounts);
   check(mounts.size() == 3 && mounts[0].equals(String((work / "a").c_str())), "hung_disk_inventory");
   auto silent = [&] { return neuron.storageMountSilent(mounts[0]); };
-  auto seed = [](Container& member, uint128_t uuid) {
+  auto seed = [&](Container& member, uint128_t uuid, uint8_t fragment) {
     member.plan.uuid = uuid;
+    member.plan.fragment = fragment;
     member.plan.isStateful = true;
     member.plan.config.applicationID = 62'994;
     member.plan.config.versionID = 1;
     member.plan.config.storageMB = 384;
+    member.plan.config.containerBlobSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+    member.plan.config.containerBlobBytes = 1234;
+    check(prodigyDeriveContainerHostIDs(member.plan, member.userID, member.executionHostID), "hung_disk_member_ids");
     member.name.assignItoa(uuid);
   };
   auto measure = [&](const char *stage, const std::function<bool()>& done) {
@@ -81,9 +85,15 @@ static int testHungDisk(TestSuite& suite)
     check(!ring.timedOut && gap <= 50, "hung_disk_ring_responsive");
   };
   Container striped = {}, healthy = {}, restarted = {};
-  seed(striped, 72001);
-  seed(healthy, 72002);
-  seed(restarted, striped.plan.uuid);
+  seed(striped, 72001, 1);
+  seed(healthy, 72002, 2);
+  seed(restarted, striped.plan.uuid, striped.plan.fragment);
+  // A cold start has a mapped execution owner and an empty cgroup.
+  const auto empty = std::filesystem::path(ContainerStoreTestRoot::path()) / "hung-restart";
+  check(std::filesystem::create_directory(empty) && (std::ofstream(empty / "cgroup.events") << "populated 0\n"),
+        "hung_disk_cold_cgroup");
+  restarted.cgroup = ::open(empty.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  check(restarted.cgroup >= 0, "hung_disk_open_cgroup");
   StorageStepTask first, next, restart;
   String firstFailure;
   suspendBeforeSync = firstDevice;
@@ -139,7 +149,9 @@ static int testHungDisk(TestSuite& suite)
   // As on reboot the old mount and its autoclear loops go away. A fresh
   // Container has only the plan and the durable grant to recover from.
   const auto kept = std::filesystem::path(striped.storagePayloadPath.c_str()) / "kept";
-  std::ofstream(kept) << "retained";
+  // The test process writes on behalf of the container.
+  check((std::ofstream(kept) << "retained") && ::chown(kept.c_str(), striped.executionHostID, striped.executionHostID) == 0,
+        "hung_disk_write_owned_data");
   check(!::umount2(striped.storageRootPath.c_str(), 0), "hung_disk_drop_old_mount");
   requestDiskChange("suspend\n");
   bool requested = false;
@@ -164,6 +176,7 @@ static int testHungDisk(TestSuite& suite)
   ContainerManager::teardownContainerStorage(&restarted);
   runRingUntil(ring, [&] { return !restarted.storageTurnHeld && neuron.quiesceArtifactIOForTest(); });
   check(!ring.timedOut, "hung_disk_quiesced");
+  ::close(std::exchange(restarted.cgroup, -1));
   thisNeuron = nullptr;
   return EXIT_SUCCESS;
 }
