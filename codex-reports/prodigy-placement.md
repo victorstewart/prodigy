@@ -234,3 +234,16 @@ The old authority reader refused experimental bytes. Commit notifications
 and reader capabilities were simulated. A real mixed-version rollout
 still needs replicated agreement and restart coverage. No wire or
 storage layout changed.
+
+## Placement revision recovery · 2027-01-01
+
+The inactive prototype passed 44 checks across seven processes. The
+writer exited after preparing the policy and again after publishing it
+but before replying. Missing or conflicting reader receipts prevented
+agreement. A fresh process reloaded the published policy, preserved the
+original release version and enforced the allowed machine type. The
+existing authority reader rejected the experimental record.
+
+The readers compared files in a shared test directory. Live cluster
+agreement and mixed-version rollout remain unverified. Production
+storage and wire formats are unchanged.
