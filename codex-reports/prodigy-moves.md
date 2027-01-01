@@ -33,6 +33,46 @@ Recommended feature description — Move one healthy replica at a time to unbloc
 
 The fixed-fleet question below remains open. No unrelated defects observed.
 
+### Fixed fleet with a useful move still available
+
+On `cf804289`, I repeated the existing open-move case from
+`prodigy/dev/tests/prodigy_deployments_unit.cpp:6584` in a temporary
+copy of the same fixture. The three neighbours, the 8,192 MiB available
+on machine 3 and the move held by neighbour 2 stayed the same. I set
+`brain.iaas` to the existing `DevBrainIaaS fixedFleet` fixture. After
+34 simulated minutes of high memory pressure I kept that pressure for
+90 more minutes, then cleared `openMove` and ran two more minutes.
+The original checks ran unchanged.
+
+Linux x86-64, Clang 23.1.7 Release, mimalloc 3.5.1 linked first and
+verified, offline with no capabilities. The first harness lacked a
+private writable shared-memory directory and stopped before testing.
+The rerun used private tmpfs at `/dev/shm`.
+
+```sh
+PRODIGY_TEST_ONLY=stateful-combined-scalers .run/build-dev/prodigy_deployments_unit
+```
+
+```text
+FIXED_MOVE occupied_34 ready=1 groups=1 requests=0 supply=2 memory=512
+FIXED_MOVE occupied_124 ready=1 groups=1 requests=0 supply=47 memory=512
+FIXED_MOVE free ready=1 groups=1 requests=1 supply=47 memory=512
+stateful_combined_scalers passed=612 failed=0
+```
+
+The store stayed at 512 MiB and one shard group while the slot was
+occupied. It requested a move as soon as the slot cleared. The
+`supply` column counts calls to the test double at lines 191–198.
+It neither supplies machines nor simulates payment. No capacity
+purchase or second move was attempted on a real fleet.
+
+The placement check in `prodigy/brain/deployments.h:8840–8852`
+still finds a feasible move. Even after `makeRoomForStep` stops
+deferring capacity requests, the expiry of a timer cannot prove
+vertical exhaustion. I recommend keeping the one-move limit and
+reporting a blocked placement after the deadline. The decision about
+extending the fixed-fleet wait remains open.
+
 ## Linux verification
 
 On Linux 7.1.3-appledev aarch64, Clang 22.1.6, root in a disposable Apple Container with six CPUs and 24 GiB. The base and branch used separate archives in their own `$B/src` and separate builds. Each fix was rebuilt incrementally in its branch build. The following commands use `$B=/root/build/<label>` for the corresponding output label. The local package cache was seeded from the runner. Ninja ran with a memory guard. Each test used a fresh mount and network namespace, checked against the guest parent, with private temporary mounts and loopback up.
