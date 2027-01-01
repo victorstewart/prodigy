@@ -223,3 +223,14 @@ limited to placement. A digest change at the same version and a rewind
 both failed validation. Keep the original release immutable. A distinct
 policy revision would need an ordering rule and a way to ensure all
 readers support it. No live edit or format change was made.
+
+## placement revision compatibility results · 2027-01-01
+
+The inactive test passed 22 checks. Setting and clearing the placement
+policy advanced a separate revision to two while the original release
+reservation stayed at one. The test exercised real placement checks,
+retry, peer installation and a package restore on a fresh test Brain.
+The old authority reader refused experimental bytes. Commit notifications
+and reader capabilities were simulated. A real mixed-version rollout
+still needs replicated agreement and restart coverage. No wire or
+storage layout changed.
