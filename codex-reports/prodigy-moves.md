@@ -1,8 +1,8 @@
 # Moving a member to make room
 
-**Result** — Partly done. Linux checks complete. The fixed-fleet deadline decision remains open.
+**Result** — All 15 findings addressed. The fixed-fleet deadline is settled. The expanded selector passed 639 checks and the full deployment unit passed. Full replication verification is pending.
 
-**Branch** — prodigy `codex/prodigy-moves`, base `f9d60773887a095f9006aa9f2bc92050ebc841cf`, last code commit `63212026`.
+**Branch** — prodigy `codex/prodigy-moves`, base `f9d60773887a095f9006aa9f2bc92050ebc841cf`, last production change `fb5b72a9`. The multi-day fixture extends `caff9d87`.
 
 ## Findings
 
@@ -29,9 +29,11 @@ Checked against the feature and its parent 0e3aa595. All rows below concern beha
 
 macOS arm64. `git diff --check f9d60773 HEAD` exited 0 without output. The new Crowd cases model an aborted seed by closing the test relocation with its healthy source still in place. No external services used.
 
-Recommended feature description — Move one healthy replica at a time to unblock vertical growth, retain constructive serving guarantees, price feasible moves, and keep other stores' changes from postponing capacity indefinitely.
+Recommended feature description — Move one healthy replica at a time to unblock vertical growth, retain constructive serving guarantees, price feasible moves, and preserve the 30-minute deadline for requesting capacity.
 
-The fixed-fleet question below remains open. No unrelated defects observed.
+The previous full replication run predates the progress-message correction.
+The latest run reached the deployment checks only. See the verification
+details at the end.
 
 ### Fixed fleet with a useful move still available
 
@@ -66,12 +68,12 @@ occupied. It requested a move as soon as the slot cleared. The
 It neither supplies machines nor simulates payment. No capacity
 purchase or second move was attempted on a real fleet.
 
-The placement check in `prodigy/brain/deployments.h:8840–8852`
-still finds a feasible move. Even after `makeRoomForStep` stops
-deferring capacity requests, the expiry of a timer cannot prove
-vertical exhaustion. I recommend keeping the one-move limit and
-reporting a blocked placement after the deadline. The decision about
-extending the fixed-fleet wait remains open.
+**Decision** — At the first evaluation at or beyond 30 minutes of continuous
+pressure, report once if another move blocks a feasible relocation.
+On a fixed fleet, keep waiting while that move remains feasible and
+start it when the slot clears. The wait can exceed 30 minutes. An
+occupied slot alone never proves vertical exhaustion. Where a provider
+can add capacity, keep the existing 30-minute request deadline.
 
 ## Linux verification
 
@@ -224,9 +226,6 @@ exit=0
 
 The independent reviewer found a direct relocation refusal that skipped supply, an admission gap for drain and resize callers, and a cooldown that could expire during a slow seed. The earlier implementation commit 422f6180 addresses these f9d60773 (2026-12-27) paths and extends direct refusal and slow-seed coverage. The common admission check also protects pre-feature callers. `git diff --check` exited 0 with no output.
 
-One conflict remains on a fixed fleet. Where a move demonstrably fits but the only move slot never frees, growing a shard after the deadline would contradict the rule requiring proof no vertical step fits. I kept the proof requirement. Recommend explicitly deciding whether an occupied slot may be treated as permanent after the deadline. The bounded growth tests for fixed fleets cover actual shortfalls, not this case.
-
-
 A fresh Linux review found that 701ebeca cleared the recovered neighbor’s timestamp but left the requester’s wait active. The original regression advanced an hour. Added a second incident inside the scaler pause, checking both a fresh wait and its deadline. The new case failed at 154100ee and on the original f9d60773 (2026-12-27) with only that case added. This corrects the attribution in 63212026. The requester’s clock already survived an in-place grant at the feature base, before cfe28ece. Fix 63212026 ends it after a full grant or direct move if no other blocker still needs it.
 
 Used the commands above in fresh b1origin (f9d60773) and b1review (154100ee) builds. Both configurations exited 0. Rebuilt `prodigy_deployments_unit` after adding the case and again with the fix (short prefix), then the six-target suite and fixture (last prefix), all build exits 0. The reviewer also confirmed the first two tested source hashes and pointed out the incremental rebuilds, clarified above.
@@ -254,7 +253,7 @@ b1review last-prodigy_brain_retirement_authority_ack_unit exit=0
 
 The bounded wait in `cfe28ece` (2026-12-27) made the no-room report from
 `f9d60773` reachable when an open move prevents another useful move.
-`fb5b72a9` carries that finding from the existing probes to the progress
+`fb5b72a9` (2026-12-31) carries that finding from the existing probes to the progress
 message. The scheduler and the provider deadline are unchanged.
 
 With `PRODIGY_TEST_ONLY=stateful-combined-scalers`, the expanded
@@ -264,4 +263,31 @@ relocation. All 632 passed after the fix. The fixture reports the occupied
 slot once at minute 30, stays at one group and starts the move when the slot
 clears at minute 124. The provider stub receives the 640 MiB request on time.
 A fleet with no useful move still reports a lack of room. No capacity was
-purchased. The long-term fixed-fleet policy remains open.
+purchased.
+
+
+## Multi-day verification
+
+On `caff9d87` with only the deployment fixture extended, the short
+three-move case still runs. A second case advances the simulated clock
+by 24 hours during each of the first two copies. The neighbour remains
+unsettled. After one 30-minute wait, all three moves complete and the
+grant grows from 512 to 640 MiB without requesting another machine.
+There are no intermediate evaluations during the two clock jumps.
+
+On Linux x86-64, Clang 23.1.7 Release with mimalloc 3.5.1 linked first,
+the test ran offline as an unprivileged user in private namespaces.
+From the build directory the commands and results were
+
+```sh
+PRODIGY_TEST_ONLY=stateful-combined-scalers ./prodigy_deployments_unit
+# stateful_combined_scalers passed=639 failed=0
+./prodigy_deployments_unit
+# exit 0
+```
+
+The same build requested `prodigy_brain_replication_credentials_unit`
+and `prodigy_pingpong_container_artifact`. The upgrade bundle requires
+a DNS resolver artifact. Its packaging stopped with
+`discombobulator: discombobulator must run as root`, so this run has no
+replication result. No live resolver is required.
