@@ -14934,18 +14934,31 @@ public:
   {
     status = 0;
     if (pid <= 0) return false;
+    // A short-lived storage command may finish long before our next
+    // deadline check. Wake for its exit, leaving status and reaping to waitpid.
+    ProdigyBundleArtifactFD child;
+    child = openContainerProcessPidfd(pid, nullptr);
     bool killed = false;
     while (true)
     {
       const pid_t waited = waitpid(pid, &status, WNOHANG);
       if (waited == pid) return !killed && WIFEXITED(status) && WEXITSTATUS(status) == 0;
       if (waited < 0 && errno != EINTR) return false;
-      if (!killed && Time::msSinceBoot() >= deadlineMs)
+      const int64_t remaining = deadlineMs - Time::msSinceBoot();
+      if (!killed && remaining <= 0)
       {
         (void)prodigySignalProcess(pid, SIGKILL);
         killed = true;
       }
-      usleep(killed ? 1'000 : 10'000);
+      const int delay = killed ? 1 : int(std::min<int64_t>(remaining, 10));
+      if (child >= 0)
+      {
+        struct pollfd exit = {child, POLLIN, 0};
+        const int ready = poll(&exit, 1, delay);
+        if (!ready || (ready > 0 && (exit.revents & POLLIN)) || (ready < 0 && errno == EINTR)) continue;
+        child = -1;
+      }
+      usleep(delay * 1000);
     }
   }
 
