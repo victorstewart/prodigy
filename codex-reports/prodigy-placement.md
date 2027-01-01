@@ -208,3 +208,18 @@ An independent review found three issues.
 Repeated the three local checks above on 1bd31498 with the same output and exit 0.
 
 An independent review of the Linux corrections matched all three source blobs, checked the earlier release normalization and flagged the outdated statement that no unrelated defects were found. Corrected that statement to include the log race.
+
+## preference-only edit and restart behavior · 2027-01-01
+
+A focused synthetic run on Linux x86-64 exercised the reservation,
+replication and restoration paths at source `3b8603ab`. Seventeen
+assertions passed and three failed. A preferred-list change advanced
+the sole reservation from version 1 to 2 before Brain rejected the
+rollout. Both the serialized transition and the restored snapshot held
+only reservation 2 while the original plan remained in service.
+
+The reservation request contains digests and cannot identify a change
+limited to placement. A digest change at the same version and a rewind
+both failed validation. Keep the original release immutable. A distinct
+policy revision would need an ordering rule and a way to ensure all
+readers support it. No live edit or format change was made.
