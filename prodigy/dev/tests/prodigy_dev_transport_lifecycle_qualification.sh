@@ -173,7 +173,10 @@ candidates=[row.split()[1] for row in pathlib.Path(sys.argv[1]).read_text().spli
 print(max(candidates,key=lambda value:int(value,16)))
 PY_TARGET
 )
-m partition-worker 75 faultTestCluster "$CLUSTER" link 4 60000 0 0 0 &
+# The new leader retires a machine it cannot power-cycle 30 seconds after it
+# gives up on a restart (PRODIGY_BRAIN_HARD_REBOOT_WATCHDOG_MS). It starts to
+# count only after the crash below, so a cut of 30 seconds always ends first.
+m partition-worker 45 faultTestCluster "$CLUSTER" link 4 30000 0 0 0 &
 FAULT_PID=$!
 python3 - "$WORKSPACE/fault-events.log" <<'PY'
 import pathlib,re,sys,time
