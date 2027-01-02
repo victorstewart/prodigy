@@ -1682,6 +1682,40 @@ async function testFramesBeforeAClosedStream(dir: string): Promise<void>
    server.close()
 }
 
+// A subscriber that gives up ends its process, so that its container starts
+// again. The Neuron keeps the stream and the listener open all the time.
+async function testMeshProcessEndsAtItsDeadline(dir: string): Promise<void>
+{
+   const [neuronSocket, containerSocket] = await streamPair(dir, "mesh.pair.sock")
+   const listener = await listenUnix(path.join(dir, "mesh.listener.sock"))
+   const parametersPath = path.join(dir, "mesh.parameters")
+   fs.writeFileSync(parametersPath, encodeCurrentDemoContainerParameters())
+   const parameters = fs.openSync(parametersPath, "r")
+   // The child's timers run a hundred times faster, so its 45 s take 0.45 s.
+   const fastTimers = "const wait = globalThis.setTimeout; globalThis.setTimeout = (run, ms, ...args) => wait(run, ms / 100, ...args)"
+   const env = { ...process.env, PRODIGY_NEURON_LISTENER_FD: "3", PRODIGY_PARAMS_FD: "4" }
+   const child = spawn(process.execPath, ["--experimental-strip-types", "--import", `data:text/javascript,${encodeURIComponent(fastTimers)}`,
+      path.join(TEST_DIR, "..", "examples", "mesh_pingpong.ts")], {
+      env,
+      // The demo parameters name fd 9 as the Neuron stream.
+      stdio: ["ignore", "inherit", "pipe", handleFD(listener), parameters, "ignore", "ignore", "ignore", "ignore", handleFD(containerSocket)],
+   })
+   containerSocket.destroy()
+   fs.closeSync(parameters)
+   let errors = ""
+   child.stderr!.on("data", (chunk: Buffer) => { errors += chunk.toString("utf8") })
+   const neuron = new NeuronEnd(neuronSocket)
+   neuron.send(sdk.ContainerTopic.SubscriptionPairing, sdk.encodePairingPayload(
+      { ...demoSubscriptionPairing(), peerApplicationName: "TypeScriptMeshPingPongAdvertiser" }))
+   const timer = setTimeout(() => { child.kill("SIGKILL") }, 10_000)
+   const [code] = await once(child, "close")
+   clearTimeout(timer)
+   assert.match(errors, /mesh subscriber timed out/)
+   assert.equal(code, 1)
+   neuronSocket.destroy()
+   listener.close()
+}
+
 async function testAsyncNeuron(): Promise<void>
 {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
@@ -1704,6 +1738,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronSequentialListener(dir)
       await testAsyncNeuronUnclaimedListener(dir)
       await testAsyncNeuronHeldFrameBound(dir)
+      await testMeshProcessEndsAtItsDeadline(dir)
    }
    finally
    {

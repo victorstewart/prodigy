@@ -675,6 +675,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url))
 {
    await main().catch((error: unknown) => {
       console.error(error)
-      process.exitCode = 1
+      // The Neuron's stream and listener stay open and would keep it running.
+      process.exit(1)
    })
 }
