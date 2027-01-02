@@ -348,7 +348,7 @@ inline bool BrainFleetClients::knowsEnough(int64_t nowMs)
   // At once only if the list has no gap at all.
   return brain.copiesLackedAtPromotion.empty() && announcesShared() &&
          std::all_of(applications.begin(), applications.end(), [](const ProdigyFleetClientLocalApplication& application) {
-           return !application.shared || (application.healthy && application.storesServe);
+           return !application.shared || (application.healthy && application.stores == StatefulStoreState::serves);
          });
 }
 
@@ -369,16 +369,23 @@ inline void BrainFleetClients::collectApplications(void)
     {
       if (!usesSharedAddress(deployment->plan)) continue;
       application.shared = true;
-      if (!cutOff && application.storesServe)
+      if (!cutOff && application.stores != StatefulStoreState::lost)
       {
         for (const Subscription& subscription : deployment->plan.subscriptions)
         {
-          const auto store = brain.deploymentsByApp.find(uint16_t(subscription.service >> 48));
-          if (store == brain.deploymentsByApp.end() || !store->second || !store->second->plan.isStateful) continue;
-          application.storesServe = store->second->statefulGroupsServe([this](const ContainerView *member) {
+          const uint16_t storeID = uint16_t(subscription.service >> 48);
+          const auto store = brain.deploymentsByApp.find(storeID);
+          if (store == brain.deploymentsByApp.end() || !store->second)
+          {
+            // The fleet may bring an application before the store that it uses.
+            if (brain.fleetBringsStore(storeID, links->fleetTag())) application.stores = std::max(application.stores, StatefulStoreState::starting);
+            continue;
+          }
+          if (!store->second->plan.isStateful) continue;
+          application.stores = std::max(application.stores, store->second->statefulStoreState([this](const ContainerView *member) {
             return answersHere(member) && prodigyMachineServesOn(member->machine);
-          });
-          if (!application.storesServe) break;
+          }));
+          if (application.stores == StatefulStoreState::lost) break;
         }
       }
       for (const Wormhole& wormhole : deployment->plan.wormholes)

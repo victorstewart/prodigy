@@ -13,6 +13,7 @@
 #include <prodigy/brain/growth.watch.h>
 #include <prodigy/brain/fleet.growth.h>
 #include <prodigy/fleet.address.h>
+#include <prodigy/fleet.client.h>
 #include <prodigy/user.capacity.h>
 #include <algorithm>
 #include <cmath>
@@ -6499,27 +6500,45 @@ public:
     return thisBrain != nullptr && thisBrain->singleHolderReseedFenced(member);
   }
 
-  // A new master may not have counted the groups yet. A predecessor can
-  // still hold the data while the next version rolls out.
+  // What clients find in this store. A predecessor can still hold the data
+  // while the next version rolls out.
   template <typename Serves>
-  bool statefulGroupsServe(Serves&& serves) const
+  StatefulStoreState statefulStoreState(Serves&& serves) const
   {
-    uint32_t groups = 0;
+    // A new master may not have counted the groups yet. Every store has one.
+    uint32_t groups = 1;
     for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
     {
       if (!version->plan.isStateful) continue;
       groups = std::max({groups, uint32_t(version->nShardGroups), version->recoveredStatefulShardGroupCount(),
                          thisBrain->desiredStatefulShardGroupCount(version->plan.config.deploymentID())});
     }
+    struct Group {
+      uint32_t serving = 0;
+      uint32_t reportedHealthy = 0;
+      bool mayHoldData = false;
+    };
+    Vector<Group> found(groups);
+    bool mayHaveServed = false;
     // While a version waits behind a rollout, the members are two or more
     // versions back, or in the failed versions beside one of those.
-    Vector<uint32_t> serving(groups, 0);
     bytell_hash_set<const ContainerView *> seen;
-    auto from = [&](const ApplicationDeployment *owner) {
-      for (const ContainerView *member : owner->containers)
-        if (member && member->shardGroup < groups && statefulMemberLive(member) && !member->recoveryHeld &&
-            !statefulMemberReplaced(member) && !statefulStoreStale(member) && serves(member) && seen.insert(member).second)
-          ++serving[member->shardGroup];
+    auto from = [&](const ApplicationDeployment *version) {
+      const uint64_t deploymentID = version->plan.config.deploymentID();
+      mayHaveServed = mayHaveServed || version->state == DeploymentState::running || version->lostMemberThatServed ||
+          thisBrain->deploymentMayHaveServed(deploymentID);
+      // Before the groups are counted only the growth record names the
+      // group that is still being added to this version.
+      const auto *growth = thisBrain->shardGrowth(deploymentID);
+      for (uint32_t group = 0; group < groups; ++group)
+        if (version->shardGroupMayHoldData(group) && !(growth && growth->shardGroup == group)) found[group].mayHoldData = true;
+      for (const ContainerView *member : version->containers)
+      {
+        if (!member || member->shardGroup >= groups || !statefulMemberLive(member) || statefulMemberReplaced(member) ||
+            !seen.insert(member).second) continue;
+        found[member->shardGroup].serving += !member->recoveryHeld && !statefulStoreStale(member) && serves(member);
+        found[member->shardGroup].reportedHealthy += member->reportedHealthy.value_or(false);
+      }
     };
     for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
     {
@@ -6527,20 +6546,18 @@ public:
       from(version);
       version->forEachFailedVersionHoldingMembers(from);
     }
-    for (uint32_t group = 0; group < groups; ++group)
+    // A removed application needs no store.
+    if (!mayHaveServed && state == DeploymentState::decommissioning) return StatefulStoreState::serves;
+    StatefulStoreState store = StatefulStoreState::serves;
+    for (const Group& group : found)
     {
-      if (serving[group] * 2 > statefulShardGroupReplicaCount) continue;
-      for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
-      {
-        if (!version->shardGroupMayHoldData(group)) continue;
-        // Before the groups are counted only the growth record names the
-        // group that is still being added to this version.
-        const auto *growth = thisBrain->shardGrowth(version->plan.config.deploymentID());
-        if (growth && growth->shardGroup == group) continue;
-        return false;
-      }
+      if (group.serving * 2 > statefulShardGroupReplicaCount || (mayHaveServed && !group.mayHoldData)) continue;
+      // A first rollout can have a serving record before any member is healthy.
+      // Clients can write once most members of a group are, before it ends.
+      if (mayHaveServed || group.reportedHealthy * 2 > statefulShardGroupReplicaCount) return StatefulStoreState::lost;
+      store = StatefulStoreState::starting;
     }
-    return true;
+    return store;
   }
 
   // Empty unless taking `goingDown` out of service would leave its group

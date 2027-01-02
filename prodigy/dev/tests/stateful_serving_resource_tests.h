@@ -1913,7 +1913,7 @@ static void testStaleMemberUnderServingRecord(TestSuite& suite, StreamingTestBra
                          }) && !deployment.statefulGroupMajorityRefusal(others[1]).size() && !brain.statefulMemberMoveRefusal(others[1], false).size(),
                      "stale_member_fixture_has_a_whole_group")) return;
   const auto withoutFirst = [&](const ContainerView *member) { return member != others[0]; };
-  suite.expect(deployment.statefulGroupsServe(withoutFirst), "two_members_serve_before_one_reports_a_stale_store");
+  suite.expect(deployment.statefulStoreState(withoutFirst) == StatefulStoreState::serves, "two_members_serve_before_one_reports_a_stale_store");
   const uint128_t staleUUID = stale->uuid;
   Machine& machine = *stale->machine;
   for (Machine *each : brain.machines) each->neuron.wBuffer.clear();
@@ -1972,8 +1972,8 @@ static void testStaleMemberUnderServingRecord(TestSuite& suite, StreamingTestBra
   if (!queued()) return;
 
   const auto *head = successor ? successor : &deployment;
-  suite.expect(head->statefulGroupsServe([](const ContainerView *) { return true; }) &&
-                   !head->statefulGroupsServe(withoutFirst),
+  suite.expect(head->statefulStoreState([](const ContainerView *) { return true; }) == StatefulStoreState::serves &&
+                   head->statefulStoreState(withoutFirst) == StatefulStoreState::lost,
                "stale_member_cannot_complete_a_serving_majority_even_during_rollout");
 
   if (!successor)

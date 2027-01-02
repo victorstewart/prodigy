@@ -629,6 +629,12 @@ inline bool Brain::applicationStopping(uint16_t applicationID) const
   return fleetReleases != nullptr && fleetReleases->releases.stopping(applicationID);
 }
 
+inline bool Brain::fleetBringsStore(uint16_t applicationID, uint8_t tag) const
+{
+  const ProdigyFleetRelease *release = fleetReleases == nullptr || tag == 0 ? nullptr : fleetReleases->releases.catalogue.release(applicationID);
+  return release != nullptr && release->plan.isStateful && release->runsIn(tag);
+}
+
 inline bool Brain::clientsRefused(uint16_t applicationID) const
 {
   return fleetReleases != nullptr && fleetReleases->refusesClients(applicationID);

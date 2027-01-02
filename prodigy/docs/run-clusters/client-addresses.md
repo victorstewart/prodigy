@@ -156,7 +156,8 @@ holds:
   majority in every shard group that may hold data. The applications that
   other clusters serve are here too, and no cluster in reach still holds
   writes for this one. A loss of a store majority for less than 15 seconds
-  moves no clients.
+  moves no clients. Nor does the first rollout of a store, but a cluster that
+  does not serve yet waits until that store has its majorities.
 
 When the last condition fails, the cluster leaves clients to another one, but
 only if that one is in reach, ready and announcing. Otherwise it serves with

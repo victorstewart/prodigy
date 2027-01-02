@@ -534,7 +534,7 @@ static void health(void)
   stores.applications({application(5)});
   stores.run(60000, {{2, report()}});
   auto lost = application(5);
-  lost.storesServe = false;
+  lost.stores = StatefulStoreState::lost;
   stores.applications({lost});
   stores.run(14000, {{2, report()}});
   const bool stayed = stores.is(true, Reason::ready);
@@ -567,6 +567,57 @@ static void health(void)
   rollout.applications({application(5, false), application(8, false)});
   rollout.run(10000, {{2, report(false, false)}});
   expect(rollout.is(false, Reason::nothingHealthy), "a_cluster_where_nothing_answers_withdraws_even_alone");
+}
+
+// A store in its first rollout.
+static void newStores(void)
+{
+  auto with = [](StatefulStoreState stores) {
+    ProdigyFleetClientLocalApplication value = application(5);
+    value.stores = stores;
+    return value;
+  };
+  Cluster cluster(fleetOf(2));
+  cluster.control.setPeersTried(true);
+  cluster.applications({application(5)});
+  cluster.run(60000, {{2, report()}});
+  cluster.applications({with(StatefulStoreState::starting)});
+  cluster.run(300000, {{2, report()}});
+  expect(cluster.is(true, Reason::ready), "a_store_that_is_starting_moves_no_clients");
+  cluster.applications({with(StatefulStoreState::lost)});
+  cluster.run(14000, {{2, report()}});
+  const bool grace = cluster.is(true, Reason::ready);
+  cluster.run(1000, {{2, report()}});
+  expect(grace && cluster.is(false, Reason::storeUnavailable), "until_it_had_a_majority_and_lost_it");
+
+  // Cluster 2 is new. Its application answers before its store does.
+  Cluster old(fleetOf(2), 1), fresh(fleetOf(2), 2);
+  old.control.setPeersTried(true);
+  fresh.control.setPeersTried(true);
+  old.applications({application(5)});
+  old.run(20000);
+  old.control.peerUp(2);
+  fresh.control.peerUp(1);
+  auto together = [&](int64_t ms, StatefulStoreState first, StatefulStoreState second) {
+    old.applications({with(first)});
+    fresh.applications({with(second)});
+    for (int64_t passed = 0; passed < ms; passed += 1000)
+    {
+      Vector<Control::Outgoing> fromOld, fromFresh;
+      old.control.takeReports(old.now, fromOld);
+      fresh.control.takeReports(fresh.now, fromFresh);
+      for (const Control::Outgoing& message : fromOld) fresh.control.peerReport(1, message.report, fresh.now);
+      for (const Control::Outgoing& message : fromFresh) old.control.peerReport(2, message.report, old.now);
+      old.run(1000);
+      fresh.run(1000);
+    }
+  };
+  together(120000, StatefulStoreState::serves, StatefulStoreState::starting);
+  expect(old.is(true, Reason::ready) && fresh.is(false, Reason::storeStarting), "a_cluster_waits_for_its_new_store_before_it_serves");
+  together(120000, StatefulStoreState::lost, StatefulStoreState::starting);
+  expect(old.is(true, Reason::lastResort) && fresh.is(true, Reason::lastResort), "no_cluster_leaves_its_clients_to_one_whose_store_is_starting");
+  together(5000, StatefulStoreState::lost, StatefulStoreState::serves);
+  expect(old.is(false, Reason::storeUnavailable) && fresh.is(true, Reason::ready), "but_to_one_whose_store_has_its_majority");
 }
 
 static void masters(void)
@@ -1050,6 +1101,7 @@ int main(void)
   returning();
   silence();
   health();
+  newStores();
   masters();
   reports();
   dns();

@@ -2091,6 +2091,8 @@ public:
   // plan's may have changed.
   DeploymentFleet currentFleet(const DeploymentPlan& plan) const override;
   bool applicationStopping(uint16_t applicationID) const;
+  // Whether the fleet releases this stateful application to cluster `tag`.
+  bool fleetBringsStore(uint16_t applicationID, uint8_t tag) const;
   bool clientsRefused(uint16_t applicationID) const override;
   bool fleetAuthorityReachedPeers(uint16_t applicationID) const;
 

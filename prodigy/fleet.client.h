@@ -255,14 +255,21 @@ static void serialize(S&& serializer, ProdigyFleetClientReport& report)
                        [](auto& nested, ProdigyFleetQuicKeys& keys) { nested.object(keys); });
 }
 
+// What a store is to the applications that use it, from the best to the worst.
+enum class StatefulStoreState : uint8_t {
+  serves = 0, // a majority serves in each group it needs
+  starting,   // its first rollout has yet to reach that
+  lost        // a group that clients may have written to has no majority
+};
+
 // An application of this cluster as the Brain sees it now.
 struct ProdigyFleetClientLocalApplication {
   uint16_t applicationID = 0;
   bool shared = false;       // has a wormhole at a shared address
   bool healthy = false;      // an instance of it can take a client
-  bool storesServe = true;   // every store it uses has a majority in each group it needs
   bool served = false;       // one could, by the word of the master before, but that machine does not answer
   uint32_t shardGroups = 0;  // of a stateful application whose plan replicates, otherwise 0
+  StatefulStoreState stores = StatefulStoreState::serves; // the worst of those it uses
   DeploymentFleet fleet;
   Vector<ProdigyFleetQuicKeys> quicKeys; // one for each shared address and port
 };
@@ -279,7 +286,8 @@ enum class ProdigyFleetClientReason : uint8_t {
   applicationMissing, // a peer serves one that this cluster does not have yet
   behind,             // a peer still holds writes for this cluster
   resuming,           // ready, and waits to see that it stays so
-  storeUnavailable
+  storeUnavailable,
+  storeStarting
 };
 
 static inline const char *prodigyFleetClientReasonName(ProdigyFleetClientReason reason)
@@ -298,6 +306,7 @@ static inline const char *prodigyFleetClientReasonName(ProdigyFleetClientReason 
     case ProdigyFleetClientReason::behind: return "another cluster still holds writes for this one";
     case ProdigyFleetClientReason::resuming: return "ready, and waiting to see that it stays so";
     case ProdigyFleetClientReason::storeUnavailable: return "a store that an application at a shared address uses has lost the majority of a shard group";
+    case ProdigyFleetClientReason::storeStarting: return "a store that an application at a shared address uses has no majority yet";
   }
   return "unknown";
 }
@@ -446,7 +455,7 @@ public:
         application.unhealthySinceMs = nowMs - unhealthyGraceMs;
       }
       else if (application.unhealthySinceMs < 0) application.unhealthySinceMs = nowMs;
-      if (value.storesServe) application.storesLostSinceMs = -1;
+      if (value.stores != StatefulStoreState::lost) application.storesLostSinceMs = -1;
       else if (application.storesLostSinceMs < 0) application.storesLostSinceMs = nowMs;
       updated.push_back(std::move(application));
     }
@@ -691,9 +700,12 @@ private:
     // An answering application can still serve as a last resort.
     for (const Application& application : applications)
     {
-      if (!application.value.shared || !application.value.healthy || application.value.storesServe) continue;
-      if (lenient && nowMs - application.storesLostSinceMs < storesLostGraceMs) continue;
-      reason = ProdigyFleetClientReason::storeUnavailable;
+      if (!application.value.shared || !application.value.healthy || application.value.stores == StatefulStoreState::serves) continue;
+      // A store that is starting moves no clients away, but a cluster that
+      // does not serve yet waits for it.
+      const bool starting = application.value.stores == StatefulStoreState::starting;
+      if (lenient && (starting || nowMs - application.storesLostSinceMs < storesLostGraceMs)) continue;
+      reason = starting ? ProdigyFleetClientReason::storeStarting : ProdigyFleetClientReason::storeUnavailable;
       return false;
     }
     for (const Peer& peer : peers)

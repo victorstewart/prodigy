@@ -3,6 +3,7 @@
 #include <prodigy/dev/tests/prodigy_fleet_brain_fixture.h>
 
 #include <cstdio>
+#include <filesystem>
 
 // The Brain's side of the client addresses a fleet shares
 // (prodigy/brain/fleet.client.control.h), on a stand-in for the fleet links and,
@@ -385,62 +386,123 @@ static void recovers(void)
   f.machine.neuron.fslot = -1;
 }
 
-static void stores(void)
-{
-  Fixture f;
-  f.links.tag = 1;
-  f.links.setRoster(2);
-  f.links.connected[2] = true;
-  f.deploy();
-  f.brain.nBrains = 3;
-  const Vector<std::pair<uint8_t, ProdigyFleetClientReport>> peer = {{2, peerReport(true, true, true)}};
-  ProdigyFleetClientControl& control = f.brain.fleetClients.control;
-  auto serving = [&] { return control.advertises() && control.reason() == ProdigyFleetClientReason::ready; };
-  auto withdrew = [&] {
-    ProdigyFleetStatus status = {};
-    f.brain.fleetClients.fillStatus(status);
-    return !control.advertises() && status.sharedReason.equals(
-        "a store that an application at a shared address uses has lost the majority of a shard group"_ctv);
-  };
-
-  constexpr uint16_t storeID = Fixture::applicationID + 1;
-  f.deployment.plan.subscriptions.emplace_back(MeshServices::generateStatefulService(storeID, MeshStatefulRole::clients),
-      ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+// The application uses a store that has a member on each of three machines. The
+// store is deploying and not with the Brain yet.
+struct StoreFixture : Fixture {
+  static constexpr uint16_t storeID = applicationID + 1;
   ApplicationDeployment store;
-  store.plan.config.applicationID = storeID;
-  store.plan.config.versionID = 1;
-  store.plan.isStateful = true;
-  store.state = DeploymentState::deploying;
-  store.nShardGroups = 1;
-  f.brain.deploymentsByApp[storeID] = &store;
   Machine machines[3] = {};
   ContainerView members[3] = {};
-  auto connect = [&](Machine& machine, uint16_t slot) {
-    machine.fragment = slot;
-    machine.state = MachineState::healthy;
-    machine.runtimeReady = true;
-    machine.neuron.connected = machine.neuron.isFixedFile = true;
-    machine.neuron.fslot = slot;
-    f.brain.machines.insert(&machine);
-  };
-  connect(f.machine, 1);
-  for (uint16_t i = 0; i < 3; ++i)
+  ProdigyFleetClientControl& control = brain.fleetClients.control;
+  const Vector<std::pair<uint8_t, ProdigyFleetClientReport>> peer = {{2, peerReport(true, true, true)}};
+  std::string directory;
+
+  StoreFixture()
   {
-    machines[i].uuid = 12 + i;
-    connect(machines[i], 2 + i);
-    ContainerView& member = members[i];
-    member.uuid = 22 + i;
-    member.deploymentID = store.plan.config.deploymentID();
-    member.shardGroup = 0;
-    member.isStateful = true;
-    member.machine = &machines[i];
-    member.state = ContainerState::scheduled;
-    store.containers.insert(&member);
+    links.tag = 1;
+    links.setRoster(2);
+    links.connected[2] = true;
+    deploy();
+    brain.nBrains = 3;
+    deployment.plan.subscriptions.emplace_back(MeshServices::generateStatefulService(storeID, MeshStatefulRole::clients),
+        ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all);
+    store.plan.config.applicationID = storeID;
+    store.plan.config.versionID = 1;
+    store.plan.isStateful = true;
+    store.state = DeploymentState::deploying;
+    store.nShardGroups = 1;
+    connect(machine, 1);
+    for (uint16_t i = 0; i < 3; ++i)
+    {
+      machines[i].uuid = 12 + i;
+      connect(machines[i], 2 + i);
+      ContainerView& member = members[i];
+      member.uuid = 22 + i;
+      member.deploymentID = store.plan.config.deploymentID();
+      member.shardGroup = 0;
+      member.isStateful = true;
+      member.machine = &machines[i];
+      member.state = ContainerState::scheduled;
+      store.containers.insert(&member);
+    }
   }
 
+  // The fleet's catalogue, as this Brain holds it, releases the store to `tag`.
+  void release(uint8_t tag, bool withdrawn = false)
+  {
+    char pattern[] = "/tmp/prodigy-fleet-store-XXXXXX";
+    directory = ::mkdtemp(pattern);
+    brain.startFleetReleases(String((directory + "/entries").c_str()), String((directory + "/images").c_str()));
+    auto released = std::make_shared<ProdigyFleetRelease>();
+    released->plan = store.plan;
+    released->plan.fleet.scope = DeploymentFleetScope::named;
+    released->plan.fleet.tags.push_back(tag);
+    released->withdrawn = withdrawn;
+    auto held = std::make_shared<ProdigyFleetCatalogue::Held>();
+    held->entry.kind = ProdigyFleetEntryKind::release;
+    held->entry.applicationID = storeID;
+    held->release = std::move(released);
+    brain.fleetReleases->releases.catalogue.entries[held->entry.key()] = std::move(held);
+  }
+
+  ~StoreFixture()
+  {
+    brain.fleetReleases.reset();
+    brain.stopArtifactIO();
+    if (!directory.empty()) std::filesystem::remove_all(directory);
+    brain.recoveringPersistedNeuronInventory = false;
+    brain.deploymentsByApp.erase(storeID);
+    store.containers.clear();
+    for (Machine *each : brain.machines)
+    {
+      each->neuron.connected = false;
+      each->neuron.fslot = -1;
+    }
+    brain.machines.clear();
+  }
+
+  void connect(Machine& each, uint16_t slot)
+  {
+    each.fragment = slot;
+    each.state = MachineState::healthy;
+    each.runtimeReady = true;
+    each.neuron.connected = each.neuron.isFixedFile = true;
+    each.neuron.fslot = slot;
+    brain.machines.insert(&each);
+  }
+
+  bool serving(void) const { return control.advertises() && control.reason() == ProdigyFleetClientReason::ready; }
+
+  bool withdrew(void) const
+  {
+    ProdigyFleetStatus status = {};
+    brain.fleetClients.fillStatus(status);
+    return !control.advertises() && status.sharedReason.equals(
+        "a store that an application at a shared address uses has lost the majority of a shard group"_ctv);
+  }
+};
+
+static void stores(void)
+{
+  StoreFixture f;
+  constexpr uint16_t storeID = StoreFixture::storeID;
+  ApplicationDeployment& store = f.store;
+  auto& machines = f.machines;
+  auto& members = f.members;
+  const auto& peer = f.peer;
+  ProdigyFleetClientControl& control = f.control;
+  auto serving = [&] { return f.serving(); };
+  auto withdrew = [&] { return f.withdrew(); };
+
   f.run(16000); // Settle before the other cluster announces.
+  f.brain.deploymentsByApp[storeID] = &store;
   f.run(20000, peer);
   expect(serving(), "a_first_rollout_has_no_store_data_to_lose");
+  auto& authorities = f.brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+  authorities.emplace_back().deploymentID = store.plan.config.deploymentID();
+  f.run(20000, peer);
+  expect(serving(), "nor_once_its_first_members_are_recorded");
+  authorities.clear();
   store.state = DeploymentState::running;
   for (ContainerView& member : members)
   {
@@ -540,16 +602,61 @@ static void stores(void)
   expect(serving(), "the_store_grace_starts_after_the_new_masters_inventory_wait");
   f.run(1000, peer);
   expect(withdrew(), "the_former_masters_healthy_store_members_do_not_count_until_they_report");
+}
 
-  f.brain.recoveringPersistedNeuronInventory = false;
-  f.brain.deploymentsByApp.erase(storeID);
-  store.containers.clear();
-  for (Machine *machine : f.brain.machines)
+// A cluster whose application is healthy before its new store is.
+static void newStore(void)
+{
+  StoreFixture f;
+  auto waits = [&] {
+    return !f.control.advertises() && f.control.reason() == ProdigyFleetClientReason::storeStarting && !f.links.last.ready;
+  };
+  // The application is here before the store that the fleet releases to this
+  // cluster too.
+  f.release(1);
+  f.run(60000, f.peer);
+  const bool awaited = waits();
+  f.brain.deploymentsByApp[StoreFixture::storeID] = &f.store;
+  f.run(60000, f.peer);
+  expect(awaited && waits(), "a_cluster_waits_for_a_store_that_the_fleet_has_yet_to_bring");
+  auto start = [&](ContainerView& member) {
+    member.state = ContainerState::healthy;
+    member.runtimeReady = true;
+    member.reportedHealthy = true;
+  };
+  f.run(60000, f.peer);
+  const bool launching = waits();
+  f.brain.masterAuthorityRuntimeState.statefulServingAuthorities.emplace_back().deploymentID = f.store.plan.config.deploymentID();
+  f.run(60000, f.peer);
+  const bool recorded = waits();
+  start(f.members[0]);
+  f.run(60000, f.peer);
+  expect(launching && recorded && waits(), "a_cluster_does_not_start_before_its_new_store_has_a_majority");
+  start(f.members[1]);
+  f.run(20000, f.peer);
+  const bool resuming = !f.control.advertises() && f.control.reason() == ProdigyFleetClientReason::resuming;
+  f.run(15000, f.peer);
+  expect(resuming && f.serving(), "it_starts_with_two_of_three_members");
+
+  // The rollout still waits for the third member.
+  f.machines[1].state = MachineState::missing;
+  f.run(14000, f.peer);
+  const bool grace = f.serving();
+  f.run(6000, f.peer);
+  expect(grace && f.withdrew(), "a_majority_can_be_lost_before_the_first_rollout_ends");
+  f.brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
+}
+
+// A store that the fleet doesn't bring to this cluster holds nothing back.
+static void storeElsewhere(void)
+{
+  for (const bool withdrawn : {false, true})
   {
-    machine->neuron.connected = false;
-    machine->neuron.fslot = -1;
+    StoreFixture f;
+    f.release(withdrawn ? 1 : 2, withdrawn);
+    f.run(60000, f.peer);
+    expect(f.serving(), withdrawn ? "a_withdrawn_store_is_not_waited_for" : "a_store_of_another_cluster_is_not_waited_for");
   }
-  f.brain.machines.clear();
 }
 
 // Whose members count for a store, and which of its versions have data to lose.
@@ -577,6 +684,7 @@ static void storeVersions(void)
       member->shardGroup = 0;
       member->isStateful = true;
       member->state = ContainerState::healthy;
+      member->reportedHealthy = true;
       holder->containers.insert(member++);
     }
   };
@@ -584,9 +692,47 @@ static void storeVersions(void)
     version.next = &successor;
     successor.previous = &version;
   };
-  auto serves = [](const ApplicationDeployment& head) { return head.statefulGroupsServe([](const ContainerView *) { return true; }); };
+  auto state = [](const ApplicationDeployment& head) {
+    return head.statefulStoreState([](const ContainerView *member) { return member->state == ContainerState::healthy; });
+  };
+  auto serves = [&](const ApplicationDeployment& head) { return state(head) == StatefulStoreState::serves; };
+  auto starts = [&](const ApplicationDeployment& head) { return state(head) == StatefulStoreState::starting; };
+  auto lost = [&](const ApplicationDeployment& head) { return state(head) == StatefulStoreState::lost; };
 
+  auto& authorities = f.brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+  authorities.emplace_back().deploymentID = first.plan.config.deploymentID();
+  first.state = DeploymentState::deploying;
+  const bool none = starts(first);
+  hold({&first});
+  expect(none && starts(first), "a_recorded_first_rollout_needs_no_majority_yet");
+  first.lostMemberThatServed = true;
+  expect(lost(first), "unless_it_lost_a_member_that_served");
+  first.lostMemberThatServed = false;
+  hold({&first, &first});
+  const bool majority = serves(first);
+  members[1].state = ContainerState::crashedRestarting;
+  expect(majority && lost(first), "a_first_rollout_can_lose_the_majority_that_it_had");
+  hold({&first});
+  first.state = DeploymentState::running;
+  expect(lost(first), "a_completed_rollout_needs_one");
+  hold({&first, &first});
+  expect(serves(first), "and_two_of_three_members_are_one");
+  first.state = DeploymentState::none;
+  hold({&first});
+  const bool interrupted = starts(first);
   f.brain.servedDeploymentIDs.insert(first.plan.config.deploymentID());
+  expect(interrupted && lost(first), "a_new_master_tells_a_first_rollout_from_a_store_that_served");
+  authorities.clear();
+  first.nShardGroups = 0;
+  hold({});
+  const bool gone = lost(first);
+  f.brain.servedDeploymentIDs.clear();
+  expect(gone && starts(first), "and_needs_no_count_of_its_groups_for_that");
+  first.state = DeploymentState::decommissioning;
+  expect(serves(first), "a_removed_application_needs_no_store");
+  first.nShardGroups = 1;
+  f.brain.servedDeploymentIDs.insert(first.plan.config.deploymentID());
+
   first.state = DeploymentState::decommissioning;
   second.state = DeploymentState::deploying;
   third.state = DeploymentState::waitingToDeploy;
@@ -595,19 +741,19 @@ static void storeVersions(void)
   hold({&second, &first, &first});
   expect(serves(third), "a_queued_version_counts_the_members_before_the_rollout");
   hold({&first});
-  expect(!serves(third), "and_still_needs_a_majority_of_them");
+  expect(lost(third), "and_still_needs_a_majority_of_them");
   first.nShardGroups = second.nShardGroups = 2;
   hold({&first, &first, &second, &first});
   members[2].shardGroup = members[3].shardGroup = 1;
   const bool both = serves(third);
   members[3].shardGroup = 0;
-  expect(both && !serves(third), "each_shard_group_needs_its_own");
+  expect(both && lost(third), "each_shard_group_needs_its_own");
   first.nShardGroups = second.nShardGroups = 1;
   second.state = DeploymentState::failed;
   hold({&second, &first});
   expect(serves(third), "a_version_queued_before_the_failure_counts_both_others");
   hold({&second});
-  expect(!serves(third), "a_member_of_a_failed_version_counts_once");
+  expect(lost(third), "a_member_of_a_failed_version_counts_once");
 
   // The third takes the failed second over, and a fourth waits behind it.
   second.previous = second.next = nullptr;
@@ -618,6 +764,36 @@ static void storeVersions(void)
   follows(third, fourth);
   hold({&second, &first});
   expect(serves(fourth), "a_queued_version_counts_the_failed_one_being_taken_over");
+
+  // No version has completed a rollout. The first failed with one member.
+  f.brain.servedDeploymentIDs.clear();
+  first.state = DeploymentState::failed;
+  hold({&first});
+  const bool beside = starts(fourth);
+  second.lostMemberThatServed = true;
+  expect(beside && lost(fourth), "a_member_that_served_is_missed_whichever_version_had_it");
+  second.lostMemberThatServed = false;
+
+  second.state = DeploymentState::deploying;
+  follows(first, second);
+  second.next = nullptr;
+  first.nShardGroups = second.nShardGroups = 2;
+  expect(starts(second), "a_version_that_corrects_a_first_rollout_needs_no_majority_yet");
+  first.nShardGroups = second.nShardGroups = 1;
+  for (ApplicationDeployment *version : {&first, &second})
+  {
+    version->plan.config.type = ApplicationType::stateful;
+    version->plan.stateful.clientPrefix = MeshServices::generateStatefulService(Fixture::applicationID + 1, MeshStatefulRole::clients);
+  }
+  ProdigySingleHolderRecord holder = {};
+  holder.service = StatefulMeshRoles::forShardGroup(second.plan.stateful, 0).client;
+  holder.generation = 1;
+  f.brain.singleHolderRuntimeState.push_back(holder);
+  const bool corrects = starts(second);
+  first.state = DeploymentState::deploying;
+  second.state = DeploymentState::waitingToDeploy;
+  expect(corrects && starts(second), "nor_when_a_single_writer_had_the_client_role");
+  f.brain.singleHolderRuntimeState.clear();
   hold({});
 }
 
@@ -1115,6 +1291,8 @@ int main(void)
   peersCount();
   recovers();
   stores();
+  newStore();
+  storeElsewhere();
   storeVersions();
   ownRecords();
   records();
