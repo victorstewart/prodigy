@@ -2141,10 +2141,11 @@ if [ "$(stat -f -c %T /containers)" != btrfs ]; then
   # the rest. bare.metal.user.data.h made that room when the server first
   # started. Its image can also have left the system small instead.
   prodigy_free_space() {
-    sfdisk --list-free --quiet --output Start,Sectors "$prodigy_system_disk" |
-      awk -v bytes="$(blockdev --getss "$prodigy_system_disk")" '$1 ~ /^[0-9]+$/ && $1 >= start { start = $1; sectors = $2 }
+    # It prints start, end, sectors and size, whatever --output asks for.
+    sfdisk --list-free --quiet "$prodigy_system_disk" |
+      awk -v bytes="$(blockdev --getss "$prodigy_system_disk")" '$1 ~ /^[0-9]+$/ && $1 >= start { start = $1; sectors = $3 }
         END { step = 1048576 / bytes; first = int((start + step - 1) / step) * step; left = start + sectors - first
-              printf "%.0f %d\n", first, left > 0 ? left * bytes / 1073741824 : 0 }'
+              printf "%.0f %d\n", first, (left > 0 ? left * bytes / 1073741824 : 0) }'
   }
   prodigy_system=$(findmnt -nro SOURCE /)
   prodigy_system_disk=
