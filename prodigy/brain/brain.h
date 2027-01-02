@@ -63172,12 +63172,16 @@ public:
       (void)uuid;
       if (!weighed(container)) continue;
       for (const ContainerView::IngressShare& share : container->ingressShares)
-        if (share.factor != ProdigyIngressFactor::neutral)
-          rows.push_back({container->generateContainerID(), share.containerPort, share.layer4, share.factor});
+        rows.push_back({container->generateContainerID(), share.containerPort, share.layer4, share.factor});
     }
+    // A port has one row for both address families, with the smaller factor.
     std::sort(rows.begin(), rows.end(), [](const ProdigyIngressFactor& lhs, const ProdigyIngressFactor& rhs) {
-      return std::tie(lhs.containerID, lhs.containerPort, lhs.layer4) < std::tie(rhs.containerID, rhs.containerPort, rhs.layer4);
+      return std::tie(lhs.containerID, lhs.containerPort, lhs.layer4, lhs.factor) < std::tie(rhs.containerID, rhs.containerPort, rhs.layer4, rhs.factor);
     });
+    rows.erase(std::unique(rows.begin(), rows.end(), [](const ProdigyIngressFactor& lhs, const ProdigyIngressFactor& rhs) {
+      return std::tie(lhs.containerID, lhs.containerPort, lhs.layer4) == std::tie(rhs.containerID, rhs.containerPort, rhs.layer4);
+    }), rows.end());
+    std::erase_if(rows, [](const ProdigyIngressFactor& row) { return row.factor == ProdigyIngressFactor::neutral; });
     String table = {};
     if (!prodigyEncodeIngressFactors(rows, table))
     {

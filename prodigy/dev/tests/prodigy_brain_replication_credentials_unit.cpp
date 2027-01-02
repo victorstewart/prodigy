@@ -72844,6 +72844,46 @@ static void testIngressWeightsWaitForANewMastersReports(TestSuite& suite)
                "ingress_weights_new_copy_starts_slowly");
 }
 
+// The Neurons tell containers apart by port and protocol, not by the address
+// that leads to them.
+static void testIngressWeightsOfAPortOnBothFamilies(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  Wormhole port4 = makeTlsResumptionTestWormhole();
+  port4.name.assign("public-api-quic4"_ctv);
+  port4.externalAddress = IPAddress("203.0.113.44", false);
+  const auto weigh = [&](IngressWeightsFixture& f, uint64_t replica = 700, uint64_t sibling = 100) {
+    f.sibling.wormholes.push_back(port4);
+    f.report(f.replica, replica, 0);
+    f.report(f.sibling, sibling, 0);
+    f.drive(0);
+    return f.sent();
+  };
+  {
+    IngressWeightsFixture f = {};
+    f.replica.wormholes.push_back(port4);
+    const bool sent = weigh(f);
+    suite.expect(std::all_of(f.sibling.ingressShares.begin(), f.sibling.ingressShares.end(), [](const ContainerView::IngressShare& share) {
+                   return share.reportedAtMs != 0 && share.permille == 100;
+                 }) && f.sibling.ingressShares.size() == 2,
+                 "ingress_weights_one_report_covers_both_families");
+    suite.expect(sent && f.table.size() == 2 && f.factor(f.replica) < 700 && f.factor(f.sibling) > 1300,
+                 "ingress_weights_port_on_both_families_has_one_row");
+  }
+  {
+    IngressWeightsFixture f = {};
+    const bool sent = weigh(f, 100, 980);
+    suite.expect(sent && f.sibling.ingressShares.size() == 2 && f.sibling.ingressShares[1].factor == ProdigyIngressFactor::neutral &&
+                     f.table.size() == 1 && f.factor(f.sibling) == 0,
+                 "ingress_weights_full_copy_gets_no_new_flows_though_it_is_alone_in_one_family");
+  }
+  // Only the emptier copy has IPv4 too, where it is alone.
+  IngressWeightsFixture f = {};
+  const bool sent = weigh(f);
+  suite.expect(sent && f.table.size() == 1 && f.factor(f.replica) < 700 && f.factor(f.sibling) == ProdigyIngressFactor::neutral,
+               "ingress_weights_families_that_differ_take_the_smaller_factor");
+}
+
 static void testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -73081,6 +73121,7 @@ static void runNewFlowRingWithdrawalTests(TestSuite& suite)
   testIngressWeightsFollowTheLoads(suite);
   testIngressWeightsReachANewStreamBeforeTheWormholes(suite);
   testIngressWeightsWaitForANewMastersReports(suite);
+  testIngressWeightsOfAPortOnBothFamilies(suite);
   testVersion78OwnerRetiresWithANewRouter(suite);
   testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
 }
