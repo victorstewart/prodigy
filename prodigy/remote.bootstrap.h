@@ -2148,7 +2148,16 @@ if [ "$(stat -f -c %T /containers)" != btrfs ]; then
   }
   prodigy_system=$(findmnt -nro SOURCE /)
   prodigy_system_disk=
-  if [ "$(lsblk -dnro TYPE "$prodigy_system" 2>/dev/null)" = part ] && ! vgs prodigy >/dev/null 2>&1; then
+  # Query all groups so absence and an unreadable inventory are distinct.
+  prodigy_read_groups() {
+    prodigy_names=$(vgs --noheadings -o vg_name) || prodigy_disk_failure 'cannot read volume groups'
+    prodigy_groups=$(printf '%s\n' "$prodigy_names" | awk '$1 == "prodigy" {n++} END {print n+0}') ||
+      prodigy_disk_failure 'cannot count volume groups'
+    [ "$prodigy_groups" -le 1 ] || prodigy_disk_failure 'several volume groups are named prodigy'
+  }
+  prodigy_read_groups
+  prodigy_initial_groups=$prodigy_groups
+  if [ "$(lsblk -dnro TYPE "$prodigy_system" 2>/dev/null)" = part ] && [ "$prodigy_groups" = 0 ]; then
     prodigy_system_disk=$(prodigy_parent "$prodigy_system")
     prodigy_system_gib=$(($(blockdev --getsize64 "$prodigy_system") / 1073741824))
     prodigy_free=$(prodigy_free_space)
@@ -2170,7 +2179,9 @@ if [ "$(stat -f -c %T /containers)" != btrfs ]; then
       udevadm settle --timeout=10 2>/dev/null || true
     fi
   fi
-  if ! vgs prodigy >/dev/null 2>&1; then
+  prodigy_read_groups
+  [ "$prodigy_initial_groups" = "$prodigy_groups" ] || prodigy_disk_failure 'volume groups changed during setup'
+  if [ "$prodigy_groups" = 0 ]; then
     prodigy_found=; prodigy_best=0
     for prodigy_path in $(lsblk -nrpo PATH,TYPE,RO,RM | sed -n -e 's/ disk 0 0$//p' -e 's/ part 0 0$//p'); do
       if [ "$(lsblk -dnro TYPE "$prodigy_path")" = part ]; then
@@ -2249,13 +2260,31 @@ if [ "$(stat -f -c %T /containers)" != btrfs ]; then
   # Nothing is formatted before both volumes are complete, so an interrupted
   # layout starts over.
   prodigy_tags=$(vgs --noheadings -o vg_tags prodigy) || prodigy_disk_failure 'cannot read its volumes'
+  prodigy_volumes=$(lvs --noheadings -o lv_name --select vg_name=prodigy) || prodigy_disk_failure 'cannot list logical volumes'
+  for prodigy_volume in $prodigy_volumes; do
+    case $prodigy_volume in containers|data) ;; *) prodigy_disk_failure 'unexpected logical volume in prodigy' ;; esac
+  done
+  prodigy_require_blank_volume() {
+    prodigy_signatures=$(wipefs --no-act --noheadings --output TYPE "/dev/mapper/prodigy-$1") ||
+      prodigy_disk_failure "cannot inspect the $1 volume"
+    [ -z "$prodigy_signatures" ] || prodigy_disk_failure "the unfinished $1 volume holds data"
+  }
   if ! printf '%s\n' "$prodigy_tags" | grep -qw complete; then
-    lvremove --yes prodigy >&2 || prodigy_disk_failure 'cannot clear an unfinished layout'
-    prodigy_supply=$(pvs --noheadings -o pv_name,pv_pe_count --select vg_name=prodigy | while read -r prodigy_path prodigy_extents; do
+    prodigy_pvs=$(pvs --noheadings -o pv_name,pv_pe_count --select vg_name=prodigy) ||
+      prodigy_disk_failure 'cannot read physical volumes'
+    prodigy_supply=$(printf '%s\n' "$prodigy_pvs" | while read -r prodigy_path prodigy_extents; do
+      [ -n "$prodigy_path" ] && [ -n "$prodigy_extents" ] || exit 1
       echo "$prodigy_path $(prodigy_speed "$prodigy_path") $prodigy_extents"
-    done)
-    printf '%s\n' "$prodigy_supply" | prodigy_layout | while read -r prodigy_volume prodigy_stripes prodigy_extents prodigy_disks; do
-      if [ -z "$(lvs --noheadings -o lv_name "prodigy/$prodigy_volume" 2>/dev/null)" ]; then
+    done) || prodigy_disk_failure 'incomplete physical volume inventory'
+    prodigy_segments=$(printf '%s\n' "$prodigy_supply" | prodigy_layout) || prodigy_disk_failure 'cannot plan its volumes'
+    case $prodigy_segments in "containers "*"data "*) ;; *) prodigy_disk_failure 'incomplete volume layout' ;; esac
+    for prodigy_volume in $prodigy_volumes; do prodigy_require_blank_volume "$prodigy_volume"; done
+    [ -z "$prodigy_volumes" ] || lvremove --yes prodigy >&2 || prodigy_disk_failure 'cannot clear an unfinished layout'
+    prodigy_previous=
+    printf '%s\n' "$prodigy_segments" | while read -r prodigy_volume prodigy_stripes prodigy_extents prodigy_disks; do
+      # prodigy_layout emits all segments of a volume together.
+      if [ "$prodigy_previous" != "$prodigy_volume" ]; then
+        prodigy_previous=$prodigy_volume
         set -- lvcreate --yes --name "$prodigy_volume" --extents "$prodigy_extents"
         prodigy_target=prodigy
       else
@@ -2269,11 +2298,15 @@ if [ "$(stat -f -c %T /containers)" != btrfs ]; then
   prodigy_format() {
     prodigy_volume=$1; shift
     prodigy_tags=$(lvs --noheadings -o lv_tags "prodigy/$prodigy_volume") || prodigy_disk_failure 'cannot read its volumes'
-    printf '%s\n' "$prodigy_tags" | grep -qw formatted ||
-      { "$@" "/dev/mapper/prodigy-$prodigy_volume" >&2 && sync && lvchange --addtag formatted "prodigy/$prodigy_volume" >&2; } ||
-      prodigy_disk_failure "cannot format the $prodigy_volume volume"
+    if ! printf '%s\n' "$prodigy_tags" | grep -qw formatted; then
+      prodigy_require_blank_volume "$prodigy_volume"
+      "$@" "/dev/mapper/prodigy-$prodigy_volume" >&2 && sync && lvchange --addtag formatted "prodigy/$prodigy_volume" >&2 ||
+        prodigy_disk_failure "cannot format the $prodigy_volume volume"
+    fi
   }
-  prodigy_stripes=$(lvs --noheadings --segments -o stripes prodigy/data | head -n 1 | tr -d ' ')
+  prodigy_rows=$(lvs --noheadings --segments -o stripes prodigy/data) || prodigy_disk_failure 'cannot read data stripes'
+  prodigy_stripes=$(printf '%s\n' "$prodigy_rows" | head -n 1 | tr -d ' ')
+  [ "$prodigy_stripes" -ge 1 ] || prodigy_disk_failure 'invalid data stripe count'
   # Without its own small log unit, XFS pads every log write to a full stripe.
   if [ "$prodigy_stripes" -gt 1 ]; then set -- -d "su=256k,sw=$prodigy_stripes" -l su=4k; else set --; fi
   prodigy_format data mkfs.xfs -q -f -L prodigy-data "$@"

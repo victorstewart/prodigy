@@ -2798,10 +2798,21 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_bare_metal_disk_unit PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
    add_test(
+      NAME prodigy_bare_metal_disk_inventory_unit
+      COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_disk_inventory_unit.sh
+   )
+   set_tests_properties(prodigy_bare_metal_disk_inventory_unit PROPERTIES TIMEOUT 30)
+   add_test(
       NAME prodigy_bare_metal_disk_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_disk_fixture.sh
    )
    set_tests_properties(prodigy_bare_metal_disk_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
+      NAME prodigy_bare_metal_first_boot_fixture
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_first_boot_fixture.sh
+              "$ENV{PRODIGY_UBUNTU_CLOUD_IMAGE}" $<TARGET_FILE:prodigy_remote_bootstrap_unit>
+   )
+   set_tests_properties(prodigy_bare_metal_first_boot_fixture PROPERTIES TIMEOUT 10800 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
    add_test(
       NAME prodigy_container_storage_xfs_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit --xfs
