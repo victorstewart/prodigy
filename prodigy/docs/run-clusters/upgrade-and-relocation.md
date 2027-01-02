@@ -73,7 +73,10 @@ declares less than its state needs, before it publishes the bundle. Two things
 need layout 50 or newer: an OS update that a failure stopped, until
 `resumeOSUpdates`, and a transport credential ledger that was compacted. The
 second is permanent, so after a compaction the cluster cannot go back to a
-release that does not read it.
+release that does not read it. Layout 55 is needed while a machine type is being
+retired, and while a stored deployment plan has `machineTypes`. Finish or cancel
+the retirement, or deploy the application without those lists, before you go
+back to a release that reads less.
 Registration of an older peer also cannot trigger an automatic bundle push or
 restart. That previous version-based path bypassed both admission and serial
 follower coordination and has been removed.

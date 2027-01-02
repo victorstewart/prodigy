@@ -95,7 +95,7 @@ Run `retireMachineType prod small --check` to see whether the other approved typ
 
 Omit `--check` to print the plan and mark the type. The mark prevents new purchases and placements on the type. The command uses `growMachines` for missing capacity and waits for replacements to become ready. It then empties one adopted worker at a time and checks the plan again before removing it. Clients of a moving app server may need to reconnect. An adopted machine leaves the cluster and stays at the provider.
 
-The default wait is 7200 seconds for the whole retirement. Set `--wait=seconds` to a value from 1 to 86400. A timeout or interruption leaves the mark in place. Repeat the command to continue from the machines still present. To stop, interrupt the command and run `retireMachineType prod small --cancel`. This clears the mark. An outstanding drain lease can take up to a minute to expire. Cancellation leaves orders and completed removals intact. Neither `--now` nor `--accept-data-loss` is available.
+The default wait is 7200 seconds for the whole retirement. Set `--wait=seconds` to a value from 1 to 86400. A timeout or interruption leaves the mark in place. Repeat the command to continue from the machines still present. To stop, interrupt the command and run `retireMachineType prod small --cancel`. This clears the mark. An outstanding drain lease can take up to a minute to expire. Cancellation leaves orders and completed removals intact. While a type is marked, the cluster refuses an update to an older release that cannot read the mark. Neither `--now` nor `--accept-data-loss` is available.
 
 ## Machines that left without a record
 

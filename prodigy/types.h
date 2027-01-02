@@ -3121,6 +3121,11 @@ static void serialize(S&& serializer, ProdigyManagedMachineSchemaPatch& patch)
   serializer.value4b(patch.budget);
 }
 
+static inline bool prodigyAnyMachineSchemaRetiring(const Vector<ProdigyManagedMachineSchema>& machineSchemas)
+{
+  return std::any_of(machineSchemas.begin(), machineSchemas.end(), [](const auto& schema) { return schema.retiring; });
+}
+
 static inline ProdigyManagedMachineSchema *prodigyFindManagedMachineSchema(Vector<ProdigyManagedMachineSchema>& machineSchemas, const String& schema)
 {
   for (ProdigyManagedMachineSchema& candidate : machineSchemas)
@@ -13586,7 +13591,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     State& state,
     Vector<BrainReplicatedContainerRuntimeState> *containerRuntimeStates,
     ProdigyServingRuntimeStates *servingRuntimeStates,
-    ProdigyAuthorityRuntimeProjection *projection = nullptr);
+    ProdigyAuthorityRuntimeProjection *projection = nullptr,
+    bool plansNameMachineTypes = false);
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyMasterAuthorityRuntimeState& state)
@@ -14777,7 +14783,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     State& state,
     Vector<BrainReplicatedContainerRuntimeState> *containerRuntimeStates,
     ProdigyServingRuntimeStates *servingRuntimeStates,
-    ProdigyAuthorityRuntimeProjection *projection)
+    ProdigyAuthorityRuntimeProjection *projection,
+    bool plansNameMachineTypes)
 {
   auto& updateSelf = projection ? projection->updateSelf : state.updateSelf;
   auto& followerConcurrency = projection ? projection->followerConcurrency : state.updateSelfFollowerConcurrency;
@@ -14901,7 +14908,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Version 54 appends the stateful data that members left behind, written
   // only while there is any. It also carries all of the above.
   constexpr uint64_t statefulCopiesVersion = 54;
-  constexpr uint64_t explicitVersion = statefulCopiesVersion;
+  // Version 55 has no tail of its own. It says that a machine type is being
+  // retired, or that a plan stored in the same package names machine types,
+  // and is written only while one does. An earlier reader refuses the mark and
+  // misreads the plan. It also carries all of the above.
+  constexpr uint64_t machineTypesVersion = 55;
+  constexpr uint64_t explicitVersion = machineTypesVersion;
   static_assert(explicitVersion == prodigyMasterAuthorityStateReaderVersion, "the upgrade contract must declare the newest layout");
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -15019,16 +15031,19 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid() ||
         !prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers) ||
         !prodigyClientTrustsValid(state.clientTrusts) || !prodigyStatefulCopyRecordsValid(state.statefulCopies)) return;
+    const bool machineTypesMarked = plansNameMachineTypes || prodigyAnyMachineSchemaRetiring(state.machineSchemas);
     const bool copiesLeft = !state.statefulCopies.empty();
     const bool clientsTrusted = !state.clientTrusts.empty();
     const bool growing = !state.shardGrowths.empty() || !state.supersededMembers.empty();
     const bool hasDevices = !state.operatorDevices.empty();
     const bool osUpdateStopped = state.osUpdateStop.active();
     const bool compacted = state.transportCredentialsCompactedThrough != 0;
-    if (copiesLeft || clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen || !state.machineBudgetReceipts.empty())
+    if (machineTypesMarked || copiesLeft || clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen ||
+        !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = copiesLeft ? statefulCopiesVersion
+      version = machineTypesMarked ? machineTypesVersion
+                : copiesLeft ? statefulCopiesVersion
                 : clientsTrusted ? clientTrustVersion
                 : growing ? shardGrowthVersion
                 : compacted ? credentialCompactionVersion
@@ -15838,6 +15853,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.statefulCopies.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
+    // A v55 record exists only to say one of the two.
+    if (version == machineTypesVersion && !plansNameMachineTypes && !prodigyAnyMachineSchemaRetiring(state.machineSchemas))
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
     // v45 and later carry purchase attempts and confirmations only when present.
     if (((version == purchaseAttemptsVersion || version == confirmedCloudIDsVersion) && !hasAttempts) ||
         (version == confirmedCloudIDsVersion && !hasConfirmed) ||
@@ -16684,8 +16705,10 @@ static void serialize(S&& serializer, ProdigyPersistentMasterAuthorityPackage& p
   serializer.value2b(package.nextReservableApplicationID);
   serializer.object(package.deploymentPlans);
   serializer.object(package.failedDeployments);
+  const bool plansNameMachineTypes = std::any_of(package.deploymentPlans.begin(), package.deploymentPlans.end(),
+      [](const auto& entry) { return !entry.second.machineTypes.empty(); });
   prodigySerializeMasterAuthorityRuntimeState(
-      serializer, package.runtimeState, &package.containerRuntimeStates, &package.servingRuntimeStates);
+      serializer, package.runtimeState, &package.containerRuntimeStates, &package.servingRuntimeStates, nullptr, plansNameMachineTypes);
 }
 
 // One service this member advertises, as its startup parameters name it.

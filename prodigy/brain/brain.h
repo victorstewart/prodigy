@@ -18785,11 +18785,24 @@ public:
     return decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) ? journal.version : UINT32_MAX;
   }
 
+  // A plan of the stored state that names machine types, or null. The state
+  // holds the plans of captureAuthoritativeDeploymentPlans.
+  const DeploymentPlan *storedPlanWithMachineTypes() const
+  {
+    for (const auto& [deploymentID, deployment] : deployments)
+      if (deployment != nullptr && !deployment->plan.machineTypes.empty()) return &deployment->plan;
+    for (const auto& [deploymentID, plan] : deploymentPlans)
+      if (!plan.machineTypes.empty()) return &plan;
+    return nullptr;
+  }
+
   // The state layout a release must read to take over this cluster, or 0 if
   // the state still has a layout from before releases declared their reader.
   uint32_t requiredMasterAuthorityStateReaderVersion() const
   {
-    return !masterAuthorityRuntimeState.statefulCopies.empty()                  ? 54
+    return prodigyAnyMachineSchemaRetiring(masterAuthorityRuntimeState.machineSchemas) ||
+                   storedPlanWithMachineTypes() != nullptr                        ? 55
+         : !masterAuthorityRuntimeState.statefulCopies.empty()                  ? 54
          : !masterAuthorityRuntimeState.clientTrusts.empty()                    ? 53
          : shardGrowthRecorded()                                               ? 52
          : masterAuthorityRuntimeState.transportCredentialsCompactedThrough != 0 ? 51
@@ -21785,6 +21798,9 @@ public:
            (!shardGrowthRecorded() || shardGrowthReaderCurrent(peer)) &&
            (masterAuthorityRuntimeState.clientTrusts.empty() || clientTrustReaderCurrent(peer)) &&
            (masterAuthorityRuntimeState.statefulCopies.empty() || statefulCopyReaderCurrent(peer)) &&
+           (!prodigyAnyMachineSchemaRetiring(masterAuthorityRuntimeState.machineSchemas) ||
+            peer->version >= ProdigyRetireMachineTypeMinimumVersion) &&
+           (peer->version >= ProdigyMachineTypesMinimumVersion || storedPlanWithMachineTypes() == nullptr) &&
            (masterAuthorityRuntimeState.transportCredentialsCompactedThrough == 0 || transportCredentialCompactionReaderCurrent(peer)) &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (masterAuthorityRuntimeState.statefulServingAuthorities.empty() ||
@@ -23811,6 +23827,18 @@ public:
     char text[32] = {};
     if (gmtime_r(&seconds, &utc) != nullptr) (void)strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc);
     return String(text);
+  }
+
+  String machineTypeUpgradeAdvice(void)
+  {
+    String advice = {};
+    for (const ProdigyManagedMachineSchema& schema : masterAuthorityRuntimeState.machineSchemas)
+      if (schema.retiring) advice.snprintf<"; finish or cancel the retirement of machine type {} first"_ctv>(schema.schema);
+    // A change of these lists alone is refused (changesOnlyMachineTypes).
+    if (const DeploymentPlan *plan = storedPlanWithMachineTypes(); advice.empty() && plan != nullptr)
+      advice.snprintf<"; deploy {} without machineTypes first, together with another change"_ctv>(
+          operatorApplicationName(plan->config.applicationID));
+    return advice;
   }
 
   String clientTrustUpgradeAdvice(void) const
@@ -69863,6 +69891,7 @@ public:
                 pending->targetMasterAuthorityStateVersion, required,
                 masterAuthorityRuntimeState.transportCredentialsCompactedThrough != 0 && pending->targetMasterAuthorityStateVersion < 51
                     ? String("; it cannot go back to an older release"_ctv)
+                : required == 55 ? machineTypeUpgradeAdvice()
                 : required == 53 ? clientTrustUpgradeAdvice()
                 : required == 52 ? String("; try again once no shard group is being added and the machines of its replaced members have returned or are retired"_ctv)
                                  : String("; run resumeOSUpdates first"_ctv));

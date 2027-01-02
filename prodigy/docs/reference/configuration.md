@@ -113,7 +113,7 @@ Add an optional top-level object to a deployment plan to control which types it 
 - Use exact `machineSchemas[].schema` names. Each list accepts up to 16 distinct names of 1 to 256 bytes.
 - Omit `allowed` or leave it empty to allow every machine, including untyped machines. A nonempty list excludes untyped machines and must name at least one known cluster type. It may also name future types.
 - `preferred` ranks eligible types in order, before resource fit breaks ties. Unlisted types come last. With a nonempty `allowed` list, every preference must appear there. When renting, Prodigy tries the first preferred type that fits and has budget, then the existing comparison of machine count, unused capacity and type name.
-- Nonempty lists require Brain version 82 or later. The lists apply to new placements. A list-only edit to a running release is currently refused to avoid restarting its containers.
+- Nonempty lists require Brain version 82 or later. The lists apply to new placements. A list-only edit to a running release is currently refused to avoid restarting its containers. Before downgrading Prodigy to a release that does not read the lists, redeploy the application without them, together with another change.
 
 ## Panels
 

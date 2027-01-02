@@ -3667,6 +3667,61 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     suite.expect(encode(state).equals(before), "stateful_copies_ended_write_the_prior_bytes");
   }
 
+  // v55 says that a machine type is being retired, or that a plan in the same
+  // package names machine types. It has no tail, and carries those before it.
+  for (const auto *earlier : {&v36State, &budget})
+    for (const bool copies : {false, true})
+    {
+      auto state = *earlier;
+      auto& schema = state.machineSchemas.emplace_back();
+      schema.schema.assign("small"_ctv);
+      schema.budget = 2;
+      const uint64_t deploymentID = (uint64_t(7) << 48) | 1;
+      const ProdigyStatefulCopyRecord copy = {0x61, 0x71, deploymentID, deploymentID, 1, 3, 512, 1'700'000'000'000, true, ProdigyStatefulCopyDoubt::startedEmpty};
+      if (copies) state.statefulCopies = {copy};
+      const auto before = encode(state);
+      state.machineSchemas.back().retiring = true;
+      const auto bytes = encode(state);
+      suite.expect(masterAuthorityRecordVersion(bytes) == 55 && decodes(bytes, &state), "retiring_machine_type_v55_round_trips");
+      state.machineSchemas.back().retiring = false;
+      suite.expect(encode(state).equals(before) && masterAuthorityRecordVersion(before) == uint64_t(copies ? 54 : earlier == &budget ? 46 : 36),
+                   "retired_machine_type_writes_the_prior_bytes");
+      // This list makes the earlier record as long as a v55 one.
+      if (copies) suite.expect(!decodes(withVersion(before, 55)), "machine_types_v55_needs_a_retiring_type_or_a_plan");
+
+      ProdigyPersistentMasterAuthorityPackage package = {}, restored = {};
+      package.runtimeState = state;
+      DeploymentPlan plan = {};
+      plan.config.type = ApplicationType::stateless;
+      plan.config.applicationID = 7;
+      plan.config.versionID = 1;
+      package.deploymentPlans.insert_or_assign(deploymentID, plan);
+      const auto pack = [](ProdigyPersistentMasterAuthorityPackage value) {
+        String packed = {};
+        BitseryEngine::serialize(packed, value);
+        return packed;
+      };
+      // The state follows the plans and starts with its marker and version.
+      const auto stateVersion = [](const String& packed) {
+        uint64_t header[2] = {};
+        for (uint64_t offset = 0; offset + sizeof(header) <= packed.size(); ++offset)
+        {
+          std::memcpy(header, packed.data() + offset, sizeof(header));
+          if (header[0] == UINT64_MAX && header[1] != 0 && header[1] < 100) return header[1];
+        }
+        return uint64_t(0);
+      };
+      const auto packedBefore = pack(package);
+      package.deploymentPlans.find(deploymentID)->second.machineTypes.preferred.emplace_back("small"_ctv);
+      const auto packed = pack(package);
+      suite.expect(stateVersion(packed) == 55 && BitseryEngine::deserializeSafe(packed, restored) &&
+                       restored.runtimeState == state && restored.deploymentPlans.size() == 1 &&
+                       restored.deploymentPlans.begin()->second.machineTypes == package.deploymentPlans.begin()->second.machineTypes,
+                   "plan_with_machine_types_v55_round_trips");
+      package.deploymentPlans.begin()->second.machineTypes = {};
+      suite.expect(pack(package).equals(packedBefore) && stateVersion(packedBefore) == masterAuthorityRecordVersion(before), "plan_without_machine_types_writes_the_prior_bytes");
+    }
+
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&

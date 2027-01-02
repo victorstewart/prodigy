@@ -1777,6 +1777,48 @@ static void testCompactedAuthorityNeedsItsReaders(TestSuite& suite)
                "stopped_os_update_is_resumed_before_an_older_release");
   state.osUpdateStop = {};
   suite.expect(update(0, failure) && says(failure, "publication failed"), "authority_state_reader_is_not_needed_before_a_compaction");
+
+  // An earlier release cannot read the mark of a type that is being retired.
+  state.machineSchemas.emplace_back().schema.assign("small"_ctv);
+  suite.expect(brain.requiredMasterAuthorityStateReaderVersion() == 0 && update(54, failure) && says(failure, "publication failed"),
+               "machine_type_in_service_accepts_an_older_release");
+  state.machineSchemas.back().retiring = true;
+  suite.expect(brain.requiredMasterAuthorityStateReaderVersion() == 55 && update(54, failure) &&
+                   says(failure, "finish or cancel the retirement of machine type small first") && update(55, failure) &&
+                   says(failure, "publication failed"), "retiring_machine_type_is_finished_before_an_older_release");
+  peer.version = ProdigyRetireMachineTypeMinimumVersion - 1;
+  suite.expect(!brain.peerCanReceiveMasterAuthorityState(&peer), "retiring_machine_type_is_not_sent_to_an_older_brain");
+  peer.version = ProdigyRetireMachineTypeMinimumVersion;
+  suite.expect(brain.peerCanReceiveMasterAuthorityState(&peer), "retiring_machine_type_is_sent_to_a_brain_that_reads_it");
+  state.machineSchemas.clear();
+
+  // Nor a stored plan with machine type lists, whether its version runs or not.
+  ApplicationDeployment running;
+  seedDeployRequestPlan(running.plan, 0x3817);
+  const uint64_t deploymentID = running.plan.config.deploymentID();
+  auto restricted = running.plan;
+  restricted.machineTypes.preferred.emplace_back("small"_ctv);
+  brain.reservedApplicationNamesByID.insert_or_assign(restricted.config.applicationID, "Placed"_ctv);
+  for (const bool live : {false, true})
+  {
+    auto& plan = live ? running.plan : brain.deploymentPlans[deploymentID];
+    plan = restricted;
+    if (live) brain.deployments.insert_or_assign(deploymentID, &running);
+    suite.expect(brain.requiredMasterAuthorityStateReaderVersion() == 55 && update(54, failure) &&
+                     says(failure, "deploy Placed without machineTypes first") && update(55, failure) && says(failure, "publication failed"),
+                 live ? "live_plan_with_machine_types_refuses_an_older_release" : "stored_plan_with_machine_types_refuses_an_older_release");
+    peer.version = ProdigyMachineTypesMinimumVersion - 1;
+    const bool withheld = !brain.peerCanReceiveMasterAuthorityState(&peer);
+    peer.version = ProdigyMachineTypesMinimumVersion;
+    suite.expect(withheld && brain.peerCanReceiveMasterAuthorityState(&peer), "plan_with_machine_types_needs_a_brain_that_reads_it");
+    plan.machineTypes = {};
+    suite.expect(brain.requiredMasterAuthorityStateReaderVersion() == 0 && update(54, failure) && says(failure, "publication failed") &&
+                     [&] { peer.version = ProdigyMachineTypesMinimumVersion - 1; return brain.peerCanReceiveMasterAuthorityState(&peer); }(),
+                 "plan_without_machine_types_accepts_an_older_release");
+  }
+  peer.version = ProdigyBinaryVersion;
+  brain.deployments.clear();
+  brain.deploymentPlans.clear();
 }
 
 // Sends the operator's statement through the cluster's own command handler.

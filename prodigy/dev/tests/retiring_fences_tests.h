@@ -118,9 +118,11 @@ static void testRetiringWorkerResume(TestSuite& suite, const auto& prepareFresh,
       suite.expect(plan(Action::next) && !commit && reply.machineUUID == 0x622,
                    "retiring_recovered_member_releases_second_worker");
       depart(machines[1]);
+      const uint32_t needed = brain.requiredMasterAuthorityStateReaderVersion();
       suite.expect(plan(Action::next) && commit && reply.done && !state.machineSchemas.front().retiring &&
                        !state.machineSchemas.front().budget && !provider.spinCalls && !provider.destroyCalls,
                    "retiring_adopted_workers_finish_at_zero_budget_without_provider_calls");
+      suite.expect(needed == 55 && brain.requiredMasterAuthorityStateReaderVersion() == 0, "retiring_finish_accepts_an_older_release");
       suite.expect(plan(Action::next) && !commit && reply.done, "retiring_finished_worker_retry_is_idempotent");
     }
     brain.containers.clear();
@@ -207,9 +209,11 @@ static void testRetiringFences(TestSuite& suite, const auto& prepareFresh, const
   brain.brains.erase(&old);
   requestMark.action = RetireMachineTypeAction::cancel;
   failure.clear();
+  const uint32_t needed = brain.requiredMasterAuthorityStateReaderVersion();
   suite.expect(brain.planMachineTypeRetirement(requestMark, commit, failure) && commit &&
                    requestMark.done && !state.machineSchemas.front().retiring,
                "retiring_command_clears_the_mark_on_cancel");
+  suite.expect(needed == 55 && brain.requiredMasterAuthorityStateReaderVersion() == 0, "retiring_cancel_accepts_an_older_release");
   thisNeuron = savedNeuron;
   suite.expect(prodigyMachineReadyForScheduling(&machine) && fits(), "retiring_cancel_restores_placement");
   const auto unmarked = state.machineSchemas;

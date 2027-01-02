@@ -26,7 +26,8 @@
 // Version 81 lets a Neuron scale the ring weights of the copies behind a public
 // port, and ask a container to hand its clients over before it stops.
 // Version 82 understands the optional machine type lists in deployment plans.
-// Version 83 reads retiring machine types in replicated authority state.
+// Version 83 reads retiring machine types in replicated authority state, and
+// the v55 authority snapshot.
 constexpr inline uint64_t ProdigyBinaryVersion = 83;
 
 // Version 70 already confirms ordinary container launches. Only an identified
