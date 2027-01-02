@@ -53,7 +53,8 @@ partition() { local path="${work}/sys/devices/vdt/$1"; mkdir -p "${path}"; echo 
 begin()
 {
    rm -rf "${work:?}"/{sys,run,state,restart,refusal,stays,out,dev/vdt}
-   mkdir -p "${work}/sys/block" "${work}/sys/class/block" "${work}/run"
+   # The real one has a directory /log.
+   mkdir -p "${work}/sys/block" "${work}/sys/class/block" "${work}/run" "${pivot}/log"
    echo ext4 >"${work}/type"; echo '100000000 99000000 4096' >"${work}/usage"
    block vdt 0; block vdu 0
    truncate -s 447G "${work}/dev/vdt"

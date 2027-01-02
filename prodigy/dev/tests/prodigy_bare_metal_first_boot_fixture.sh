@@ -159,8 +159,10 @@ def guest(case, phase, resets):
                     pass
             require(time.monotonic() < deadline, 'boot or SSH timed out')
             time.sleep(2)
-        remote(b'cloud-init status --wait\n. /etc/os-release\ntest "$VERSION_ID" = 26.04\n')
-        state = remote(b'head -n1 /var/lib/prodigy-system-disk\n', stdout=sp.PIPE).stdout
+        # 2 is done, with recoverable errors.
+        remote(b'cloud-init status --wait --long || [ "$?" = 2 ]\n. /etc/os-release\ntest "$VERSION_ID" = 26.04\n')
+        state = remote(b'cat /var/lib/prodigy-system-disk\n', stdout=sp.PIPE).stdout
+        print(f'{case} {phase}:', state.decode(errors='replace'), flush=True)
         if case == 'small':
             require(state.startswith(b'The system keeps its whole disk: its partition is smaller'), 'small disk changed')
         else:
@@ -232,7 +234,9 @@ with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         identities = [uuid.uuid4().hex[:16] for _ in range(2)]
         start, full = prepare(100 if case == 'small' else 240)
         Path('meta').write_text(json.dumps({'instance-id': str(uuid.uuid4()), 'public-keys': [Path('client.pub').read_text().strip()]}))
-        run('cloud-localds', 'seed.iso', 'user-data', 'meta')
+        # The guest's network has no way out, so nothing may wait for it.
+        Path('network').write_text('{"version": 2, "ethernets": {"net": {"match": {"driver": "virtio_net"}, "dhcp4": true, "optional": true}}}')
+        run('cloud-localds', '--network-config=network', 'seed.iso', 'user-data', 'meta')
         if case == 'occupied':
             run('mkfs.ext4', '-q', '-F', 'other.raw')
             run('cp', '--reflink=auto', '--sparse=always', 'other.raw', 'saved.raw')
