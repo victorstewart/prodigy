@@ -48110,6 +48110,10 @@ struct ProdigyDeploymentTargetTestAccess {
   }
   static void beginDecommissioning(ApplicationDeployment& deployment) { deployment.beginDecommissioningForRollForward(); }
   static bool finishRollout(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
+  static void resizeInPlace(ApplicationDeployment& deployment, const ApplicationConfig& next)
+  {
+    deployment.commitVerticalInPlace(next, {}, ApplicationDeployment::wallNowMs());
+  }
 };
 
 // An uncovered stateful resize sends every member its grant in the same

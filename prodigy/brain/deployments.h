@@ -5375,7 +5375,11 @@ private:
     thisBrain->releaseRoutableResourceLeasesForDeployment(deploymentID);
     thisBrain->queueBrainReplication(BrainTopic::cullDeployment, deploymentID);
     ContainerStore::destroy(deploymentID);
+    // A key rotation or a resize in place stored the plan here too. The stored
+    // state must not name a version that is gone.
+    thisBrain->deploymentPlans.erase(deploymentID);
     delete replaced;
+    thisBrain->persistLocalRuntimeStateAsync();
   }
 
   bool setDeploymentRunning(void)

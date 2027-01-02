@@ -1819,6 +1819,45 @@ static void testCompactedAuthorityNeedsItsReaders(TestSuite& suite)
   peer.version = ProdigyBinaryVersion;
   brain.deployments.clear();
   brain.deploymentPlans.clear();
+
+  // A key rotation or a resize in place stores the plan of a running version
+  // on the master. Once a version without the lists has replaced it, nothing
+  // is left that an earlier release cannot read.
+  BrainBase *previousBrain = std::exchange(thisBrain, &brain);
+  for (const bool resized : {false, true})
+  {
+    auto *replaced = new ApplicationDeployment();
+    replaced->plan = restricted;
+    ApplicationDeployment successor;
+    successor.plan = running.plan;
+    ++successor.plan.config.versionID;
+    successor.previous = replaced;
+    replaced->next = &successor;
+    brain.deployments.insert_or_assign(deploymentID, replaced);
+    brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
+    brain.deploymentsByApp.insert_or_assign(successor.plan.config.applicationID, &successor);
+    auto larger = replaced->plan.config;
+    larger.memoryMB *= 2;
+    if (resized) ProdigyDeploymentTargetTestAccess::resizeInPlace(*replaced, larger);
+    else (void)brain.publishDeploymentWormholeState(replaced);
+    suite.expect(brain.deploymentPlans.contains(deploymentID) && brain.requiredMasterAuthorityStateReaderVersion() == 55 &&
+                     update(54, failure) && says(failure, "deploy Placed without machineTypes first"),
+                 "running_version_keeps_its_stored_machine_types");
+    brain.servedDeploymentIDs.insert(successor.plan.config.deploymentID());
+    const auto persisted = brain.persistCalls;
+    const bool finished = ProdigyDeploymentTargetTestAccess::finishRollout(successor) && !brain.deployments.contains(deploymentID);
+    ProdigyPersistentMasterAuthorityPackage package = {};
+    brain.capturePersistentMasterAuthorityPackage(package);
+    suite.expect(finished && !package.deploymentPlans.contains(deploymentID) && package.deploymentPlans.size() == 1 &&
+                     brain.persistCalls == persisted + 1,
+                 resized ? "replaced_version_drops_the_plan_of_its_resize" : "replaced_version_drops_the_plan_of_its_key_rotation");
+    suite.expect(brain.requiredMasterAuthorityStateReaderVersion() == 0 && update(54, failure) && says(failure, "publication failed"),
+                 "replaced_machine_types_accept_an_older_release");
+    brain.deploymentsByApp.clear();
+    brain.deployments.clear();
+    brain.deploymentPlans.clear();
+  }
+  thisBrain = previousBrain;
 }
 
 // Sends the operator's statement through the cluster's own command handler.
