@@ -7031,6 +7031,27 @@ static void testStatelessStorageStepDownKeepsTheVolumesCharged(TestSuite& suite)
   deployment.recordHeldStorage(members[1], 512);
   suite.expect(smaller && unchanged(0), "stateless_answer_charges_the_volume_that_the_replica_has");
 
+  // The successor must fit the departing volumes exactly once. The same
+  // volumes already consume its free space when they are on the successor.
+  Machine other;
+  other.uuid = machine.uuid + 1;
+  brain.machines.insert(&other);
+  seedPlacementInventory(other, 4096, 4096);
+  other.keepsRoomForUUID = machine.uuid;
+  other.storageMB_available = 2 * (512 + config.filesystemMB) - 1;
+  suite.expect(!step(512), "replacement_needs_room_for_both_retained_volumes");
+  ++other.storageMB_available;
+  suite.expect(step(512) && unchanged(0), "replacement_counts_the_worn_machines_retained_volumes_once");
+  other.keepsRoomForUUID = 0;
+  machine.keepsRoomForUUID = other.uuid;
+  suite.expect(step(256), "replacement_can_reduce_the_grant_inside_retained_volumes");
+  machine.storageMB_available = 0;
+  suite.expect(step(512) && unchanged(chargedMB), "replacement_counts_the_successors_retained_volumes_once");
+  machine.keepsRoomForUUID = 0;
+  brain.machines.erase(&other);
+  machine.storageMB_available = chargedMB;
+  suite.expect(step(256) && unchanged(0), "replacement_leaves_the_retained_volumes_charged");
+
   // Others take the rest of the machine.
   machine.storageMB_available = 0;
   suite.expect(!step(640) && config.storageMB == 256, "stateless_storage_step_above_the_volumes_needs_room");

@@ -3,7 +3,7 @@
 // The replacement of a machine whose drives are worn out
 // (prodigy/brain/machine.replace.h).
 
-// A master and two more Brains, and optionally workers, all rented from one
+// A master, optionally two more Brains, and workers, all rented from one
 // provider. Peers answer and closed streams report as soon as `turn` runs.
 struct WornMachineFixture {
   using Step = ProdigyMachineReplacement::Step;
@@ -21,11 +21,11 @@ struct WornMachineFixture {
   int nextSlot = 4;
   uint32_t offered = 0, offeredFrom = 0x6180;
 
-  explicit WornMachineFixture(uint32_t workers = 1)
+  explicit WornMachineFixture(uint32_t workers = 1, uint32_t brainCount = 3)
   {
     lead(masterUUID);
     brain.brainConfig.clusterUUID = 0x6100;
-    brain.brainConfig.requiredBrainCount = 3;
+    brain.brainConfig.requiredBrainCount = brainCount;
     brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
     brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::aws;
     brain.brainConfig.runtimeEnvironment.providerScope = "test/us-east-1"_ctv;
@@ -35,6 +35,7 @@ struct WornMachineFixture {
     brain.authoritativeTopology.version = 40;
     for (uint32_t index = 0; index < 3 + workers; ++index)
     {
+      if (index >= brainCount && index < 3) continue;
       String cloudID = {}, address = {};
       cloudID.snprintf<"i-{itoa}"_ctv>(index + 1);
       address.snprintf<"10.6.1.{itoa}"_ctv>(index + 11);
@@ -959,6 +960,45 @@ static void testReplacementOutlivesItsMaster(TestSuite& suite)
   }
 }
 
+// A control connection to a worn worker timed out before its order was
+// sent. A lone Brain cannot tell which side lost connectivity.
+static void testSilentWornWorker(TestSuite& suite)
+{
+  for (const uint32_t brains : {1u, 3u})
+  {
+    WornMachineFixture f(1, brains);
+    if (brains == 1)
+    {
+      f.wear(f.masterUUID, 95);
+      f.look();
+      suite.expect(f.idle() && textContains(f.wornIssue(f.masterUUID), "too few Brains"), "a_lone_brain_cannot_replace_itself");
+    }
+    f.wear(f.workerUUID, 90);
+    f.look();
+    suite.require(f.record().wornUUID == f.workerUUID, "worn_worker_is_selected_before_it_goes_silent");
+    Machine *worker = f.at(f.workerUUID);
+    worker->sshRestartAttempts = 2; // Leave escalation to the watchdog.
+    NeuronView& neuron = worker->neuron;
+    neuron.machine = worker;
+    f.brain.neurons.insert(&neuron);
+    neuron.connected = neuron.isFixedFile = false;
+    neuron.fd = neuron.fslot = -1;
+    neuron.nConnectionAttempts = 0;
+    neuron.nAttemptsBudget = 1;
+    neuron.attemptDeadlineMs = 0;
+    f.brain.connectHandler(&neuron, -ETIME);
+    f.brain.cancelNeuronReconnectWaiter(&neuron, "test");
+    if (brains == 1)
+      suite.expect(worker->state == MachineState::healthy && !worker->softWatchdog, "a_cut_off_master_keeps_the_worn_worker");
+    else
+      suite.expect(worker->state == MachineState::unresponsive && worker->softWatchdog, "a_silent_worn_worker_still_gets_remediation");
+    f.look();
+    suite.expect(f.waits("is not in service") && f.iaas.spinCalls == 0 && f.iaas.destroyCalls == 0,
+                 "the_replacement_order_waits_for_the_silent_worker");
+    f.brain.cancelMachineSoftWatchdog(worker);
+  }
+}
+
 // Machines fail while one is being replaced.
 static void testReplacementBesideFailures(TestSuite& suite)
 {
@@ -1541,6 +1581,11 @@ static void testWornMachineIsEmptiedFirst(TestSuite& suite)
   remove(2);
   f.look();
   expect(f.waits("shard group 0 has only 2 of 3 healthy copies elsewhere") && f.member(f.thirdUUID), "worn_machine_stays_until_its_data_is_elsewhere");
+  copies[1].recoveryHeld = true;
+  f.look();
+  expect(f.waits("shard group 0 has only 1 of 3 healthy copies elsewhere") && f.member(f.thirdUUID) && f.iaas.destroyCalls == 0,
+         "a_group_without_a_majority_still_keeps_the_worn_machine");
+  copies[1].recoveryHeld = false;
   place(3);
   const auto weak = [&](auto&& change, auto&& undo) {
     change();
@@ -1990,6 +2035,7 @@ static void testMachineReplacement(TestSuite& suite)
   testReplacementOrderAndALostMachine(suite);
   testReplacementThatIsNoUse(suite);
   testReplacementOutlivesItsMaster(suite);
+  testSilentWornWorker(suite);
   testReplacementBesideFailures(suite);
   testReplacementWaitsForTheCluster(suite);
   testReplacementKeepsRoom(suite);
