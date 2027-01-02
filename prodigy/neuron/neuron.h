@@ -10146,10 +10146,12 @@ public:
 
   bool prepareStorageForBundleExec(String& failure) override
   {
-    // No new grant or walk may start after the last successful probe.
+    // No new grant or walk may start after the last successful probe. A walk
+    // that runs is cut short, because every storage step waits for it now.
     // Keep probing a running worker until it finishes or a mount goes silent.
     storageSteps.pauseDispatch(true);
     if (storageTelemetryIO) storageTelemetryIO->pauseDispatch(true);
+    stopStorageTelemetry.store(true, std::memory_order_relaxed);
     storageChecksPaused = !storageSteps.running() && (!storageTelemetryIO || !storageTelemetryIO->running());
     if (storageChecksPaused && storageChecksRunning()) driveStorageCheck();
     String mount = storageSteps.blockedMount();
@@ -10166,6 +10168,8 @@ public:
   void resumeStorageChecksAfterCancelledExec() override
   {
     storageChecksPaused = false;
+    // Before the queues resume, or the next walk ends at once.
+    stopStorageTelemetry.store(false, std::memory_order_relaxed);
     storageSteps.pauseDispatch(false);
     if (storageTelemetryIO) storageTelemetryIO->pauseDispatch(false);
   }

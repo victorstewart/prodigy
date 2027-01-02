@@ -290,6 +290,8 @@ public:
 
   using Neuron::storageChecks;
   using Neuron::storageChecksPaused;
+  using Neuron::stopStorageTelemetry;
+  using Neuron::ensureStorageTelemetryIO;
   using Neuron::internetBenchmarkClockMs;
 
   bool refuseWorkerOnSilentStorageForTest()
@@ -3007,7 +3009,29 @@ static void testStorageBundleHandoff(TestSuite& suite)
   runRingUntil(ring, [&] { return finished; }, 5000);
   suite.expect(!ring.timedOut && neuron.prepareStorageForBundleExec(failure) && failure.empty(),
                "bundle_exec_can_proceed_after_the_set_aside_step_returns");
-  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForBundleExec(); });
+  neuron.resumeStorageChecksAfterCancelledExec();
+
+  // Only the handoff ends this walk.
+  auto& walks = neuron.ensureStorageTelemetryIO();
+  std::atomic<bool> walking = false;
+  bool cut = false, resumed = false, ready = false;
+  walks.submit({3}, {}, [&](String *) {
+    walking = true;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!neuron.stopStorageTelemetry && std::chrono::steady_clock::now() < end) usleep(1000);
+    return neuron.stopStorageTelemetry.load();
+  }, [&](bool ok, int, String) { cut = ok; }, true);
+  walks.submit({3}, {}, [&](String *) { return !neuron.stopStorageTelemetry; },
+      [&](bool ok, int, String) { resumed = ok; }, true);
+  runRingUntil(ring, [&] { return walking.load(); }, 5000);
+  runRingUntil(ring, [&] { return ready = neuron.prepareStorageForBundleExec(failure); }, 2000);
+  suite.expect(!ring.timedOut && ready && cut && !resumed, "bundle_exec_cuts_a_running_walk_short");
+  ring.timedOut = false;
+  neuron.resumeStorageChecksAfterCancelledExec();
+  runRingUntil(ring, [&] { return resumed; }, 10'000);
+  suite.expect(!ring.timedOut && resumed, "bundle_exec_cancellation_lets_the_next_walk_run");
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(!ring.timedOut && neuron.storageChecksPaused, "bundle_exec_drains_storage_workers_with_checks_paused");
 }
 
