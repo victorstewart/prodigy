@@ -2044,7 +2044,7 @@ public:
       prodigyBuildTransportTLSAuthority(persistentLocalBrainState, masterAuthorityRuntimeState.transportTLSAuthority);
     }
 
-    refreshMasterAuthorityRuntimeStateFromLiveFields();
+    refreshMasterAuthorityRuntimeStateWithinRevision();
 
     String fleetFailure;
     if (!fleet.control.restore(persistentFleetState, &fleetFailure))
