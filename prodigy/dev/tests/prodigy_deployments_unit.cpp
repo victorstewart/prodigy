@@ -7991,6 +7991,7 @@ static void testStatelessStorageStepDownKeepsTheVolumesCharged(TestSuite& suite)
   Machine other;
   other.uuid = machine.uuid + 1;
   brain.machines.insert(&other);
+  seedPlacementInventory(other, 4096, 4096);
   other.keepsRoomForUUID = machine.uuid;
   other.storageMB_available = 2 * (512 + config.filesystemMB) - 1;
   suite.expect(!step(512), "replacement_needs_room_for_both_retained_volumes");

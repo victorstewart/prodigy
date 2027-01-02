@@ -376,7 +376,7 @@ inline void BrainFleetClients::collectApplications(void)
           const auto store = brain.deploymentsByApp.find(uint16_t(subscription.service >> 48));
           if (store == brain.deploymentsByApp.end() || !store->second || !store->second->plan.isStateful) continue;
           application.storesServe = store->second->statefulGroupsServe([this](const ContainerView *member) {
-            return answersHere(member) && Brain::relocationMachineServes(member->machine, true);
+            return answersHere(member) && prodigyMachineServesOn(member->machine);
           });
           if (!application.storesServe) break;
         }

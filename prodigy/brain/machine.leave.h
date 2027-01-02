@@ -123,6 +123,26 @@ struct BrainMachineLeave {
     return refusal;
   }
 
+  // The store that cannot leave this machine, or empty. A change of its cores
+  // gave it a serving record, and with one a member moves only in a store that
+  // all members write, without GPUs. A new version starts without a record.
+  String storeThatStays(const Machine *machine) const
+  {
+    String reason = {};
+    for (const auto& [uuid, member] : brain.containers)
+    {
+      (void)uuid;
+      if (member == nullptr || member->machine != machine || !ApplicationDeployment::statefulMemberLive(member)) continue;
+      const auto owner = brain.deployments.find(member->deploymentID);
+      if (owner == brain.deployments.end() || owner->second == nullptr || owner->second->statefulRefusalMovesMember() ||
+          !owner->second->plan.isStateful || !brain.statefulMembersLeaveByRelocation(owner->second->plan)) continue;
+      reason.snprintf<"{} has a single writer or GPUs, so no member can leave a machine since its last change of CPU cores. Deploy a new version of it to end that"_ctv>(
+          brain.operatorApplicationName(owner->second->plan.config.applicationID));
+      break;
+    }
+    return reason;
+  }
+
 private:
 
   static bool keep(Machine& machine)
@@ -253,6 +273,7 @@ private:
         entry.state = ProdigyMachineLeaveState::noRoom;
         say(entry, "no other machine has room for what it runs"_ctv);
       }
+      else say(entry, storeThatStays(machine));
       return;
     }
     // The master may be empty too: the removal gives its role away first.

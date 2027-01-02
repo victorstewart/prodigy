@@ -65,6 +65,8 @@ When a drive has used 90% of its rated writes, the master Brain replaces the who
 3. It moves everything off the worn machine, which keeps serving meanwhile. The new machine keeps room for all of it. If the worn machine runs the master, another Brain takes over.
 4. It returns the worn machine once every stateful shard group has all three copies on other machines and, for a Brain, every other Brain holds all application images. The provider deletes the drives with the machine.
 
+A worn machine can hold [data that a former member left behind](../reference/cli.md#data-that-members-left-behind) and that Prodigy keeps because it may be the last copy. The replacement then waits, before it rents anything, and an issue names the application and the reason. It goes on after you delete that data with `deleteStatefulCopy`; use `extractStatefulCopy` first if you may need it. It also waits for a store with a single writer or GPUs that got new members for a change of its CPU cores and has `moveConstructively`: it can't leave a machine until you deploy a new version of it. The issue names it.
+
 **Until the worn machine is returned, the cluster has one machine more than its budget**, usually for a few hours. That machine is only for the replacement: applications and `growMachines` can't use the extra place. A cluster with three Brains has four for that time.
 
 Prodigy does this only for machines that it rented itself, in clusters where it can rent more by itself (AWS and Vultr). Only Vultr bare metal both rents by itself and tells its wear today. In these cases it only warns, and you replace the machine:
@@ -76,7 +78,7 @@ Prodigy does this only for machines that it rented itself, in clusters where it 
 
 A replacement starts, and the worn machine leaves, only while the rest of the cluster is whole: every machine is in service, every Brain is connected, and no other machine change, Prodigy update or OS update is running. OS updates wait until the replacement ends. If another Brain is lost meanwhile, Prodigy replaces that one too, as it always does. After a change of master, the new master goes on where the last one stopped.
 
-If a step makes no progress for 12 hours, no order has brought a new machine in that time, or Prodigy needs a decision from you, `mothership listIssues` and the operator app show an issue named `<machine> replacement` with the reason. **The one decision that Prodigy leaves to you is an order whose outcome it doesn't know**, for example because the master changed while the provider prepared the machine. `mothership listMachinePurchases` shows the order, and `mothership resolveMachinePurchase` settles it. After that the replacement continues.
+If a step makes no progress for 12 hours, no order has brought a new machine in that time, or Prodigy needs a decision from you, `mothership listIssues` and the operator app show an issue named `<machine> replacement` with the reason. **The one decision that Prodigy leaves to you is an order whose outcome it doesn't know**, for example because the master changed while the provider prepared the machine. `mothership listMachinePurchases` shows the order, and `mothership resolveMachinePurchase` settles it. Until then the cluster rents nothing else, not even the successor of a lost Brain. After that the replacement continues.
 
 Runtime update safeguards, OS-update policies, and majority requirements are documented in [Runtime and operations](../runtime.md). Bundle approval is covered by [Security](../security.md).
 

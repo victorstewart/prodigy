@@ -9,6 +9,7 @@
 #include <set>
 
 #include <prodigy/cluster.machine.helpers.h>
+#include <prodigy/machine.replacement.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/retained.container.recovery.h>
 
@@ -69,7 +70,8 @@ static inline bool mothershipRuntimeRecoverySnapshotStructureValid(
       !authority.pendingAutonomousProvisioningOperations.empty() || !authority.pendingElasticAddressAssignments.empty() ||
       !authority.pendingElasticAddressReleases.empty() ||
       !prodigyStatefulWorkerTopologyUpgradesSettled(authority.statefulWorkerTopologyUpgradeOperations) ||
-      !authority.deferredStatefulScaleIntents.empty() || !authority.taskExecutions.empty())
+      !authority.deferredStatefulScaleIntents.empty() ||
+      (!authority.taskExecutions.empty() && !prodigyOnlyMachineReplacementWaits(authority)))
     return reject("private Brain snapshot contains an unsupported in-flight authority operation");
   return true;
 }

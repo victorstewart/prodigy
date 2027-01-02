@@ -279,6 +279,7 @@ struct WornMachineFixture {
     if (found.notBeforeMs != 0) found.notBeforeMs -= ms;
     (void)prodigyWriteMachineReplacement(brain.masterAuthorityRuntimeState, found, Time::now<TimeResolution::ms>());
     if (auto& since = brain.machineReplacementWatch.servesSinceMs; since != 0) since -= ms;
+    if (auto& since = brain.machineReplacementWatch.missedSinceMs; since != 0) since -= ms;
     if (auto& since = brain.machineReplacementWatch.waitsSinceMs; since != 0) since -= ms;
     if (auto& since = brain.machineReplacementWatch.progressMs; since != 0) since -= ms;
     acknowledge();
@@ -767,7 +768,9 @@ static void testReplacementThatIsNoUse(TestSuite& suite)
     const uint32_t fresh = f.reach(f.thirdUUID, Step::check);
     f.wear(fresh, 1);
     f.equip(fresh, 4);
-    f.at(f.thirdUUID)->storageReserved.dataMB = f.at(fresh)->storageCapacity.dataMB + (enough ? 0 : 1);
+    // What a former member left on the worn machine takes room only there.
+    f.at(f.thirdUUID)->statefulCopyStorageMB.push_back(512);
+    f.at(f.thirdUUID)->storageReserved.dataMB = f.at(fresh)->storageCapacity.dataMB + 512 + (enough ? 0 : 1);
     f.look();
     expect(f.at(fresh)->storageCapacity.dataMB > 0 && f.record().step == (enough ? Step::move : Step::giveBack) &&
                textContains(f.record().setback, "too little storage") == !enough,
@@ -816,7 +819,21 @@ static void testReplacementThatIsNoUse(TestSuite& suite)
     f.look();
     f.look();
     expect(f.record().step == Step::check && f.waits("not in service yet"), "new_machine_may_take_its_time");
-    f.pass(6 * hourMs);
+    // No Brain could reach it for a day, and the cluster has a master again.
+    f.pass(24 * hourMs);
+    f.brain.machineReplacementWatch = {};
+    f.look();
+    expect(f.record().step == Step::check, "new_machine_gets_time_from_a_new_master");
+    // The only Brain of a cluster hears nobody, so it can be cut off itself.
+    const uint32_t brains = std::exchange(f.brain.nBrains, 1);
+    f.pass(24 * hourMs);
+    f.look();
+    expect(f.brain.loneBrainMayBeCutOff() && f.record().step == Step::check, "new_machine_is_not_missed_by_a_brain_that_is_cut_off");
+    f.brain.nBrains = brains;
+    f.pass(hourMs - 60 * 1000);
+    f.look();
+    expect(f.record().step == Step::check, "new_machine_gets_time_after_the_network_returned");
+    f.pass(60 * 1000);
     for (int again = 0; again < 6; ++again) f.look();
     expect(f.destroyed({"i-new-1"}) && f.record().setbacks == 1 && f.member(f.workerUUID), "new_machine_that_never_serves_is_given_back");
   }
@@ -1627,6 +1644,235 @@ static void testWornMachineIsEmptiedFirst(TestSuite& suite)
   f.brain.deploymentsByApp.erase(62'178);
 }
 
+// Data that a former member left on a machine and that Prodigy keeps, because
+// it may be nowhere else, goes with the machine only if the operator says so.
+static void testWornMachineKeepsTheLastCopy(TestSuite& suite)
+{
+  using Step = ProdigyMachineReplacement::Step;
+  constexpr uint64_t deploymentID = (uint64_t(62'190) << 48) | 1;
+  const auto leave = [&](WornMachineFixture& f, uint128_t machineUUID, int64_t ageMs) {
+    ProdigyStatefulCopyRecord& record = f.brain.statefulCopyRecords.emplace_back();
+    record.containerUUID = 0x619000;
+    record.machineUUID = machineUUID;
+    record.deploymentID = record.servingDeploymentID = deploymentID;
+    record.shardGroup = 2;
+    record.nShardGroups = 3;
+    record.storageMB = 64;
+    record.endedAtMs = Time::now<TimeResolution::ms>() - ageMs;
+    record.doubt = ProdigyStatefulCopyDoubt::majorityLost;
+  };
+  constexpr int64_t hourMs = 60 * 60 * 1000;
+  {
+    WornMachineFixture f;
+    const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
+    f.wear(f.workerUUID, 95);
+    leave(f, f.workerUUID, hourMs - 60 * 1000);
+    f.look();
+    expect(f.idle() && f.iaas.spinCalls == 0 && f.waits("the worn machine still has data of ") && f.waits(" shard group 2: its shard group lost a majority") &&
+               f.stuckIssue().empty(),
+           "worn_machine_with_the_last_copy_orders_nothing");
+    f.brain.statefulCopyRecords[0].endedAtMs -= 2 * 60 * 1000;
+    f.look();
+    expect(f.idle() && textContains(f.stuckIssue(), "10.6.1.14 replacement: Replacement waits: the worn machine still has data of ") &&
+               textContains(f.stuckIssue(), " shard group 2, delete it with deleteStatefulCopy (extractStatefulCopy saves it first): its shard group lost a majority"),
+           "last_copy_is_an_issue_for_the_operator");
+    f.wear(f.thirdUUID, 91);
+    f.look();
+    expect(f.record().wornUUID == f.thirdUUID, "last_copy_holds_up_no_other_machine");
+    // A copy that was not there when it began.
+    f.brain.statefulCopyRecords[0].machineUUID = f.thirdUUID;
+    (void)f.offer(true);
+    f.look();
+    expect(f.record().step == Step::order && f.record().orderID == 0 && f.iaas.spinCalls == 0 && f.waits("delete it with deleteStatefulCopy"), "last_copy_holds_the_order_back");
+    f.brain.statefulCopyRecords.clear();
+    f.look();
+    expect(f.iaas.spinCalls == 1, "machine_without_a_last_copy_is_ordered_for");
+  }
+  // Its shard group is not whole yet. That ends without the operator, and only
+  // a copy that nothing else ends may be deleted.
+  {
+    WornMachineFixture f;
+    ApplicationDeployment store = {};
+    store.plan = makeDeploymentPlan(uint16_t(deploymentID >> 48), 1);
+    store.plan.isStateful = true;
+    store.nShardGroups = 3;
+    store.state = DeploymentState::running;
+    f.brain.deployments.insert_or_assign(deploymentID, &store);
+    f.brain.deploymentsByApp.insert_or_assign(uint16_t(deploymentID >> 48), &store);
+    f.wear(f.workerUUID, 95);
+    leave(f, f.workerUUID, 5 * hourMs);
+    f.brain.statefulCopyRecords[0].doubt = ProdigyStatefulCopyDoubt::none;
+    f.look();
+    suite.expect((f.idle() && f.waits(" shard group 2: shard group 2 has 0 healthy members") && f.stuckIssue().empty()) || f.print("copy_that_is_still_needed_is_not_for_the_operator"),
+                 "copy_that_is_still_needed_is_not_for_the_operator");
+    f.brain.deploymentsByApp.erase(uint16_t(deploymentID >> 48));
+    f.brain.deployments.erase(deploymentID);
+  }
+  // One is left there while it is emptied. The machine lists more than the
+  // Brains know of.
+  WornMachineFixture f;
+  const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
+  const auto stays = [&](const char *why, const char *name) {
+    f.look();
+    expect(f.record().step == Step::move && f.member(f.thirdUUID) && f.waits(why), name);
+  };
+  (void)f.reach(f.thirdUUID, Step::move);
+  leave(f, f.thirdUUID, 2 * hourMs);
+  stays("saves it first): its shard group lost a majority", "worn_machine_stays_while_it_has_the_last_copy");
+  expect(!f.stuckIssue().empty(), "last_copy_on_an_empty_machine_is_an_issue");
+  f.brain.statefulCopyRecords.clear();
+  Machine *worn = f.at(f.thirdUUID);
+  worn->neuron.reportedBinaryVersion = ProdigyBinaryVersion;
+  worn->neuron.reportedBinaryVersionIOGeneration = worn->neuron.ioGeneration;
+  stays("the worn machine has not told yet what data former containers left there", "worn_machine_stays_until_it_listed_its_data");
+  auto& listing = f.brain.statefulCopiesByMachine[f.thirdUUID];
+  listing.authorityEpoch = f.brain.masterAuthorityEpoch;
+  listing.ioGeneration = worn->neuron.ioGeneration;
+  listing.complete = listing.answered = true;
+  ProdigyStatefulCopy& copy = listing.list.copies.emplace_back();
+  copy.containerUUID = 0x619001;
+  copy.deploymentID = deploymentID;
+  copy.storageMB = 64;
+  copy.sinceMs = Time::now<TimeResolution::ms>() - 2 * hourMs;
+  stays("saves it first): no Brain has a record", "worn_machine_stays_while_it_has_data_that_no_brain_knows");
+  copy.deleting = true;
+  f.finish();
+  expect(f.idle() && !f.member(f.thirdUUID) && f.destroyed({"i-3"}), "worn_machine_leaves_once_its_last_copy_is_deleted");
+}
+
+// Volumes only fit on the data drives, and never shrink. A member that refused
+// its last resize keeps less than its replacement takes.
+static void testReplacementKeepsRoomForVolumes(TestSuite& suite)
+{
+  WornMachineFixture f;
+  const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
+  const uint32_t fresh = f.reach(f.workerUUID, ProdigyMachineReplacement::Step::check);
+  Machine *worn = f.at(f.workerUUID), *target = f.at(fresh);
+  f.equip(f.workerUUID, 8);
+  f.equip(fresh, 8);
+  target->leavingUntilMs = 0;
+  ApplicationDeployment grows = {}, stays = {};
+  ContainerView members[2] = {};
+  uint32_t index = 0;
+  for (ApplicationDeployment *deployment : {&grows, &stays})
+  {
+    Machine *machine = deployment == &grows ? target : worn;
+    deployment->plan = makeDeploymentPlan(uint16_t(62'191 + index), 1);
+    deployment->plan.isStateful = true;
+    deployment->plan.config.storageMB = 900;
+    deployment->state = DeploymentState::running;
+    f.brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment);
+    ContainerView& member = members[index];
+    member.uuid = 0x619100 + index++;
+    member.deploymentID = deployment->plan.config.deploymentID();
+    member.applicationID = deployment->plan.config.applicationID;
+    member.isStateful = true;
+    member.machine = machine;
+    member.state = ContainerState::healthy;
+    member.runtimeReady = true;
+    deployment->containers.insert(&member);
+    machine->upsertContainerIndexEntry(member.deploymentID, &member);
+    f.brain.containers.insert_or_assign(member.uuid, &member);
+    prodigyDebitMachineScalarResources(machine, deployment->plan.config, 1);
+  }
+  target->keepsRoomForUUID = f.workerUUID;
+  const auto step = [&](uint32_t storageMB) {
+    ApplicationConfig next = grows.plan.config;
+    next.storageMB = storageMB;
+    const bool inPlace = ProdigyDeploymentTargetTestAccess::canGrowInPlace(grows, next), moves = grows.memberGrowthFits(target, next, 1);
+    expect(inPlace == moves, "both_ways_to_grow_keep_the_same_room");
+    return inPlace;
+  };
+  // Both volumes fill 1,800 of 2,048 MB, and the images have as much again.
+  expect(target->storageCapacity.dataMB == 2048 && step(1148) && !step(1149) && target->storageMB_available > 2 * 249,
+         "volume_does_not_grow_into_the_room_on_the_data_drives");
+  target->keepsRoomForUUID = 0;
+  expect(step(1149), "volume_grows_into_room_that_nobody_needs");
+  target->keepsRoomForUUID = f.workerUUID;
+  // A volume that has the next size already needs nothing more.
+  target->storageReserved.dataMB += 249;
+  target->storageMB_available -= 249;
+  members[0].keptStorageMB = 1149;
+  ApplicationConfig next = grows.plan.config;
+  next.storageMB = 1149;
+  stays.plan.config.storageMB = 899;
+  expect(ProdigyDeploymentTargetTestAccess::canGrowInPlace(grows, next), "volume_with_the_next_size_needs_no_room");
+  members[0].keptStorageMB = 0;
+
+  ApplicationDeployment other = {};
+  other.plan = makeDeploymentPlan(62'193, 1);
+  other.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+  other.plan.config.storageMB = 0;
+  other.plan.config.memoryMB = target->memoryMB_available - stays.plan.config.totalMemoryMB() - (other.plan.config.totalMemoryMB() - other.plan.config.memoryMB);
+  const auto fits = [&] { return ApplicationDeployment::nFitOnMachine(&other, target, 1); };
+  expect(fits() == 1, "fixture_has_room_beside_the_worn_machine");
+  // Its Neuron could not apply twice the memory.
+  auto& refusal = stays.statefulResizeRefusals.emplace_back();
+  refusal.containerUUID = members[1].uuid;
+  refusal.memoryMB = stays.plan.config.memoryMB;
+  refusal.storageMB = stays.plan.config.storageMB;
+  refusal.cores = uint16_t(applicationSharedCPUCoreHint(stays.plan.config));
+  refusal.releasedCapacity = true;
+  stays.plan.config.memoryMB *= 2;
+  refusal.grantLogicalCores = stays.plan.config.nLogicalCores;
+  refusal.grantMemoryMB = stays.plan.config.memoryMB;
+  refusal.grantStorageMB = stays.plan.config.storageMB;
+  expect(stays.reservedConfigForContainer(&members[1]).memoryMB * 2 == stays.plan.config.memoryMB && fits() == 0, "replacement_gets_the_grant_that_its_member_refused");
+
+  target->keepsRoomForUUID = 0;
+  for (ContainerView& member : members)
+  {
+    member.machine->removeContainerIndexEntry(member.deploymentID, &member);
+    f.brain.containers.erase(member.uuid);
+    f.brain.deployments.erase(member.deploymentID);
+  }
+  grows.containers.clear();
+  stays.containers.clear();
+}
+
+// A store whose serving record lets no member leave. A new version has none.
+static void testStoreThatCannotLeaveIsNamed(TestSuite& suite, bool before, bool deployedAgain)
+{
+  WornMachineFixture f;
+  const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
+  if (before) f.wear(f.workerUUID, 95);
+  else (void)f.reach(f.workerUUID, ProdigyMachineReplacement::Step::move);
+  ApplicationDeployment store = {};
+  store.plan = makeDeploymentPlan(62'194, 1);
+  store.plan.isStateful = true;
+  store.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  store.state = DeploymentState::running;
+  uint64_t deploymentID = store.plan.config.deploymentID();
+  ContainerView member = {};
+  member.uuid = 0x619400;
+  member.deploymentID = deploymentID;
+  member.applicationID = store.plan.config.applicationID;
+  member.isStateful = true;
+  member.machine = f.at(f.workerUUID);
+  member.state = ContainerState::healthy;
+  member.runtimeReady = true;
+  f.brain.deployments.insert_or_assign(deploymentID, &store);
+  f.brain.containers.insert_or_assign(member.uuid, &member);
+  f.brain.masterAuthorityRuntimeState.statefulServingAuthorities.emplace_back().deploymentID = deploymentID;
+  f.look();
+  expect(f.waits(" has a single writer or GPUs, ") && textContains(f.stuckIssue(), "Deploy a new version of it") &&
+             (before ? f.idle() && f.iaas.spinCalls == 0 : f.waits("the worn machine still runs 1 containers: ")),
+         before ? "no_machine_is_rented_for_a_store_that_cannot_leave" : "store_that_cannot_leave_is_named");
+  if (deployedAgain)
+  {
+    f.brain.deployments.erase(deploymentID);
+    store.plan.config.versionID = 2;
+    member.deploymentID = deploymentID = store.plan.config.deploymentID();
+    f.brain.deployments.insert_or_assign(deploymentID, &store);
+  }
+  else store.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  f.look();
+  expect(before ? !f.idle() : f.waits("the worn machine still runs 1 containers") && !f.waits("single writer") && f.stuckIssue().empty(),
+         before ? "machine_is_rented_for_a_store_that_can_leave" : "store_that_can_leave_is_not_named");
+  f.brain.containers.erase(member.uuid);
+  f.brain.deployments.erase(deploymentID);
+}
+
 // Machines that Prodigy cannot replace get the warning they always had.
 static void testMachinesThatOnlyWarn(TestSuite& suite)
 {
@@ -1814,6 +2060,10 @@ static void testMachineReplacement(TestSuite& suite)
   testPublicAddressDuringAReplacement(suite);
   testFailingDrivesAndTheReplacement(suite);
   testWornMachineIsEmptiedFirst(suite);
+  testWornMachineKeepsTheLastCopy(suite);
+  testReplacementKeepsRoomForVolumes(suite);
+  for (bool before : {true, false})
+    for (bool deployedAgain : {true, false}) testStoreThatCannotLeaveIsNamed(suite, before, deployedAgain);
   testMachinesThatOnlyWarn(suite);
   testReplacementAndTheBudget(suite);
   testMachineStaysFreeUntilItIsRemoved(suite);
