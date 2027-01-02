@@ -1,5 +1,17 @@
 # Ordinary operation qualification checkpoint
 
+On 2027-01-02 the scenario ran to its end for the first time, in a container
+on a Mac: 600 requests before and 600 after a crash of the leader, then 48,000
+requests in 20 minutes, all answered. Another container ran on the same
+machine, so its latencies do not count as measurements. The leader that crashed
+did not hold the application, and no traffic ran during the crash. The memory
+of each Prodigy process grew by 80 to 95 MiB during the 20 minutes. The cause
+is not known yet, and the scenario does not check it.
+
+The application is reached through a registered public address, because
+Prodigy refuses applications the host network. The rest of this page describes
+the earlier checkpoint.
+
 This checkpoint adds bounded ordinary-traffic observation and repairs test
 fixtures. It does not qualify ordinary runtime stability or geographic routing.
 
