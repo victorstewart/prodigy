@@ -1225,6 +1225,51 @@ static inline void prodigyResolveBundlePathForExecutable(const String& localExec
   prodigyResolveBundlePathForExecutable(localExecutablePath, prodigyCurrentBuildMachineArchitecture(), bundlePath);
 }
 
+static inline bool prodigyIsLinuxExecutable(const String& path, MachineCpuArchitecture architecture)
+{
+  uint8_t header[64] = {};
+  String name = {};
+  name.assign(path);
+  const int fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) return false;
+  struct stat info = {};
+  const bool whole = ::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+                     ::pread(fd, header, sizeof(header), 0) == ssize_t(sizeof(header));
+  ::close(fd);
+  uint16_t machine = 0;
+  switch (architecture)
+  {
+    case MachineCpuArchitecture::x86_64: machine = 62; break;
+    case MachineCpuArchitecture::aarch64: machine = 183; break;
+    case MachineCpuArchitecture::riscv64: machine = 243; break;
+    default: return false;
+  }
+  // ELF64, little endian, executable or position-independent executable.
+  const uint16_t type = uint16_t(header[16] | header[17] << 8);
+  return whole && std::memcmp(header, "\177ELF\2\1", 6) == 0 && (type == 2 || type == 3) &&
+         uint16_t(header[18] | header[19] << 8) == machine;
+}
+
+// A few commands run a Mothership binary on a cluster's machine. Where this one
+// cannot run there, as on macOS, it sends `mothership.linux.<architecture>` from
+// its own directory.
+static inline bool prodigyResolveMothershipForMachines(const String& localExecutablePath, MachineCpuArchitecture architecture,
+                                                       String& path, String *failure = nullptr)
+{
+  path.assign(localExecutablePath);
+  if (prodigyIsLinuxExecutable(path, architecture)) return true;
+  String directory = {};
+  prodigyDirname(localExecutablePath, directory);
+  path.assign(directory);
+  path.append("/mothership.linux."_ctv);
+  path.append(String(machineCpuArchitectureName(architecture)));
+  if (prodigyIsLinuxExecutable(path, architecture)) return true;
+  if (failure)
+    failure->snprintf<"this command runs Mothership on a machine of the cluster and needs its Linux build for {} at {}"_ctv>(
+        String(machineCpuArchitectureName(architecture)), path);
+  return false;
+}
+
 static inline void prodigyResolveInstalledToolPathForRoot(const String& installRoot, const String& toolName, String& toolPath)
 {
   toolPath.assign(installRoot);

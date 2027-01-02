@@ -2903,11 +2903,22 @@ public:
   uint32_t deleteCalls = 0;
   uint32_t removeCalls = 0;
   uint32_t installCalls = 0;
+  uint8_t installedMark = 0;
+  bool leftoversReadable = true;
+  Vector<IPPrefix> leftovers;
+  Vector<IPPrefix> deleted;
 
-  bool deleteManagementEndpointLoopbackAddress(const IPPrefix&) override
+  bool deleteManagementEndpointLoopbackAddress(const IPPrefix& prefix) override
   {
     deleteCalls += 1;
+    if (deleteAcknowledged) deleted.push_back(prefix);
     return deleteAcknowledged;
+  }
+
+  bool heldManagementEndpoints(Vector<IPPrefix>& addresses) override
+  {
+    addresses = leftovers;
+    return leftoversReadable;
   }
 
   bool managementEndpointLoopbackAddressPresent(const IPPrefix&) override
@@ -2915,14 +2926,17 @@ public:
     return addressPresent;
   }
 
-  bool installManagementEndpointLoopbackAddress(const IPPrefix&) override
+  bool installManagementEndpointLoopbackAddress(const IPPrefix&, uint8_t mark) override
   {
     installCalls += 1;
+    installedMark = mark;
     return true;
   }
 
   using Neuron::installedManagementEndpointAddress;
+  using Neuron::leftoverManagementEndpointsRemoved;
   using Neuron::managementEndpointDelivery;
+  using Neuron::managementEndpointDeliveryReceived;
   using Neuron::removeManagementEndpointLoopbackAddress;
   using Neuron::syncManagementEndpointDelivery;
 };
@@ -2978,6 +2992,39 @@ static void testNeuronManagementEndpointLoopbackRemovalIsChecked(TestSuite& suit
   (void)mover.syncManagementEndpointDelivery();
   suite.expect(mover.installCalls == 0 && mover.installedManagementEndpointAddress.address[15] == 0x01,
                "neuron_management_endpoint_failed_delete_blocks_new_address_install");
+
+  // A restarted Neuron. An earlier process left the retired endpoint on lo and
+  // the address in use, and the master no longer knows the retired one.
+  TestManagementEndpointNeuron restarted = {};
+  IPPrefix current = prefix;
+  current.network.v6[15] = 0x02;
+  restarted.leftovers.push_back(prefix);
+  restarted.leftovers.push_back(current);
+  restarted.deleteAcknowledged = true;
+  (void)restarted.syncManagementEndpointDelivery();
+  suite.expect(restarted.deleteCalls == 0, "restarted_neuron_removes_nothing_before_a_master_speaks");
+  restarted.managementEndpointDeliveryReceived = true;
+  std::memcpy(restarted.managementEndpointDelivery.address.data(), current.network.v6, 16);
+  restarted.managementEndpointDelivery.port = 7443;
+  restarted.leftoversReadable = false;
+  (void)restarted.syncManagementEndpointDelivery();
+  suite.expect(restarted.deleteCalls == 0 && !restarted.leftoverManagementEndpointsRemoved, "restarted_neuron_reads_lo_again_after_a_failure");
+  restarted.leftoversReadable = true;
+  (void)restarted.syncManagementEndpointDelivery();
+  (void)restarted.syncManagementEndpointDelivery();
+  suite.expect(restarted.deleted.size() == 1 && restarted.deleted[0].equals(prefix) && restarted.leftoverManagementEndpointsRemoved &&
+                   restarted.installedMark == managementEndpointAddressMark,
+               "restarted_neuron_removes_only_the_retired_address_and_once");
+
+  // No endpoint is configured any more.
+  TestManagementEndpointNeuron former = {};
+  former.leftovers.push_back(prefix);
+  former.managementEndpointDeliveryReceived = true;
+  (void)former.syncManagementEndpointDelivery();
+  suite.expect(former.deleteCalls == 1 && !former.leftoverManagementEndpointsRemoved, "restarted_neuron_keeps_trying_a_refused_removal");
+  former.deleteAcknowledged = true;
+  (void)former.syncManagementEndpointDelivery();
+  suite.expect(former.deleted.size() == 1 && former.leftoverManagementEndpointsRemoved, "restarted_neuron_drops_a_retired_endpoint_that_nobody_names");
 }
 
 static void testStatisticsSampledIntervals(TestSuite& suite)

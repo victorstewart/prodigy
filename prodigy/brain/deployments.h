@@ -14,6 +14,7 @@
 #include <prodigy/brain/fleet.growth.h>
 #include <prodigy/fleet.address.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,8 +31,19 @@ static inline uint32_t prodigyStaticPlacementMaximum(uint32_t replicas, float ra
     return 0;
   }
 
-  const double allowed = std::ceil(static_cast<double>(replicas) * static_cast<double>(ratio));
-  return static_cast<uint32_t>(std::max(1.0, std::min(allowed, static_cast<double>(UINT32_MAX))));
+  if (ratio >= 1.0f)
+  {
+    return static_cast<uint32_t>(std::min(std::ceil(double(replicas) * ratio), double(UINT32_MAX)));
+  }
+
+  // Most fractions have no exact float: 0.2f is above a fifth, and five
+  // replicas must still get one place, not two. So count in millionths, as a
+  // plan writes a share. One with more than four decimals may be a rounded
+  // fraction, as 0.666667 is for two thirds: too high by half a millionth, and
+  // by a little more as a float.
+  const uint64_t millionths = uint64_t(std::llround(double(ratio) * 1'000'000));
+  const uint64_t share = 10 * millionths - (millionths % 100 != 0 ? 6 : 0);
+  return uint32_t(std::max<uint64_t>(1, (replicas * share + 9'999'999) / 10'000'000));
 }
 
 // Remaining concentration budget once `used` replicas already occupy a

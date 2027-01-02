@@ -14,6 +14,24 @@
 #include <prodigy/types.h>
 #include <networking/netlink.h>
 
+// Appends one attribute to an unfinished address request.
+static bool appendAddressAttribute(NetlinkMessage *request, uint16_t type, const void *value, uint32_t size)
+{
+  auto *header = reinterpret_cast<nlmsghdr *>(request->data);
+  const uint32_t attributeLength = RTA_LENGTH(size);
+  const uint32_t offset = NLMSG_ALIGN(header->nlmsg_len);
+  const uint32_t nextLength = offset + RTA_ALIGN(attributeLength);
+  if (nextLength > sizeof(request->data)) return false;
+  auto *attribute = reinterpret_cast<rtattr *>(request->data + offset);
+  std::memset(attribute, 0, RTA_ALIGN(attributeLength));
+  attribute->rta_type = type;
+  attribute->rta_len = attributeLength;
+  std::memcpy(RTA_DATA(attribute), value, size);
+  header->nlmsg_len = nextLength;
+  request->setPayloadLen(nextLength);
+  return true;
+}
+
 // A whitehole address can be the machine's own public address
 // (hostPublicAddress). The host stack owns every port of it that no whitehole
 // binds, so an unbound socket must never choose it as its kernel default
@@ -44,28 +62,34 @@ static bool appendContainerWhiteholeIPv6AddressLifetime(NetlinkMessage *request)
     return false;
   }
 
-  const uint32_t attributeLength = RTA_LENGTH(sizeof(ifa_cacheinfo));
-  const uint32_t offset = NLMSG_ALIGN(header->nlmsg_len);
-  const uint32_t nextLength = offset + RTA_ALIGN(attributeLength);
-  if (nextLength > sizeof(request->data))
+  ifa_cacheinfo lifetimes = {};
+  lifetimes.ifa_prefered = 0;
+  lifetimes.ifa_valid = containerWhiteholeIPv6ValidLifetime;
+  if (appendAddressAttribute(request, IFA_CACHEINFO, &lifetimes, sizeof(lifetimes)) == false)
   {
     return false;
   }
 
-  auto *attribute = reinterpret_cast<rtattr *>(request->data + offset);
-  std::memset(attribute, 0, RTA_ALIGN(attributeLength));
-  attribute->rta_type = IFA_CACHEINFO;
-  attribute->rta_len = attributeLength;
-  ifa_cacheinfo lifetimes = {};
-  lifetimes.ifa_prefered = 0;
-  lifetimes.ifa_valid = containerWhiteholeIPv6ValidLifetime;
-  std::memcpy(RTA_DATA(attribute), &lifetimes, sizeof(lifetimes));
-
   address->ifa_flags |= IFA_F_NODAD;
   header->nlmsg_flags |= NLM_F_CREATE | NLM_F_REPLACE;
-  header->nlmsg_len = nextLength;
-  request->setPayloadLen(nextLength);
   return true;
+}
+
+// Marks a management endpoint on the machine's own lo. The address outlives the
+// Neuron that put it there, and the next one finds by this mark what it may
+// take away.
+static constexpr uint8_t managementEndpointAddressMark = 180;
+
+// Adds the address, or replaces an existing one, deprecated like a whitehole's.
+static bool addNeuronLoopbackAddress(NetDevice& loopback, const IPPrefix& prefix, uint8_t mark)
+{
+  bool complete = false;
+  return loopback.generateRequest([&](NetlinkMessage *request) {
+    loopback.socket.addIPtoInterface(request, 0, prefix, loopback.ifidx);
+    complete = appendContainerWhiteholeIPv6AddressLifetime(request) &&
+               appendAddressAttribute(request, IFA_PROTO, &mark, sizeof(mark));
+    if (complete == false) reinterpret_cast<nlmsghdr *>(request->data)->nlmsg_type = NLMSG_NOOP;
+  }) && loopback.flushDiscardChecked() && complete;
 }
 
 // hostPublicAddress whiteholes share one address across many ports, so install
@@ -137,12 +161,12 @@ struct ContainerIPv4AddressScope {
   uint8_t scope = 0;
 };
 
-// Read-only RTM_GETADDR dump of the IPv4 addresses on device.ifidx through the
-// device's own netlink socket, which lives in the container network
-// namespace. The stream must be idle so no queued response interleaves.
-static bool readContainerIPv4AddressScopes(NetDevice& device, Vector<ContainerIPv4AddressScope>& scopes)
+// Read-only RTM_GETADDR dump of one family's addresses on device.ifidx through
+// the device's own netlink socket, which lives in the namespace of the device.
+// The stream must be idle so no queued response interleaves.
+template <typename Each>
+static bool dumpDeviceAddresses(NetDevice& device, uint8_t family, Each&& each)
 {
-  scopes.clear();
   if (device.socket.fd < 0 || device.ifidx <= 0 || device.pendingRequests.empty() == false ||
       device.nPendingResponses != 0 || device.responseCursor != 0)
   {
@@ -158,7 +182,7 @@ static bool readContainerIPv4AddressScopes(NetDevice& device, Vector<ContainerIP
   request.header.nlmsg_type = RTM_GETADDR;
   request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
   request.header.nlmsg_seq = dumpSequence;
-  request.message.ifa_family = AF_INET;
+  request.message.ifa_family = family;
   ssize_t sent = 0;
   do
   {
@@ -200,25 +224,49 @@ static bool readContainerIPv4AddressScopes(NetDevice& device, Vector<ContainerIP
       }
 
       auto *message = reinterpret_cast<ifaddrmsg *>(NLMSG_DATA(header));
-      if (message->ifa_family != AF_INET || int(message->ifa_index) != device.ifidx)
+      if (message->ifa_family == family && int(message->ifa_index) == device.ifidx)
       {
-        continue;
-      }
-
-      int attributeLength = int(IFA_PAYLOAD(header));
-      for (rtattr *attribute = IFA_RTA(message); RTA_OK(attribute, attributeLength); attribute = RTA_NEXT(attribute, attributeLength))
-      {
-        if (attribute->rta_type == IFA_LOCAL && RTA_PAYLOAD(attribute) == sizeof(uint32_t))
-        {
-          ContainerIPv4AddressScope entry = {};
-          std::memcpy(&entry.address, RTA_DATA(attribute), sizeof(entry.address));
-          entry.scope = message->ifa_scope;
-          scopes.push_back(entry);
-          break;
-        }
+        each(*message, IFA_RTA(message), int(IFA_PAYLOAD(header)));
       }
     }
   }
+}
+
+static bool readContainerIPv4AddressScopes(NetDevice& device, Vector<ContainerIPv4AddressScope>& scopes)
+{
+  scopes.clear();
+  return dumpDeviceAddresses(device, AF_INET, [&](const ifaddrmsg& message, rtattr *attribute, int attributeLength) {
+    for (; RTA_OK(attribute, attributeLength); attribute = RTA_NEXT(attribute, attributeLength))
+    {
+      if (attribute->rta_type == IFA_LOCAL && RTA_PAYLOAD(attribute) == sizeof(uint32_t))
+      {
+        ContainerIPv4AddressScope entry = {};
+        std::memcpy(&entry.address, RTA_DATA(attribute), sizeof(entry.address));
+        entry.scope = message.ifa_scope;
+        scopes.push_back(entry);
+        break;
+      }
+    }
+  });
+}
+
+// The IPv6 addresses of this device that carry the mark.
+static bool readMarkedAddresses(NetDevice& device, uint8_t mark, Vector<IPPrefix>& addresses)
+{
+  addresses.clear();
+  return dumpDeviceAddresses(device, AF_INET6, [&](const ifaddrmsg& message, rtattr *attribute, int attributeLength) {
+    IPPrefix prefix = {};
+    prefix.network.is6 = true;
+    prefix.cidr = message.ifa_prefixlen;
+    bool marked = false;
+    for (; RTA_OK(attribute, attributeLength); attribute = RTA_NEXT(attribute, attributeLength))
+    {
+      if (attribute->rta_type == IFA_ADDRESS && RTA_PAYLOAD(attribute) == 16) std::memcpy(prefix.network.v6, RTA_DATA(attribute), 16);
+      else if (attribute->rta_type == IFA_PROTO && RTA_PAYLOAD(attribute) >= 1)
+        marked = *reinterpret_cast<const uint8_t *>(RTA_DATA(attribute)) == mark;
+    }
+    if (marked) addresses.push_back(prefix);
+  });
 }
 
 // Sets the scope of a completed RTM_NEWADDR request for an IPv4 whitehole.

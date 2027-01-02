@@ -499,6 +499,47 @@ static void testProtectedBundleInstall(TestSuite& suite, const String& bundlePat
   (void)::rmdir(sentinelRoot.c_str());
 }
 
+// captureBrainState runs a Mothership binary on the master's machine. From
+// macOS its own executable cannot run there.
+static void testMothershipForMachines(TestSuite& suite, const String& tempDirectory)
+{
+  auto write = [&](const char *name, uint8_t machine, uint8_t type = 2) {
+    String path = tempDirectory;
+    path.append('/');
+    path.append(name);
+    uint8_t header[64] = {0x7f, 'E', 'L', 'F', 2, 1};
+    header[16] = type;
+    header[18] = machine;
+    if (machine == 0) std::memcpy(header, "\xcf\xfa\xed\xfe", 4); // Mach-O
+    const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0700);
+    suite.expect(fd >= 0 && ::write(fd, header, sizeof(header)) == ssize_t(sizeof(header)), "mothership_for_machines_fixture");
+    if (fd >= 0) ::close(fd);
+    return path;
+  };
+  const String arm = write("mothership-arm", 183);
+  const String mac = write("mothership-mac", 0);
+  String path = {}, failure = {};
+  suite.expect(prodigyResolveMothershipForMachines(arm, MachineCpuArchitecture::aarch64, path, &failure) && path.equals(arm),
+               "mothership_that_runs_on_the_machines_is_sent_itself");
+  suite.expect(!prodigyResolveMothershipForMachines(arm, MachineCpuArchitecture::x86_64, path, &failure) &&
+                   std::strstr(failure.c_str(), "/mothership.linux.x86_64") != nullptr,
+               "mothership_of_another_architecture_names_the_file_it_needs");
+  suite.expect(!prodigyResolveMothershipForMachines(mac, MachineCpuArchitecture::aarch64, path, &failure), "mothership_for_macos_is_never_sent");
+  write("mothership.linux.aarch64", 62);
+  suite.expect(!prodigyResolveMothershipForMachines(mac, MachineCpuArchitecture::aarch64, path, &failure), "mothership_beside_it_must_fit_the_machines");
+  write("mothership.linux.aarch64", 183, 1);
+  suite.expect(!prodigyResolveMothershipForMachines(mac, MachineCpuArchitecture::aarch64, path, &failure), "mothership_rejects_relocatable_objects");
+  const String beside = write("mothership.linux.aarch64", 183, 3);
+  suite.expect(prodigyResolveMothershipForMachines(mac, MachineCpuArchitecture::aarch64, path, &failure) && path.equals(beside),
+               "mothership_for_macos_sends_the_linux_build_beside_it");
+  for (const String *file : {&arm, &mac, &beside})
+  {
+    String name = {};
+    name.assign(*file);
+    (void)::unlink(name.c_str());
+  }
+}
+
 int main(int argc, char *argv[])
 {
   // Read-only preflight through the same owner used by updateProdigy. This
@@ -553,6 +594,7 @@ int main(int argc, char *argv[])
   String tempDirectory = {};
   tempDirectory.assign(tempDirectoryRaw);
   testInstalledBundleDigestReuse(suite, tempDirectory);
+  testMothershipForMachines(suite, tempDirectory);
   String failure = {};
   String resolvedBundlePath = {};
   suite.expect(prodigyResolveBuiltBundleArtifact(prodigyBinaryPath, resolvedBundlePath, &failure), "resolve_built_bundle_artifact");
