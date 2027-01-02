@@ -11950,7 +11950,6 @@ private:
             // Check before admission opens our own move. Another store may
             // still be consuming the same wait even when our move fits.
             const bool endWait = roomWaits.sinceMs && !otherStoresChange();
-            const auto uuid = source->uuid;
             const std::weak_ptr<uint8_t> alive = lifetime;
             const bool accepted = thisBrain->prepareMemberRelocations(this, source, destination, size, pending);
             if (alive.expired()) return;
@@ -11960,10 +11959,9 @@ private:
               committed = true;
               return;
             }
-            roomMovesRefused.push_back({uuid, 0, nowMs, std::max(refusedMoveIntervalMs, 2 * scalerPauseMs())});
           }
-          // Held back or refused: a move of another member may make the room,
-          // and a machine is asked for only when none does.
+          // Held back or refused: a move at the present size, of this member or
+          // another, may make the room, and a machine is asked for only when none does.
           shortfall = true;
           break;
         }

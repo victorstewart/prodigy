@@ -2331,7 +2331,7 @@ struct ElectedMasterOfThree
 enum class AfterCutover : uint8_t { none, sourceLost, sourceLostRecorded, survivorLost, survivorAwaited, replacementLost, majorityLost,
                                     awaitedBeforeIt, queued, brainLost, rollout, rolloutBesideIt, survivorStale, survivorStaleBeforeIt,
                                     survivorLeaves, survivorUpdates, destinationLeaves, destinationUpdates, survivorUpdatesBeforeItGrows,
-                                    siblingLeavesSince, twoMachinesLeave, typeRetires, anotherStoreMoves };
+                                    siblingLeavesSince, twoMachinesLeave, typeRetires, anotherStoreMoves, growsBesideALease };
 
 static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
                                     Machine *machines, AfterCutover event)
@@ -2789,6 +2789,40 @@ static void testMembersLeaveTheirMachines(TestSuite& suite, StreamingTestBrain& 
       suite.expect(leaves(machines[1], machines[0]) && another.stays(), "drained_member_moves_beside_a_stuck_move_of_another_store");
       suite.expect(finishMove(machines[1]) && another.stays(), "drained_machine_empties_beside_a_stuck_move_of_another_store");
     }
+  }
+  if (event == AfterCutover::growsBesideALease)
+  {
+    // One member is on a leased machine and another on a full one. The free
+    // machine has room for the larger size, but only a move at the present
+    // size may start beside the lease.
+    const ApplicationConfig before = deployment.plan.config;
+    machines[1].leavingUntilMs = INT64_MAX;
+    MachineConfig full = brain.brainConfig.configBySlug.find(machines[3].slug)->second;
+    full.slug.assign("full-member"_ctv);
+    full.nMemoryMB = machines[3].totalMemoryMB = machines[3].ownedMemoryMB = before.totalMemoryMB() + 128;
+    brain.brainConfig.configBySlug.insert_or_assign(full.slug, full);
+    machines[3].slug = full.slug;
+    (void)brain.refreshStatefulServingMachineCapacity(all);
+    deployment.plan.verticalScalers.push_back(memoryGrowthRule());
+    auto grow = [&](int64_t nowMs) {
+      brain.metrics.record(id, memberOn(machines[2])->uuid, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), nowMs, 95.);
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, nowMs);
+    };
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    brain.spinApplicationProgressMessages.clear();
+    grow(nowMs);
+    const auto *move = brain.memberRelocation(id);
+    const bool silent = std::none_of(brain.spinApplicationProgressMessages.begin(), brain.spinApplicationProgressMessages.end(), [](const String& message) {
+      return std::string_view(reinterpret_cast<const char *>(message.data()), message.size()).find("has no room") != std::string_view::npos;
+    });
+    suite.expect(leaves(machines[3], machines[0]) && move->targetConfig.memoryMB == before.memoryMB && silent,
+                 "a_member_makes_room_at_its_present_size_beside_a_leased_sibling");
+    const bool made = finishMove(machines[3]);
+    grow(nowMs + 120'000);
+    settle();
+    suite.expect(made && !brain.memberRelocation(id) &&
+                     brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().targetConfig.memoryMB == before.memoryMB + 256,
+                 "a_store_grows_in_place_beside_a_leased_sibling");
   }
   for (Machine *machine : all) machine->leavingUntilMs = 0;
 }
@@ -3949,7 +3983,7 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
                        AfterCutover::survivorStaleBeforeIt, AfterCutover::survivorLeaves, AfterCutover::survivorUpdates,
                        AfterCutover::destinationLeaves, AfterCutover::destinationUpdates, AfterCutover::survivorUpdatesBeforeItGrows,
                        AfterCutover::siblingLeavesSince, AfterCutover::twoMachinesLeave, AfterCutover::typeRetires,
-                       AfterCutover::anotherStoreMoves})
+                       AfterCutover::anotherStoreMoves, AfterCutover::growsBesideALease})
       testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, false, false, after);
   if (relocate)
     testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, true, false, AfterCutover::anotherStoreMoves);

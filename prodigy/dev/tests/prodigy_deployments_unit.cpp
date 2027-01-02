@@ -354,7 +354,7 @@ public:
   }
   // Moves of single members that a store asked for, when this Brain accepts them.
   bool everyMachineTakesMembers = false, acceptsRelocations = false, membersMayRelocate = true;
-  bool allowRoomMoves = true, failSeeds = false;
+  bool allowRoomMoves = true, failSeeds = false, refusesGrowingMoves = false;
   mutable uint32_t roomChecks = 0, storeChecks = 0;
   bool roomMovesAllowed() const override { ++roomChecks; return allowRoomMoves; }
   bool storeMayRelocate(ApplicationDeployment *, const ContainerView *&requiredSource) const override
@@ -383,6 +383,7 @@ public:
     if (!acceptsRelocations) return BrainBase::prepareMemberRelocations(deployment, source, destination, target, pending);
     if (memberRelocation(deployment->plan.config.deploymentID()) || !deployment->memberRelocationFits(source, destination, target)) return false;
     if (refusedMoves) return --refusedMoves, false;
+    if (refusesGrowingMoves && target.totalMemoryMB() > deployment->plan.config.totalMemoryMB()) return false;
     requestedMoves.push_back({deployment, source, destination, target});
     openMove.deploymentID = deployment->plan.config.deploymentID();
     openMove.operationID = requestedMoves.size();
@@ -6817,6 +6818,28 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     f.tick();
     suite.expect(f.ready && f.brain.refusedMoves < 100 && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1,
                  "a_refused_direct_move_reaches_supply");
+  }
+
+  {
+    // Only the move at the larger size is refused. The same member still
+    // makes the room at its present size, and then the store grows in place.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.others[0].plan.moveConstructively = false;
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.refusesGrowingMoves = true;
+    f.high(memory);
+    f.tick();
+    const auto& moves = f.brain.requestedMoves;
+    const bool moved = moves.size() == 1 && moves[0].owner == &f.deployment && moves[0].member->machine == &f.machines[0] &&
+        moves[0].target.memoryMB == 512;
+    suite.expect(f.ready && moved && !f.brain.scaleRequests && !f.reported("stateful.stepWithoutRoom"),
+                 "a_member_refused_at_the_larger_size_still_makes_room");
+    if (moved) f.finishMove();
+    f.high(memory);
+    f.tick();
+    suite.expect(moved && moves.size() == 1 && f.deployment.plan.config.memoryMB == 640, "a_store_grows_after_a_move_at_the_present_size");
   }
 
   for (bool fixed : {false, true})
