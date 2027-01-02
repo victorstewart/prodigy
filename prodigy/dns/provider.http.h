@@ -224,6 +224,13 @@ static inline void prodigyDNSUnquoteTXTValue(const String& value, String& unquot
 
 static inline bool prodigyDNSProviderValueEquals(const ProdigyDNSRecordBinding& record, const String& providerValue, const String& rawValue)
 {
+  const bool ipv6 = routableResourceDNSPartEquals(record.type, "AAAA"_ctv, false);
+  if (ipv6 || routableResourceDNSPartEquals(record.type, "A"_ctv, false))
+  {
+    IPAddress live = {}, requested = {};
+    return ClusterMachine::parseIPAddressLiteral(providerValue, live) && live.is6 == ipv6 &&
+           ClusterMachine::parseIPAddressLiteral(rawValue, requested) && live.equals(requested);
+  }
   if (routableResourceDNSPartEquals(record.type, "TXT"_ctv, false) == false)
   {
     return providerValue.equals(rawValue);
@@ -256,6 +263,51 @@ static inline bool prodigyDNSRemoveProviderValue(const ProdigyDNSRecordBinding& 
     }
   }
   return false;
+}
+
+enum class ProdigyDNSValueChange { addValue, removeValues, presentTXT, cleanupTXT };
+
+static inline bool prodigyDNSValidateValueChange(const ProdigyDNSRecordBinding& record, ProdigyDNSValueChange change, String& failure)
+{
+  if (change == ProdigyDNSValueChange::presentTXT || change == ProdigyDNSValueChange::cleanupTXT)
+  {
+    String value = {};
+    return prodigyDNSRecordSingleTXTValue(record, value, failure);
+  }
+  return prodigyDNSRecordAddressValues(record, change == ProdigyDNSValueChange::addValue, failure);
+}
+
+// Return whether the provider needs a write. Azure represents TXT values
+// as plain strings, while Route 53 and Cloud DNS store the enclosing quotes.
+static inline bool prodigyDNSChangeRecordValues(const ProdigyDNSRecordBinding& record, ProdigyDNSValueChange change,
+                                                Vector<String>& values, uint32_t liveTTL, bool quoteTXT)
+{
+  if (change == ProdigyDNSValueChange::removeValues || change == ProdigyDNSValueChange::cleanupTXT)
+  {
+    bool changed = false;
+    for (const String& value : record.values)
+    {
+      changed |= prodigyDNSRemoveProviderValue(record, values, value);
+    }
+    return changed;
+  }
+
+  const String& value = record.values[0];
+  if (prodigyDNSValuesContain(record, values, value))
+  {
+    return change == ProdigyDNSValueChange::addValue && liveTTL != record.ttl;
+  }
+  if (quoteTXT && change == ProdigyDNSValueChange::presentTXT)
+  {
+    String quoted = {};
+    prodigyDNSQuoteTXTValue(value, quoted);
+    values.push_back(quoted);
+  }
+  else
+  {
+    values.push_back(value);
+  }
+  return true;
 }
 
 // Cloud DNS accepts only fully qualified names, with the trailing dot that a
@@ -310,9 +362,19 @@ static inline void prodigyDNSAppendAzureRecordSetJSON(String& body, const Prodig
     body.append("]}}"_ctv);
     return;
   }
-  body.append(record.type.equal("AAAA"_ctv) ? "AAAARecords\":[{\"ipv6Address\":" : "ARecords\":[{\"ipv4Address\":");
-  prodigyAppendEscapedJSONStringLiteral(body, values[0]);
-  body.append("}]}}"_ctv);
+  const bool ipv6 = routableResourceDNSPartEquals(record.type, "AAAA"_ctv, false);
+  body.append(ipv6 ? "AAAARecords\":[" : "ARecords\":[");
+  for (uint64_t index = 0; index < values.size(); ++index)
+  {
+    if (index > 0)
+    {
+      body.append(',');
+    }
+    body.append(ipv6 ? "{\"ipv6Address\":" : "{\"ipv4Address\":");
+    prodigyAppendEscapedJSONStringLiteral(body, values[index]);
+    body.append('}');
+  }
+  body.append("]}}"_ctv);
 }
 
 static inline bool prodigyDNSExistingRecordConflict(String& failure)
@@ -340,12 +402,14 @@ static inline bool prodigyDNSFindJSONRecord(
     ProdigyDNSRecordPresence& presence,
     String& id,
     String& failure,
-    uint32_t *ttl = nullptr)
+    uint32_t *ttl = nullptr,
+    Vector<String> *matchingIDs = nullptr,
+    uint64_t *totalPages = nullptr)
 {
   presence = ProdigyDNSRecordPresence::missing;
   id.clear();
   String recordValue = {};
-  if (prodigyDNSRecordSingleValue(record, recordValue, failure) == false)
+  if (!matchingIDs && prodigyDNSRecordSingleValue(record, recordValue, failure) == false)
   {
     return false;
   }
@@ -368,6 +432,11 @@ static inline bool prodigyDNSFindJSONRecord(
     return false;
   }
 
+  if (totalPages)
+  {
+    uint64_t pages = 0;
+    if (doc["result_info"]["total_pages"].get(pages) == simdjson::SUCCESS) *totalPages = pages;
+  }
   for (simdjson::dom::element row : rows)
   {
     std::string_view rowID = {};
@@ -381,6 +450,19 @@ static inline bool prodigyDNSFindJSONRecord(
         routableResourceDNSPartEquals(String(rowType), record.type, false) &&
         routableResourceDNSPartEquals(String(rowName), name, true))
     {
+      // Collect every requested address before deleting any rows. A
+      // deletion can change which records appear on subsequent pages.
+      if (matchingIDs)
+      {
+        if (!prodigyDNSValuesContain(record, record.values, String(rowValue))) continue;
+        if (rowID.empty())
+        {
+          failure.assign("dns list contained a matching record without an ID"_ctv);
+          return false;
+        }
+        matchingIDs->emplace_back().assign(rowID);
+        continue;
+      }
       if (prodigyDNSProviderValueEquals(record, String(rowValue), recordValue) == false)
       {
         if (exactOnly)

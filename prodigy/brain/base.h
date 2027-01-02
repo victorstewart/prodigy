@@ -750,6 +750,8 @@ public:
   bytell_hash_map<uint16_t, ApplicationDeployment *> deploymentsByApp; // when not master we only fill this
   // these are were non master brains store deployment plans
   bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans;
+  // The plan this Brain holds for a deployment, as master or not, or null.
+  const DeploymentPlan *deploymentPlan(uint64_t deploymentID) const;
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeRuntimeState;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
   // The shard groups that are being added, by deployment ID. This master
@@ -963,6 +965,7 @@ public:
   void notePairingHandoverAnswer(const Machine *machine, uint128_t subscriber, uint128_t retiring, bool confirmed, int64_t nowMs);
   // A subscriber is told of a pairing once the advertiser can send to it.
   static bool confirmsPairingForwarding(const Machine *machine);
+  static bool neuronHandsClientsOver(const Machine *machine);
   void askPairingForwarding(ContainerView *advertiser, uint128_t subscriberAddress);
   void retryLaunchesAwaitingForwarding(uint64_t deploymentID);
   void notePairingForwarding(const Machine *machine, uint128_t advertiser, uint128_t subscriberAddress);
@@ -1041,7 +1044,8 @@ public:
   virtual bool collectingRecoveredPairingHalves(void) const { return false; }
   MetricsStore metrics;
 
-  constexpr static int64_t metricRetentionMs = prodigyBrainMetricRetentionMs; // 6h
+  // The least that metricRetentionMsFor answers.
+  constexpr static int64_t metricRetentionMs = prodigyBrainMetricRetentionMs;
   constexpr static int64_t metricTrimMinIntervalMs = prodigyBrainMetricTrimMinIntervalMs;
   constexpr static int64_t metricPersistMinIntervalMs = prodigyBrainMetricPersistMinIntervalMs;
   constexpr static int64_t autoscaleIntervalMs = prodigyBrainAutoscaleIntervalMs; // 1 minute
@@ -1053,9 +1057,16 @@ public:
     return ProdigyMetrics::metricKeyForName(metricName);
   }
 
+  // Only a deployment's own scalers read its history, and every series costs a
+  // whole block here and in each snapshot. A deployment this Brain has no plan
+  // for yet keeps every key.
+  MetricsUse metricUse(uint64_t deploymentID, uint64_t metricKey) const;
+  int64_t metricRetentionMsFor(uint64_t deploymentID) const;
+
   void recordContainerMetric(uint64_t deploymentID, uint128_t containerUUID, uint64_t metricKey, int64_t sampleTimeMs, double value)
   {
-    metrics.record(deploymentID, containerUUID, metricKey, sampleTimeMs, value);
+    if (metricsSampleUsed(metricUse(deploymentID, metricKey), value))
+      metrics.record(deploymentID, containerUUID, metricKey, sampleTimeMs, value);
 
     int64_t nowMs = Time::now<TimeResolution::ms>();
     // Followers receive the same history but do not run deployment autoscaling.
@@ -1076,8 +1087,28 @@ public:
       return;
     }
 
-    metrics.trimRetention(nowMs, metricRetentionMs);
+    metrics.trimRetention(nowMs, [this](uint64_t deploymentID) { return metricRetentionMsFor(deploymentID); });
     lastMetricTrimMs = nowMs;
+  }
+
+  // A stored or replicated history can come from a Brain that kept more keys
+  // for longer. A ring never gives a block back, so drop those samples here.
+  void importContainerMetrics(const Vector<ProdigyMetricSample>& samples)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    // Exported samples follow each other series by series.
+    const ProdigyMetricSample *previous = nullptr;
+    MetricsUse use = MetricsUse::none;
+    int64_t cutoffMs = 0;
+    metrics.importSamples(samples, [&](const ProdigyMetricSample& sample) {
+      if (previous == nullptr || previous->deploymentID != sample.deploymentID || previous->metricKey != sample.metricKey)
+      {
+        use = metricUse(sample.deploymentID, sample.metricKey);
+        cutoffMs = nowMs - metricRetentionMsFor(sample.deploymentID);
+      }
+      previous = &sample;
+      return sample.ms >= cutoffMs && metricsSampleUsed(use, sample.value);
+    });
   }
 
   // some application might require vertical scaling instead of horizontal
@@ -1316,6 +1347,12 @@ public:
   enum class StatefulServingLaunchAdmission : uint8_t { ready, pending, rejected };
   enum class StatefulServingResourceAdjustmentAdmission : uint8_t { ready, pending, rejected };
   virtual const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const { return nullptr; }
+  virtual bool machineSchemaRetiring(const String& slug) const
+  {
+    const auto *schemas = approvedMachineSchemas();
+    const auto *schema = schemas ? prodigyFindManagedMachineSchema(*schemas, slug) : nullptr;
+    return schema && schema->retiring;
+  }
   virtual bool statefulServingDecisionExists(uint64_t) const { return false; }
   virtual bool statefulScaleTargetSettled(const ApplicationConfig& live) const
   {
@@ -1328,6 +1365,15 @@ public:
   // No member can start beside the three of its group: one that may not stop
   // first leaves its machine only through a relocation.
   virtual bool statefulMembersLeaveByRelocation(const DeploymentPlan&) const { return false; }
+  // Room planning checks authority once, then each store once. A drain or a
+  // refused resize can restrict the store to one particular source.
+  virtual bool roomMovesAllowed() const { return true; }
+  virtual bool storeMayRelocate(ApplicationDeployment *, const ContainerView *&requiredSource) const
+  {
+    requiredSource = nullptr;
+    return true;
+  }
+  virtual bool memberMayRelocate(ApplicationDeployment *, const ContainerView *) const { return true; }
   virtual bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&)
   {
     return false;
@@ -2042,6 +2088,7 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
+  virtual String requestMemberMoveCapacity(ApplicationDeployment *) { return {}; }
   // True when the budget pays for the machines and they are on their way.
   virtual bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) { return false; }
   virtual void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) = 0;
@@ -2367,6 +2414,8 @@ public:
   static bool acceptsStatefulCopies(const Machine *machine);
   static uint8_t keptSwitchboardRoutes(const ContainerView *container, const Machine *machine);
   bool appendNeuronSwitchboardReplay(Machine *machine, bool begin);
+  // The current shares of new connections, if this master has any.
+  virtual void appendNeuronIngressWeights(Machine *) {}
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

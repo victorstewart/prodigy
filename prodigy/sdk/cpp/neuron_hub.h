@@ -440,6 +440,10 @@ enum class ContainerTopic : std::uint16_t {
   fleetClusters = 46,
   // Container -> Neuron only: how far one cousin stream has got.
   cousinProgress = 47,
+  // Move the clients to other copies before the stop. This SDK does not take
+  // part yet, so the Neuron never asks; it accepts the topic and ignores the
+  // body.
+  clientHandover = 48,
 };
 
 // Part of a panel's file, or data the panel asked for. The application gives
@@ -1774,7 +1778,8 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::panel) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::pairingHandover) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::fleetClusters) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::cousinProgress);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::cousinProgress) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::clientHandover);
 }
 } // namespace Detail
 
@@ -3538,6 +3543,7 @@ public:
       case ContainerTopic::statefulStoreSourceCut:
       case ContainerTopic::statefulShardGroups:
       case ContainerTopic::credentialFailing:
+      case ContainerTopic::clientHandover:
         {
           return Result::ok;
         }

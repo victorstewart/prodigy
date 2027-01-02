@@ -649,13 +649,16 @@ public:
   // skipCloudIDs: a caller that retires some machines on its own path (the
   // last Brain, a machine whose removal is still settling) keeps them out of
   // the sweep, and the sweep neither deletes nor waits for them. destroyed
-  // counts only the machines the sweep itself deleted.
+  // counts only the machines the sweep itself deleted. Set foundMachine to
+  // true on finding a non-excluded machine, even if deletion then fails.
+  // Callers initialize it to false before the first sweep.
   virtual void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
-                                      const Vector<String>& skipCloudIDs = {})
+                                      const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr)
   {
     (void)coro;
     (void)clusterUUID;
     (void)skipCloudIDs;
+    (void)foundMachine;
     destroyed = 0;
     error.assign("destroyClusterMachines not implemented"_ctv);
   }

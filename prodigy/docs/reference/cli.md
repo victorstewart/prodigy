@@ -12,13 +12,15 @@ containerLogs [target] [application] [optional maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
 growMachines [name|clusterUUID] [schema] [count]
+retireMachineType [name|clusterUUID] [schema] [--check] [--wait=seconds]
+retireMachineType [name|clusterUUID] [schema] --cancel
 listMachinePurchases [name|clusterUUID] [--provisioning]
 setClusterMachines [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
 setLocalClusterMembership [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
 confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]
 deleteStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [optional acceptLastCopy]
 extractStatefulCopy [name|clusterUUID] [machineUUID] [containerUUID] [new file.tar]
-removeTestClusterMachine [name|clusterUUID] [machineUUID]
+removeTestClusterMachine [name|clusterUUID] [machineUUID] [--wait=seconds]
 unfreezeProvisioning [name|clusterUUID]
 resumeOSUpdates [name|clusterUUID]
 addManagementEndpoint [name|clusterUUID] [json]
@@ -87,6 +89,16 @@ Prodigy rents machines by itself when a deployment has no room. Raising a budget
 
 The command returns once the order is recorded, before the provider has delivered. Installing a bare metal server can take about an hour. Follow it with `listMachinePurchases`, which also shows an order that failed or could not be sent, and with `clusterReport`, which lists each machine that joined. The command orders nothing and names the reason when the type's budget is too small, when an earlier order for the type is still open or waits for your decision, when the cluster still has to replace a Brain, during a Prodigy update, and while a removal of the cluster holds all orders.
 
+## Retiring a machine type
+
+Run `retireMachineType prod small --check` to see whether the other approved types can take the work within their budgets. This prints the plan without changing the cluster. The command requires a remote cluster whose Brains support retirement. It refuses a type that includes a Brain. For provider-created machines only the capacity check is available. The cluster requires an odd Brain count and this command cannot safely replace a Brain or return a rented server. It also stops if the Brain cannot verify the current placement and capacity.
+
+Omit `--check` to print the plan and mark the type. The mark prevents new purchases and placements on the type. The command uses `growMachines` for missing capacity and waits for replacements to become ready. It then empties one adopted worker at a time and checks the plan again before removing it. Clients of a moving app server may need to reconnect. An adopted machine leaves the cluster and stays at the provider.
+
+If the plan changes, the command prints the new one before it orders machines by it. With many containers the search can end before it has compared every plan. The plan then says that fewer machines may be enough, and the command still follows it.
+
+The default wait is 7200 seconds for the whole retirement. Set `--wait=seconds` to a value from 1 to 86400. Within that time the command also waits for a state that passes, such as a container that is still starting or a Brain that is away, and prints what it waits for. A timeout or interruption leaves the mark in place. Repeat the command to continue from the machines still present. To stop, interrupt the command and run `retireMachineType prod small --cancel`. This clears the mark. An outstanding drain lease can take up to a minute to expire. Cancellation leaves orders and completed removals intact. While a type is marked, the cluster refuses an update to an older release that cannot read the mark. Neither `--now` nor `--accept-data-loss` is available.
+
 ## Machines that left without a record
 
 A retired machine loses its internal credentials, and a retired Brain its vote on credential changes. The cluster does this by itself as long as the retirement is on record. A cluster that ran an older version can have lost that record. The Brain log then names the machine and asks for `confirmMachineGone`.
@@ -109,7 +121,9 @@ If the cluster has a DNS provider, the first `removeCluster` already removed its
 
 ### The machine that runs Mothership
 
-It is never part of a cluster, not for development either. Prodigy runs there only inside an isolated test cluster. A `local` cluster of other machines is accepted. `createCluster` refuses `includeLocalMachine: true`, and `createCluster`, `setLocalClusterMembership` and `setClusterMachines` refuse an entry in `machines` whose SSH address leads back to this machine. List the cluster's machines in `machines`. Mothership compares addresses, so it cannot recognize itself behind address translation. A port other than 22 can be forwarded to a virtual machine. There `ssh.hostPublicKeyOpenSSH` decides: the entry is refused if it is a host key in `/etc/ssh` of this machine. An SSH server on this machine with another key file and another port is not recognized.
+It is never part of a cluster, not for development either. Prodigy runs there only inside an isolated test cluster. A `local` cluster of other machines is accepted. `createCluster` refuses `includeLocalMachine: true`, and `createCluster`, `setLocalClusterMembership` and `setClusterMachines` refuse an entry in `machines` whose SSH address leads back to this machine. List the cluster's machines in `machines`.
+
+Mothership checks local addresses first. On a local address with a port other than 22, which may forward to a virtual machine, it refuses a host key found in this machine's `/etc/ssh`. Before installing or accepting the cluster key, Mothership also checks the machine reached over SSH, even behind address translation. On Linux it refuses a match of both the boot ID and `/etc/machine-id`. On macOS it compares the boot session UUID alone. If either side cannot supply a complete identity, only the earlier address check applies.
 
 A cluster that an older version created can include that machine. It keeps working, and Mothership warns about it. For such a cluster, `setLocalClusterMembership` requires `includeLocalMachine`: `true` keeps the machine and `false` removes it.
 
@@ -117,11 +131,13 @@ Mothership can move to another machine with its vault. `removeCluster` then leav
 
 ### Machines removed from a test cluster
 
-`removeTestClusterMachine` takes one machine out of a running virtual-datacenter cluster (`deploymentMode: "test"`) and refuses every other cluster. The cluster removes it as described above for a local cluster, with the same hand-over and the same refusals. Once the cluster no longer lists the machine, Mothership ends that fake machine, deletes its disks, and stores the new machine and Brain counts. The other machines keep their numbers. Repeat an interrupted command with the same UUID to finish it.
+`removeTestClusterMachine` takes one machine out of a running virtual-datacenter cluster (`deploymentMode: "test"`) and refuses every other cluster. By default it requests removal immediately. Add `--wait=<seconds>` (1 to 86,400) to move work off the machine first. If the cluster cannot empty the machine or the wait expires, Mothership leaves it in the cluster. Neither `--now` nor `--accept-data-loss` is accepted.
+
+Removal follows the same hand-over and refusal rules as for a local cluster. Once the cluster no longer lists the machine, Mothership ends that fake machine, deletes its disks, and stores the new machine and Brain counts. The other machines keep their numbers. Repeat an interrupted command with the same UUID to finish it.
 
 The command also refuses the machine that a public ingress binding routes to, a cluster with an SSH spare, and one whose virtual datacenter was started by a Mothership without this command.
 
-After a removal, `repairTestClusterTransport` refuses that cluster, and `sealUpgradeQualification` rejects its upgrades: both need every machine the virtual datacenter started with. Qualify an upgrade on a cluster that has not lost a machine.
+After a removal, `repairTestClusterTransport` repairs the remaining machines at their original numbers. It still fails if an expected machine is missing. Both `sealUpgradeQualification` and `recoverTestClusterBundle` require every machine the virtual datacenter started with. Qualify an upgrade on a cluster that has kept all its machines.
 
 ### When a removal is refused
 

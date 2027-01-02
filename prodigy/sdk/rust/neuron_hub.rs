@@ -1757,6 +1757,10 @@ pub enum ContainerTopic
    FleetClusters = 46,
    // Container -> Neuron only: a CousinProgress.
    CousinProgress = 47,
+   // Move the clients to other copies before the stop. This SDK does not take
+   // part yet, so the Neuron never asks; it accepts the topic and ignores the
+   // body.
+   ClientHandover = 48,
 }
 
 impl ContainerTopic
@@ -1793,6 +1797,7 @@ impl ContainerTopic
          45 => Ok(Self::PairingHandover),
          46 => Ok(Self::FleetClusters),
          47 => Ok(Self::CousinProgress),
+         48 => Ok(Self::ClientHandover),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -2734,7 +2739,8 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::StatefulShardGroups
          | ContainerTopic::CredentialFailing
          | ContainerTopic::ApplicationMetrics
-         | ContainerTopic::Panel => {}
+         | ContainerTopic::Panel
+         | ContainerTopic::ClientHandover => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));

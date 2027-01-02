@@ -180,6 +180,66 @@ static void prefixes(void)
   expect(!resolve(bare, 9, true, nullptr, none, a, failure), "a_cluster_outside_a_fleet_has_no_shared_address");
 }
 
+static void clusterAddresses(void)
+{
+  const IPPrefix aggregate = prefix("2001:db8::", true, 40);
+  IPPrefix here = {}, there = {}, reserved = {};
+  IPAddress gateway = {}, link = {};
+  expect(!prodigyFleetOwnSubnet(aggregate, 0, here) &&
+             prodigyFleetOwnSubnet(aggregate, 7, here) && prodigyFleetOwnSubnet(aggregate, 8, there) &&
+             here.equals(prefix("2001:db8:7:ffff:0:1::", true, 96)) &&
+             prodigyFleetReservedSubnet(aggregate, 7, reserved) && reserved.containsAddress(here.network) &&
+             prodigyFleetGatewayAddress(aggregate, 7, gateway) && prodigyFleetLinkAddress(aggregate, 7, link) &&
+             !here.containsAddress(gateway) && !here.containsAddress(link),
+         "own_address_avoids_gateway_and_link");
+
+  RoutableResourceLeaseOwner owner = {};
+  owner.applicationID = owner.lineageID = 42;
+  Wormhole wormhole = {};
+  wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+  wormhole.routablePrefixUUID = prodigyFleetOwnAddressUUID(1);
+  String failure = {};
+  Vector<DistributableExternalSubnet> entries;
+  expect(!resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner) &&
+             failure.equals("a wormhole with fleetAddress \"cluster\" needs a cluster in a fleet"_ctv),
+         "outside_a_fleet_it_is_refused");
+
+  auto& entry = entries.emplace_back();
+  entry.uuid = prodigyFleetOwnIPv6UUID;
+  entry.usage = ExternalSubnetUsage::fleetOwn;
+  entry.subnet = here;
+  wormhole.routablePrefixUUID = prodigyFleetOwnIPv6UUID;
+  bool resolved = resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved) &&
+                  wormhole.externalAddress.equals(IPAddress("2001:db8:7:ffff:0:1:0:2a", true));
+  entry.subnet = there;
+  wormhole.externalAddress = {};
+  expect(resolved && resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner) &&
+             wormhole.externalAddress.equals(IPAddress("2001:db8:8:ffff:0:1:0:2a", true)),
+         "each_cluster_gets_its_own_address");
+
+  entry.subnet = here;
+  bool indexed = true;
+  for (uint32_t index = 0; index < prodigyFleetSharedAddressCount; ++index)
+  {
+    wormhole.externalAddress = {};
+    wormhole.routablePrefixUUID = prodigyFleetOwnAddressUUID(index);
+    IPAddress expected = here.network;
+    expected.v6[13] = uint8_t(index);
+    expected.v6[15] = 42;
+    indexed = indexed && !prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID) &&
+              findRegisteredRoutablePrefix(entries, wormhole.routablePrefixUUID) == &entry &&
+              resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved) &&
+              wormhole.routablePrefixUUID == prodigyFleetOwnIPv6UUID && wormhole.externalAddress.equals(expected) &&
+              resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved) &&
+              wormhole.externalAddress.equals(expected);
+  }
+  expect(indexed, "own_address_keeps_the_index_in_the_address_and_the_base_uuid_in_the_wormhole");
+  entry.usage = ExternalSubnetUsage::wormholes;
+  entry.uuid = wormhole.routablePrefixUUID = 123;
+  expect(!resolveWormholeRegisteredRoutablePrefix(entries, wormhole, &failure, nullptr, &owner, &reserved),
+         "an_operator_prefix_cannot_allocate_the_reserved_cluster_address");
+}
+
 // The further shared addresses of one application, "fleetAddressIndex".
 static void indexes(void)
 {
@@ -469,6 +529,34 @@ static void health(void)
   }
   expect(withdrawals <= 3, "a_flapping_application_does_not_keep_moving_clients");
 
+  Cluster stores(fleetOf(2));
+  stores.control.setPeersTried(true);
+  stores.applications({application(5)});
+  stores.run(60000, {{2, report()}});
+  auto lost = application(5);
+  lost.stores = StatefulStoreState::lost;
+  stores.applications({lost});
+  stores.run(14000, {{2, report()}});
+  const bool stayed = stores.is(true, Reason::ready);
+  stores.applications({application(5)});
+  stores.run(1000, {{2, report()}});
+  stores.applications({lost});
+  stores.run(14000, {{2, report()}});
+  const bool freshGrace = stores.is(true, Reason::ready);
+  stores.applications({lost});
+  stores.run(1000, {{2, report()}});
+  const bool withdrew = stores.is(false, Reason::storeUnavailable);
+  expect(stayed && freshGrace && withdrew, "only_fifteen_continuous_seconds_without_a_store_move_clients");
+  stores.applications({application(5)});
+  stores.run(2 * Control::resumeMs - 1000, {{2, report()}});
+  const bool waiting = stores.is(false, Reason::resuming);
+  stores.run(1000, {{2, report()}});
+  expect(withdrew && waiting && stores.is(true, Reason::ready), "a_recovered_store_observes_the_usual_return_delay");
+
+  stores.applications({lost});
+  stores.run(15000, {{2, report(false, true)}});
+  expect(stores.is(true, Reason::lastResort), "a_store_loss_keeps_the_last_cluster_serving");
+
   Cluster rollout(fleetOf(2));
   rollout.applications({application(5)});
   rollout.control.setPeersTried(true);
@@ -479,6 +567,57 @@ static void health(void)
   rollout.applications({application(5, false), application(8, false)});
   rollout.run(10000, {{2, report(false, false)}});
   expect(rollout.is(false, Reason::nothingHealthy), "a_cluster_where_nothing_answers_withdraws_even_alone");
+}
+
+// A store in its first rollout.
+static void newStores(void)
+{
+  auto with = [](StatefulStoreState stores) {
+    ProdigyFleetClientLocalApplication value = application(5);
+    value.stores = stores;
+    return value;
+  };
+  Cluster cluster(fleetOf(2));
+  cluster.control.setPeersTried(true);
+  cluster.applications({application(5)});
+  cluster.run(60000, {{2, report()}});
+  cluster.applications({with(StatefulStoreState::starting)});
+  cluster.run(300000, {{2, report()}});
+  expect(cluster.is(true, Reason::ready), "a_store_that_is_starting_moves_no_clients");
+  cluster.applications({with(StatefulStoreState::lost)});
+  cluster.run(14000, {{2, report()}});
+  const bool grace = cluster.is(true, Reason::ready);
+  cluster.run(1000, {{2, report()}});
+  expect(grace && cluster.is(false, Reason::storeUnavailable), "until_it_had_a_majority_and_lost_it");
+
+  // Cluster 2 is new. Its application answers before its store does.
+  Cluster old(fleetOf(2), 1), fresh(fleetOf(2), 2);
+  old.control.setPeersTried(true);
+  fresh.control.setPeersTried(true);
+  old.applications({application(5)});
+  old.run(20000);
+  old.control.peerUp(2);
+  fresh.control.peerUp(1);
+  auto together = [&](int64_t ms, StatefulStoreState first, StatefulStoreState second) {
+    old.applications({with(first)});
+    fresh.applications({with(second)});
+    for (int64_t passed = 0; passed < ms; passed += 1000)
+    {
+      Vector<Control::Outgoing> fromOld, fromFresh;
+      old.control.takeReports(old.now, fromOld);
+      fresh.control.takeReports(fresh.now, fromFresh);
+      for (const Control::Outgoing& message : fromOld) fresh.control.peerReport(1, message.report, fresh.now);
+      for (const Control::Outgoing& message : fromFresh) old.control.peerReport(2, message.report, old.now);
+      old.run(1000);
+      fresh.run(1000);
+    }
+  };
+  together(120000, StatefulStoreState::serves, StatefulStoreState::starting);
+  expect(old.is(true, Reason::ready) && fresh.is(false, Reason::storeStarting), "a_cluster_waits_for_its_new_store_before_it_serves");
+  together(120000, StatefulStoreState::lost, StatefulStoreState::starting);
+  expect(old.is(true, Reason::lastResort) && fresh.is(true, Reason::lastResort), "no_cluster_leaves_its_clients_to_one_whose_store_is_starting");
+  together(5000, StatefulStoreState::lost, StatefulStoreState::serves);
+  expect(old.is(false, Reason::storeUnavailable) && fresh.is(true, Reason::ready), "but_to_one_whose_store_has_its_majority");
 }
 
 static void masters(void)
@@ -636,6 +775,39 @@ static void entries(void)
   expect(!reconcile(nullptr, subnets) && subnets.size() == 1 + wanted.size() && !usable, "leaving_keeps_a_prefix_in_use");
   inUse = false;
   expect(reconcile(nullptr, subnets) && subnets.size() == 1 && subnets[0].uuid == 7, "and_drops_it_afterwards");
+
+  // An operator can register the whole slice. The cluster entry inside
+  // it lives until the last lease goes, independently of the shared ones.
+  IPPrefix direct = {};
+  prodigyFleetSlice(roster.aggregate, 1, own.subnet);
+  prodigyFleetOwnSubnet(roster.aggregate, 1, direct);
+  Vector<DistributableExternalSubnet> all = {own};
+  auto withTag = [&](const ProdigyFleetRoster *with) {
+    return prodigyReconcileFleetSharedSubnets(with, all,
+        [&](uint128_t uuid) { return inUse && uuid == prodigyFleetOwnIPv6UUID; }, usable, problem, 1);
+  };
+  const bool joined = withTag(&roster);
+  const auto *entry = findRegisteredRoutablePrefix(all, prodigyFleetOwnAddressUUID(2));
+  expect(joined && entry && entry->subnet.equals(direct) && entry->uuid == prodigyFleetOwnIPv6UUID &&
+             entry->name.equals("fleet-own-ipv6"_ctv) && usable && problem.empty() && !withTag(&roster),
+         "own_entry_ignores_an_operators_prefix");
+  inUse = true;
+  const bool kept = withTag(nullptr) && !usable && all.size() == 2 && findRegisteredRoutablePrefix(all, prodigyFleetOwnIPv6UUID);
+  RoutableResourceLeaseOwner claimant = {};
+  claimant.applicationID = claimant.lineageID = 42;
+  auto newClaim = [&](const IPPrefix& reserved) {
+    Wormhole request = {};
+    request.source = ExternalAddressSource::registeredRoutablePrefix;
+    request.routablePrefixUUID = prodigyFleetOwnIPv6UUID;
+    return resolveWormholeRegisteredRoutablePrefix(all, request, nullptr, nullptr, &claimant, &reserved);
+  };
+  IPPrefix current = {}, different = {};
+  prodigyFleetReservedSubnet(roster.aggregate, 1, current);
+  prodigyFleetReservedSubnet(roster.aggregate, 2, different);
+  expect(kept && newClaim(current) && !newClaim({}) && !newClaim(different),
+         "a_retained_cluster_entry_cannot_grant_a_new_address_outside_its_slice");
+  inUse = false;
+  expect(kept && withTag(nullptr) && all.size() == 1 && all.front().uuid == own.uuid, "own_entry_comes_and_goes_with_the_roster");
 
   // A cluster that had the prefix before it joined.
   DistributableExternalSubnet before;
@@ -922,12 +1094,14 @@ static void plans(void)
 int main(void)
 {
   prefixes();
+  clusterAddresses();
   indexes();
   starting();
   joiningAFleet();
   returning();
   silence();
   health();
+  newStores();
   masters();
   reports();
   dns();

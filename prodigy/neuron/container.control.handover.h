@@ -204,6 +204,7 @@ static inline void prodigyKeepStatefulShardGroupsNotice(Vector<String>& notices,
 // - an identical pairing activation is a no-op by contract, and so is the
 //   revocation of a pairing the process does not hold;
 // - a handover notice is confirmed again, which the Brain ignores;
+// - of the client handover requests the last one counts;
 // - a credential change sets the same credentials again;
 // - a resize and the requests to a store carry the identity by which their
 //   receiver knows them;
@@ -299,6 +300,42 @@ private:
   }
 };
 
+// One container's part in ContainerTopic::clientHandover, as its Neuron keeps
+// it. The Neuron owns the clock: whoever repeats the request, a new master or
+// the same one, never prolongs the handover.
+struct ProdigyContainerClientHandover {
+  // The running process said that it takes part.
+  bool declared = false;
+  // On the monotonic clock; 0 while nobody asked for a handover.
+  int64_t startedAtMs = 0;
+  uint32_t limitMs = 0;
+  uint32_t perSecond = 0;
+  uint32_t remaining = ProdigyClientHandover::uncounted;
+
+  uint32_t leftMs(int64_t nowMs) const
+  {
+    const int64_t passedMs = std::max<int64_t>(nowMs - startedAtMs, 0);
+    return passedMs >= int64_t(limitMs) ? 0 : uint32_t(int64_t(limitMs) - passedMs);
+  }
+
+  ProdigyClientHandover::State state(int64_t nowMs) const
+  {
+    if (startedAtMs == 0) return ProdigyClientHandover::State::running;
+    if (remaining == 0) return ProdigyClientHandover::State::done;
+    return leftMs(nowMs) == 0 ? ProdigyClientHandover::State::expired : ProdigyClientHandover::State::running;
+  }
+
+  template <typename S>
+  friend void serialize(S&& serializer, ProdigyContainerClientHandover& handover)
+  {
+    serializer.value1b(handover.declared);
+    serializer.value8b(handover.startedAtMs);
+    serializer.value4b(handover.limitMs);
+    serializer.value4b(handover.perSecond);
+    serializer.value4b(handover.remaining);
+  }
+};
+
 struct ProdigyContainerControlRecord {
   uint128_t containerUUID = 0;
   // The process the connection belongs to.
@@ -324,6 +361,8 @@ struct ProdigyContainerControlRecord {
   // which the process has sentPart.
   String unsent;
   String sentPart;
+  // Since version 2.
+  ProdigyContainerClientHandover clientHandover;
 
   template <typename S>
   friend void serialize(S&& serializer, ProdigyContainerControlRecord& record)
@@ -347,7 +386,7 @@ struct ProdigyContainerControlRecord {
 // The bundle contract names this as containerControlHandoffVersion: the newest
 // version the bundle reads. It reads every older one too. A Neuron writes only
 // what its target reads, and otherwise closes the connections.
-inline constexpr uint8_t prodigyContainerControlHandoffVersion = 1;
+inline constexpr uint8_t prodigyContainerControlHandoffVersion = 2;
 
 // What this image writes, for a target that reads containerControlHandoffVersion.
 static inline bool prodigyTargetAdoptsContainerControls(uint32_t targetReads)
@@ -364,15 +403,23 @@ struct ProdigyContainerControlHandover {
   uint64_t startTime = 0;
   Vector<ProdigyContainerControlRecord> records;
 
+  static bool readable(uint8_t written)
+  {
+    return written >= 1 && written <= version;
+  }
+
   template <typename S>
   friend void serialize(S&& serializer, ProdigyContainerControlHandover& handover)
   {
     serializer.value1b(handover.protocolVersion);
-    if (handover.protocolVersion != version) return;
+    if (!readable(handover.protocolVersion)) return;
     serializer.value4b(handover.pid);
     serializer.value8b(handover.startTime);
     serializer.container(handover.records, maximumRecords,
-        [](auto& rowSerializer, auto& record) { rowSerializer.object(record); });
+        [&](auto& rowSerializer, auto& record) {
+          rowSerializer.object(record);
+          if (handover.protocolVersion >= 2) rowSerializer.object(record.clientHandover);
+        });
   }
 };
 
@@ -397,7 +444,7 @@ static inline bool prodigyDecodeContainerControlHandover(const String& encoded, 
 {
   handover = {};
   bool valid = BitseryEngine::deserializeSafe(encoded, handover) &&
-      handover.protocolVersion == ProdigyContainerControlHandover::version && handover.pid == pid &&
+      ProdigyContainerControlHandover::readable(handover.protocolVersion) && handover.pid == pid &&
       handover.startTime == startTime;
   bytell_hash_set<uint128_t> containers;
   bytell_hash_set<int32_t> descriptors;

@@ -591,6 +591,10 @@ struct FleetFixture {
 static void testFleetExportFollowsItsMaster(TestSuite& suite)
 {
   FleetFixture fleet;
+  const IPPrefix own("2001:db8:103:ffff:0:1::", true, 96);
+  fleet.registered.push_back(prodigyFleetOwnSubnetEntry(own));
+  fleet.runtime.setPublicRoutableSubnets(fleet.registered);
+  fleet.runtime.setOrdinaryPublicForwardingPrefixes({fleet.ordinary, fleet.shared6, fleet.shared4, own});
   suite.expect(fleet.announces(fleet.ordinary) && fleet.announcesNoShared(), "fleet_shared_prefixes_wait_for_the_master");
   fleet.runtime.setFleetRouting(fleet.routing(false, {fleet.shared6}), false);
   suite.expect(fleet.announcesNoShared() && !fleet.announces(fleet.slice), "an_undecided_master_starts_nothing");
@@ -598,6 +602,7 @@ static void testFleetExportFollowsItsMaster(TestSuite& suite)
   suite.expect(fleet.announcesShared() && !fleet.announces(fleet.slice), "the_slice_needs_a_working_gateway");
   fleet.runtime.setFleetRouting(fleet.routing(true, {fleet.shared6, fleet.shared4}), true);
   suite.expect(fleet.announcesShared() && fleet.announces(fleet.slice), "a_serving_cluster_announces_its_slice_and_the_shared_prefixes");
+  suite.expect(fleet.announces(fleet.slice) && !fleet.announces(own), "own_entry_is_never_announced");
   fleet.runtime.setFleetRouting(fleet.routing(false, {}), true);
   suite.expect(fleet.announcesShared(), "an_undecided_master_changes_nothing");
   fleet.runtime.setOrdinaryPublicForwardingPrefixes({fleet.ordinary, fleet.shared4});

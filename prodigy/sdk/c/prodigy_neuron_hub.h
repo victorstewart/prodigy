@@ -119,7 +119,11 @@ typedef enum prodigy_container_topic {
   /* Neuron -> container only: the clusters of the fleet, whole each time. */
   PRODIGY_CONTAINER_TOPIC_FLEET_CLUSTERS = 46,
   /* Container -> Neuron only: how far one cousin stream has got. */
-  PRODIGY_CONTAINER_TOPIC_COUSIN_PROGRESS = 47
+  PRODIGY_CONTAINER_TOPIC_COUSIN_PROGRESS = 47,
+  /* Move the clients to other copies before the stop. This SDK does not take
+   * part yet, so the Neuron never asks; it accepts the topic and ignores the
+   * body. */
+  PRODIGY_CONTAINER_TOPIC_CLIENT_HANDOVER = 48
 } prodigy_container_topic;
 
 /* Which delivered credential a failure report names. The name is, in order:

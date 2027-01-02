@@ -11,8 +11,8 @@ their authenticated control paths. The Brains remain responsible for runtime,
 routing, credentials, discovery and storage fences. Start, status, resume, abort
 and crash recovery must use this same Mothership owner; neither a test harness nor
 a separate controller may take that authority. Every route below stays inside one
-cluster authority. Independent clusters exchange only BGP routes; Prodigy has no
-inter-cluster tunnel, session or workload migration.
+cluster authority. Clusters that are not in one [fleet](fleet.md) exchange only BGP routes.
+Prodigy moves no session and no workload from one cluster to another.
 
 ## Candidate behavior
 
@@ -73,7 +73,10 @@ declares less than its state needs, before it publishes the bundle. Two things
 need layout 50 or newer: an OS update that a failure stopped, until
 `resumeOSUpdates`, and a transport credential ledger that was compacted. The
 second is permanent, so after a compaction the cluster cannot go back to a
-release that does not read it.
+release that does not read it. Layout 55 is needed while a machine type is being
+retired, and while a stored deployment plan has `machineTypes`. Finish or cancel
+the retirement, or deploy the application without those lists, before you go
+back to a release that reads less.
 Registration of an older peer also cannot trigger an automatic bundle push or
 restart. That previous version-based path bypassed both admission and serial
 follower coordination and has been removed.
@@ -151,9 +154,12 @@ program-writable map layouts and provider-owned objects are refused.
 
 Containers keep running while their Neuron updates itself. A Neuron passes its
 open control connections to the next image when that bundle advertises
-`containerControlHandoffVersion` 1. The connections stay open, and partly
-received or sent messages continue where they stopped. If the exec of the new
-image fails, the old one starts again and continues them the same way.
+`containerControlHandoffVersion` 2. The connections stay open, and partly
+received or sent messages continue where they stopped. A copy that is moving
+its clients to other copies keeps doing so, and its time limit does not start
+again. If the exec of the new image fails, the old one starts again and
+continues them the same way. An image also reads version 1 from an older one,
+but writes only version 2.
 
 A bundle without that version connects to every container again. Until each one
 answers, the machine does not report its containers, so a Neuron that cannot
@@ -483,8 +489,10 @@ qualify WAN routing, provider NAT, real DNS propagation, cloud capacity, VM/imag
 behavior, host-key trust, or provider cleanup. Those require bounded real-provider
 evidence for the exact route and candidate.
 
-Migration between independent clusters and cross-cluster database replication are
-not supported. Independent clusters exchange only BGP routes.
+Clusters in a [fleet](fleet.md) copy their replicated stores to each other, and
+a new cluster can take over from an old one by joining its fleet. Between
+clusters that are not in one fleet, migration and database replication are not
+supported; they exchange only BGP routes.
 
 ### G6 physical ingress evidence — 2026-10-18
 

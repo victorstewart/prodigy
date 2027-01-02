@@ -3,11 +3,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"slices"
 	"time"
 
 	neuronhub "github.com/victorstewart/prodigy/prodigy/sdk/go/v2"
@@ -47,11 +49,13 @@ type eventKind uint8
 
 const (
 	eventSubscriptionPairing eventKind = iota + 1
-	eventSubscriberPong
+	eventAttemptDone
 )
 
 type meshEvent struct {
 	Kind         eventKind
+	Attempt      context.Context
+	Success      bool
 	Subscription neuronhub.SubscriptionPairing
 }
 
@@ -145,6 +149,8 @@ func run() error {
 		}
 	}
 
+	// Queue the snapshot before the reader can deliver live updates.
+	seedSubscriptions(dispatch.sink, hub.Parameters.SubscriptionPairings)
 	handle, err := reactor.AttachNeuron(hub)
 	if err != nil {
 		return err
@@ -173,10 +179,15 @@ func run() error {
 		if err := handle.SignalRuntimeReady(); err != nil {
 			return err
 		}
-		seedSubscriptions(dispatch.sink, params.SubscriptionPairings)
+		ready, err := runSubscriberPing(reactor)
+		if err != nil || !ready {
+			return err
+		}
+		if err := handle.SignalReady(); err != nil {
+			return err
+		}
 	}
 
-	exchanging := false
 	for {
 		event, err := reactor.Wait()
 		if err != nil {
@@ -187,31 +198,6 @@ func run() error {
 		// stream after it.
 		if event.Neuron != nil {
 			return nil
-		}
-		if event.App == nil {
-			continue
-		}
-
-		switch event.App.Kind {
-		case eventSubscriptionPairing:
-			pairing := event.App.Subscription
-			// The Neuron replays the pairings on every connection. One
-			// exchange is enough, and a second that fails must not end a
-			// healthy container.
-			if exchanging || !pairing.Activate ||
-				pairing.Role != neuronhub.ServiceRoleClients ||
-				pairing.PeerApplicationName != advertiserApplication {
-				continue
-			}
-
-			exchanging = true
-			reactor.Once(meshEvent{Kind: eventSubscriberPong}, func() error {
-				return runSubscriberPing(pairing)
-			})
-		case eventSubscriberPong:
-			if err := handle.SignalReady(); err != nil {
-				return err
-			}
 		}
 	}
 }
@@ -274,38 +260,109 @@ func handlePing(conn *net.TCPConn) error {
 	return err
 }
 
-func runSubscriberPing(pairing neuronhub.SubscriptionPairing) error {
+func runSubscriberPing(reactor *neuronhub.Reactor[meshEvent]) (bool, error) {
+	ctx := context.Background()
+	var started bool
+
+	var active []neuronhub.SubscriptionPairing
+	tried := make(map[neuronhub.U128]bool)
+	var attempt context.Context
+	var cancel context.CancelFunc
+	var current neuronhub.U128
+	var retryAt time.Time
+	for ctx.Err() == nil {
+		wait := ctx
+		endWait := func() {}
+		if attempt == nil && len(active) > 0 {
+			next := slices.IndexFunc(active, func(p neuronhub.Pairing) bool { return !tried[p.Secret] })
+			if next < 0 {
+				if retryAt.IsZero() {
+					retryAt = time.Now().Add(250 * time.Millisecond)
+				}
+				if !time.Now().Before(retryAt) {
+					clear(tried)
+					continue
+				}
+				wait, endWait = context.WithDeadline(ctx, retryAt)
+			} else {
+				retryAt = time.Time{}
+				p := active[next]
+				current = p.Secret
+				tried[current] = true
+				attempt, cancel = context.WithTimeout(ctx, 2*time.Second)
+				go func(dial context.Context, finish context.CancelFunc) {
+					defer finish()
+					err := runSubscriberPingOnce(dial, p)
+					reactor.Sink().Emit(meshEvent{Kind: eventAttemptDone, Attempt: dial, Success: err == nil})
+				}(attempt, cancel)
+			}
+		}
+
+		event, err := reactor.Next(wait)
+		endWait()
+		if err == context.DeadlineExceeded && wait != ctx {
+			clear(tried)
+			continue
+		}
+		if err != nil || event.Neuron != nil {
+			return false, err
+		}
+		if event.App == nil {
+			continue
+		}
+		switch event.App.Kind {
+		case eventAttemptDone:
+			if event.App.Attempt != attempt {
+				continue // Completion of a revoked attempt.
+			}
+			cancel()
+			attempt = nil
+			if event.App.Success {
+				return true, nil
+			}
+		case eventSubscriptionPairing:
+			p := event.App.Subscription
+			if p.Role != neuronhub.ServiceRoleClients || p.PeerApplicationName != advertiserApplication {
+				continue
+			}
+			i := slices.IndexFunc(active, func(old neuronhub.Pairing) bool { return old.Secret == p.Secret })
+			if i >= 0 {
+				if active[i] == p || (!p.Activate && active[i].Address != p.Address) {
+					continue // Replay or stale revoke.
+				}
+				active = slices.Delete(active, i, i+1)
+				delete(tried, p.Secret)
+				if attempt != nil && current == p.Secret {
+					cancel()
+					attempt = nil
+				}
+			}
+			if p.Activate {
+				if !started {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, 45*time.Second)
+					defer stop()
+					started = true
+				}
+				active = append(active, p)
+			}
+		}
+	}
+	return false, ctx.Err()
+}
+
+func runSubscriberPingOnce(ctx context.Context, pairing neuronhub.SubscriptionPairing) error {
 	target, err := pairing.Target()
 	if err != nil {
 		return err
 	}
-
-	var lastErr error
-	targetText := target.String()
-	deadline := time.Now().Add(meshTimeout)
-	for time.Now().Before(deadline) {
-		if err := runSubscriberPingOnce(targetText); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	return lastErr
-}
-
-func runSubscriberPingOnce(target string) error {
-	conn, err := net.DialTimeout("tcp6", target, meshTimeout)
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp6", target.String())
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-
-	if tcpConn, ok := conn.(*net.TCPConn); ok {
-		_ = tcpConn.SetDeadline(time.Now().Add(meshTimeout))
-	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
 
 	if _, err := conn.Write([]byte(meshPingPayload)); err != nil {
 		return err
@@ -319,7 +376,7 @@ func runSubscriberPingOnce(target string) error {
 		return fmt.Errorf("unexpected pingpong reply %q", reply)
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 func (dispatch *meshDispatch) publishStats(hub *neuronhub.NeuronHub, metrics ...neuronhub.MetricPair) {

@@ -43,6 +43,7 @@
 #include <ebpf/common/structs.h>
 
 #include <switchboard/gateway.mac.h>
+#include <prodigy/ingress.weights.h>
 #include <prodigy/quic.cid.generator.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/base.h>
@@ -592,6 +593,23 @@ public:
         affected.push_back(wormhole->portal);
     for (auto *portal : affected) (void)generateRingForPortal(portal);
   }
+
+  // Replace the table of live shares and rebuild only the rings it changes.
+  void setIngressFactors(const std::vector<ProdigyIngressFactor>& rows)
+  {
+    IngressFactors next;
+    for (const ProdigyIngressFactor& row : rows)
+      if (row.factor != ProdigyIngressFactor::neutral)
+        next.insert_or_assign(ingressFactorKey(row.containerID, row.containerPort, row.layer4), row.factor);
+    const IngressFactors former = std::exchange(ingressFactors, std::move(next));
+    if (ingressFactors != former)
+      for (auto *portal : portals)
+        if (std::any_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *wormhole) {
+              return ingressFactorIn(former, wormhole) != ingressFactorIn(ingressFactors, wormhole);
+            })) (void)generateRingForPortal(portal);
+    ingressFactorsExpiry = std::chrono::steady_clock::now() + std::chrono::milliseconds(ingressFactorsLifetimeMs);
+    armIngressFactorsExpiry();
+  }
 private:
 
   bool wormholeAdmitsNewFlows(const switchboard_runtime::Wormhole *wormhole) const
@@ -851,10 +869,58 @@ private:
   QuicCidReconcileWake *ringRetryWake = nullptr;
   static constexpr uint32_t ringRetryMs = 5'000;
 
+  void cancelWake(QuicCidReconcileWake::Slot slot)
+  {
+    if (QuicCidReconcileWake *wake = std::exchange(this->*slot, nullptr)) wake->cancel();
+  }
+
   void cancelRoutingWakes(void)
   {
-    for (auto slot : {&Switchboard::quicCidReconcileWake, &Switchboard::ringRetryWake})
-      if (QuicCidReconcileWake *wake = std::exchange(this->*slot, nullptr)) wake->cancel();
+    for (auto slot : {&Switchboard::quicCidReconcileWake, &Switchboard::ringRetryWake}) cancelWake(slot);
+  }
+
+  // The master's live shares of new connections (prodigy/ingress.weights.h),
+  // by container, container port and protocol. They stay beside the wormholes
+  // and change only the rings, so a reset with its replay, or a key rotation
+  // that reopens a container's wormholes, builds the same rings again. The
+  // master repeats its table; without a master for this long, the rings return
+  // to the planned weights.
+  using IngressFactors = std::unordered_map<uint64_t, uint16_t>;
+  static constexpr uint32_t ingressFactorsLifetimeMs = 300'000;
+  IngressFactors ingressFactors;
+  std::chrono::steady_clock::time_point ingressFactorsExpiry;
+  QuicCidReconcileWake *ingressFactorsWake = nullptr;
+
+  static uint64_t ingressFactorKey(uint32_t containerID, uint16_t containerPort, uint8_t proto)
+  {
+    return uint64_t(containerID) << 32 | uint64_t(containerPort) << 16 | proto;
+  }
+
+  static uint16_t ingressFactorIn(const IngressFactors& factors, const switchboard_runtime::Wormhole *wormhole)
+  {
+    const auto found = factors.find(ingressFactorKey(wormhole->containerID, wormhole->port, wormhole->proto));
+    return found == factors.end() ? ProdigyIngressFactor::neutral : found->second;
+  }
+
+  void armIngressFactorsExpiry(void)
+  {
+    if (ingressFactors.empty() || ingressFactorsWake != nullptr || ringPreparationQuiescing) return;
+    ingressFactorsWake = new QuicCidReconcileWake(this, quicCidReconcileWakeLifetime,
+                                                  &Switchboard::ingressFactorsWake, &Switchboard::expireIngressFactors);
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        ingressFactorsExpiry - std::chrono::steady_clock::now()).count();
+    ingressFactorsWake->packet.setTimeoutMs(uint32_t(std::max<int64_t>(left, 0)) + 1);
+    Ring::queueTimeout(&ingressFactorsWake->packet);
+  }
+
+  void expireIngressFactors(void)
+  {
+    if (!ingressFactors.empty() && std::chrono::steady_clock::now() >= ingressFactorsExpiry)
+    {
+      basics_log("Switchboard returns to the planned ring weights: no master sent a table ifidx=%u\n", eth.ifidx);
+      setIngressFactors({});
+    }
+    armIngressFactorsExpiry();
   }
 
   // The kernel refused a ring, for want of memory for example. Nothing else
@@ -3149,6 +3215,12 @@ private:
     std::vector<uint64_t> stateFingerprints;
     endpoints.reserve(portal->wormholes.size());
     stateFingerprints.reserve(portal->wormholes.size());
+    // Machines can admit different copies for a moment. If the table leaves
+    // out all of those admitted here, the planned weights serve.
+    const bool steered = !ingressFactors.empty() &&
+        std::any_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *wormhole) {
+          return wormholeAdmitsNewFlows(wormhole) && ingressFactorIn(ingressFactors, wormhole) != 0;
+        });
     for (const auto *wormhole : portal->wormholes)
     {
       // hash() is the machine-independent Maglev identity. Owner and routing
@@ -3157,7 +3229,10 @@ private:
       // so new TCP SYNs no longer select them. A local container that has not
       // proven healthy stays out the same way.
       if (!wormholeAdmitsNewFlows(wormhole)) continue;
-      endpoints.push_back({wormhole->containerID, wormhole->weight ? wormhole->weight : 1, wormhole->hash()});
+      const uint16_t factor = steered ? ingressFactorIn(ingressFactors, wormhole) : ProdigyIngressFactor::neutral;
+      if (factor == 0) continue;
+      // Only the ratios matter, so an equal factor for all changes no slot.
+      endpoints.push_back({wormhole->containerID, uint64_t(wormhole->weight ? wormhole->weight : 1) * factor, wormhole->hash()});
       stateFingerprints.push_back(wormhole->ringStateFingerprint());
     }
     // portal->wormholes iterates in heap-address order. Canonicalize so the
@@ -3512,6 +3587,23 @@ public:
            applied->second.equals(revision);
   }
 
+  // A reset closes every endpoint, so on a new control stream a marker finds
+  // its source without any. Open them again for the source's established
+  // flows. A draining source is in no new-flow ring, not even in the first
+  // one. The recorded revision is the unmarked one, as if the marker had
+  // followed an ordinary open.
+  SwitchboardWormholeOperationStatus openRetiringWormholes(uint32_t containerID,
+                                                           const SwitchboardWormholeDesiredState& desired,
+                                                           const SwitchboardLocalWormholeOwner& localOwner = {},
+                                                           const Vector<RetainedWormholeEndpoint> *retained = nullptr)
+  {
+    if (!desired.retiring() || servesWormholesOf(containerID)) return SwitchboardWormholeOperationStatus::rejected;
+    SwitchboardWormholeDesiredState prior = {};
+    prior.wormholes = desired.wormholes;
+    return openWormholes(containerID, prior, localOwner, retained,
+                         desired.retirement == SwitchboardWormholeRetirement::drain);
+  }
+
   // Drain: remove a retiring source's TCP and UDP endpoints from new-flow
   // rings. Target and egress ownership stay for its established flows; the
   // completion is the routing publication ACK.
@@ -3525,10 +3617,13 @@ public:
     {
       if (!endpoint || (endpoint->proto != IPPROTO_TCP && endpoint->proto != IPPROTO_UDP)) continue;
       auto *portal = endpoint->portal;
-      if (!portal || std::none_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *candidate) {
+      // One that has left the rings already needs nobody to take its place:
+      // after a reset it is opened outside them, maybe before its successor.
+      if (!portal || (!endpoint->draining &&
+          std::none_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *candidate) {
           return candidate && candidate->containerID != containerID && candidate->proto == endpoint->proto &&
               wormholeAdmitsNewFlows(candidate);
-        }))
+        })))
       {
         completion(false);
         return;
@@ -3615,6 +3710,7 @@ public:
     ringPreparationQuiescing = true;
     ringWaiters.clear();
     cancelRoutingWakes();
+    cancelWake(&Switchboard::ingressFactorsWake);
     const bool preparationQuiesced = !ringPreparation || ringPreparation->quiesceForExec();
     return preparationQuiesced && quicCidReconcileWakeLifetime->pending == 0;
   }
@@ -3638,6 +3734,7 @@ public:
     ringPreparationQuiescing = true;
     ringWaiters.clear();
     cancelRoutingWakes();
+    cancelWake(&Switchboard::ingressFactorsWake);
     ringPreparation.reset();
     resetState();
   }
@@ -4957,7 +5054,7 @@ public:
   bool openWormhole(uint32_t containerID, const Wormhole& requestedWormhole,
                     const SwitchboardLocalWormholeOwner& localOwner = {},
                     const RetainedWormholeEndpoint *retained = nullptr,
-                    uint64_t keptGeneration = 0)
+                    uint64_t keptGeneration = 0, bool draining = false)
   {
     if (switchboardPacketBudgetExternalIngressUnderlayMTUValid(eth.mtu) == false)
     {
@@ -5087,6 +5184,7 @@ public:
     wormhole->localOwner = localOwner;
     wormhole->definition = requestedWormhole;
     wormhole->portal = portal;
+    wormhole->draining = draining;
 
     if (validateWormholeTargetBinding(portal, wormhole, requestedWormhole) == false)
     {
@@ -5156,7 +5254,8 @@ public:
   SwitchboardWormholeOperationStatus openWormholes(uint32_t containerID,
                                                    const SwitchboardWormholeDesiredState& desired,
                                                    const SwitchboardLocalWormholeOwner& localOwner = {},
-                                                   const Vector<RetainedWormholeEndpoint> *retained = nullptr)
+                                                   const Vector<RetainedWormholeEndpoint> *retained = nullptr,
+                                                   bool draining = false)
   {
     appendAttachLogf("Switchboard openWormholes begin ifidx=%u containerID=%u requested=%u announcing=%u dpfx=%u",
                      eth.ifidx, containerID, unsigned(desired.wormholes.size()),
@@ -5278,7 +5377,7 @@ public:
     auto openFrom = [&](const SwitchboardWormholeDesiredState& state, const Wormhole& wormhole,
                         const SwitchboardLocalWormholeOwner& owner) -> bool {
       const auto *saved = retained && &state == &desired ? matchingRetainedEndpoint(*retained, containerID, wormhole) : nullptr;
-      return openWormhole(containerID, wormhole, owner, saved, keptGeneration(wormhole, owner));
+      return openWormhole(containerID, wormhole, owner, saved, keptGeneration(wormhole, owner), draining);
     };
 
     const SwitchboardWormholeOperationStatus status = switchboardReplaceWormholesTransaction(

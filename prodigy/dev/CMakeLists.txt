@@ -743,6 +743,7 @@ add_executable(prodigy_switchboard_routable_prefix_unit ${CMAKE_CURRENT_SOURCE_D
 add_executable(prodigy_switchboard_balancer_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_balancer_unit.cpp)
 add_executable(prodigy_switchboard_maglev_async_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_maglev_async_unit.cpp)
 add_executable(prodigy_switchboard_maglev_order_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_maglev_order_unit.cpp)
+add_executable(prodigy_ingress_weights_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_ingress_weights_unit.cpp)
 add_executable(prodigy_switchboard_tunnel_policy_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_tunnel_policy_unit.cpp)
 add_executable(prodigy_switchboard_ring_publication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_ring_publication_unit.cpp)
 add_executable(prodigy_container_storage_layout_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_layout_unit.cpp)
@@ -931,6 +932,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_switchboard_balancer_unit
    prodigy_switchboard_maglev_async_unit
    prodigy_switchboard_maglev_order_unit
+   prodigy_ingress_weights_unit
    prodigy_switchboard_tunnel_policy_unit
    prodigy_switchboard_ring_publication_unit
    prodigy_container_storage_layout_unit
@@ -1310,6 +1312,7 @@ target_compile_definitions(prodigy_pairing_by_name_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_container_control_handover_unit PUBLIC -O2)
 target_compile_definitions(prodigy_container_control_handover_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_artifact_unit PUBLIC -O2)
+target_link_options(prodigy_neuron_artifact_unit PRIVATE "-Wl,--wrap=fsync")
 target_compile_definitions(prodigy_neuron_artifact_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_runtime_fixes_unit PUBLIC -O2)
 target_compile_definitions(prodigy_neuron_runtime_fixes_unit PUBLIC PRODIGY_DEBUG=1)
@@ -1319,6 +1322,7 @@ target_compile_options(prodigy_switchboard_routable_prefix_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_balancer_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_maglev_async_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_maglev_order_unit PUBLIC -O2)
+target_compile_options(prodigy_ingress_weights_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_tunnel_policy_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_ring_publication_unit PUBLIC -O2)
 target_link_options(prodigy_switchboard_ring_publication_unit PRIVATE "-Wl,--wrap=bpf_obj_get" "-Wl,--wrap=bpf_map_create" "-Wl,--wrap=bpf_map_update_elem" "-Wl,--wrap=bpf_map_delete_elem" "-Wl,--wrap=bpf_map_get_next_key" "-Wl,--wrap=bpf_map_get_info_by_fd" "-Wl,--wrap=bpf_map_lookup_elem" "-Wl,--wrap=bpf_object__find_map_by_name" "-Wl,--wrap=bpf_map__fd")
@@ -2770,6 +2774,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_switchboard_maglev_order_unit PROPERTIES TIMEOUT 10)
    add_test(
+      NAME prodigy_ingress_weights_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_ingress_weights_unit
+   )
+   set_tests_properties(prodigy_ingress_weights_unit PROPERTIES TIMEOUT 10)
+   add_test(
       NAME prodigy_switchboard_tunnel_policy_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_tunnel_policy_unit
    )
@@ -2823,6 +2832,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh ${CMAKE_BINARY_DIR}/prodigy_container_storage_layout_unit --xfs
    )
    set_tests_properties(prodigy_container_storage_xfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
+      NAME prodigy_hung_disk_fixture
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_hung_disk_fixture.sh $<TARGET_FILE:prodigy_neuron_artifact_unit>
+   )
+   set_tests_properties(prodigy_hung_disk_fixture PROPERTIES TIMEOUT 320 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
    add_test(
       NAME prodigy_container_image_install_btrfs_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh $<TARGET_FILE:prodigy_neuron_artifact_unit> --containers
@@ -3027,6 +3041,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_runtime_authority_commit_backpressure
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=authority-commit-backpressure ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
    set_tests_properties(prodigy_runtime_authority_commit_backpressure PROPERTIES TIMEOUT 60)
+   # Metric history may never refuse a state save, and a master's own store may
+   # never keep a lost container as healthy.
+   add_test(NAME prodigy_runtime_metric_history_bounds
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=metric-history-bounds ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
+   add_test(NAME prodigy_runtime_container_health_save
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=container-health-save ${CMAKE_BINARY_DIR}/prodigy_runtime_persistence_unit)
    add_test(NAME prodigy_async_persistence_callers
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-persistence-callers ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_bundle_update_membership_unit

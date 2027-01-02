@@ -184,7 +184,10 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     schema.lifetime = MachineLifetime::ondemand;
     schema.region.assign("us-east-1"_ctv);
     schema.cpu.architecture = MachineCpuArchitecture::x86_64;
-    schema.budget = 1;
+    // The first dispatch adds two Brains to the seed so it can reach the
+    // suspended provider. The recovered instruction still holds one worker.
+    const uint32_t count = recovered ? 1 : 2;
+    schema.budget = count;
     brain.upsertManagedMachineSchemaConfig(schema);
 
     ProdigyPendingAddMachinesOperation operation = makeAsyncRecoveryOperation(recovered ? 6 : 5);
@@ -201,7 +204,7 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
     instruction.cloud.schema = schema.schema;
     instruction.cloud.providerMachineType = schema.providerMachineType;
     instruction.region = schema.region;
-    instruction.count = 1;
+    instruction.count = count;
     instruction.isBrain = !recovered;
     intent.instructions.push_back(instruction);
     state.pendingAddMachinesProvisioningIntents.push_back(intent);
@@ -253,6 +256,7 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
       success = durable;
     });
     suite.expect(!completed && iaas.suspendedSpinStack != nullptr && iaas.spinCalls == 1 &&
+                     iaas.spinCounts.size() == 1 && iaas.spinCounts.front() == 2 &&
                      iaas.provisioningOperationIDs.size() == 1 && iaas.provisioningOperationIDs.front() == 5 &&
                      brain.activeAddMachinesOperations.contains(5),
                  "async_addmachines_recovery_waits_for_suspended_provider_failure");

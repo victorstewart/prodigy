@@ -174,7 +174,7 @@ public:
   // process, reduced to the binding that the reset authority checks.
   void inheritWorkerExecCarrierForTest(const ProdigyWorkerBundleTransitionBinding& binding, const String& installed)
   {
-    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot = WorkerExecSnapshot{};
     inheritedWorkerExecSnapshot->binding = binding;
     installedBundleDigest = installed;
     installedBundleDigestReady = true;
@@ -722,6 +722,74 @@ static void testRefusedInstallerSeedKeepsStoredBootState(TestSuite& suite)
   retry.transportCredentials.committedAuthorityGeneration += 1;
   suite.expect(install(retry) && storedUserIs("installer-user"_ctv), "runtime_retried_installer_seed_stores_its_boot_state");
 
+  store.close();
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  effectiveBootstrapConfig = {};
+}
+
+static void testStartupWithMissingBrainSecrets(TestSuite& suite)
+{
+  ScopedPersistentRoot root;
+  suite.expect(!root.path.empty(), "runtime_missing_secrets_create_root");
+  if (root.path.empty()) return;
+  ProdigyPersistentStateStore store(root.path);
+  const auto boot = runtimePersistenceBootState();
+  const auto brain = projectionEnrollment(0x7281, 0x7280, 10);
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  snapshot.brainConfig.clusterUUID = brain.clusterUUID;
+  auto& authority = snapshot.masterAuthority.runtimeState;
+  authority.generation = 10;
+  authority.transportCredentialAuthorityRoot = projectionCredentialAuthorityRoot();
+  authority.transportCredentialEnrollments = {brain, projectionNeuronEnrollment(0x7284, brain.nodeUUID, 10)};
+  ProdigyPersistentLocalBrainState local = {};
+  String failure = {};
+  const bool ready = prodigyBuildLocalTransportCredentialState(authority.transportCredentialAuthorityRoot,
+      authority.transportCredentialEnrollments, brain.nodeUUID, brain.role, local, authority.generation) &&
+      store.saveBootState(boot, &failure) && store.saveBrainSnapshot(snapshot, &failure) &&
+      store.saveLocalBrainState(local, &failure);
+  store.close();
+  suite.expect(ready, "runtime_missing_secrets_save_fixture");
+  if (!ready) return;
+
+  String secretsPath = {};
+  secretsPath.snprintf<"{}.secrets"_ctv>(root.path);
+  std::error_code error;
+  const bool removed = secretsPath.equals(store.secretsPath()) &&
+      std::filesystem::remove_all(secretsPath.c_str(), error) > 0 && !error;
+  suite.expect(removed, "runtime_missing_secrets_remove_only_fixture_sidecar");
+  if (!removed) return;
+  const auto missingSecrets = [&] {
+    const std::string_view message(failure.c_str(), failure.size());
+    return message.find("secrets are missing") != std::string_view::npos &&
+        message.find(secretsPath.c_str()) != std::string_view::npos;
+  };
+  suite.expect(!loadProdigyStartupState(""_ctv, false, failure, store) && missingSecrets(),
+               "runtime_startup_reports_missing_snapshot_secrets");
+
+  auto installerBoot = boot;
+  installerBoot.bootstrapSshUser.assign("installer-user"_ctv);
+  installerBoot.bootstrapConfig.controlSocketPath.assign("/run/prodigy/control.sock"_ctv);
+  String bootJSON = {}, seedJSON = {}, seedPath = {};
+  renderProdigyPersistentBootStateJSON(installerBoot, bootJSON);
+  renderProdigyPersistentLocalBrainStateJSON(local, seedJSON);
+  seedPath.snprintf<"{}/seed.json"_ctv>(root.path);
+  std::ofstream seed(seedPath.c_str());
+  seed.write(reinterpret_cast<const char *>(seedJSON.data()), std::streamsize(seedJSON.size()));
+  seed.close();
+  failure.clear();
+  suite.expect(seed.good() && !loadProdigyStartupState(bootJSON, true, failure, store, seedPath) && missingSecrets(),
+               "runtime_installer_reports_missing_identity_secrets");
+  ProdigyPersistentBootState unchanged = {};
+  suite.expect(store.loadBootState(unchanged) && prodigyPersistentSerializedEqual(boot, unchanged),
+               "runtime_missing_identity_secrets_preserve_stored_boot_state");
+
+  failure.clear();
+  suite.expect(loadProdigyStartupState(""_ctv, true, failure, store) && !havePersistedBrainSnapshot &&
+                   store.removeBrainSnapshot(&failure) && !store.loadBrainSnapshot(snapshot, &failure) &&
+                   failure.equals("record not found"_ctv),
+               "runtime_explicit_reset_can_remove_snapshot_with_missing_secrets");
   store.close();
   persistentBootState = {};
   persistedBrainSnapshot = {};
@@ -3388,23 +3456,27 @@ static void testVolatileStatelessPlannerReservationRecoveryBarrier(TestSuite& su
   (void)network.shutdown();
 }
 
+class MetricFollowerBrain final : public ProdigyBrain {
+public:
+  uint32_t receipts = 0;
+  size_t capturedSamples = 0;
+  explicit MetricFollowerBrain(ProdigyHostControlNetwork& network) : ProdigyBrain(network, {})
+  {
+    weAreMaster = false;
+  }
+  void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
+  {
+    ++receipts;
+    capturedSamples = metrics.captureSnapshot()->sampleCount();
+    if (completion) completion(true);
+  }
+};
+
 static void testFollowerMetricIngestionTrimsBeforePersistence(TestSuite& suite)
 {
   PersistenceRing ring;
   ProdigyHostControlNetwork network;
-  class Follower final : public ProdigyBrain {
-  public:
-    uint32_t receipts = 0;
-    size_t capturedSamples = 0;
-    explicit Follower(ProdigyHostControlNetwork& network) : ProdigyBrain(network, {}) {}
-    void persistLocalRuntimeStateAsync(PersistenceCompletion completion = {}) override
-    {
-      ++receipts;
-      capturedSamples = metrics.captureSnapshot()->sampleCount();
-      if (completion) completion(true);
-    }
-  } brain(network);
-  brain.weAreMaster = false;
+  MetricFollowerBrain brain(network);
   const int64_t nowMs = Time::now<TimeResolution::ms>();
   brain.metrics.record(7, 0xABC, 1, nowMs - BrainBase::metricRetentionMs - 60'000, 1);
   brain.metrics.record(7, 0xABC, 1, nowMs - 1'000, 2);
@@ -3423,6 +3495,331 @@ static void testFollowerMetricIngestionTrimsBeforePersistence(TestSuite& suite)
   brain.recordContainerMetric(7, 0xABC, 1, nowMs, 5);
   suite.expect(brain.receipts == 2 && brain.capturedSamples == 3,
                "metric_save_and_trim_continue_after_the_clock_steps_back");
+
+  // Five minutes of a sample a second. Every save writes the whole state.
+  brain.receipts = 0;
+  brain.lastMetricPersistMs = Time::now<TimeResolution::ms>();
+  for (uint32_t second = 0; second < 300; ++second)
+  {
+    brain.lastMetricPersistMs -= 1'000;
+    brain.recordContainerMetric(7, 0xABC, 1, Time::now<TimeResolution::ms>(), 6);
+  }
+  suite.expect(brain.receipts == 5, "metric_history_alone_is_saved_once_a_minute");
+  (void)network.shutdown();
+}
+
+// Each series costs a whole block in memory and in every snapshot.
+static void testMetricHistoryKeepsWhatScalersRead(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ProdigyHostControlNetwork network;
+  MetricFollowerBrain brain(network);
+  const auto plan = [&](uint16_t applicationID, const Vector<std::pair<String, uint32_t>>& scalers) {
+    DeploymentPlan held = {};
+    held.config.applicationID = applicationID;
+    held.config.versionID = 1;
+    for (const auto& [name, lookbackSeconds] : scalers)
+    {
+      // Either kind of scaler counts.
+      if (held.horizontalScalers.empty())
+      {
+        HorizontalScaler scaler = {};
+        scaler.name = name;
+        scaler.lookbackSeconds = lookbackSeconds;
+        held.horizontalScalers.push_back(scaler);
+        continue;
+      }
+      VerticalScaler scaler = {};
+      scaler.name = name;
+      scaler.lookbackSeconds = lookbackSeconds;
+      held.verticalScalers.push_back(scaler);
+    }
+    const uint64_t deploymentID = held.config.deploymentID();
+    brain.deploymentPlans.insert_or_assign(deploymentID, held);
+    return deploymentID;
+  };
+  const uint64_t frontend = plan(41'001, {{String("runtime.ingress.queue_wait_us.composite"), 300},
+                                          {String("runtime.container.cpu_util_pct"), 600}});
+  const uint64_t database = plan(41'002, {{String("runtime.ingress.handler_us.composite"), 300},
+                                          {String("kv.storageUsablePressurePct"), 2'400}});
+  const uint64_t slow = plan(41'003, {{String("custom.depth"), 5 * 60 * 60}});
+  const uint64_t fixed = plan(41'004, {});
+  const uint64_t unknown = 77;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  const auto kept = [&](uint64_t deploymentID, const char *name, double value = 5) {
+    const uint64_t key = ProdigyMetrics::metricKeyForName(name);
+    brain.metrics.clear();
+    brain.recordContainerMetric(deploymentID, 0xABC, key, nowMs, value);
+    Vector<ProdigyMetricSample> samples;
+    brain.metrics.exportSamples(samples);
+    return samples.size() == 1 && samples[0].deploymentID == deploymentID && samples[0].metricKey == key;
+  };
+  suite.expect(kept(frontend, "runtime.ingress.queue_wait_us.fine.bucket.0") &&
+                   kept(frontend, "runtime.ingress.queue_wait_us.fine.bucket.31") &&
+                   kept(frontend, "runtime.container.cpu_util_pct") && kept(frontend, "runtime.container.cpu_util_pct", 0) &&
+                   kept(database, "runtime.ingress.handler_us.fine.bucket.7") && kept(database, "kv.storageAllocatedBytes", 0) &&
+                   kept(database, "kv.storageGrantBytes") && kept(database, "kv.storageWriteReserveBytes", 0) &&
+                   kept(slow, "custom.depth"),
+               "metric_history_keeps_every_key_that_a_scaler_reads");
+  suite.expect(!kept(frontend, "runtime.ingress.handler_us.fine.bucket.7") && !kept(frontend, "runtime.container.memory_util_pct") &&
+                   !kept(frontend, "application.link_preview.requests") && !kept(database, "runtime.container.cpu_util_pct") &&
+                   !kept(slow, "runtime.container.cpu_util_pct") && !kept(fixed, "runtime.container.cpu_util_pct"),
+               "metric_history_leaves_out_keys_that_nobody_reads");
+  suite.expect(!kept(frontend, "runtime.ingress.queue_wait_us.fine.bucket.7", 0),
+               "metric_history_leaves_out_empty_histogram_buckets");
+  suite.expect(kept(unknown, "application.link_preview.requests"), "metric_history_keeps_every_key_of_an_unknown_deployment");
+
+  // A people limit adds an implicit input to a horizontal scaler.
+  const uint64_t people = plan(41'005, {{String("custom.depth"), 300}});
+  DeploymentPlan& limits = brain.deploymentPlans.find(people)->second;
+  Wormhole port = {};
+  port.userCapacity.maximum = 100;
+  limits.wormholes.push_back(port);
+  suite.expect(kept(people, "runtime.users.connected", 0) && kept(people, "runtime.users.connected") &&
+                   !kept(frontend, "runtime.users.connected"),
+               "metric_history_keeps_the_implicit_people_scaler_input_including_zero");
+  limits.horizontalScalers.clear();
+  suite.expect(!kept(people, "runtime.users.connected"), "metric_history_ignores_people_without_horizontal_scaling");
+
+  constexpr int64_t minute = 60'000;
+  suite.expect(brain.metricRetentionMsFor(frontend) == 30 * minute && brain.metricRetentionMsFor(database) == 80 * minute &&
+                   brain.metricRetentionMsFor(slow) == 360 * minute && brain.metricRetentionMsFor(unknown) == 30 * minute,
+               "metric_retention_is_twice_the_longest_lookback_within_its_bounds");
+
+  // What an older Brain saved or sent: more keys, and six hours of them.
+  const uint64_t cpu = ProdigyMetrics::runtimeContainerCpuUtilPctKey();
+  const uint64_t grant = ProdigyMetrics::kvStorageGrantBytesKey();
+  Vector<ProdigyMetricSample> history;
+  for (const auto& [deploymentID, key] : {std::pair{frontend, cpu}, {database, grant}, {database, cpu}, {unknown, cpu}})
+    for (int64_t age = 350 * minute; age >= 0; age -= 10 * minute)
+    {
+      ProdigyMetricSample sample = {};
+      sample.ms = nowMs - age;
+      sample.deploymentID = deploymentID;
+      sample.containerUUID = 0xABC;
+      sample.metricKey = key;
+      sample.value = 1;
+      history.push_back(sample);
+    }
+  const auto samplesOf = [&](uint64_t deploymentID, uint64_t key) {
+    Vector<float> values;
+    brain.metrics.collectValues(deploymentID, nullptr, key, nowMs, 360 * minute, true, values);
+    return values.size();
+  };
+  ProdigyPersistentBrainSnapshot cached = {};
+  cached.metricSamples = history;
+  prodigyRestoreMetricHistory(brain, cached);
+  suite.expect(cached.metricSamples.capacity() == 0, "metric_restore_releases_flat_history_before_enrollment");
+  const bool imported = samplesOf(frontend, cpu) >= 3 && samplesOf(frontend, cpu) <= 4 && samplesOf(database, grant) >= 8 &&
+      samplesOf(database, grant) <= 9 && samplesOf(database, cpu) == 0 && samplesOf(unknown, cpu) >= 3 && samplesOf(unknown, cpu) <= 4;
+  brain.metrics.importSamples(history);
+  brain.lastMetricTrimMs = 0;
+  brain.trimContainerMetrics(nowMs);
+  suite.expect(imported && samplesOf(frontend, cpu) == 4 && samplesOf(database, grant) == 9 && samplesOf(unknown, cpu) == 4 &&
+                   samplesOf(slow, cpu) == 0,
+               "metric_history_import_and_trim_apply_each_retention");
+  (void)network.shutdown();
+}
+
+// A Brain over a real store and writer.
+class StoredBrainFixture {
+public:
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store {root.path};
+  std::atomic<uint32_t> writes = 0;
+  decltype(ProdigyArtifactIO::startOwned()) io = ProdigyArtifactIO::startOwned();
+  std::shared_ptr<ProdigyPersistentStateWriter> writer;
+  ProdigyHostControlNetwork network;
+  std::unique_ptr<ProdigyBrain> brain;
+
+  StoredBrainFixture()
+  {
+    persistentLocalBrainState = {};
+    persistentBootState = {};
+    persistedBrainSnapshot = {};
+    havePersistedBrainSnapshot = false;
+    if (!io) return;
+    writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io, [this](auto& backing, auto& request) {
+      ++writes;
+      request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
+      request.result.durable = request.result.snapshotDurable;
+      if (request.result.snapshotDurable)
+        request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+    });
+    brain = std::make_unique<ProdigyBrain>(network, writer);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
+  }
+
+  ~StoredBrainFixture()
+  {
+    brain.reset();
+    writer.reset();
+    if (io)
+    {
+      io->stop();
+      ring.drainStoppedIO();
+      io.reset();
+    }
+    (void)network.shutdown();
+    store.close();
+    persistentLocalBrainState = {};
+    persistentBootState = {};
+    persistedBrainSnapshot = {};
+    havePersistedBrainSnapshot = false;
+  }
+
+  void settle()
+  {
+    if (writer->hasPending() == false) return;
+    ring.tickAction = [this] {
+      if (writer->hasPending()) ring.armTick(1);
+      else Ring::exit = true;
+    };
+    ring.armTick(1);
+    Ring::exit = false;
+    Ring::start();
+  }
+
+  bool save()
+  {
+    auto durable = std::make_shared<bool>(false);
+    brain->persistLocalRuntimeStateAsync([durable](bool result) { *durable = result; });
+    settle();
+    return !ring.timedOut && *durable;
+  }
+};
+
+// A launch needs a durable record, and so does the update of Prodigy itself:
+// both stop for good once a snapshot costs more than the writer's budget.
+static void testMetricHistoryNeverRefusesStateSave(TestSuite& suite)
+{
+  StoredBrainFixture fixture;
+  suite.expect(fixture.io != nullptr, "metric_budget_worker_starts");
+  if (!fixture.io) return;
+  ProdigyBrain& brain = *fixture.brain;
+  brain.brainConfig.clusterUUID = 0xCA9801;
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  const auto record = [&](uint64_t deploymentID, uint32_t containers, uint32_t keys) {
+    for (uint32_t container = 1; container <= containers; ++container)
+      for (uint32_t key = 1; key <= keys; ++key) brain.metrics.record(deploymentID, container, key, nowMs, key);
+  };
+  const auto savedAs = [&](const String& user, size_t samples) {
+    brain.brainConfig.bootstrapSshUser = user;
+    const bool admitted = brain.updateSelfPersistenceAdmission() == BrainBase::UpdateSelfPersistenceAdmission::admitted;
+    const bool durable = fixture.save();
+    ProdigyPersistentBrainSnapshot snapshot = {};
+    return admitted && durable && fixture.store.loadBrainSnapshot(snapshot) && snapshot.brainConfig.clusterUUID == 0xCA9801 &&
+        snapshot.brainConfig.bootstrapSshUser.equals(user) && snapshot.metricSamples.size() == samples;
+  };
+
+  record(7, 2, 3);
+  suite.expect(savedAs("small"_ctv, 6), "metric_budget_saves_a_small_history");
+
+  // More series than the writer's whole budget can hold.
+  record(8, 100, 300);
+  ProdigyPersistentBrainSnapshot whole = {};
+  whole.brainConfig = brain.brainConfig;
+  whole.metricCapture = brain.metrics.captureSnapshot();
+  suite.expect(ProdigyPersistentStateWriter::retainedBytesFor(whole) == 0, "metric_budget_fixture_exceeds_the_whole_budget");
+  whole = {};
+  suite.expect(savedAs("large"_ctv, 0), "metric_budget_saves_control_state_without_an_oversized_history");
+
+  brain.metrics.clear();
+  record(7, 2, 3);
+  suite.expect(savedAs("small-again"_ctv, 6), "metric_budget_saves_a_history_that_fits_again");
+
+  // One series costs about 25.6 kB. A size near the limit stays left out.
+  const auto held = [&](uint32_t series) {
+    brain.metrics.clear();
+    record(7, 1, series);
+    return brain.buildPersistentBrainSnapshot().metricCapture != nullptr;
+  };
+  suite.expect(held(2'300) && !held(2'800) && !held(2'300) && held(1'800) && held(2'300),
+               "metric_budget_does_not_alternate_near_its_limit");
+}
+
+// The master's store must not be a minute behind on a container's health: a
+// Brain that restarts from it would count on a member that was lost.
+static void testMasterStoreFollowsContainerHealth(TestSuite& suite)
+{
+  StoredBrainFixture fixture;
+  suite.expect(fixture.io != nullptr, "container_health_save_worker_starts");
+  if (!fixture.io) return;
+  ProdigyBrain& brain = *fixture.brain;
+  brain.weAreMaster = true;
+  brain.brainConfig.clusterUUID = 0xCA9901;
+  Machine machine = {};
+  machine.uuid = 0xCA9902;
+  machine.private4 = 0x0A0000CA;
+  machine.fragment = 0x1201;
+  machine.state = MachineState::healthy;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  ApplicationDeployment deployment = {};
+  deployment.plan.config.applicationID = 0xCA9;
+  deployment.plan.config.versionID = 1;
+  deployment.plan.config.nLogicalCores = 1;
+  deployment.plan.config.memoryMB = 256;
+  deployment.plan.config.storageMB = 512;
+  const uint64_t deploymentID = deployment.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, &deployment);
+  ContainerView container = {};
+  container.uuid = 0xCA9903;
+  container.machine = &machine;
+  container.deploymentID = deploymentID;
+  container.applicationID = deployment.plan.config.applicationID;
+  container.state = ContainerState::scheduled;
+  container.fragment = 9;
+  machine.upsertContainerIndexEntry(deploymentID, &container);
+  brain.containers.insert_or_assign(container.uuid, &container);
+  const auto beat = [&]() {
+    brain.recordContainerRuntimeStateChanges();
+    brain.saveContainerRuntimeStatesWhereDue();
+    fixture.settle();
+  };
+  const auto storedAs = [&](ContainerState state, bool ready) {
+    ProdigyPersistentBrainSnapshot snapshot = {};
+    if (fixture.ring.timedOut || !fixture.store.loadBrainSnapshot(snapshot) || !snapshot.metricSamples.empty()) return false;
+    const auto& rows = snapshot.masterAuthority.containerRuntimeStates;
+    return rows.size() == 1 && rows[0].plan.uuid == container.uuid && rows[0].plan.state == state && rows[0].plan.runtimeReady == ready;
+  };
+
+  // A launch record must survive even when its metric history cannot fit.
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  for (uint32_t key = 1; key <= 2'800; ++key) brain.metrics.record(deploymentID, container.uuid, key, nowMs, key);
+  suite.expect(brain.updateSelfPersistenceAdmission() == BrainBase::UpdateSelfPersistenceAdmission::admitted &&
+                   fixture.save() && storedAs(ContainerState::scheduled, false),
+               "metric_budget_saves_scheduled_container_without_history");
+  brain.metrics.clear();
+  const uint32_t beforeHealth = fixture.writes;
+
+  // As noteLocalContainerHealthy and noteLocalContainerRuntimeReady leave it.
+  container.state = ContainerState::healthy;
+  container.runtimeReady = true;
+  brain.replicateContainerRuntimeStateToFollowers(&container);
+  beat();
+  suite.expect(storedAs(ContainerState::healthy, true), "container_health_reaches_the_store_without_metrics");
+  const uint32_t settled = fixture.writes;
+  for (uint32_t index = 0; index < 5; ++index) beat();
+  suite.expect(settled == beforeHealth + 1 && fixture.writes == settled, "container_health_is_saved_once");
+
+  container.state = ContainerState::crashedRestarting;
+  container.runtimeReady = false;
+  beat();
+  suite.expect(storedAs(ContainerState::crashedRestarting, false), "lost_container_health_reaches_the_store_without_metrics");
+
+  machine.removeContainerIndexEntry(deploymentID, &container);
+  brain.containers.erase(container.uuid);
+  beat();
+  ProdigyPersistentBrainSnapshot removed = {};
+  suite.expect(!fixture.ring.timedOut && fixture.store.loadBrainSnapshot(removed) &&
+                   removed.masterAuthority.containerRuntimeStates.empty(),
+               "a_removed_container_leaves_the_store");
+
+  brain.deployments.erase(deploymentID);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
 }
 
 
@@ -3642,7 +4039,7 @@ static void testLargeMetricHistoryUsesImmutableAsyncCapture(TestSuite& suite)
   auto io = ProdigyArtifactIO::startOwned();
   suite.expect(io != nullptr, "metric_capture_worker_starts");
   if (!io) return;
-  constexpr uint32_t seriesCount = 128, perSeries = 12'500;
+  constexpr uint32_t seriesCount = 128, perSeries = 5'000;
   constexpr uint64_t sampleCount = uint64_t(seriesCount) * perSeries;
   const auto ringThread = std::this_thread::get_id();
   std::atomic<bool> entered = false, release = false;
@@ -5065,7 +5462,9 @@ int main(void)
         "local-recovery-backpressure",
         "machine-fragment-registry",
         "management-endpoint",
+        "container-health-save",
         "metric-checkpoint",
+        "metric-history-bounds",
         "ordinary-snapshot-backpressure",
         "reentrant-update-persistence",
         "reservation-profile-snapshot",
@@ -5161,6 +5560,7 @@ int main(void)
   }
   testExplicitBrainSnapshotResetSkipsInvalidSnapshotDecode(suite);
   testRefusedInstallerSeedKeepsStoredBootState(suite);
+  testStartupWithMissingBrainSecrets(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "reentrant-update-persistence") == 0)
   {
@@ -5228,6 +5628,20 @@ int main(void)
     testLargeMetricHistoryUsesImmutableAsyncCapture(suite);
     return suite.failed == 0 ? 0 : 1;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "metric-history-bounds") == 0)
+  {
+    testFollowerMetricIngestionTrimsBeforePersistence(suite);
+    testMetricHistoryKeepsWhatScalersRead(suite);
+    testMetricHistoryNeverRefusesStateSave(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "container-health-save") == 0)
+  {
+    testMasterStoreFollowsContainerHealth(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
   testServingRecordProjection(suite);
   testApplicationIDCandidateProjection(suite);
   testProductionUpdateProgressDefersReentrantPersistenceUntilArtifactLeaseReleases(suite);
@@ -5238,6 +5652,9 @@ int main(void)
   testAuthenticatedStateUploadInventoryDiagnostics(suite);
   testVolatileStatelessPlannerReservationRecoveryBarrier(suite);
   testFollowerMetricIngestionTrimsBeforePersistence(suite);
+  testMetricHistoryKeepsWhatScalersRead(suite);
+  testMetricHistoryNeverRefusesStateSave(suite);
+  testMasterStoreFollowsContainerHealth(suite);
   testLegacyReplicatedCandidateFencesOrdinarySnapshots(suite);
   testDevHostNetnsIsolationFailsClosed(suite);
   testBrainRenewsTransportCertificateBeforeExpiry(suite);

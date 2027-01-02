@@ -1,6 +1,7 @@
 #include <networking/includes.h>
 #include <services/prodigy.h>
 #include <prodigy/machine.leave.h>
+#include <prodigy/machine.retire.h>
 #include <prodigy/types.h>
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
@@ -9,6 +10,7 @@
 #include <prodigy/single.holder.wire.h>
 #include <prodigy/pairing.handover.wire.h>
 #include <prodigy/fleet.container.wire.h>
+#include <prodigy/ingress.weights.h>
 #include <prodigy/stateful.shard.groups.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
@@ -295,6 +297,14 @@ static bool extractGrowMachinesRequest(uint8_t *cursor, uint8_t *terminal, GrowM
          BitseryEngine::deserializeSafe(bytes, request) && prodigyGrowMachinesRequestValid(request);
 }
 
+static bool extractRetireMachineTypeRequest(uint8_t *cursor, uint8_t *terminal, RetireMachineType& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= RetireMachineType::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyRetireMachineTypeRequestValid(request);
+}
+
 // A request carries only its identity and an empty report. Read the identity
 // and compare the rest with the one valid encoding: decoding the report first
 // would let a few bytes name a container size that exhausts memory.
@@ -370,6 +380,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       {
         GrowMachines request = {};
         return extractGrowMachinesRequest(cursor, terminal, request);
+      }
+    case MothershipTopic::retireMachineType:
+      {
+        RetireMachineType request = {};
+        return extractRetireMachineTypeRequest(cursor, terminal, request);
       }
     case MothershipTopic::freezeProvisioning:
       {
@@ -1228,6 +1243,15 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
                extractVariableStringView(cursor, terminal, body) && cursor == terminal &&
                prodigyDecodeCousinProgress(body.data(), body.size(), progress);
       }
+    case NeuronTopic::clientHandover:
+      {
+        // containerUUID(16) state(1) remaining(4)
+        uint128_t containerUUID = 0;
+        uint8_t state = 0;
+        uint32_t remaining = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, state) &&
+            state <= uint8_t(ProdigyClientHandover::State::expired) && extractFixed(cursor, terminal, remaining) && cursor == terminal;
+      }
     case NeuronTopic::panel:
       {
         // containerUUID(16) requestID(8) answer{4}
@@ -1952,6 +1976,21 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             prodigyDecodePairingHandover(cursor, uint64_t(terminal - cursor), notice);
       }
+    case NeuronTopic::clientHandover:
+      {
+        // containerUUID(16) perSecond(4) limitMs(4)
+        uint128_t containerUUID = 0;
+        uint32_t perSecond = 0, limitMs = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, perSecond) &&
+            perSecond <= ProdigyClientHandover::maximumPerSecond && extractFixed(cursor, terminal, limitMs) &&
+            limitMs <= ProdigyClientHandover::limitMs && (perSecond != 0 || limitMs == 0) && cursor == terminal;
+      }
+    case NeuronTopic::switchboardIngressWeights:
+      {
+        return consumeVariableBounded(cursor, terminal,
+                   ProdigyIngressFactor::headerBytes + ProdigyIngressFactor::maximumRows * ProdigyIngressFactor::rowBytes) &&
+            cursor == terminal;
+      }
     case NeuronTopic::panel:
       {
         // containerUUID(16) requestID(8) request{4}
@@ -2006,6 +2045,9 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       // Empty: the container takes part. Otherwise the retiring secret.
       return args == terminal || (terminal - args == ProdigyPairingHandover::confirmationBytes &&
           prodigyReadPairingHandoverField<uint128_t>(args) != 0);
+    case ContainerTopic::clientHandover:
+      // Empty: the container can hand its clients over. Otherwise how many are left.
+      return args == terminal || terminal - args == 4;
     case ContainerTopic::panel:
       {
         // requestID(8) then the answer.
@@ -2183,6 +2225,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
         ProdigyPairingHandover notice = {};
         return prodigyDecodePairingHandover(args, uint64_t(terminal - args), notice);
       }
+    case ContainerTopic::clientHandover:
+      return terminal - args == 8;
     case ContainerTopic::panel:
       {
         ProdigyPanelRequest request;

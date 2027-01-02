@@ -205,14 +205,26 @@ public:
   bool memberRelocationYieldsToRollout(const ApplicationDeployment *) const override { return rolloutsYield; }
 
 
+  uint32_t moveRequests = 0;
+  String requestMemberMoveCapacity(ApplicationDeployment *) override
+  {
+    ++moveRequests;
+    if (onScaleRequest) onScaleRequest();
+    String reason;
+    reason.assign("waiting for member capacity"_ctv);
+    return reason;
+  }
+
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
+  std::function<void()> onScaleRequest;
   bool scaleFunded = false;
   bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
   {
     ++scaleRequests;
     minimumMachines = minimum;
     requestedScale = target;
+    if (onScaleRequest) onScaleRequest();
     return scaleFunded;
   }
   Vector<ProdigyManagedMachineSchema> approved;
@@ -220,6 +232,8 @@ public:
   Mesh meshStorage = {};
   uint32_t recordLimit = UINT32_MAX;
   uint32_t containerRecordLimit() const override { return recordLimit; }
+  bool drainsPlannedStops = false;
+  bool replacementTCPHasSuccessor(ContainerView *) override { return drainsPlannedStops; }
   Vector<uint128_t> lostTaskAttempts = {};
   void noteTaskAttemptTerminal(ApplicationDeployment *, ContainerView *container, const TaskTermination& termination) override
   {
@@ -332,14 +346,57 @@ public:
   const Machine *relocationSpare = nullptr;
   const Machine *secondRelocationSpare = nullptr;
   uint32_t relocationPreparations = 0;
+  bool openMemberMove = false;
+  bool acceptMemberMove = false;
   bool statefulServingResourceObservationSupported(const Machine *machine) const override
   {
-    return machine && (machine == relocationSpare || machine == secondRelocationSpare);
+    return machine && (everyMachineTakesMembers || machine == relocationSpare || machine == secondRelocationSpare);
+  }
+  // Moves of single members that a store asked for, when this Brain accepts them.
+  bool everyMachineTakesMembers = false, acceptsRelocations = false, membersMayRelocate = true;
+  bool allowRoomMoves = true, failSeeds = false, refusesGrowingMoves = false;
+  mutable uint32_t roomChecks = 0, storeChecks = 0;
+  bool roomMovesAllowed() const override { ++roomChecks; return allowRoomMoves; }
+  bool storeMayRelocate(ApplicationDeployment *, const ContainerView *&requiredSource) const override
+  {
+    ++storeChecks;
+    requiredSource = nullptr;
+    return true;
+  }
+  uint32_t refusedMoves = 0;
+  bool memberMayRelocate(ApplicationDeployment *, const ContainerView *) const override { return membersMayRelocate; }
+  struct RequestedMove { ApplicationDeployment *owner; ContainerView *member; Machine *destination; ApplicationConfig target; };
+  std::vector<RequestedMove> requestedMoves;
+  // The move accepted last, and one that goes on beside it.
+  ProdigyStatefulServingAuthority openMove = {}, stuckMove = {};
+  const ProdigyStatefulServingAuthority *memberRelocation(uint64_t deploymentID) const override
+  {
+    if (openMemberMove) return &servingDecision;
+    for (const auto *move : {&openMove, &stuckMove})
+      if (move->deploymentID == deploymentID && deploymentID) return move;
+    return nullptr;
+  }
+  bool prepareMemberRelocations(ApplicationDeployment *deployment, ContainerView *source, Machine *destination,
+                                const ApplicationConfig& target,
+                                const Vector<ProdigyMemberRelocationReservation>& pending) override
+  {
+    if (!acceptsRelocations) return BrainBase::prepareMemberRelocations(deployment, source, destination, target, pending);
+    if (memberRelocation(deployment->plan.config.deploymentID()) || !deployment->memberRelocationFits(source, destination, target)) return false;
+    if (refusedMoves) return --refusedMoves, false;
+    if (refusesGrowingMoves && target.totalMemoryMB() > deployment->plan.config.totalMemoryMB()) return false;
+    requestedMoves.push_back({deployment, source, destination, target});
+    openMove.deploymentID = deployment->plan.config.deploymentID();
+    openMove.operationID = requestedMoves.size();
+    openMove.targetConfig = target;
+    openMove.relocationSourceUUID = source->uuid;
+    openMove.relocationMachineUUID = destination->uuid;
+    openMove.replacementContainerUUID = failSeeds ? source->uuid + 100 + requestedMoves.size() : source->uuid;
+    return true;
   }
   bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&) override
   {
     ++relocationPreparations;
-    return false;
+    return acceptMemberMove;
   }
 
   StatefulServingResourceAdjustmentAdmission servingResourceAdmission = StatefulServingResourceAdjustmentAdmission::ready;
@@ -2522,6 +2579,10 @@ static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachin
                                        uint32_t shardGroup = 0);
 
 struct ProdigyDeploymentTargetTestAccess {
+  static void awaitVerticalResizeObservation(ApplicationDeployment& deployment, const ApplicationConfig& previous, int64_t observedAtMs)
+  {
+    deployment.awaitVerticalResizeObservation(previous, observedAtMs);
+  }
   static uint32_t& machineWaits(ApplicationDeployment& deployment) { return deployment.machineWaits; }
 
   static void stepInPlace(ApplicationDeployment& deployment, const ApplicationConfig& next, const bytell_hash_map<Machine *, uint32_t>& perMachine)
@@ -2599,6 +2660,12 @@ struct ProdigyDeploymentTargetTestAccess {
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
   static void growShardGroupsAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.growStatefulShardGroups(nowMs); }
   static bool autoscaleArmed(const ApplicationDeployment& deployment) { return deployment.autoscaleTimerArmed; }
+  static ProdigyGrowthWatch& growthWatch(ApplicationDeployment& deployment) { return deployment.growthWatch; }
+  static void giveUpPlace(ApplicationDeployment& deployment, ContainerView *container) { deployment.releaseContainerPlacementCounts(container); }
+  static bool peopleArmed(const ApplicationDeployment& deployment) { return deployment.peopleTimerArmed; }
+  static void firePeople(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.peopleTimer); }
+  static void armAutoscale(ApplicationDeployment& deployment) { deployment.armAutoscaleTimer(); }
+  static void cancelAutoscale(ApplicationDeployment& deployment) { deployment.cancelAutoscaleTimer(); }
   static void fireAutoscale(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.autoscaleTimer); }
   static TimeoutPacket& autoscaleTimer(ApplicationDeployment& deployment) { return deployment.autoscaleTimer; }
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
@@ -5494,7 +5561,15 @@ static void testContestedTopologyPlacement(TestSuite& suite)
     suite.expect(!deployment.memberRelocationsFit(first, destination, target, pending),
                  "relocation_admission_rechecks_complete_assignment");
   }
+  // One constrained member remains. The other spare has room but is
+  // outside the policy, including when the allowed spare fills up.
   ordered[5]->memoryMB_available = 8192;
+  deployment.plan.machineTypes.allowed.push_back(ordered[1]->slug);
+  suite.expect(select() && destination == ordered[1] && pending.empty(), "relocation_uses_allowed_spare");
+  ordered[1]->memoryMB_available = 0;
+  suite.expect(!select(), "relocation_does_not_fall_back_to_excluded_spare");
+  ordered[1]->memoryMB_available = 768;
+  deployment.plan.machineTypes.allowed.clear();
   ordered[4]->memoryMB_available = 128;
   Rack *originalRack = ordered[1]->rack;
   ordered[1]->rack = ordered[0]->rack;
@@ -5808,6 +5883,13 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
       brain.metrics.record(deployment.plan.config.deploymentID(), source++, ProdigyMetrics::metricKeyForName(metric), tickMs + 500, .95);
     }
 
+    // Moves the clock so far that only this reading is left in the window.
+    void low(const char *metric)
+    {
+      tickMs += 119'000;
+      brain.metrics.record(deployment.plan.config.deploymentID(), source++, ProdigyMetrics::metricKeyForName(metric), tickMs + 500, .05);
+    }
+
     void tick(void)
     {
       ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, tickMs += 1000);
@@ -5934,6 +6016,43 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     failed.containers.clear();
     f.deployment.next = nullptr;
     failed.previous = nullptr;
+  }
+
+  for (bool neverShard : {false, true})
+  {
+    Fixture f(suite);
+    auto& deployment = f.deployment;
+    deployment.plan.moveConstructively = true;
+    deployment.plan.stateful.neverShard = neverShard;
+    ContainerView *member = f.existing[0];
+    MachineConfig shape = {};
+    shape.slug = f.machines[1].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(shape.slug, shape);
+    member->machine->state = MachineState::updatingOS;
+    // Both machines with spare resources already hold this group.
+    f.brain.relocationSpare = &f.machines[1];
+    f.brain.secondRelocationSpare = &f.machines[2];
+    deployment.relocateDrainedMembers({{member, member->uuid}});
+    deployment.relocateDrainedMembers({{member, member->uuid}});
+    suite.expect(f.ready && member->drainAwaitingCapacity && !f.brain.scaleRequests && f.brain.moveRequests == 2 &&
+                     stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 neverShard ? "never_shard_drain_retries_member_supply" : "drain_retries_member_supply");
+    member->machine->state = MachineState::healthy;
+    suite.expect(!stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 "withdrawn_drain_discards_its_capacity_wait");
+
+    const auto& grant = deployment.plan.config;
+    ProdigyDeploymentTargetTestAccess::expectResize(deployment, member->uuid);
+    deployment.refuseVerticalResize(member, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                    grant.storageMB, true, f.tickMs);
+    suite.expect(deployment.relocateRefusedStatefulMember() && deployment.relocateRefusedStatefulMember() &&
+                     !f.brain.scaleRequests && f.brain.moveRequests == 4,
+                 "refused_grant_retries_member_supply");
+    f.brain.relocationSpare = &f.machines[3];
+    deployment.relocateDrainedMembers({{member, member->uuid}});
+    suite.expect(!member->drainAwaitingCapacity && f.brain.moveRequests == 4 &&
+                     !stringContains(deployment.generateReport().rolloutHold, "waiting for member capacity"),
+                 "destination_ends_member_supply_wait");
   }
 
   {
@@ -6200,6 +6319,46 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    Fixture f(suite);
+    auto& store = f.deployment;
+    store.plan.moveConstructively = true;
+    f.machines[0].state = MachineState::updatingOS;
+    f.brain.relocationSpare = &f.machines[3];
+    MachineConfig spare = {};
+    spare.slug = f.machines[3].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(spare.slug, spare);
+    auto drain = [&] {
+      store.relocateDrainedMembers({{f.existing[0], f.existing[0]->uuid}});
+      return store.generateReport().rolloutHold;
+    };
+    const String refused = drain();
+    suite.expect(f.ready && stringContains(refused, "member relocation preparation refused") &&
+                     drain().equal(refused) && f.brain.relocationPreparations == 2,
+                 "drain_retries_and_reports_a_refused_member_move_once");
+    store.state = DeploymentState::deploying;
+    suite.expect(stringContains(drain(), "store is not running") && f.brain.relocationPreparations == 2,
+                 "drain_reports_a_store_that_is_not_running");
+    store.state = DeploymentState::running;
+    ApplicationDeployment waiting = {};
+    store.next = &waiting;
+    suite.expect(stringContains(drain(), "another version") && f.brain.relocationPreparations == 2,
+                 "drain_reports_a_waiting_version");
+    store.next = nullptr;
+    f.brain.openMemberMove = true;
+    suite.expect(stringContains(drain(), "member move is already open") && f.brain.relocationPreparations == 2,
+                 "drain_reports_an_open_move");
+    f.brain.openMemberMove = false;
+    f.brain.acceptMemberMove = true;
+    suite.expect(!stringContains(drain(), "drain waits") && f.brain.relocationPreparations == 3,
+                 "drain_drops_the_hold_when_the_move_starts");
+    f.brain.acceptMemberMove = false;
+    drain();
+    f.machines[0].state = MachineState::healthy;
+    suite.expect(!stringContains(store.generateReport().rolloutHold, "drain waits"),
+                 "drain_drops_the_hold_when_the_machine_returns");
+  }
+
+  {
     // No room in place: one member moves to a machine where the step fits,
     // only when the plan moves constructively.
     Fixture f(suite);
@@ -6221,6 +6380,22 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(f.brain.relocationPreparations == 1 && f.brain.servingResourceCalls == 0 &&
                      f.deployment.plan.config.memoryMB == 512 && f.deployment.nShardGroups == 1,
                  "stateful_vertical_rule_moves_a_member_when_its_machine_is_full");
+  }
+
+  {
+    Fixture f(suite);
+    f.deployment.plan.moveConstructively = true;
+    for (Machine& machine : f.machines) machine.memoryMB_available = 0;
+    ContainerView *first = f.existing[0], *second = f.existing[1];
+    f.brain.onScaleRequest = [&] {
+      // The scheduler consumes the wait and removes the next view synchronously.
+      first->drainAwaitingCapacity = false;
+      f.deployment.containers.erase(second);
+    };
+    f.deployment.relocateDrainedMembers({{first, first->uuid}, {second, second->uuid}});
+    suite.expect(f.ready && !f.brain.scaleRequests && f.brain.moveRequests == 1 && !first->drainAwaitingCapacity,
+                 "drain_capacity_resume_does_not_rearm_wait_or_touch_removed_member");
+    f.deployment.containers.insert(second);
   }
 
   {
@@ -6461,6 +6636,1095 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     suite.expect(ProdigyDeploymentTargetTestAccess::shardGrowthObservation(stateless) == f.tickMs,
                  "horizontal_only_promotion_requires_a_fresh_sample");
   }
+
+  // Stores share machines, so one full machine stops a step that has room
+  // everywhere else. Single copies then move, one at a time.
+  struct Crowd : Fixture {
+    ApplicationDeployment others[3];
+    const uint32_t overhead;
+
+    explicit Crowd(TestSuite& suite, uint32_t neighbours = 2)
+        : Fixture(suite), overhead(deployment.plan.config.totalMemoryMB() - deployment.plan.config.memoryMB)
+    {
+      brain.everyMachineTakesMembers = brain.acceptsRelocations = true;
+      MachineConfig config = {};
+      config.slug = machines[0].slug;
+      brain.brainConfig.configBySlug.insert_or_assign(config.slug, config);
+      deployment.plan.moveConstructively = deployment.plan.stateful.allowUpdateInPlace = true;
+      for (uint32_t index = 0; index < neighbours; ++index)
+      {
+        ApplicationDeployment& other = others[index];
+        other.plan = deployment.plan;
+        other.plan.config.applicationID = uint16_t(996 + index);
+        prodigyDeriveStatefulServicePrefixes(other.plan.stateful, other.plan.config.applicationID);
+        other.state = DeploymentState::running;
+        other.nShardGroups = 1;
+        other.recomputeStatefulBaseTargetFromShardGroups();
+        brain.deployments.insert_or_assign(other.plan.config.deploymentID(), &other);
+        for (uint32_t slot = 0; slot < 3; ++slot)
+        {
+          auto *member = new ContainerView();
+          member->uuid = 0x19609400 + index * 16 + slot;
+          member->deploymentID = other.plan.config.deploymentID();
+          member->applicationID = other.plan.config.applicationID;
+          member->isStateful = true;
+          member->lifetime = ApplicationLifetime::base;
+          member->state = ContainerState::healthy;
+          member->runtimeReady = true;
+          other.containers.insert(member);
+          other.containersByShardGroup.insert(0, member);
+          put(other, member, &machines[slot]);
+        }
+      }
+      for (Machine& machine : machines)
+      {
+        // An isolated core also consumes shared CPU headroom on the destination.
+        prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+        machine.memoryMB_available = 0;
+      }
+    }
+
+    static void put(ApplicationDeployment& owner, ContainerView *member, Machine *machine)
+    {
+      member->machine = machine;
+      machine->upsertContainerIndexEntry(member->deploymentID, member);
+      owner.countPerMachine[machine] += 1;
+      owner.countPerRack[machine->rack] += 1;
+      owner.racksByShardGroup[0].insert(machine->rack);
+    }
+
+    // The Brain finished the open move: the copy and its grant changed machine.
+    void finishMove(void)
+    {
+      const auto move = brain.requestedMoves.back();
+      Machine *from = move.member->machine;
+      from->removeContainerIndexEntry(move.member->deploymentID, move.member);
+      move.owner->countPerMachine[from] -= 1;
+      move.owner->countPerRack[from->rack] -= 1;
+      move.owner->racksByShardGroup[0].erase(from->rack);
+      put(*move.owner, move.member, move.destination);
+      for (auto [machine, count] : {std::pair {from, -1}, std::pair {move.destination, 1}})
+      {
+        prodigyAdjustMachineCPUCommitment(machine, move.target, count);
+        machine->memoryMB_available -= count * int32_t(move.target.totalMemoryMB());
+        machine->storageMB_available -= count * int32_t(move.target.totalStorageMB());
+        machine->storageReserved.adjust(move.target, count);
+      }
+      brain.openMove = {};
+    }
+
+    // The rules keep firing at every evaluation, with ticks between them.
+    void stayHigh(std::initializer_list<const char *> metrics, int64_t minutes)
+    {
+      for (const int64_t end = tickMs + minutes * 60'000; tickMs < end; tickMs += 119'000)
+      {
+        for (const char *metric : metrics) high(metric);
+        tick();
+      }
+    }
+
+    void busyCores(uint32_t index, uint32_t cores)
+    {
+      machines[index].isolatedLogicalCoresCommitted = cores;
+      prodigyRecomputeMachineCPUAvailability(&machines[index], prodigyActiveSharedCPUOvercommitPermille());
+    }
+
+    ~Crowd()
+    {
+      for (ApplicationDeployment& other : others)
+      {
+        Vector<ContainerView *> members;
+        for (ContainerView *member : other.containers) members.push_back(member);
+        for (ContainerView *member : members)
+        {
+          member->machine->removeContainerIndexEntry(member->deploymentID, member);
+          other.containers.erase(member);
+          while (other.containersByShardGroup.eraseEntry(0, member)) {}
+          delete member;
+        }
+        brain.deployments.erase(other.plan.config.deploymentID());
+      }
+    }
+  };
+
+  {
+    Crowd f(suite);
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    const ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+    auto fits = [&] { return f.deployment.rentedMachinesMakeRoom(next, shape, 1); };
+    suite.expect(f.ready && fits() && f.brain.roomChecks == 1 && f.brain.storeChecks == 3,
+                 "pricing_checks_the_brain_once_and_each_store_once_across_three_moves");
+    auto& other = f.others[0];
+    other.plan.machineTypes.allowed.push_back("type-a"_ctv);
+    suite.expect(!f.deployment.rentedMachinesMakeRoom(next, shape, 1, {}, "type-b"_ctv) &&
+                 f.deployment.rentedMachinesMakeRoom(next, shape, 1, {}, "type-a"_ctv),
+                 "pricing_a_move_respects_the_other_stores_allowed_types");
+    other.plan.machineTypes.allowed.clear();
+    other.plan.config.nicSpeedGbps = 10;
+    const bool nic = fits();
+    other.plan.config.nicSpeedGbps = 0;
+    other.plan.config.minInternetDownloadMbps = 500;
+    const bool internet = fits();
+    other.plan.config.minInternetDownloadMbps = 0;
+    other.plan.whiteholes.resize(1);
+    const bool whitehole = fits();
+    other.plan.whiteholes.clear();
+    other.plan.wormholes.resize(1);
+    const bool wormhole = fits();
+    other.plan.wormholes.clear();
+    ProdigyDeploymentPlacementPolicy pinned;
+    pinned.eligibleMachineUUIDs.push_back(f.machines[0].uuid);
+    other.applyCommittedPlacementPolicy(pinned);
+    suite.expect(!nic && !internet && !whitehole && !wormhole && !fits(),
+                 "pricing_respects_the_placement_requirements_of_other_stores");
+  }
+
+  {
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.credentialsMissingFor = f.others[0].plan.config.deploymentID();
+    f.stayHigh({memory}, 34);
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests > 0,
+                 "a_copy_without_launch_credentials_cannot_make_room");
+  }
+
+  {
+    Crowd f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    for (uint32_t index = 3; index < 6; ++index) f.machines[index].memoryMB_available = 512 + f.overhead;
+    f.brain.allowRoomMoves = false;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    ApplicationDeployment::RoomMove move = {};
+    const auto verdict = f.deployment.planRoom(next, move);
+    f.stayHigh({memory}, 36);
+    suite.expect(f.ready && verdict == ApplicationDeployment::RoomVerdict::waits &&
+                     f.deployment.nShardGroups == 1 && f.brain.requestedMoves.empty(),
+                 "brain_wide_refusal_is_never_proof_of_saturation");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // A direct relocation refusal must not discard the demand.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = f.machines[3].memoryMB_available = 8192;
+    f.brain.refusedMoves = 100;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.refusedMoves < 100 && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1,
+                 "a_refused_direct_move_reaches_supply");
+  }
+
+  {
+    // Only the move at the larger size is refused. The same member still
+    // makes the room at its present size, and then the store grows in place.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.others[0].plan.moveConstructively = false;
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.refusesGrowingMoves = true;
+    f.high(memory);
+    f.tick();
+    const auto& moves = f.brain.requestedMoves;
+    const bool moved = moves.size() == 1 && moves[0].owner == &f.deployment && moves[0].member->machine == &f.machines[0] &&
+        moves[0].target.memoryMB == 512;
+    suite.expect(f.ready && moved && !f.brain.scaleRequests && !f.reported("stateful.stepWithoutRoom"),
+                 "a_member_refused_at_the_larger_size_still_makes_room");
+    if (moved) f.finishMove();
+    f.high(memory);
+    f.tick();
+    suite.expect(moved && moves.size() == 1 && f.deployment.plan.config.memoryMB == 640, "a_store_grows_after_a_move_at_the_present_size");
+  }
+
+  for (bool fixed : {false, true})
+  {
+    // Another store's move that never ends holds a move that makes room back
+    // for the whole wait, and then no longer. No machine is asked for.
+    struct Provider : DevBrainIaaS {
+      bool supportsAutoProvision() const override { return true; }
+    } provider;
+    DevBrainIaaS fixedFleet;
+    Crowd f(suite, 3);
+    f.brain.iaas = fixed ? &fixedFleet : &provider;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.stuckMove.deploymentID = f.others[2].plan.config.deploymentID();
+    f.stayHigh({memory}, 30); // Evaluations at minutes 0 through 28.
+    const bool waited = f.brain.requestedMoves.empty() && f.reported("stateful.makingRoom") && !f.brain.scaleRequests && !f.brain.progressCount;
+    f.stayHigh({memory}, 2);
+    suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.deployment.nShardGroups == 1 &&
+                     !f.reported("stateful.stepWithoutRoom"),
+                 fixed ? "a_stuck_move_holds_a_fixed_fleet_back_for_one_wait" : "a_stuck_move_holds_a_move_back_for_one_wait_and_buys_nothing");
+    f.stayHigh({memory}, 28);
+    suite.expect(f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.deployment.nShardGroups == 1,
+                 "the_next_move_waits_for_a_young_one");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // An open move alone does not mean that a move would help.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.brain.stuckMove.deploymentID = f.others[0].plan.config.deploymentID();
+    f.stayHigh({memory}, 32);
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1 &&
+                     f.brain.progressContaining("no move of a member can make it now") == 1,
+                 "a_full_fleet_does_not_blame_an_open_move");
+  }
+
+  {
+    // A member that moves at its larger size waits for a stuck move too.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = f.machines[3].memoryMB_available = 8192;
+    f.brain.stuckMove.deploymentID = f.others[0].plan.config.deploymentID();
+    f.stayHigh({memory}, 30);
+    const bool waited = f.brain.requestedMoves.empty() && !f.brain.scaleRequests;
+    f.stayHigh({memory}, 2);
+    suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].owner == &f.deployment &&
+                     f.brain.requestedMoves[0].target.memoryMB == 640 && !f.brain.scaleRequests && !f.brain.progressCount,
+                 "a_direct_move_waits_for_a_stuck_move_only_once");
+  }
+
+  {
+    // A full fleet asks for a machine. Once it is there, its room is used by
+    // moves, and no second one is asked for.
+    Crowd f(suite, 3);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.brain.stuckMove.deploymentID = f.others[2].plan.config.deploymentID();
+    f.stayHigh({memory}, 32);
+    const bool asked = f.brain.scaleRequests == 1 && f.brain.requestedMoves.empty();
+    f.machines[3].memoryMB_available = 8192;
+    for (size_t round = 1; round <= 3; ++round)
+    {
+      f.stayHigh({memory}, 10);
+      if (f.brain.requestedMoves.size() != round) break;
+      f.finishMove();
+    }
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && asked && f.brain.requestedMoves.size() == 3 && f.brain.scaleRequests == 1 && f.deployment.plan.config.memoryMB == 640,
+                 "a_bought_machine_ends_the_demand");
+  }
+
+  {
+    // What moves between the present machines make room for is not ordered.
+    Crowd f(suite);
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.machines[3].memoryMB_available = 8192;
+    f.deployment.requestStatefulShortfall(next);
+    const bool held = f.ready && !f.brain.scaleRequests;
+    f.machines[3].memoryMB_available = 0;
+    f.deployment.requestStatefulShortfall(next);
+    suite.expect(held && f.brain.scaleRequests == 1 && f.brain.requestedScale.memoryMB == next.memoryMB,
+                 "a_machine_is_ordered_only_when_no_move_makes_room");
+    next = f.deployment.plan.config;
+    ++next.nLogicalCores;
+    for (uint32_t index = 0; index < 6; ++index)
+    {
+      f.machines[index].memoryMB_available = index == 0 || index == 3 ? 4096 : 0;
+      f.busyCores(index, index == 0 ? 8 : 4);
+    }
+    f.deployment.requestStatefulShortfall(next);
+    const bool coresHeld = f.brain.scaleRequests == 1;
+    f.busyCores(3, 8);
+    f.deployment.requestStatefulShortfall(next);
+    suite.expect(coresHeld && f.brain.scaleRequests == 2 && f.brain.requestedScale.nLogicalCores == next.nLogicalCores,
+                 "a_machine_for_cores_is_ordered_only_when_no_move_makes_room");
+  }
+
+  {
+    // A new shard group needs machines of its own, whatever a move could do for an overcommitted one.
+    Crowd f(suite);
+    f.machines[0].memoryMB_available = -100;
+    f.machines[3].memoryMB_available = f.deployment.plan.config.totalMemoryMB();
+    ApplicationDeployment::RoomMove move = {};
+    const bool relieves = f.deployment.planRoom(f.deployment.plan.config, move) == ApplicationDeployment::RoomVerdict::moves && move.member;
+    f.deployment.requestStatefulShortfall(f.deployment.plan.config);
+    suite.expect(f.ready && relieves && f.brain.scaleRequests == 1 && f.brain.requestedScale.memoryMB == 512,
+                 "a_new_shard_group_is_ordered_beside_an_overcommitted_machine");
+  }
+
+  {
+    // Two stores want room on two machines. The move of one holds the other one
+    // back for one wait. What it frees then needs no copy of the other one.
+    Crowd f(suite, 3);
+    auto& second = f.others[0];
+    f.deployment.plan.moveConstructively = second.plan.moveConstructively = false;
+    f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    auto next = f.deployment.plan.config, other = second.plan.config;
+    next.memoryMB += 128;
+    other.memoryMB += 128;
+    const auto& moves = f.brain.requestedMoves;
+    const bool first = f.deployment.makeRoomForStep(next, f.tickMs) && moves.size() == 1;
+    bool waits = true;
+    for (uint32_t minute = 0; minute < 30; minute += 2, f.tickMs += 120'000)
+      waits = waits && second.makeRoomForStep(other, f.tickMs) && moves.size() == 1;
+    suite.expect(f.ready && first && waits, "moves_for_two_stores_do_not_run_together");
+    suite.expect(second.makeRoomForStep(other, f.tickMs) && moves.size() == 2 && moves[0].member->machine == &f.machines[0] &&
+                     moves[1].member->machine == &f.machines[1],
+                 "a_slow_move_holds_another_store_back_for_one_wait");
+  }
+
+  {
+    // Two stores change one after the other until the wait is over. The move
+    // that starts then is waited for like any other.
+    Crowd f(suite, 3);
+    f.deployment.plan.moveConstructively = false;
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    ContainerView *early = *f.others[0].containers.begin(), *late = *f.others[1].containers.begin();
+    early->state = ContainerState::crashedRestarting;
+    const auto& moves = f.brain.requestedMoves;
+    auto until = [&](uint32_t minutes) {
+      for (const int64_t end = f.tickMs + minutes * 60'000; f.tickMs < end; f.tickMs += 120'000) f.deployment.makeRoomForStep(next, f.tickMs);
+    };
+    until(16);
+    late->state = ContainerState::crashedRestarting;
+    until(4);
+    early->state = ContainerState::healthy;
+    until(10);
+    const bool waited = moves.empty();
+    until(2);
+    const bool started = moves.size() == 1;
+    until(28);
+    suite.expect(f.ready && waited && started && moves.size() == 1, "a_move_that_starts_after_a_whole_wait_is_waited_for");
+    until(23 * 60);
+    suite.expect(moves.size() == 1, "a_slow_move_for_room_needs_no_second_copy");
+    until(90);
+    suite.expect(moves.size() == 2, "a_move_that_never_ends_is_counted_on_for_a_day");
+  }
+
+  {
+    // The only free machine takes the first copy and is full then. The store
+    // waits for that copy as long as it takes, and orders nothing.
+    Crowd f(suite, 1);
+    auto larger = f.rule(memory, D::memory);
+    larger.increment = 512;
+    f.deployment.plan.verticalScalers.push_back(larger);
+    const int32_t room = 900 + int32_t(f.overhead); // Too little for the larger size.
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = room;
+    f.stayHigh({memory}, 2);
+    const bool started = f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].owner == &f.others[0];
+    f.machines[3].memoryMB_available = 0;
+    f.stayHigh({memory}, 60);
+    suite.expect(f.ready && started && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.reported("stateful.makingRoom") &&
+                     f.brain.progressContaining("no move of a member can make it now") == 0,
+                 "a_slow_move_in_a_full_fleet_buys_nothing");
+    f.machines[3].memoryMB_available = room;
+    if (started) f.finishMove();
+    f.high(memory);
+    f.tick();
+    suite.expect(f.deployment.plan.config.memoryMB == 1024 && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests,
+                 "a_store_grows_in_place_after_its_slow_move");
+  }
+
+  for (const bool crashes : {false, true})
+  {
+    // A move of another store is about to make the room, although it was not
+    // started for it. Nobody counts on it after a day, or once its replacement
+    // crashes again and again.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    ContainerView replacement;
+    replacement.uuid = 0x19609480;
+    replacement.state = ContainerState::scheduled;
+    replacement.nCrashes = 0;
+    f.brain.containers.insert_or_assign(replacement.uuid, &replacement);
+    auto& move = f.brain.stuckMove;
+    move.deploymentID = f.others[0].plan.config.deploymentID();
+    move.operationID = 7;
+    for (const ContainerView *member : f.others[0].containers)
+      if (member->machine == &f.machines[0]) move.relocationSourceUUID = member->uuid;
+    move.relocationMachineUUID = f.machines[4].uuid;
+    move.replacementContainerUUID = replacement.uuid;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    const ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+    f.deployment.requestStatefulShortfall(next);
+    suite.expect(f.ready && !f.brain.scaleRequests && !f.deployment.rentedMachinesMakeRoom(next, shape, 1),
+                 "no_machine_is_ordered_or_priced_for_room_on_its_way");
+    f.stayHigh({memory}, 40);
+    if (crashes)
+    {
+      replacement.state = ContainerState::crashedRestarting;
+      replacement.nCrashes = 1;
+    }
+    f.stayHigh({memory}, crashes ? 20 : 23 * 60);
+    suite.expect(f.brain.requestedMoves.empty() && !f.brain.scaleRequests,
+                 crashes ? "a_replacement_that_crashed_once_is_waited_for" : "a_move_is_waited_for_almost_a_day");
+    if (crashes) replacement.nCrashes = 2;
+    f.stayHigh({memory}, crashes ? 4 : 30);
+    suite.expect(f.brain.requestedMoves.empty() && f.brain.scaleRequests > 0,
+                 crashes ? "a_replacement_that_keeps_crashing_makes_no_room" : "a_move_older_than_a_day_makes_no_room");
+    f.brain.containers.erase(replacement.uuid);
+  }
+
+  {
+    // The member could move at its larger size, but soon its machine has the
+    // room. It stays, and the store grows in place.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = 8192;
+    ContainerView *leaving = nullptr;
+    for (ContainerView *member : f.others[0].containers)
+      if (member->machine == &f.machines[0]) leaving = member;
+    f.machines[4].memoryMB_available = 512 + f.overhead;
+    const bool opened = f.brain.prepareMemberRelocations(&f.others[0], leaving, &f.machines[4], f.others[0].plan.config, {});
+    f.stayHigh({memory}, 60);
+    suite.expect(f.ready && opened && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.deployment.plan.config.memoryMB == 512,
+                 "a_direct_move_waits_for_room_on_its_way");
+    if (opened) f.finishMove();
+    f.high(memory);
+    f.tick();
+    suite.expect(f.brain.requestedMoves.size() == 1 && f.deployment.plan.config.memoryMB == 640, "a_member_stays_where_its_machine_got_room");
+  }
+
+  {
+    // No provider can add a machine. Room on its way is no reason for a new shard group.
+    Crowd f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    for (uint32_t index = 3; index < 6; ++index) f.machines[index].memoryMB_available = 512 + f.overhead;
+    auto& move = f.brain.stuckMove;
+    move.deploymentID = f.others[1].plan.config.deploymentID();
+    move.operationID = 7;
+    for (const ContainerView *member : f.others[1].containers)
+      if (member->machine == &f.machines[0]) move.relocationSourceUUID = member->uuid;
+    f.stayHigh({memory}, 60);
+    suite.expect(f.ready && f.deployment.nShardGroups == 1 && f.brain.requestedMoves.empty(), "a_new_group_waits_for_room_on_its_way");
+    // A part of that step fits now and needs no such room.
+    f.machines[0].memoryMB_available = 64;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.deployment.plan.config.memoryMB == 512 + 64 && f.deployment.nShardGroups == 1 && f.brain.requestedMoves.empty(),
+                 "a_smaller_step_that_fits_does_not_wait_for_room_on_its_way");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // Room is on its way on one of two full machines. No move makes any on the
+    // other one, because the free machines would be full again. So the store
+    // takes its own move there, and orders nothing.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 640 + f.overhead;
+    auto& move = f.brain.stuckMove;
+    move.deploymentID = f.others[0].plan.config.deploymentID();
+    move.operationID = 7;
+    for (const ContainerView *member : f.others[0].containers)
+      if (member->machine == &f.machines[0]) move.relocationSourceUUID = member->uuid;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.stayHigh({memory}, 40);
+    const auto& moves = f.brain.requestedMoves;
+    suite.expect(f.ready && moves.size() == 1 && moves[0].owner == &f.deployment && moves[0].target.memoryMB == next.memoryMB && !f.brain.scaleRequests,
+                 "room_on_its_way_on_one_machine_does_not_stop_a_direct_move");
+  }
+
+  for (const auto& [stuckMove, slowCopies] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}})
+  {
+    Crowd f(suite, 3);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    if (stuckMove) f.brain.stuckMove.deploymentID = f.others[2].plan.config.deploymentID();
+    else (*f.others[2].containers.begin())->state = ContainerState::crashedRestarting;
+    f.stayHigh({memory}, 30);
+    const bool waited = f.brain.requestedMoves.empty();
+    for (size_t round = 1; round <= 3; ++round)
+    {
+      f.stayHigh({memory}, 4);
+      if (f.brain.requestedMoves.size() != round) break;
+      // The neighbour stays unsettled through two day-long copies. Once
+      // each copy finishes, the next one must start without a fresh wait.
+      if (slowCopies && round < 3) f.tickMs += 24 * 60 * 60 * 1000;
+      f.finishMove();
+    }
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 3 && f.brain.scaleRequests == 0 &&
+                     f.deployment.plan.config.memoryMB == 640,
+                 stuckMove ? (slowCopies ? "three_moves_share_one_wait_across_two_days_of_a_stuck_move" :
+                                           "three_moves_wait_only_once_for_a_stuck_move") :
+                 slowCopies ? "three_moves_share_one_wait_across_two_days_of_unsettled_placement" :
+                              "three_moves_wait_only_once_for_a_store_that_never_settles");
+  }
+
+  {
+    // Only the neighbour may move. Its destination order belongs to its
+    // own plan, even when another store asked for room.
+    Crowd f(suite, 1);
+    f.deployment.plan.moveConstructively = false;
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    auto picks = [&](Machine& expected) {
+      ApplicationDeployment::RoomMove move = {};
+      return f.deployment.planRoom(next, move) == ApplicationDeployment::RoomVerdict::moves &&
+          move.owner == &f.others[0] && move.destination == &expected;
+    };
+    suite.expect(f.ready && picks(f.machines[3]), "room_move_preserves_single_type_order");
+    f.machines[4].slug = "type-b"_ctv;
+    MachineConfig type = {};
+    type.slug = f.machines[4].slug;
+    f.brain.brainConfig.configBySlug.insert_or_assign(type.slug, type);
+    f.deployment.plan.machineTypes.preferred.push_back(f.machines[3].slug);
+    f.others[0].plan.machineTypes.preferred.push_back(type.slug);
+    suite.expect(picks(f.machines[4]), "room_move_uses_the_displaced_stores_preferred_type");
+    f.machines[4].memoryMB_available = 0;
+    suite.expect(picks(f.machines[3]), "room_move_falls_back_when_the_preferred_type_is_full");
+  }
+
+  {
+    // Aborting a seed leaves the same healthy source in its original place.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory, 3600));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    f.deployment.plan.moveConstructively = false;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.brain.failSeeds = true;
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+      f.deployment.makeRoomForStep(next, f.tickMs);
+      f.brain.openMove = {};
+      f.tickMs += 3'600'000;
+    }
+    const bool exhausted = !f.deployment.makeRoomForStep(next, f.tickMs);
+    const auto& moves = f.brain.requestedMoves;
+    suite.expect(f.ready && exhausted && moves.size() == 2 && moves[0].destination != moves[1].destination &&
+                     moves[0].member == moves[1].member && moves[0].member->machine == &f.machines[0] &&
+                     moves[0].member->state == ContainerState::healthy,
+                 "two_failed_seeds_exclude_both_destinations_even_at_hourly_evaluations");
+  }
+
+  {
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory, 3600));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.refusedMoves = 100;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.refusedMoves < 100 && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1,
+                 "refusing_every_candidate_reaches_a_purchase_in_the_same_evaluation");
+  }
+
+  {
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.deployment.plan.verticalScalers.push_back(f.rule(storage, D::storage));
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      f.machines[index].memoryMB_available = 4096;
+      f.machines[index].storageMB_available = 0;
+    }
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    const auto before = f.deployment.plan.config;
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 2, before.totalMemoryMB(), before.totalStorageMB(), f.tickMs);
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    suite.expect(f.ready && before.memoryMB == 640 && f.brain.scaleRequests == 1 &&
+                     f.brain.requestedScale.storageMB > before.storageMB,
+                 "repeated_memory_grants_do_not_starve_a_storage_request");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto next = f.deployment.plan.config;
+    ++next.nLogicalCores;
+    const ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+    const bool unnecessary = f.deployment.rentedMachinesMakeRoom(next, shape, 1);
+    f.machines[0].memoryMB_available = -4096;
+    ApplicationDeployment::RoomMove move = {};
+    const auto verdict = f.deployment.planRoom(next, move, &shape, 1);
+    suite.expect(f.ready && !unnecessary && verdict == ApplicationDeployment::RoomVerdict::moves &&
+                     move.member && move.member->machine == &f.machines[0],
+                 "a_core_step_on_an_overcommitted_machine_requires_a_real_move");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto shortRule = f.rule(memory, D::cpu, 120);
+    auto longRule = f.rule(cpu, D::cpu, 600);
+    shortRule.increment = longRule.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(shortRule);
+    f.deployment.plan.verticalScalers.push_back(longRule);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    for (uint32_t reading = 0; reading < 22; ++reading)
+    {
+      f.low(memory);
+      f.high(cpu);
+      f.tick();
+    }
+    suite.expect(f.ready && f.brain.scaleRequests == 1, "a_low_cpu_rule_does_not_cancel_a_cooling_high_rule");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto cores = f.rule(cpu, D::cpu);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    f.stayHigh({cpu}, 30);
+    for (uint32_t index = 0; index < 3; ++index) f.busyCores(index, 7);
+    f.high(cpu);
+    f.tick();
+    const auto grant = f.deployment.plan.config;
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 3, grant.totalMemoryMB(), grant.totalStorageMB(), f.tickMs);
+    for (uint32_t index = 0; index < 3; ++index) f.busyCores(index, 8);
+    f.stayHigh({cpu}, 6);
+    suite.expect(f.ready && grant.nLogicalCores == 3 && !f.brain.scaleRequests && f.reported("stateful.stepWithoutRoom"),
+                 "an_in_place_core_grant_ends_the_previous_shortage");
+  }
+
+  {
+    Crowd f(suite, 1);
+    auto cores = f.rule(cpu, D::cpu);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    auto *member = *f.others[0].containers.begin();
+    for (uint32_t cycle = 0; cycle < 2; ++cycle)
+    {
+      f.stayHigh({cpu}, 4);
+      member->state = ContainerState::crashedRestarting;
+      f.stayHigh({cpu}, 12);
+      member->state = ContainerState::healthy;
+    }
+    f.stayHigh({cpu}, 4);
+    suite.expect(f.ready && f.brain.scaleRequests == 1, "cores_stay_short_through_repeated_waits_for_a_neighbour");
+  }
+
+  {
+    // Put the second requester on the destination, with the third store's
+    // copy on the source. Only that copy can free either machine.
+    Crowd f(suite);
+    auto& second = f.others[0];
+    auto& donor = f.others[1];
+    f.deployment.plan.moveConstructively = second.plan.moveConstructively = false;
+    for (auto *member : second.containers)
+      if (member->machine == &f.machines[0])
+        f.brain.requestedMoves.push_back({&second, member, &f.machines[3], second.plan.config});
+    suite.expect(f.brain.requestedMoves.size() == 1, "second_requester_has_a_copy_to_place_on_the_destination");
+    if (!f.brain.requestedMoves.empty()) f.finishMove();
+    f.brain.requestedMoves.clear();
+    f.machines[0].memoryMB_available = 0;
+    for (uint32_t index = 1; index <= 3; ++index) f.machines[index].memoryMB_available = 4096;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.deployment.makeRoomForStep(next, f.tickMs);
+    const bool moved = f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].owner == &donor;
+    if (moved) f.finishMove();
+    f.machines[3].memoryMB_available = 0;
+    f.machines[0].memoryMB_available = 4096;
+    next = second.plan.config;
+    next.memoryMB += 128;
+    ApplicationDeployment::RoomMove move = {};
+    second.roomJudgedAtMs = f.tickMs + 90 * 60'000;
+    const bool held = second.planRoom(next, move) == ApplicationDeployment::RoomVerdict::none;
+    second.roomJudgedAtMs += 3'600'000;
+    suite.expect(f.ready && moved && held && second.planRoom(next, move) == ApplicationDeployment::RoomVerdict::moves &&
+                     move.member == f.brain.requestedMoves[0].member && move.destination == &f.machines[0],
+                 "a_second_memory_step_cannot_send_a_recently_placed_copy_straight_back");
+  }
+
+  {
+    // Three equally full machines and one empty one. Each full machine loses
+    // one copy of another store, then the step fits in place everywhere.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    uint32_t open = 0;
+    for (uint32_t round = 0; round < 12 && f.deployment.plan.config.memoryMB == 512; ++round)
+    {
+      const size_t before = f.brain.requestedMoves.size();
+      f.high(memory);
+      f.tick();
+      if (f.brain.requestedMoves.size() == before) continue;
+      ++open;
+      // Nothing else starts while a copy still seeds.
+      f.high(memory);
+      f.tick();
+      suite.expect(f.brain.requestedMoves.size() == before + 1 && f.deployment.plan.config.memoryMB == 512 && f.brain.scaleRequests == 0,
+                   "one_copy_at_a_time_moves_to_make_room");
+      f.finishMove();
+    }
+    bytell_hash_set<ApplicationDeployment *> stores;
+    bool toEmpty = true, sameSize = true;
+    for (const auto& move : f.brain.requestedMoves)
+    {
+      stores.insert(move.owner);
+      toEmpty = toEmpty && move.destination == &f.machines[3];
+      // Its own last blocked copy moves at the larger size.
+      sameSize = sameSize && move.target.memoryMB == (move.owner == &f.deployment ? 640 : 512);
+    }
+    suite.expect(f.ready && open == 3 && stores.size() == 3 && toEmpty && sameSize && f.deployment.plan.config.memoryMB == 640 &&
+                     f.deployment.nShardGroups == 1 && f.brain.scaleRequests == 0,
+                 "one_empty_machine_lets_a_store_on_three_full_ones_grow");
+    suite.expect(f.brain.progressContaining("so that this store can grow") == 2, "every_move_for_room_is_reported");
+  }
+
+  {
+    // Without an empty machine no copy moves for nothing: one more machine is
+    // asked for, not one for each blocked member.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1 && f.brain.minimumMachines == 1 &&
+                     f.brain.requestedScale.memoryMB == 640 && f.reported("stateful.stepWithoutRoom"),
+                 "a_full_fleet_asks_for_one_machine");
+    ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+    auto next = f.deployment.plan.config;
+    next.memoryMB = 640;
+    const bool one = f.deployment.rentedMachinesMakeRoom(next, shape, 1);
+    shape.memoryMB = 512 + f.overhead;
+    const bool tiny = f.deployment.rentedMachinesMakeRoom(next, shape, 1);
+    suite.expect(one && !tiny && !f.deployment.rentedMachinesMakeRoom(f.deployment.plan.config, shape, 1) &&
+                     !f.deployment.statefulScaleCapacityFits(next, 1, 1) && f.deployment.statefulScaleCapacityFits(next, 3, 1),
+                 "one_rented_machine_is_priced_with_the_moves_it_allows");
+  }
+
+  {
+    // Two stores only: the empty machine can take one copy of each, and the
+    // third full machine stays full. No copy moves in vain.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1, "no_copy_moves_unless_the_step_then_fits");
+  }
+
+  {
+    // A store that may not move stays, and so does everything beside it.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.others[0].plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+    f.others[1].plan.moveConstructively = false;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1, "a_store_that_may_not_move_makes_no_room");
+  }
+
+  {
+    // Another store is changing: wait, and ask for no machine. If it never
+    // settles, ask after a while.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    (*f.others[0].containers.begin())->state = ContainerState::crashedRestarting;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 0 && f.reported("stateful.makingRoom"),
+                 "room_waits_until_the_other_stores_are_settled");
+    f.stayHigh({memory}, 28);
+    const bool waits = f.brain.scaleRequests == 0;
+    f.stayHigh({memory}, 6);
+    suite.expect(waits && f.brain.requestedMoves.empty() && f.brain.scaleRequests > 0, "an_unsettled_store_does_not_hold_growth_forever");
+  }
+
+  {
+    // The changing store is not needed for the room: after the wait the copy
+    // of another store moves, and no machine is asked for. A later change
+    // gets the whole wait again.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.machines[2].memoryMB_available = 4096;
+    ContainerView *changing = *f.others[0].containers.begin();
+    changing->state = ContainerState::crashedRestarting;
+    f.stayHigh({memory}, 28);
+    const bool waits = f.brain.requestedMoves.empty();
+    f.stayHigh({memory}, 6);
+    suite.expect(f.ready && waits && f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].owner != &f.others[0] &&
+                     f.brain.scaleRequests == 0,
+                 "room_is_made_without_a_store_that_never_settles");
+    if (f.brain.requestedMoves.empty()) return;
+    f.finishMove();
+    changing->state = ContainerState::healthy;
+    f.high(memory);
+    f.tick();
+    f.finishMove();
+    f.high(memory);
+    f.tick();
+    const bool grew = f.deployment.plan.config.memoryMB == 640;
+    const size_t moves = f.brain.requestedMoves.size();
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 2, 640 + f.overhead, f.deployment.plan.config.totalStorageMB(), f.tickMs);
+    f.tickMs += 3'600'000;
+    changing->state = ContainerState::crashedRestarting;
+    for (Machine& machine : f.machines) machine.memoryMB_available = 0;
+    f.high(memory);
+    f.tick();
+    suite.expect(grew && f.brain.requestedMoves.size() == moves && f.brain.scaleRequests == 0, "a_later_change_gets_the_whole_wait");
+  }
+
+  {
+    // A grant separates two incidents even within the ordinary scaler pause.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    ContainerView *changing = *f.others[0].containers.begin();
+    changing->state = ContainerState::crashedRestarting;
+    f.stayHigh({memory}, 24);
+    changing->state = ContainerState::healthy;
+    for (Machine& machine : f.machines) machine.memoryMB_available = 4096;
+    f.high(memory);
+    f.tick();
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 2, 640 + f.overhead, f.deployment.plan.config.totalStorageMB(), f.tickMs);
+    for (Machine& machine : f.machines) machine.memoryMB_available = 0;
+    changing->state = ContainerState::crashedRestarting;
+    f.stayHigh({memory}, 12);
+    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 640 && f.brain.scaleRequests == 0,
+                 "a_new_change_after_a_grant_has_its_own_wait");
+    f.stayHigh({memory}, 22);
+    suite.expect(f.brain.scaleRequests > 0, "the_new_wait_is_also_bounded");
+  }
+
+  for (const int openAtMinute : {-1, 0, 28})
+  {
+    // No provider can add a machine. A store that never settles delays the
+    // shard group, which is the only growth left. A copy on its way
+    // cannot restart the wait.
+    Crowd f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    for (uint32_t index = 3; index < 6; ++index) f.machines[index].memoryMB_available = 512 + f.overhead;
+    (*f.others[0].containers.begin())->state = ContainerState::crashedRestarting;
+    if (openAtMinute == 0) f.brain.openMove.deploymentID = f.others[1].plan.config.deploymentID();
+    f.stayHigh({memory}, 28);
+    const bool waits = f.deployment.nShardGroups == 1;
+    if (openAtMinute == 28) f.brain.openMove.deploymentID = f.others[1].plan.config.deploymentID();
+    f.stayHigh({memory}, 6);
+    f.brain.openMove = {};
+    const bool grew = f.deployment.nShardGroups == 2;
+    suite.expect(f.ready && waits && grew && f.brain.requestedMoves.empty(),
+                 openAtMinute == 0 ? "an_open_move_cannot_stop_a_new_group_forever" :
+                 openAtMinute == 28 ? "an_open_move_does_not_restart_the_wait_for_a_group" :
+                                      "a_store_that_never_settles_does_not_stop_a_new_group");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // The serving authority refuses the first choice. The same evaluation
+    // plans without that copy.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.refusedMoves = 1;
+    f.high(memory);
+    f.tick();
+    const bool refused = f.brain.requestedMoves.size() == 1 && f.brain.refusedMoves == 0 && f.reported("stateful.makingRoom");
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && refused && f.brain.requestedMoves.size() == 1 && f.brain.scaleRequests == 0, "another_copy_moves_when_one_is_refused");
+  }
+
+  {
+    // No copy may move although every store looks settled: ask for a machine.
+    Crowd f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[3].memoryMB_available = 8192;
+    f.brain.membersMayRelocate = false;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1, "copies_that_may_not_move_now_are_not_planned");
+  }
+
+  {
+    // Two free machines in one rack take one copy of a group between them.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    Rack *own = f.machines[4].rack;
+    // The store's own copies cannot leave, so that only the other store's can.
+    for (ContainerView *member : f.existing)
+      f.deployment.roomMovesRefused.push_back({member->uuid, 0, f.tickMs});
+    f.machines[4].rack = f.machines[3].rack;
+    f.high(memory);
+    f.tick();
+    const bool stayed = f.brain.requestedMoves.empty() && f.reported("stateful.stepWithoutRoom");
+    f.machines[4].rack = own;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && stayed && f.brain.requestedMoves.size() == 1, "planned_moves_respect_racks");
+  }
+
+  {
+    // Memory has no room on one machine and storage none on another. Together
+    // they need two moves of one group to one machine; one of them fits.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.deployment.plan.verticalScalers.push_back(f.rule(storage, D::storage));
+    for (uint32_t index = 0; index < 3; ++index) f.machines[index].memoryMB_available = index == 0 ? 0 : 4096;
+    f.machines[1].storageMB_available = 0;
+    f.machines[3].memoryMB_available = f.deployment.plan.config.totalMemoryMB();
+    f.machines[4].state = f.machines[5].state = MachineState::missing;
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    suite.expect(f.ready && f.brain.requestedMoves.size() == 1 && f.brain.scaleRequests == 0, "memory_or_storage_alone_makes_room");
+  }
+
+  for (const bool shared : {false, true})
+  {
+    // Cores have no room, memory has: memory grows. Then a copy moves off the
+    // machine without cores, and the cores grow in place.
+    Crowd f(suite, 1);
+    for (ApplicationDeployment *store : {&f.deployment, &f.others[0]})
+    {
+      store->plan.config.cpuMode = shared ? ApplicationCPUMode::shared : ApplicationCPUMode::isolated;
+      store->plan.config.sharedCPUMillis = shared ? store->plan.config.nLogicalCores * 1000 : 0;
+    }
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    auto cores = f.rule(cpu, D::cpu);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 4; ++index)
+    {
+      f.machines[index].memoryMB_available = 4096;
+      if (shared && index == 0) f.machines[0].sharedCPUMillisCommitted = 4 * 1000;
+      f.busyCores(index, index == 0 && !shared ? 8 : 4);
+    }
+    f.machines[4].state = f.machines[5].state = MachineState::missing;
+    f.high(memory);
+    f.high(cpu);
+    f.tick();
+    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 640 && f.deployment.plan.config.nLogicalCores == 2 &&
+                     f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].member->machine == &f.machines[0] &&
+                     f.brain.requestedMoves[0].destination == &f.machines[3],
+                 shared ? "a_shared_cpu_step_without_room_does_not_block_memory" : "a_cpu_step_without_room_does_not_block_memory");
+    if (f.brain.requestedMoves.empty()) continue;
+    f.finishMove();
+    for (ContainerView *member : f.existing)
+      f.deployment.observeVerticalResize(member, 2, 640 + f.overhead, f.deployment.plan.config.totalStorageMB(), f.tickMs);
+    f.high(cpu);
+    f.tick();
+    suite.expect(f.deployment.plan.config.nLogicalCores == 3 && f.brain.requestedMoves.size() == 1 && f.brain.scaleRequests == 0,
+                 "cores_grow_once_a_copy_has_left");
+  }
+
+  {
+    // Cores have no room anywhere: a short peak asks for nothing, a lasting
+    // one asks for a machine with the larger core count.
+    Crowd f(suite, 1);
+    auto cores = f.rule(cpu, D::cpu);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    f.high(cpu);
+    f.tick();
+    f.stayHigh({cpu}, 28);
+    const uint32_t early = f.brain.scaleRequests;
+    f.stayHigh({cpu}, 6);
+    suite.expect(f.ready && early == 0 && f.brain.scaleRequests == 1 && f.brain.requestedScale.nLogicalCores == 3 &&
+                     f.brain.requestedScale.memoryMB == 512 && f.brain.progressContaining("asks for more cores") == 1,
+                 "a_lasting_shortage_of_cores_asks_for_a_machine");
+    f.stayHigh({cpu}, 22);
+    const bool once = f.brain.scaleRequests == 1;
+    f.stayHigh({cpu}, 12);
+    suite.expect(once && f.brain.scaleRequests == 2, "each_machine_for_cores_needs_its_own_lasting_shortage");
+    // One reading below the threshold starts it over.
+    f.stayHigh({cpu}, 20);
+    f.low(cpu);
+    f.tick();
+    f.stayHigh({cpu}, 20);
+    suite.expect(f.brain.scaleRequests == 2, "a_new_shortage_of_cores_waits_again");
+  }
+
+  {
+    // The rule is read at every third tick only. The ticks between, and a
+    // memory step that fits, do not end the shortage of cores.
+    Crowd f(suite, 1);
+    auto cores = f.rule(cpu, D::cpu, 360);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 6; ++index) f.busyCores(index, 8);
+    f.stayHigh({cpu}, 45);
+    suite.expect(f.ready && f.brain.scaleRequests == 1 && f.brain.progressContaining("asks for more cores") == 1,
+                 "ticks_between_readings_do_not_end_a_shortage_of_cores");
+  }
+
+  {
+    // A demand for cores that a full budget held is over once they are there.
+    Crowd f(suite, 1);
+    auto more = f.deployment.plan.config;
+    more.nLogicalCores += 1;
+    String schema = {};
+    schema.assign("A"_ctv);
+    using Purpose = ApplicationDeployment::MachineCapacityDemand::Purpose;
+    const auto held = [&] { return f.deployment.machineCapacityDemand(ApplicationLifetime::base, Purpose::resize) != nullptr; };
+    f.deployment.setMachineCapacityDemand(ApplicationLifetime::base, 0, schema, 1, 0, more, Purpose::resize);
+    const auto before = f.deployment.plan.config;
+    ProdigyDeploymentTargetTestAccess::awaitVerticalResizeObservation(f.deployment, before, f.tickMs);
+    const bool stays = held();
+    f.deployment.plan.config.nLogicalCores += 1;
+    ProdigyDeploymentTargetTestAccess::awaitVerticalResizeObservation(f.deployment, before, f.tickMs);
+    suite.expect(f.ready && stays && !held(), "a_demand_for_cores_ends_with_the_cores");
+  }
+
+  {
+    // Load that swings between stores does not send the same copy back.
+    Crowd f(suite, 1);
+    auto cores = f.rule(cpu, D::cpu);
+    cores.increment = 1;
+    f.deployment.plan.verticalScalers.push_back(cores);
+    for (uint32_t index = 0; index < 6; ++index)
+    {
+      f.machines[index].memoryMB_available = index == 0 || index == 3 ? 4096 : 0;
+      f.busyCores(index, index == 0 ? 8 : 4);
+    }
+    f.high(cpu);
+    f.tick();
+    const bool movedOnce = f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].destination == &f.machines[3];
+    suite.expect(f.ready && movedOnce, "a_core_step_moves_one_copy");
+    if (movedOnce)
+    {
+      f.finishMove();
+      ApplicationDeployment& owner = *f.brain.requestedMoves[0].owner;
+      f.busyCores(3, 8);
+      f.busyCores(0, 2);
+      auto next = owner.plan.config;
+      next.nLogicalCores += 1;
+      ApplicationDeployment::RoomMove move = {};
+      const bool held = !owner.makeRoomForStep(next, f.tickMs) && f.brain.requestedMoves.size() == 1;
+      // The price of a machine keeps to the same day, or it would buy one that no copy moves to.
+      const ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+      const bool priced = owner.rentedMachinesMakeRoom(next, shape, 1);
+      owner.roomJudgedAtMs = f.tickMs + 25 * 60 * 60 * 1000;
+      const bool possible = owner.planRoom(next, move) == ApplicationDeployment::RoomVerdict::moves &&
+          move.member == f.brain.requestedMoves[0].member;
+      const bool later = owner.makeRoomForStep(next, f.tickMs + 25 * 60 * 60 * 1000) && f.brain.requestedMoves.size() == 2;
+      suite.expect(possible && held && !priced && later, "a_copy_moved_for_cores_stays_for_a_day");
+    }
+  }
 }
 
 static String pendingShardQuote(uint64_t deploymentID)
@@ -6610,6 +7874,20 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
                    std::strstr(crowded.c_str(), "schema=B needed=2 available=1 purpose=resize") &&
                    !std::strstr(crowded.c_str(), "perMember") && brain.progressCount == 8,
                "combined_crowded_hold_preserves_original_shortfalls_without_partial_detail");
+  deployment.inPlaceRolloutHold.clear();
+  // A move quote is live only while a member still needs a destination.
+  Machine leaving = {};
+  leaving.state = MachineState::decommissioning;
+  ContainerView moving = {};
+  moving.machine = &leaving;
+  moving.drainAwaitingCapacity = true;
+  deployment.containers.insert(&moving);
+  suite.expect(deployment.setMachineCapacityDemand(base, 0, schema, 1, 0, config, Purpose::move) &&
+                   stringContains(deployment.generateReport().rolloutHold, "needed=1 available=0 purpose=move") &&
+                   deployment.clearMachineCapacityDemand(base, 0, Purpose::move) &&
+                   deployment.generateReport().rolloutHold.equal(full),
+               "member_move_budget_is_independent_of_shard_and_resize");
+  deployment.containers.erase(&moving);
   brain.deployments.erase(config.deploymentID());
   thisBrain = savedBrain;
 }
@@ -7230,7 +8508,7 @@ static void testDedicatedPlacementNeverOvercommitsSharedPool(TestSuite& suite)
     config.sharedCPUMillis = n;
     return config;
   };
-  auto fit = [&](ApplicationDeployment& deployment, uint32_t nCores, const MachineResourcesDelta& deltas = ApplicationDeployment::noResourceDelta) {
+  auto fit = [&](ApplicationDeployment& deployment, uint32_t nCores, const MachineResourcesDelta& deltas = ApplicationDeployment::unprojected()) {
     if (applicationUsesSharedCPUs(deployment.plan.config) == false) deployment.plan.config.nLogicalCores = nCores;
     return ApplicationDeployment::nFitOnMachine(&deployment, &machine, 1, deltas, nullptr, false, false);
   };
@@ -10586,6 +11864,7 @@ static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
         fixture.brain.containers.size() == viewsBefore && member->uuid == uuid && member->fragment == fragment;
     if (outcome == ContainerInPlaceUpdateResult::refused)
     {
+      suite.expect(member->runtimeRecordDeferredByUpdate, "routine_inplace_refusal_owes_a_final_runtime_record");
       suite.expect(halted && std::strstr(fixture.brain.lastFailureMessage.c_str(), "refused") != nullptr &&
                        fixture.source->containers.contains(member) && member->deploymentID == sourceID &&
                        member->state == ContainerState::healthy && member->runtimeReady &&
@@ -10678,6 +11957,106 @@ static void testRoutineStatefulInPlaceRollbackKeepsTheGrownVolumeCharged(TestSui
     suite.expect(exact && source->reservedConfigForContainer(member).storageMB == next.storageMB,
                  "routine_inplace_grown_volume_step_charges_every_machine_the_same");
     fixture.source = nullptr;
+  }
+}
+
+static void testRefusedResizeAndRolledBackGrowth(TestSuite& suite)
+{
+  enum class Order { refusalFirst, reportAfterRollback, growthFirst };
+  for (Order order : {Order::refusalFirst, Order::reportAfterRollback, Order::growthFirst})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "resize_rollback_fixture_ready");
+    if (!fixture.ready) return;
+    ApplicationDeployment *source = fixture.source, *successor = fixture.successor;
+    ApplicationConfig base = source->plan.config;
+    base.storageMB = 512;
+    bytell_hash_map<Machine *, uint32_t> perMachine;
+    for (ContainerView *member : fixture.members)
+    {
+      perMachine[member->machine] = 1;
+      prodigyCreditMachineScalarResources(member->machine, source->plan.config, 1);
+      prodigyDebitMachineScalarResources(member->machine, base, 1);
+      member->runtime_storageMB = base.totalStorageMB();
+    }
+    source->plan.config = base;
+
+    // One isolated member per machine. Check its volume independently of
+    // the accounting: losing it from both records would balance the books.
+    auto check = [&](ContainerView *member, uint32_t expectedMB, const char *name) {
+      const Machine& machine = *member->machine;
+      const auto held = source->reservedConfigForContainer(member);
+      const int32_t freeCores = int32_t(machine.totalLogicalCores) - int32_t(held.nLogicalCores);
+      const auto ratio = prodigySharedCPUOvercommitPermille(fixture.brain.brainConfig.sharedCPUOvercommitPermille);
+      suite.expect(held.storageMB == expectedMB && machine.nLogicalCores_available == freeCores &&
+                       machine.sharedCPUMillis_available == freeCores * ratio &&
+                       machine.memoryMB_available == int32_t(machine.totalMemoryMB) - int32_t(held.totalMemoryMB()) &&
+                       machine.storageMB_available == int32_t(machine.totalStorageMB) - int32_t(held.totalStorageMB()),
+                   name);
+    };
+    const bool growthFirst = order == Order::growthFirst;
+    const uint32_t grownMB = growthFirst ? 1024 : 768;
+    if (!growthFirst)
+    {
+      ApplicationConfig step = base;
+      step.storageMB = grownMB;
+      ProdigyDeploymentTargetTestAccess::stepInPlace(*source, step, perMachine);
+      // Any of the three members can be chosen first for the update.
+      for (ContainerView *member : fixture.members)
+      {
+        check(member, grownMB, "resize_charges_the_planned_growth");
+        ProdigyDeploymentTargetTestAccess::expectResize(*source, member->uuid);
+        source->refuseVerticalResize(member, base.nLogicalCores, base.memoryMB, base.storageMB, true,
+                                     Time::now<TimeResolution::ms>());
+        check(member, base.storageMB, "resize_refusal_returns_the_growth");
+      }
+    }
+
+    successor->plan.config.storageMB = grownMB;
+    successor->deploy();
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    suite.expect(member != nullptr, "resize_rollback_adopts_a_member");
+    if (!member) return;
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::rolledBack, "rollback"_ctv);
+    suite.expect(source->containers.contains(member), "resize_rollback_returns_the_member");
+    check(member, grownMB, "resize_rollback_charges_the_grown_volume");
+    source->containerIsHealthy(member);
+    source->containerIsRuntimeReady(member);
+
+    if (order == Order::reportAfterRollback)
+    {
+      source->recordHeldStorage(member, grownMB);
+      check(member, grownMB, "resize_report_at_plan_keeps_the_growth");
+    }
+    if (growthFirst)
+    {
+      ApplicationConfig step = base;
+      step.memoryMB += 128;
+      ProdigyDeploymentTargetTestAccess::stepInPlace(*source, step, perMachine);
+      check(member, grownMB, "resize_memory_step_keeps_the_growth");
+      ProdigyDeploymentTargetTestAccess::expectResize(*source, member->uuid);
+      source->refuseVerticalResize(member, base.nLogicalCores, base.memoryMB, grownMB, true,
+                                   Time::now<TimeResolution::ms>());
+      check(member, grownMB, "resize_memory_refusal_keeps_the_growth");
+    }
+
+    const uint32_t kept = member->keptStorageMB;
+    const auto restored = source->restoreRefusedResizeReservations();
+    suite.expect(!restored.empty(), "resize_rollback_restores_a_refusal");
+    check(member, grownMB, growthFirst ? "resize_pricing_preserves_the_larger_volume" :
+                                       "resize_pricing_counts_the_growth_once");
+    source->releaseRestoredResizeReservations(restored);
+    suite.expect(member->keptStorageMB == kept, "resize_abandoned_step_restores_the_volume_record");
+    check(member, grownMB, "resize_abandoned_step_preserves_the_charge");
+
+    source->restoreRefusedResizeReservations();
+    ApplicationConfig next = source->plan.config;
+    next.memoryMB += 128;
+    ProdigyDeploymentTargetTestAccess::stepInPlace(*source, next, perMachine);
+    for (ContainerView *other : fixture.members)
+      check(other, other == member ? grownMB : next.storageMB, "resize_next_step_charges_each_volume_once");
   }
 }
 
@@ -16336,7 +17715,9 @@ public:
   }
 
   // A recovered, healthy instance as Neuron inventory reports it.
-  ContainerView *seedHealthy(Machine *machine, ApplicationLifetime lifetime)
+  ContainerView *seedHealthy(Machine *machine, ApplicationLifetime lifetime) { return seedHealthy(deployment, machine, lifetime); }
+
+  ContainerView *seedHealthy(ApplicationDeployment& deployment, Machine *machine, ApplicationLifetime lifetime)
   {
     ContainerView *container = new ContainerView();
     container->uuid = nextUUID++;
@@ -16411,8 +17792,51 @@ public:
     }
     brain.metrics.record(deployment.plan.config.deploymentID(), reporter,
                          ProdigyMetrics::metricKeyForName(metricName), clockMs, 100.0);
+    for (const auto& [container, count] : people) reportPeople(container, count, clockMs);
     evaluateAt(clockMs);
   }
+
+  // The people that each of these copies reports with every tick.
+  std::map<ContainerView *, double> people;
+
+  void reportPeople(ContainerView *container, double count, int64_t atMs)
+  {
+    brain.metrics.record(container->deploymentID, container->uuid, ProdigyMetrics::runtimeUsersConnectedKey(), atMs, count);
+  }
+
+  void declareUsersPerCopy(uint32_t maximum)
+  {
+    Wormhole wormhole = {};
+    wormhole.userCapacity.minimum = 1;
+    wormhole.userCapacity.maximum = maximum;
+    deployment.plan.wormholes.push_back(wormhole);
+  }
+
+  // The launched copies become healthy, and every router confirms their
+  // wormholes. Until then the scheduler starts nothing more.
+  uint32_t serveScheduled(void)
+  {
+    const uint32_t served = markScheduledHealthy();
+    Vector<ContainerView *> healthy;
+    for (ContainerView *container : deployment.containers)
+      if (container->state == ContainerState::healthy) healthy.push_back(container);
+    for (ContainerView *container : healthy)
+    {
+      container->wormholeRuntimeRevision.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+      container->wormholeRuntimePendingMachines.clear();
+      deployment.containerWormholeRoutesSettled(container);
+    }
+    return served;
+  }
+
+  // What the people timer does.
+  void lookAtPeople(int64_t clockMs)
+  {
+    deployment.statelessAutoscaleClockOverrideMs = clockMs;
+    deployment.scaleOnConnectedPeople(clockMs);
+  }
+
+  uint32_t target(void) { return deployment.nTargetBase + deployment.nTargetSurge; }
 
   // As Brain applies the state upload of a lost replica's returning Neuron.
   void returnLost(ContainerView *lost)
@@ -16460,6 +17884,23 @@ public:
       deployment.containerDestroyed(container);
     }
     return killed.size();
+  }
+
+  // Its Neuron says that a draining copy takes part in client handovers.
+  static void beginClientHandover(ContainerView *container)
+  {
+    container->handsClientsOver = true;
+    ApplicationDeployment::continueBesideClientHandover(container);
+  }
+
+  // Mirrors Brain::completeReplacementTCPRetirement for a copy that ended.
+  void endDrain(ContainerView *container)
+  {
+    brain.deployments[container->deploymentID]->destructContainer(container, false, true);
+    container->replacementTCPDrain = 0;
+    ApplicationDeployment *waiter = brain.deployments[container->destructionWaiterDeploymentID];
+    container->destructionWaiterDeploymentID = 0;
+    waiter->containerDestroyed(container);
   }
 
   ContainerView *draining(void)
@@ -17126,6 +18567,558 @@ static void testStatelessCanariesWaitForNewMachine(TestSuite& suite)
   }
 }
 
+// The pure rule, up to ten million people. Every size holds everyone below the
+// fill level, also after the loss of one copy, and a size that was just reached
+// is left alone in both directions.
+static void testUserCapacityRule(TestSuite& suite)
+{
+  using Capacity = ProdigyUserCapacity;
+  constexpr uint32_t perCopy = 65'536;
+  bool holds = true, settles = true, shrinks = true;
+  for (uint64_t people = 1; people <= 10'000'000; people += 9'973)
+  {
+    const uint64_t copies = Capacity::grownTo(double(people), perCopy, 0);
+    holds = holds && double(people) <= Capacity::fill * perCopy * double(copies) + 1 &&
+        (people <= perCopy || people <= (copies - 1) * perCopy);
+    settles = settles && Capacity::grownTo(double(people), perCopy, copies) == copies &&
+        !Capacity::oneCanGo(double(people), perCopy, copies);
+    // Whatever may go does not come back for the same people.
+    for (uint64_t more = copies; more < copies + 4; ++more)
+      if (Capacity::oneCanGo(double(people), perCopy, more))
+        shrinks = shrinks && Capacity::grownTo(double(people), perCopy, more - 1) == more - 1;
+  }
+  suite.expect(holds, "user_capacity_every_size_holds_everyone_without_one_copy");
+  suite.expect(settles, "user_capacity_a_new_size_is_left_alone");
+  suite.expect(shrinks, "user_capacity_a_removed_copy_is_not_added_back");
+  suite.expect(Capacity::grownTo(10'000'000, perCopy, 2) == 210, "user_capacity_ten_million_people");
+  suite.expect(Capacity::copiesFor(1e30, perCopy) > 1'000'000 && Capacity::grownTo(5, 0, 3) == 3 &&
+                   Capacity::oneCanGo(0, perCopy, 2) && !Capacity::oneCanGo(0, perCopy, 1),
+               "user_capacity_bounds");
+}
+
+static constexpr uint32_t testUsersPerCopy = 65'536;
+static constexpr int64_t testPeopleStepMs = 15'000;
+
+// The connected people set the number of copies at once, as an absolute number.
+static void testConnectedPeopleAddCopies(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'201);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(1'024);
+  h.declareUsersPerCopy(testUsersPerCopy); // another door into the same process: not added up
+  int64_t now = 1'000'000;
+  h.reportPeople(a, testUsersPerCopy / 2, now);
+  h.reportPeople(b, testUsersPerCopy / 2, now);
+  h.lookAtPeople(now);
+  suite.expect(h.ready && h.target() == 2 && h.queuedTopic(NeuronTopic::spinContainer) == 0,
+               "people_that_fit_without_one_copy_add_nothing");
+
+  now += testPeopleStepMs;
+  h.reportPeople(a, testUsersPerCopy / 2, now);
+  h.reportPeople(b, testUsersPerCopy / 2 + 1, now);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 3 && h.deployment.nTargetSurge == 1 && h.queuedTopic(NeuronTopic::spinContainer) == 1 &&
+                   h.brain.statelessAutoscaleRuntimeState.size() == 1 && h.brain.statelessAutoscaleRuntimeState[0].targetSurge == 1,
+               "one_person_more_adds_one_copy_and_records_the_target");
+
+  // Both copies fill while the third starts, one beyond the plan's maximum.
+  // The third counts as room already.
+  now += testPeopleStepMs;
+  h.reportPeople(a, 1.1 * testUsersPerCopy, now);
+  h.reportPeople(b, testUsersPerCopy, now);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 4 && h.deployment.containers.size() == 4, "full_copies_add_one_more_beside_the_starting_one");
+  for (int64_t round = 0; round < 3; ++round) h.lookAtPeople(now += testPeopleStepMs);
+  suite.expect(h.target() == 4 && h.deployment.containers.size() == 4, "starting_copies_count_as_room");
+  // The scheduler launches it once the first one serves.
+  suite.expect(h.serveScheduled() == 1 && h.queuedTopic(NeuronTopic::spinContainer) == 2 && h.serveScheduled() == 1,
+               "people_copies_become_healthy");
+  h.lookAtPeople(now += testPeopleStepMs);
+  suite.expect(h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 2 && h.draining() == nullptr,
+               "a_copy_without_a_report_counts_as_empty");
+}
+
+// Every copy that is needed starts in one evaluation, and no report starts a
+// fleet: one evaluation at most doubles the copies that serve.
+static void testConnectedPeopleGrowthIsBounded(TestSuite& suite)
+{
+  for (const bool absurd : {false, true})
+  {
+    StatelessAutoscaleHarness h(suite, 31'202);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 40);
+    h.deployment.nTargetBase = 2;
+    ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+    ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+    h.addSurgeScalers();
+    h.declareUsersPerCopy(testUsersPerCopy);
+    int64_t now = 1'000'000;
+    h.reportPeople(a, absurd ? 1.8e19 : testUsersPerCopy, now);
+    h.reportPeople(b, absurd ? 0 : testUsersPerCopy, now);
+    h.lookAtPeople(now);
+    suite.expect(h.ready && h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 2,
+                 absurd ? "an_absurd_report_only_doubles" : "full_copies_double_in_one_evaluation");
+    for (uint32_t round = 0; round < 6; ++round)
+    {
+      h.serveScheduled();
+      h.reportPeople(a, absurd ? 1.8e19 : testUsersPerCopy, now += testPeopleStepMs);
+      h.lookAtPeople(now);
+    }
+    // Four copies' worth is the most that one copy is believed to hold.
+    suite.expect(h.target() == (absurd ? 6 : 4), absurd ? "an_absurd_report_ends_at_a_few_copies" : "doubled_copies_are_enough");
+  }
+}
+
+static void testConnectedPeopleStopAtTheMaximum(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'203);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.deployment.plan.horizontalScalers[0].maxValue = 3;
+  h.declareUsersPerCopy(testUsersPerCopy);
+  int64_t now = 1'000'000;
+  auto full = [&] {
+    h.reportPeople(a, 1.1 * testUsersPerCopy, now);
+    h.reportPeople(b, 1.1 * testUsersPerCopy, now);
+    h.lookAtPeople(now);
+    now += testPeopleStepMs;
+  };
+  for (uint32_t round = 0; round < 4; ++round)
+  {
+    full();
+    h.serveScheduled();
+  }
+  suite.expect(h.ready && h.target() == 3 && h.deployment.containers.size() == 3, "people_stop_at_the_plans_maximum");
+  suite.expect(h.brain.progressContaining("growth alert: copies is at 3, the plan's maximum is 3; it grows no further although a scaler still asks for more") == 1,
+               "people_at_the_maximum_are_announced_once");
+
+  // A maximum that was lowered below the size asks for nothing by itself.
+  ProdigyGrowthWatch& watch = ProdigyDeploymentTargetTestAccess::growthWatch(h.deployment);
+  watch.holdAtMaximum(ProdigyGrowthWatch::Target::copies, false);
+  h.deployment.plan.horizontalScalers[0].maxValue = 2;
+  for (ContainerView *copy : {a, b}) h.reportPeople(copy, 1, now);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 3 && watch.held(ProdigyGrowthWatch::Target::copies) == false,
+               "a_lowered_maximum_is_no_wish_for_more");
+}
+
+// Queues are short on copies full of quiet people, so the latency rule alone
+// would remove copies that are needed.
+static void testConnectedPeopleHoldScaleDown(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'204);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetSurge = 3;
+  ContainerView *copies[4] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                              h.seedHealthy(durable, ApplicationLifetime::surge), h.seedHealthy(durable, ApplicationLifetime::surge)};
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  h.feedLowQueueWait();
+  auto spread = [&](std::initializer_list<double> shares) {
+    size_t index = 0;
+    for (double share : shares) h.people[copies[index++]] = share * testUsersPerCopy;
+  };
+
+  spread({0.45, 0.45, 0.45, 0.45}); // 1.8 copies: with 20% more, and one lost, 4
+  h.tick(1'000'000);
+  h.tick();
+  suite.expect(h.ready && h.target() == 4 && h.draining() == nullptr && h.deployment.containers.size() == 4 &&
+                   h.deployment.statelessDownscaleSinceMs == 0,
+               "low_latency_removes_no_copy_that_people_need");
+
+  spread({0.45, 0.45, 0.20, 0.40}); // 1.5 copies fit into 3
+  h.tick();
+  ContainerView *leaving = h.draining();
+  const int64_t heldSince = h.deployment.statelessDownscaleSinceMs;
+  suite.expect(leaving == copies[2] && h.target() == 3 && h.deployment.containers.size() == 3 && heldSince != 0,
+               "the_copy_with_the_fewest_people_leaves");
+
+  // The people of the one that leaves are gone from the count, everyone fits
+  // into two copies, and still the next one waits.
+  h.people.erase(copies[2]);
+  spread({0.2, 0.2});
+  h.people[copies[3]] = 0.3 * testUsersPerCopy;
+  h.tick();
+  suite.expect(h.target() == 3 && h.deployment.containers.size() == 3 && h.deployment.statelessDownscaleSinceMs == heldSince,
+               "a_second_copy_waits_until_the_first_has_left");
+  suite.expect(h.acknowledgeKills() == 1, "the_first_copy_has_left");
+  h.tick();
+  suite.expect(h.draining() == copies[1] && h.target() == 2, "then_the_next_copy_leaves");
+  h.people.erase(copies[1]);
+  h.acknowledgeKills();
+
+  h.tick();
+  suite.expect(h.draining() == copies[3] && h.target() == 1, "people_that_fit_into_one_copy_leave_one");
+}
+
+static void testSurplusHandsOverBeforeFurtherScaleDown(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'212);
+  h.brain.drainsPlannedStops = true;
+  h.deployment.nTargetSurge = 2;
+  Machine *machine = h.addMachine(MachineLifetime::owned, 4);
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (auto lifetime : {ApplicationLifetime::base, ApplicationLifetime::surge, ApplicationLifetime::surge})
+    h.seedHealthy(machine, lifetime)->wormholes.push_back(endpoint);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  h.feedLowQueueWait();
+  h.tick(1'000'000);
+  ContainerView *leaving = h.draining();
+  suite.expect(h.ready && h.target() == 2 && leaving != nullptr && leaving->state == ContainerState::aboutToDestroy &&
+                   leaving->replacementTCPDrain != 0 && h.queuedTopic(NeuronTopic::killContainer) == 0,
+               "autoscale_surplus_enters_drain_before_stop");
+  if (leaving == nullptr || leaving->replacementTCPDrain == 0) return;
+  h.beginClientHandover(leaving);
+  h.tick();
+  suite.expect(h.target() == 2 && h.draining() == leaving && h.deployment.waitingOnContainers.size() == 1,
+               "handover_holds_scale_down_even_before_people_report");
+  // Even a lower target already in place must not begin a second drain.
+  h.deployment.nTargetSurge = 0;
+  h.deployment.reconcileStatelessInstancesToTargets();
+  suite.expect(h.deployment.nDeployedSurge == 1 && h.deployment.waitingOnContainers.size() == 1,
+               "handover_holds_retirement_of_an_existing_surplus");
+  h.endDrain(leaving);
+  h.tick();
+  suite.expect(h.target() == 1 && h.draining() != nullptr, "surplus_can_drain_after_handover");
+  if (ContainerView *last = h.draining(); last != nullptr && last->replacementTCPDrain != 0) h.endDrain(last);
+}
+
+// A copy that is being emptied still holds its people. They count, and the
+// copies they need start while it leaves.
+static void testConnectedPeopleOnALeavingCopy(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'205);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetSurge = 2;
+  ContainerView *copies[4] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                              h.seedHealthy(durable, ApplicationLifetime::surge), h.seedHealthy(durable, ApplicationLifetime::surge)};
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  // As the scheduler leaves a copy behind its own deployment while it drains.
+  copies[3]->state = ContainerState::aboutToDestroy;
+  copies[3]->stateBeforeRetirement = ContainerState::healthy;
+  ProdigyDeploymentTargetTestAccess::giveUpPlace(h.deployment, copies[3]);
+  h.feedLowQueueWait();
+  for (ContainerView *copy : copies) h.people[copy] = 0.1 * testUsersPerCopy;
+  h.tick(1'000'000);
+  suite.expect(h.ready && h.target() == 3 && h.draining() == nullptr && h.deployment.containers.size() == 4,
+               "no_copy_leaves_beside_one_that_drains");
+
+  // At the growth threshold even one extra phone would launch a copy.
+  // The next pair of reports replaces the old counts as phones reconnect.
+  int64_t now = 1'000'000 + testPeopleStepMs;
+  constexpr uint32_t half = testUsersPerCopy / 2;
+  for (ContainerView *copy : copies) h.reportPeople(copy, half, now);
+  h.lookAtPeople(now);
+  now += 10'000;
+  h.reportPeople(copies[0], half + 1000, now);
+  h.reportPeople(copies[3], half - 1000, now);
+  h.lookAtPeople(now);
+  suite.expect(h.deployment.connectedPeople(now).count == 2 * testUsersPerCopy &&
+                   h.target() == 3 && h.queuedTopic(NeuronTopic::spinContainer) == 0,
+               "transferred_people_count_once_after_both_reports");
+
+  now += testPeopleStepMs;
+  for (ContainerView *copy : copies) h.reportPeople(copy, 0.6 * testUsersPerCopy, now);
+  const auto people = h.deployment.connectedPeople(now);
+  suite.expect(people.serving == 3 && people.leaving && people.fresh && std::fabs(people.count - 2.4 * testUsersPerCopy) < 1,
+               "people_of_a_leaving_copy_count_and_its_room_does_not");
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 1, "copies_start_while_one_leaves");
+
+  // The process of a crashed copy is gone, and its people connect elsewhere.
+  copies[2]->state = ContainerState::crashedRestarting;
+  suite.expect(std::fabs(h.deployment.connectedPeople(now).count - 1.8 * testUsersPerCopy) < 1, "people_of_a_crashed_copy_do_not_count");
+  copies[2]->state = ContainerState::healthy;
+}
+
+static void testConnectedPeopleStaleReports(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'206);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetSurge = 2;
+  ContainerView *copies[3] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                              h.seedHealthy(durable, ApplicationLifetime::surge)};
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  h.feedLowQueueWait();
+  for (ContainerView *copy : copies) h.people[copy] = 10;
+  h.people.erase(copies[1]); // it has not reported
+  constexpr int64_t heldSince = 900'000;
+  h.deployment.statelessDownscaleSinceMs = heldSince;
+  h.tick(1'000'000);
+  suite.expect(h.ready && h.target() == 3 && h.draining() == nullptr && h.deployment.statelessDownscaleSinceMs == heldSince,
+               "no_copy_leaves_while_one_has_not_reported");
+
+  // Nor while a report is older than three periods. The reading still holds.
+  const int64_t now = 1'000'000 + h.intervalMs;
+  h.reportPeople(copies[1], 10, now - 35'001);
+  auto lowQueuesAt = [&](int64_t atMs) {
+    h.brain.metrics.record(h.deployment.plan.config.deploymentID(), copies[0]->uuid,
+                           ProdigyMetrics::metricKeyForName("runtime.ingress.queue_wait_us.fine.bucket.2"), atMs, 100.0);
+  };
+  h.reportPeople(copies[0], 10, now);
+  h.reportPeople(copies[2], 10, now);
+  lowQueuesAt(now);
+  h.evaluateAt(now);
+  suite.expect(h.target() == 3 && h.draining() == nullptr && h.deployment.statelessDownscaleSinceMs == heldSince,
+               "no_copy_leaves_while_a_report_is_stale");
+  h.reportPeople(copies[1], 10, now - 35'000 + h.intervalMs);
+  h.reportPeople(copies[0], 10, now + h.intervalMs);
+  h.reportPeople(copies[2], 9, now + h.intervalMs);
+  lowQueuesAt(now + h.intervalMs);
+  h.evaluateAt(now + h.intervalMs);
+  suite.expect(h.target() == 2 && h.draining() == copies[2], "a_copy_leaves_once_every_report_is_recent");
+
+  // The last number of a silent copy still counts towards growth.
+  const int64_t later = now + 10 * h.intervalMs;
+  h.reportPeople(copies[0], testUsersPerCopy, later);
+  h.reportPeople(copies[1], 1, later - 60'000);
+  h.lookAtPeople(later);
+  suite.expect(h.target() == 3, "growth_needs_no_recent_report_of_every_copy");
+}
+
+// Without every one of its conditions the rule changes nothing at all.
+static void testConnectedPeopleNeedEveryCondition(TestSuite& suite)
+{
+  enum class Without { nothing, report, capacity, scalers, stateless, service };
+  auto run = [&](Without without, uint32_t& target, uint32_t& launches, uint32_t& stopped, bool& timer) {
+    StatelessAutoscaleHarness h(suite, 31'207);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+    h.deployment.nTargetSurge = 2;
+    ContainerView *copies[3] = {h.seedHealthy(durable, ApplicationLifetime::base), h.seedHealthy(durable, ApplicationLifetime::surge),
+                                h.seedHealthy(durable, ApplicationLifetime::surge)};
+    if (without != Without::scalers) h.addSurgeScalers();
+    if (without != Without::capacity) h.declareUsersPerCopy(testUsersPerCopy);
+    if (without == Without::stateless) h.deployment.plan.isStateful = true;
+    if (without == Without::service) h.deployment.plan.config.type = ApplicationType::task;
+    if (without != Without::report)
+      for (ContainerView *copy : copies) h.people[copy] = testUsersPerCopy;
+    for (const auto& [copy, count] : h.people) h.reportPeople(copy, count, 1'000'000);
+    ProdigyDeploymentTargetTestAccess::armAutoscale(h.deployment);
+    timer = ProdigyDeploymentTargetTestAccess::peopleArmed(h.deployment);
+    h.lookAtPeople(1'000'000);
+    target = h.target();
+    launches = h.queuedTopic(NeuronTopic::spinContainer);
+    stopped = 0;
+    if (without == Without::report || without == Without::capacity || without == Without::nothing)
+    {
+      h.feedLowQueueWait();
+      h.tick(2'000'000);
+      // As ever, the newest identity.
+      stopped = h.draining() == nullptr ? 0 : h.draining() == copies[2] ? 1 : 2;
+    }
+    ProdigyDeploymentTargetTestAccess::cancelAutoscale(h.deployment);
+    h.deployment.plan.isStateful = false;
+    h.deployment.plan.config.type = ApplicationType::stateless;
+    suite.expect(h.ready, "people_condition_fixture_ready");
+  };
+  uint32_t target = 0, launches = 0, stopped = 0;
+  bool timer = false;
+  run(Without::nothing, target, launches, stopped, timer);
+  suite.expect(target == 5 && launches == 2 && stopped == 0 && timer, "people_scale_when_everything_is_declared");
+  run(Without::report, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && stopped == 1 && timer, "people_need_a_report");
+  run(Without::capacity, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && stopped == 1 && !timer, "people_need_a_declared_maximum");
+  run(Without::scalers, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && !timer, "people_need_horizontal_scalers");
+  run(Without::stateless, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && !timer, "people_never_scale_a_stateful_plan");
+  run(Without::service, target, launches, stopped, timer);
+  suite.expect(target == 3 && launches == 0 && !timer, "people_never_scale_a_task");
+}
+
+// The timer for people lives and dies with the autoscale timer.
+static void testConnectedPeopleTimer(TestSuite& suite)
+{
+  using Access = ProdigyDeploymentTargetTestAccess;
+  StatelessAutoscaleHarness h(suite, 31'208);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  suite.expect(h.ready && !Access::peopleArmed(h.deployment), "people_timer_starts_idle");
+  Access::armAutoscale(h.deployment);
+  suite.expect(Access::peopleArmed(h.deployment), "people_timer_starts_with_the_autoscale_timer");
+  const int64_t now = Time::now<TimeResolution::ms>();
+  h.reportPeople(a, testUsersPerCopy, now);
+  h.reportPeople(b, testUsersPerCopy, now);
+  Access::firePeople(h.deployment);
+  suite.expect(h.target() == 4 && Access::peopleArmed(h.deployment), "people_timer_scales_and_goes_on");
+
+  // It decides nothing for a version that is being replaced.
+  h.serveScheduled();
+  for (ContainerView *copy : h.deployment.containers) h.reportPeople(copy, testUsersPerCopy, now + 1);
+  ApplicationDeployment successor = {};
+  successor.plan = h.deployment.plan;
+  successor.plan.config.versionID = 2;
+  successor.state = DeploymentState::deploying;
+  successor.previous = &h.deployment;
+  h.deployment.next = &successor;
+  Access::firePeople(h.deployment);
+  suite.expect(h.target() == 4, "people_timer_waits_for_a_rollout");
+  h.deployment.next = nullptr;
+  successor.previous = nullptr;
+
+  Access::cancelAutoscale(h.deployment);
+  suite.expect(!Access::peopleArmed(h.deployment), "people_timer_stops_with_the_autoscale_timer");
+  Access::firePeople(h.deployment); // an expiry that was already queued
+  suite.expect(h.target() == 4 && !Access::peopleArmed(h.deployment), "people_timer_does_not_outlive_it");
+}
+
+// A version that serves beside its failed successor: the successor's replicas
+// hold slots of its targets, so their people count too.
+static void testConnectedPeopleOfAFailedSuccessor(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'209);
+  Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.nTargetBase = 2;
+  ContainerView *own = h.seedHealthy(durable, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  ApplicationDeployment failed = {};
+  failed.plan = h.deployment.plan;
+  failed.plan.config.versionID = 2;
+  failed.state = DeploymentState::failed;
+  failed.previous = &h.deployment;
+  h.deployment.next = &failed;
+  ContainerView other = {};
+  other.uuid = h.nextUUID++;
+  other.deploymentID = failed.plan.config.deploymentID();
+  other.lifetime = ApplicationLifetime::base;
+  other.state = ContainerState::healthy;
+  other.machine = durable;
+  failed.containers.insert(&other);
+  h.reportPeople(own, testUsersPerCopy, 1'000'000);
+  h.reportPeople(&other, testUsersPerCopy, 1'000'000);
+  const auto people = h.deployment.connectedPeople(1'000'000);
+  suite.expect(h.ready && people.serving == 2 && people.count == 2.0 * testUsersPerCopy, "people_on_a_failed_successor_count");
+  h.lookAtPeople(1'000'000);
+  suite.expect(h.target() == 4 && h.queuedTopic(NeuronTopic::spinContainer) == 2, "people_scale_beside_a_failed_successor");
+  failed.containers.erase(&other);
+  h.deployment.next = nullptr;
+  failed.previous = nullptr;
+}
+
+// A new master has the replicated targets and samples. It keeps the targets,
+// grows from its first look, and removes nothing before every copy has
+// reported to it, not even copies its targets do not know yet.
+static void testConnectedPeopleSurviveFailover(TestSuite& suite)
+{
+  decltype(ProdigyMasterAuthorityRuntimeState::statelessAutoscaleStates) replicated;
+  Vector<ProdigyMetricSample> samples;
+  constexpr int64_t before = 1'000'000;
+  {
+    StatelessAutoscaleHarness h(suite, 31'210);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 12);
+    h.deployment.nTargetBase = 2;
+    ContainerView *a = h.seedHealthy(durable, ApplicationLifetime::base);
+    ContainerView *b = h.seedHealthy(durable, ApplicationLifetime::base);
+    h.deployment.plan.stateless.nBase = 2;
+    h.addSurgeScalers();
+    h.declareUsersPerCopy(testUsersPerCopy);
+    h.reportPeople(a, 40'000, before);
+    h.reportPeople(b, 30'000, before);
+    h.lookAtPeople(before);
+    suite.expect(h.ready && h.target() == 3, "people_failover_source_grew");
+    replicated = h.brain.statelessAutoscaleRuntimeState;
+    h.brain.metrics.exportSamples(samples);
+  }
+
+  StatelessAutoscaleHarness promoted(suite, 31'210);
+  promoted.brain.statelessAutoscaleRuntimeState = replicated;
+  promoted.brain.metrics.importSamples(samples);
+  Machine *durable = promoted.addMachine(MachineLifetime::owned, 12);
+  promoted.deployment.state = DeploymentState::none;
+  promoted.deployment.nTargetBase = 0;
+  promoted.deployment.plan.stateless.nBase = 2;
+  // The same identities as before, and one copy more than the targets say.
+  ContainerView *copies[4] = {
+      promoted.seedHealthy(durable, ApplicationLifetime::base), promoted.seedHealthy(durable, ApplicationLifetime::base),
+      promoted.seedHealthy(durable, ApplicationLifetime::surge), promoted.seedHealthy(durable, ApplicationLifetime::surge)};
+  promoted.addSurgeScalers();
+  promoted.declareUsersPerCopy(testUsersPerCopy);
+  promoted.deployment.recoverAfterReboot();
+  promoted.deployment.state = DeploymentState::running;
+  suite.expect(promoted.ready && promoted.target() == 3 && promoted.deployment.containers.size() == 4 && promoted.draining() == nullptr &&
+                   promoted.deployment.connectedPeople(before + 60'000).count == 70'000,
+               "people_failover_keeps_targets_and_samples");
+
+  // Low latency under the new master, but no copy has reported to it.
+  int64_t now = before + 600'000;
+  promoted.deployment.recoverScalerEvaluationTime(now - promoted.intervalMs);
+  promoted.brain.metrics.record(promoted.deployment.plan.config.deploymentID(), copies[0]->uuid,
+                                ProdigyMetrics::metricKeyForName("runtime.ingress.queue_wait_us.fine.bucket.2"), now, 100.0);
+  promoted.evaluateAt(now);
+  suite.expect(promoted.target() == 3 && promoted.draining() == nullptr && promoted.deployment.containers.size() == 4,
+               "people_failover_removes_nothing_before_fresh_reports");
+
+  // Fresh reports: people need the fourth copy, so it becomes part of the
+  // target before the autoscale tick looks for a surplus.
+  now += testPeopleStepMs;
+  promoted.feedLowQueueWait();
+  for (ContainerView *copy : copies) promoted.people[copy] = 45'000;
+  promoted.tick(now);
+  suite.expect(promoted.target() == 5 && promoted.queuedTopic(NeuronTopic::spinContainer) == 1 && promoted.draining() == nullptr,
+               "people_failover_grows_from_the_first_look");
+
+  // With few people left the latency rule works again, one copy at a time.
+  promoted.serveScheduled();
+  for (ContainerView *copy : promoted.deployment.containers) promoted.people[copy] = 100;
+  promoted.tick(now + promoted.intervalMs);
+  suite.expect(promoted.target() == 4 && promoted.draining() != nullptr && promoted.deployment.containers.size() == 4,
+               "people_failover_scales_down_with_fresh_reports");
+}
+
+// People keep raising the target while a machine is on its way. What came
+// meanwhile is placed when the wait ends, not at the next autoscale tick.
+static void testConnectedPeopleDuringAMachineWait(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'211);
+  Machine *full = h.addMachine(MachineLifetime::owned, 2);
+  h.deployment.nTargetBase = 2;
+  ContainerView *a = h.seedHealthy(full, ApplicationLifetime::base);
+  ContainerView *b = h.seedHealthy(full, ApplicationLifetime::base);
+  h.addSurgeScalers();
+  h.declareUsersPerCopy(testUsersPerCopy);
+  int64_t now = 1'000'000;
+  h.reportPeople(a, 1.1 * testUsersPerCopy, now);
+  h.reportPeople(b, 1, now);
+  h.lookAtPeople(now);
+  MachineTicket *ticket = h.brain.lastMachineTicket;
+  suite.expect(h.ready && h.target() == 3 && h.brain.requestMachinesCount == 1 && h.brain.lastRequestedMachines == 1 && ticket != nullptr,
+               "people_request_a_machine");
+  h.reportPeople(b, testUsersPerCopy, now += testPeopleStepMs);
+  h.lookAtPeople(now);
+  suite.expect(h.target() == 4 && h.brain.requestMachinesCount == 1, "people_raise_the_target_during_the_wait");
+
+  // The machine has room for the one copy it was asked for, which holds it.
+  Machine *arrived = h.addMachine(MachineLifetime::owned, 1);
+  if (ticket != nullptr && arrived != nullptr && h.ready)
+  {
+    prodigyDebitMachineScalarResources(arrived, h.deployment.plan.config, 1);
+    // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.
+    ticket->nNow = 1;
+    ticket->machineNow = arrived;
+    ticket->coro->co_consume();
+  }
+  suite.expect(h.liveOn(arrived, ApplicationLifetime::surge) == 1 && h.brain.requestMachinesCount == 2 &&
+                   h.brain.lastRequestedMachines == 1 && h.deployment.nUnplaced() == 1,
+               "people_that_came_during_the_wait_ask_for_the_next_machine");
+}
+
 static void testStatelessAutoscale(TestSuite& suite)
 {
   testStatelessAutoscaleDownscaleRetiresSurplus(suite);
@@ -17144,6 +19137,19 @@ static void testStatelessAutoscale(TestSuite& suite)
   testStatelessAutoscaleUpscaleRequestsMachines(suite);
   testStatelessAutoscaleStateSurvivesFailover(suite);
   testStatelessSurgePromotionAndDemotion(suite);
+  testUserCapacityRule(suite);
+  testConnectedPeopleAddCopies(suite);
+  testConnectedPeopleGrowthIsBounded(suite);
+  testConnectedPeopleStopAtTheMaximum(suite);
+  testConnectedPeopleHoldScaleDown(suite);
+  testSurplusHandsOverBeforeFurtherScaleDown(suite);
+  testConnectedPeopleOnALeavingCopy(suite);
+  testConnectedPeopleStaleReports(suite);
+  testConnectedPeopleNeedEveryCondition(suite);
+  testConnectedPeopleTimer(suite);
+  testConnectedPeopleOfAFailedSuccessor(suite);
+  testConnectedPeopleSurviveFailover(suite);
+  testConnectedPeopleDuringAMachineWait(suite);
 }
 
 // Never two members of one stateful shard group on one machine. Each test
@@ -18367,6 +20373,149 @@ static void testExitCrossingAKill(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A copy that a scale-in retires hands its clients over for minutes. If more
+// copies are needed meanwhile, they start at once.
+static void testScaleUpStartsBesideACopyThatHandsOver(TestSuite& suite, bool handsOver)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'270 + handsOver));
+  h.brain.drainsPlannedStops = true;
+  ApplicationDeployment& deployment = h.deployment;
+  ContainerView *leaving = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  ContainerView *staying = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  h.addMachine(MachineLifetime::owned, 1);
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (ContainerView *container : {leaving, staying}) container->wormholes.push_back(endpoint);
+  deployment.toSchedule.push_back(deployment.planStatelessDestruction(leaving));
+  deployment.countPerMachine[leaving->machine] = deployment.countPerRack[leaving->machine->rack] = 0;
+  deployment.nDeployedBase = 1;
+  deployment.schedule(nullptr);
+  suite.expect(h.ready && leaving->state == ContainerState::aboutToDestroy && leaving->replacementTCPDrain != 0 && h.draining() == leaving,
+               "scale_in_waits_for_the_copy_that_it_drains");
+  if (handsOver) h.beginClientHandover(leaving);
+
+  deployment.nTargetBase = 2;
+  deployment.architect(nullptr, false, false, false);
+  deployment.schedule(nullptr);
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == handsOver && h.draining() == leaving,
+               handsOver ? "scale_up_starts_beside_a_copy_that_hands_over" : "scale_up_waits_for_an_ordinary_drain");
+  if (handsOver)
+  {
+    h.markScheduledHealthy();
+    suite.expect(deployment.state == DeploymentState::running && deployment.nHealthyBase == 3 && h.draining() == leaving,
+                 "scaled_up_copy_serves_while_the_other_hands_over");
+    h.endDrain(leaving);
+    suite.expect(deployment.waitingOnContainers.empty() && deployment.state == DeploymentState::running &&
+                     deployment.nDeployedBase == 2 && deployment.nHealthyBase == 2 && h.live(ApplicationLifetime::base) == 2 &&
+                     h.queuedTopic(NeuronTopic::spinContainer) == 1 && staying->state == ContainerState::healthy,
+                 "copy_that_handed_over_leaves_exactly_the_target");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class HandoverRollout { constructive, destroyFirst, newMaster };
+
+// Each copy that a new version replaces hands its clients over for minutes.
+// A constructive rollout goes on meanwhile, so that several do it at once,
+// but it is complete, and its predecessor gone, only once all of them have
+// ended. A destroy-first rollout may need the room of the copies that leave.
+static void testRolloutGoesOnWhileCopiesHandOver(TestSuite& suite, HandoverRollout kind)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'272 + uint32_t(kind)));
+  h.brain.drainsPlannedStops = true;
+  ApplicationDeployment& current = h.deployment;
+  ApplicationDeployment *previous = new ApplicationDeployment();
+  current.plan.moveConstructively = kind != HandoverRollout::destroyFirst;
+  current.plan.stateless.nBase = current.nTargetBase = 2;
+  previous->plan = current.plan;
+  previous->nTargetBase = 2;
+  previous->state = DeploymentState::running;
+  const uint64_t previousID = previous->plan.config.deploymentID();
+  h.brain.deployments.insert_or_assign(previousID, previous);
+  current.plan.config.versionID += 1;
+  current.state = DeploymentState::waitingToDeploy;
+  h.brain.deployments.insert_or_assign(current.plan.config.deploymentID(), &current);
+  h.brain.deploymentsByApp.insert_or_assign(current.plan.config.applicationID, &current);
+  previous->next = &current;
+  current.previous = previous;
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_UDP;
+  endpoint.externalPort = 443;
+  for (uint32_t index = 0; index < 2; ++index)
+    h.seedHealthy(*previous, h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base)->wormholes.push_back(endpoint);
+  for (uint32_t index = 0; index < 2; ++index) h.addMachine(MachineLifetime::owned, 1);
+  const auto need = [&](bool holds, const char *name) {
+    suite.expect(holds, name);
+    std::fflush(stdout);
+    if (holds == false) _exit(1);
+  };
+  const auto launches = [&] { return h.queuedTopic(NeuronTopic::spinContainer); };
+  const auto newlyDraining = [&]() -> ContainerView * {
+    for (const auto& [container, awaited] : current.waitingOnContainers)
+      if (awaited == ContainerState::destroyed && container->handsClientsOver == false) return container;
+    return nullptr;
+  };
+  const auto finished = [&] {
+    TimeoutPacket due = {};
+    due.flags = uint64_t(DeploymentTimeoutFlags::compactionsReleased);
+    current.dispatchTimeout(&due);
+    return current.state == DeploymentState::running;
+  };
+
+  previous->rollForward();
+  if (kind == HandoverRollout::destroyFirst)
+  {
+    ContainerView *first = newlyDraining();
+    need(h.ready && first != nullptr && current.waitingOnContainers.size() == 2 && launches() == 0, "destroy_first_rollout_begins_with_the_drains");
+    h.beginClientHandover(first);
+    ContainerView *second = newlyDraining();
+    h.beginClientHandover(second);
+    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_copies_that_hand_over");
+    h.endDrain(first);
+    suite.expect(launches() == 0, "destroy_first_rollout_waits_for_the_last_of_them");
+    h.endDrain(second);
+    suite.expect(launches() == 2, "destroy_first_rollout_goes_on_once_they_have_ended");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+  need(h.ready && launches() == 1 && h.markScheduledHealthy() == 1, "handover_rollout_starts_its_first_copy");
+  ContainerView *first = newlyDraining();
+  need(first != nullptr && launches() == 1, "handover_rollout_waits_until_it_knows_that_a_copy_hands_over");
+  h.beginClientHandover(first);
+  suite.expect(launches() == 2 && previous->containers.contains(first), "handover_rollout_starts_the_next_copy_meanwhile");
+  need(h.markScheduledHealthy() == 1, "handover_rollout_second_copy_serves");
+  ContainerView *second = newlyDraining();
+  need(second != nullptr && second != first, "handover_rollout_retires_the_next_copy_meanwhile");
+  if (kind == HandoverRollout::newMaster)
+  {
+    // A new master has their drains, but its scheduler never waited for them.
+    current.waitingOnContainers.clear();
+    first->handsClientsOver = false;
+    suite.expect(!finished() && first->handsClientsOver && second->handsClientsOver, "handover_rollout_of_a_new_master_finds_the_copies_that_leave");
+  }
+  else h.beginClientHandover(second);
+  suite.expect(current.state == DeploymentState::deploying && current.previous == previous && current.waitingOnContainers.size() == 2 &&
+                   current.schedulerAwaitsContainers() == false && h.brain.progressContaining("still hand their clients over") == 1,
+               "handover_rollout_is_not_complete_while_copies_hand_over");
+  suite.expect(!finished(), "handover_rollout_resumed_early_goes_on_waiting");
+  // A router is lost for long, after every copy has been routed once.
+  ContainerView *unrouted = *current.containers.begin();
+  unrouted->wormholes.push_back(endpoint);
+  unrouted->wormholeRuntimeAwaitingSinceMs = 1'000;
+  current.expireRolloutRouteWait(2'000, 1'000);
+  suite.expect(current.state == DeploymentState::deploying && h.brain.failureCount == 0, "handover_rollout_outlives_a_lost_router");
+  h.endDrain(first);
+  suite.expect(!finished() && h.brain.deployments.contains(previousID), "handover_rollout_waits_for_the_last_copy");
+  h.endDrain(second);
+  suite.expect(finished() && current.previous == nullptr && !h.brain.deployments.contains(previousID) &&
+                   current.waitingOnContainers.empty() && current.nHealthyBase == 2 && launches() == 2,
+               "handover_rollout_completes_with_the_last_copy");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A replica that leaves a drained machine crashes for good before its
 // replacement serves. The move gave its slot away when it was planned, so the
 // loss opens no second one and does not end a rollout.
@@ -18402,11 +20551,263 @@ static void testMovingReplicaThatFailsKeepsItsReplacementOnly(TestSuite& suite, 
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+static void testVoluntaryDrainWaitsForPromotion(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'296);
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.moveConstructively = true;
+  Machine *leaving = h.addMachine(MachineLifetime::owned, 1);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(leaving, ApplicationLifetime::base);
+  leaving->state = MachineState::updatingOS;
+  deployment.state = DeploymentState::none;
+  deployment.nDeployedBase = deployment.nHealthyBase = 0;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.ready && h.brain.recoveryRechecks == 1 && leaving->indexedContainerCount() == 1 &&
+                   spare->indexedContainerCount() == 0 && !deployment.nDeployedBase && !deployment.nHealthyBase &&
+                   deployment.toSchedule.empty() && !h.queuedTopic(NeuronTopic::killContainer),
+               "promotion_holds_a_voluntary_drain_before_rebuilding_counters");
+
+  deployment.state = DeploymentState::running;
+  deployment.nDeployedBase = deployment.nHealthyBase = 1;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.markScheduledHealthy() == 1, "resumed_drain_places_the_replacement");
+  h.acknowledgeKills();
+  suite.expect(leaving->indexedContainerCount() == 0 && spare->indexedContainerCount() == 1 &&
+                   deployment.nHealthyBase == 1 && deployment.nDeployedBase == 1,
+               "resumed_drain_finishes_once");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A member leaves a drained machine behind its replacement. A replacement that
 // cannot start, or whose machine is lost, takes no working member with it: the
 // member serves on where it is, and the next drain check moves it again. The
 // same with a newer version queued, which also ends a move not started yet.
 enum class LostReplacement { cannotStart, machineLost, cannotStartOneOfTwo, machineOfTwoLost, machineLostNewerVersion, machineOfTwoLostNewerVersion };
+// A new master sees two healthy inventory entries without the move link or queued stop.
+static void testRecoveredStatelessDrainSurplus(TestSuite& suite, bool leased)
+{
+  StatelessAutoscaleHarness h(suite, 31'291);
+  ApplicationDeployment& deployment = h.deployment;
+  Machine *source = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(source, ApplicationLifetime::base);
+  h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  if (leased) source->leavingUntilMs = Time::msSinceBoot() + 60'000;
+  else source->state = MachineState::updatingOS;
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(h.ready && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 1,
+               "recovered_stateless_drain_stops_only_the_source");
+  h.acknowledgeKills();
+  suite.expect(deployment.nHealthyBase == 1 && deployment.nDeployedBase == 1 && deployment.containers.size() == 1,
+               "recovered_stateless_drain_keeps_the_target_serving");
+}
+
+// Another copy restarts again and again, so the surplus is no whole target.
+// The drain places a replacement instead of waiting for it.
+static void testRecoveredDrainBesideACrashLoop(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'292);
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.moveConstructively = true;
+  deployment.plan.stateless.nBase = deployment.nTargetBase = 2;
+  Machine *leaving = h.addMachine(MachineLifetime::owned, 1);
+  ContainerView *source = h.seedHealthy(leaving, ApplicationLifetime::base);
+  h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  ContainerView *crashing = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  deployment.containerFailed(crashing, 1, SIGSEGV, "crashed"_ctv, true);
+  leaving->state = MachineState::updatingOS;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.ready && crashing->state == ContainerState::crashedRestarting && h.liveOn(spare, ApplicationLifetime::base) == 1 &&
+                   h.queuedTopic(NeuronTopic::spinContainer) == 1 && h.queuedTopic(NeuronTopic::killContainer) == 0 &&
+                   deployment.containers.contains(source),
+               "resumed_drain_places_a_replacement_beside_a_crash_loop");
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == 1 && h.live(ApplicationLifetime::base) == 4,
+               "resumed_drain_waits_for_the_replacement_that_it_placed");
+  suite.expect(h.markScheduledHealthy() == 1 && countQueuedNeuronTopic(*leaving, NeuronTopic::killContainer) == 1 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 1,
+               "resumed_drain_stops_the_source_behind_its_replacement");
+}
+
+// The place of the leaving copy is filled, and no other replacement starts,
+// also when the copy itself does not serve: its routes wait for a router, or it
+// restarts after a crash.
+static void testRecoveredDrainOfACopyThatDoesNotServe(TestSuite& suite, bool crashes)
+{
+  StatelessAutoscaleHarness h(suite, 31'293);
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.moveConstructively = true;
+  deployment.plan.stateless.nBase = deployment.nTargetBase = 2;
+  Machine *leaving = h.addMachine(MachineLifetime::owned, 1);
+  ContainerView *source = h.seedHealthy(leaving, ApplicationLifetime::base);
+  ContainerView *staying[2] = {};
+  for (ContainerView *& copy : staying) copy = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  if (crashes)
+  {
+    deployment.containerFailed(source, 1, SIGSEGV, "crashed"_ctv, true);
+    leaving->state = MachineState::updatingOS;
+  }
+  else
+  {
+    leaving->leavingUntilMs = Time::msSinceBoot() + 60'000;
+    source->runtimeReady = staying[0]->runtimeReady = staying[1]->runtimeReady = false;
+    const uint32_t rechecks = h.brain.recoveryRechecks;
+    deployment.drainResumedDeployment(leaving);
+    suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == 0 && h.queuedTopic(NeuronTopic::killContainer) == 0 &&
+                     h.brain.recoveryRechecks > rechecks,
+                 "resumed_drain_waits_while_no_copy_has_its_routes");
+    staying[0]->runtimeReady = staying[1]->runtimeReady = true;
+  }
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.ready && h.queuedTopic(NeuronTopic::spinContainer) == 0 && h.liveOn(spare, ApplicationLifetime::base) == 0 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 1 && countQueuedNeuronTopic(*leaving, NeuronTopic::killContainer) == 1,
+               crashes ? "resumed_drain_stops_a_crashed_copy_whose_place_is_filled" : "resumed_drain_stops_a_copy_without_routes_whose_place_is_filled");
+  h.acknowledgeKills();
+  suite.expect(deployment.nHealthyBase == 2 && deployment.nDeployedBase == 2 && deployment.containers.size() == 2,
+               "resumed_drain_of_an_idle_copy_leaves_exactly_the_target");
+}
+
+// Each shard group is judged by itself: the surplus of one fills no place in
+// another, and a member that is missing in one keeps no surplus in another.
+enum class LeavingPlace { open, starting, crashLoop, surplus, crashed };
+static void testRecoveredDrainOfOneShardGroup(TestSuite& suite, LeavingPlace place)
+{
+  GrowthFixture f(suite, StatefulWriterMode::allMasters);
+  ApplicationDeployment& deployment = *f.deployment;
+  f.moreMachines();
+  deployment.plan.moveConstructively = true;
+  deployment.nShardGroups = 2;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  auto add = [&](uint32_t group, Machine& machine) {
+    auto *member = new ContainerView();
+    member->uuid = 0x19701300 + deployment.containers.size();
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = deployment.plan.config.applicationID;
+    member->machine = &machine;
+    member->isStateful = true;
+    member->shardGroup = group;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    member->fragment = uint8_t(40 + deployment.containers.size());
+    member->explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, member->applicationID, group);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(group, member);
+    deployment.racksByShardGroup[group].insert(machine.rack);
+    f.brain.containers.insert_or_assign(member->uuid, member);
+    machine.upsertContainerIndexEntry(member->deploymentID, member);
+    return member;
+  };
+  ContainerView *surplus = add(0, f.machines[6]);
+  ContainerView *second[3] = {};
+  for (uint32_t index = 0; index < 3; ++index) second[index] = add(1, f.machines[3 + index]);
+  ContainerView *successor = place == LeavingPlace::open || place == LeavingPlace::surplus ? nullptr : add(1, f.machines[7]);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(f.ready && deployment.state == DeploymentState::running && deployment.nDeployedBase > deployment.nTargetBase &&
+                   f.killsQueued() == 0, "recovered_shard_group_fixture_has_a_surplus");
+  const auto members = [&] { return deployment.containers.size(); };
+  const auto before = members();
+
+  if (place == LeavingPlace::surplus)
+  {
+    // The leaving member is of the group with the surplus. One of the other group does not serve.
+    second[0]->state = ContainerState::crashedRestarting;
+    second[0]->runtimeReady = false;
+    Machine *leaving = f.earlier[1]->machine;
+    leaving->state = MachineState::updatingOS;
+    deployment.drainResumedDeployment(leaving);
+    suite.expect(f.killsQueued() == 1 && countQueuedNeuronTopic(*leaving, NeuronTopic::killContainer) == 1 && members() == before - 1 &&
+                     surplus->state == ContainerState::healthy,
+                 "resumed_drain_stops_a_surplus_member_beside_another_group_that_is_not_whole");
+    return;
+  }
+  Machine& leaving = f.machines[4];
+  leaving.state = MachineState::updatingOS;
+  if (place == LeavingPlace::starting) successor->runtimeReady = false;
+  if (place == LeavingPlace::crashLoop)
+  {
+    successor->state = ContainerState::crashedRestarting;
+    successor->runtimeReady = false;
+  }
+  if (place == LeavingPlace::crashed)
+  {
+    // The leaving member itself restarts after a crash, and its replacement serves.
+    second[1]->state = ContainerState::crashedRestarting;
+    second[1]->runtimeReady = false;
+  }
+  const uint32_t rechecks = f.brain.recoveryRechecks;
+  deployment.drainResumedDeployment(&leaving);
+  if (place == LeavingPlace::crashed)
+  {
+    suite.expect(members() == before - 1 && f.killsQueued() == 1 && countQueuedNeuronTopic(leaving, NeuronTopic::killContainer) == 1,
+                 "resumed_drain_stops_a_crashed_member_whose_place_is_filled");
+    return;
+  }
+  if (place == LeavingPlace::starting)
+  {
+    suite.expect(members() == before && f.killsQueued() == 0 && f.brain.recoveryRechecks > rechecks,
+                 "resumed_drain_waits_for_a_replacement_that_starts");
+    successor->runtimeReady = true;
+    deployment.drainResumedDeployment(&leaving);
+    suite.expect(members() == before - 1 && f.killsQueued() == 1 && countQueuedNeuronTopic(leaving, NeuronTopic::killContainer) == 1,
+                 "resumed_drain_stops_the_member_once_its_replacement_serves");
+    return;
+  }
+  const bool placed = members() == before + 1 && f.newest().size() == (successor ? 5 : 4) && f.killsQueued() == 0 &&
+      second[1]->machine == &leaving;
+  deployment.drainResumedDeployment(&leaving);
+  suite.expect(placed && members() == before + 1 && f.killsQueued() == 0,
+               successor ? "resumed_drain_replaces_a_replacement_that_crashes_again_and_again" : "surplus_of_one_group_fills_no_place_in_another");
+}
+
+static void testRecoveredStatefulDrainSurplus(TestSuite& suite)
+{
+  GrowthFixture f(suite, StatefulWriterMode::allMasters);
+  ApplicationDeployment& deployment = *f.deployment;
+  auto *replacement = new ContainerView();
+  replacement->uuid = f.earlier[2]->uuid + 1;
+  replacement->deploymentID = deployment.plan.config.deploymentID();
+  replacement->applicationID = deployment.plan.config.applicationID;
+  replacement->machine = &f.machines[3];
+  replacement->isStateful = true;
+  replacement->lifetime = ApplicationLifetime::base;
+  replacement->state = ContainerState::healthy;
+  replacement->runtimeReady = true;
+  replacement->explicitStatefulMeshRoles = f.earlier[0]->explicitStatefulMeshRoles;
+  deployment.containers.insert(replacement);
+  deployment.containersByShardGroup.insert(0, replacement);
+  deployment.racksByShardGroup[0].insert(replacement->machine->rack);
+  f.brain.containers.insert_or_assign(replacement->uuid, replacement);
+  replacement->machine->upsertContainerIndexEntry(replacement->deploymentID, replacement);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(f.ready && f.killsQueued() == 0 && f.brain.progressContaining("no machine is leaving") == 1,
+               "recovered_store_without_a_leaving_machine_keeps_every_member");
+
+  Machine *source = f.earlier[1]->machine;
+  // After promotion only an identified drain may select the old member.
+  // The former master's compaction flag has not survived.
+  source->state = MachineState::updatingOS;
+  replacement->runtimeReady = false;
+  deployment.recoverAfterReboot();
+  suite.expect(f.killsQueued() == 0 && f.brain.recoveryRechecks > 0, "recovered_store_waits_for_the_group_to_serve");
+  replacement->runtimeReady = true;
+  deployment.recoverAfterReboot();
+  suite.expect(f.killsQueued() == 1 && countQueuedNeuronTopic(*source, NeuronTopic::killContainer) == 1 &&
+                   deployment.nHealthyBase == 3 && deployment.nDeployedBase == 3,
+               "recovered_store_stops_only_the_leaving_member");
+}
+
 static void testMoveWithoutAReplacementKeepsTheMember(TestSuite& suite, LostReplacement loss)
 {
   StatelessAutoscaleHarness h(suite, uint16_t(31'260 + uint32_t(loss)));
@@ -20874,16 +23275,146 @@ static void testSuccessorKeepsItsPredecessorsGPU(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+enum class TypePlacement {
+  sameType, storageFree, store, allowed, untyped, preferred, full, spread, scale, drain, loss
+};
+
+static void testMachineTypePlacement(TestSuite& suite, TypePlacement scenario)
+{
+  StatelessAutoscaleHarness h(suite, 31'160);
+  auto& deployment = h.deployment;
+  auto& plan = deployment.plan;
+  const bool scale = scenario == TypePlacement::scale;
+  const bool loss = scenario == TypePlacement::loss;
+  const bool move = loss || scenario == TypePlacement::drain;
+  h.addMachine(MachineLifetime::owned, 4);
+  h.addMachine(MachineLifetime::owned, 4);
+  if (scale || move) h.addMachine(MachineLifetime::owned, 4);
+  suite.expect(h.ready, "machine_type_fixture_ready");
+  if (!h.ready) return;
+
+  // Dedicated CPUs follow rack iteration order before type ranking.
+  Vector<Machine *> order;
+  for (const auto& entry : h.brain.racks) order.push_back(*entry.second->machines.begin());
+  Machine *first = order[0], *second = order[1];
+  const bool restricted = scenario == TypePlacement::allowed || scale || move;
+  Machine *large = (restricted || scenario == TypePlacement::store || scenario == TypePlacement::preferred) ? second : first;
+  Machine *small = large == first ? second : first;
+  large->slug = "storage"_ctv;
+  small->slug = "compute"_ctv;
+  large->hardware.disks.back().sizeMB = 14336;
+  large->refreshStorageCapacity();
+  large->ownedStorageMB = large->totalStorageMB = large->storageMB_available = 16384;
+  plan.config.storageMB = 0;
+  Machine *expected = second;
+  if (scenario == TypePlacement::store)
+  {
+    plan.isStateful = true;
+    plan.config.type = ApplicationType::stateful;
+    plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    plan.config.memoryMB = 2048;
+    auto target = plan.config;
+    target.storageMB = 1792;
+    deployment.nShardGroups = 1;
+    Vector<ApplicationDeployment::StatefulPlacement> placements;
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, small, 1, ApplicationDeployment::noResourceDelta, &target, false, false) == 1 &&
+                     deployment.selectTopologyPlacements(target, {0}, placements) == ApplicationDeployment::TopologyFit::ready &&
+                     placements.size() == 1 && placements[0].machine == large,
+                 "store_prefers_storage_machine_even_when_both_fit");
+    return;
+  }
+  if (scenario == TypePlacement::sameType)
+  {
+    // Different observed capacities within a type must not reorder it.
+    first->slug = second->slug;
+    expected = first;
+  }
+  if (scenario == TypePlacement::untyped)
+  {
+    first->slug.clear();
+    second->slug.clear();
+    suite.expect(ApplicationDeployment::nFitOnMachine(&deployment, first, 1) == 1, "untyped_machine_accepts_unrestricted_app");
+    plan.machineTypes.allowed.push_back("compute"_ctv);
+  }
+  if (scenario == TypePlacement::preferred || scenario == TypePlacement::full || scenario == TypePlacement::spread)
+  {
+    plan.machineTypes.preferred.push_back(large->slug);
+    if (scenario != TypePlacement::full) plan.machineTypes.preferred.push_back(small->slug);
+    if (scenario == TypePlacement::full) large->nLogicalCores_available = 0;
+    else expected = large;
+    if (scenario == TypePlacement::spread)
+    {
+      plan.stateless.nBase = 2;
+      plan.stateless.maxPerRackRatio = .5f;
+    }
+  }
+  // Exclude the machine that would win on both order and storage.
+  if (restricted) plan.machineTypes.allowed.push_back(second->slug);
+  if (scenario == TypePlacement::allowed)
+  {
+    MachineTicket ticket = {};
+    ticket.deployment = &deployment;
+    suite.expect(!deployment.nFitOnMachineClaim(&ticket, first, 1) && first->claims.empty(),
+                 "claim_rejects_excluded_type_before_reserving");
+  }
+  if (scale || move)
+  {
+    Machine *source = order[2];
+    h.seedHealthy(source, ApplicationLifetime::base);
+    if (scale)
+    {
+      h.addSurgeScalers();
+      h.feedHighQueueWait();
+      h.tick();
+      suite.expect(h.liveOn(source, ApplicationLifetime::base) == 1 && h.liveOn(expected, ApplicationLifetime::surge) == 1 &&
+                       h.liveOn(first, ApplicationLifetime::surge) == 0, "scale_keeps_existing_replica_and_adds_on_allowed_type");
+    }
+    else
+    {
+      plan.moveConstructively = true;
+      source->state = loss ? MachineState::missing : MachineState::decommissioning;
+      deployment.drainMachine(source, loss);
+      suite.expect(h.liveOn(expected, ApplicationLifetime::base) == 1 && h.liveOn(first, ApplicationLifetime::base) == 0,
+                   loss ? "loss_replaces_on_allowed_type" : "drain_moves_to_allowed_type");
+    }
+  }
+  else
+  {
+    deployment.state = DeploymentState::none;
+    deployment.deploy();
+    if (scenario == TypePlacement::untyped)
+      suite.expect(deployment.containers.empty() && stringContains(deployment.generateReport().rolloutHold, "allowed machine types"),
+                   "untyped_machine_reports_type_exclusion");
+    else if (scenario == TypePlacement::spread)
+      suite.expect(h.liveOn(first, ApplicationLifetime::base) == 1 && h.liveOn(second, ApplicationLifetime::base) == 1,
+                   "preferred_type_respects_rack_limit");
+    else
+      suite.expect(h.liveOn(expected, ApplicationLifetime::base) == 1 && deployment.containers.size() == 1,
+                   "rollout_selects_expected_machine");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class CompactionPolicy { unrestricted, excluded, preferred, storageFree };
+
 // Compaction frees a machine by moving another application's replica away.
 // What it frees counts once, whether that replica leaves at once or after its
 // replacement is healthy, and for a rollout and a serving deployment alike.
-static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, bool constructive)
+static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, bool constructive,
+                                                CompactionPolicy policy = CompactionPolicy::unrestricted)
 {
   StatelessAutoscaleHarness h(suite, uint16_t(31'140 + (rollout ? 2 : 0) + (constructive ? 1 : 0)));
   h.deployment.plan.config.memoryMB = 1500;
   Machine *host = h.addMachine(MachineLifetime::owned, 4);     // eight cores
   Machine *receiver = h.addMachine(MachineLifetime::owned, 2); // four cores
   receiver->memoryMB_available = 1200;                         // room for the moved replica only
+
+  if (policy != CompactionPolicy::unrestricted)
+  {
+    host->slug = "compute"_ctv;
+    receiver->slug = "storage"_ctv;
+  }
 
   // Two four-core replicas fill the host. Only the donor's may move.
   ApplicationDeployment fixed, donor;
@@ -20896,6 +23427,12 @@ static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, 
     owner->plan.stateless.nBase = 1;
     owner->plan.stateless.moveableDuringCompaction = owner == &donor;
     owner->plan.moveConstructively = constructive;
+    if (owner == &donor)
+    {
+      if (policy == CompactionPolicy::excluded) owner->plan.machineTypes.allowed.push_back(host->slug);
+      if (policy == CompactionPolicy::preferred) owner->plan.machineTypes.preferred.push_back(host->slug);
+      if (policy == CompactionPolicy::storageFree) owner->plan.config.storageMB = 0;
+    }
     owner->state = DeploymentState::running;
     owner->nTargetBase = owner->nDeployedBase = owner->nHealthyBase = 1;
     owner->countPerMachine[host] = 1;
@@ -20930,6 +23467,13 @@ static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, 
   }
   uint32_t donorsOnReceiver = 0;
   for (ContainerView *container : donor.containers) donorsOnReceiver += container->machine == receiver ? 1 : 0;
+  if (policy != CompactionPolicy::unrestricted)
+  {
+    suite.expect(!donorsOnReceiver && !h.deployment.waitingOnCompactions && donor.containers.size() == 1 &&
+                     donor.toSchedule.empty() && h.deployment.nDeployedBase == 0, "compaction_preserves_machine_type_choice");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
   suite.expect(donorsOnReceiver == 1 && h.deployment.waitingOnCompactions, "compaction_once_moves_the_donor");
   suite.expect(h.liveOn(host, ApplicationLifetime::base) == 2 && h.deployment.nDeployedBase == 2 && h.brain.lastRequestedMachines == 2,
                "compaction_once_places_what_the_donor_frees");
@@ -22225,6 +24769,26 @@ static void testUnfinishedFailureBundlesGoFirst(TestSuite& suite)
 
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  auto placement = [&](const char *name, TypePlacement scenario) {
+    expectChildScenario(suite, name, [=](TestSuite& local) { testMachineTypePlacement(local, scenario); });
+  };
+  placement("machine_type_same_type", TypePlacement::sameType);
+  placement("machine_type_storage_free", TypePlacement::storageFree);
+  placement("machine_type_store", TypePlacement::store);
+  placement("machine_type_allowed", TypePlacement::allowed);
+  placement("machine_type_untyped", TypePlacement::untyped);
+  placement("machine_type_preferred", TypePlacement::preferred);
+  placement("machine_type_full", TypePlacement::full);
+  placement("machine_type_spread", TypePlacement::spread);
+  placement("machine_type_scale", TypePlacement::scale);
+  placement("machine_type_drain", TypePlacement::drain);
+  placement("machine_type_loss", TypePlacement::loss);
+  auto compact = [&](const char *name, CompactionPolicy policy) {
+    expectChildScenario(suite, name, [=](TestSuite& local) { testCompactionCountsWhatItFreesOnce(local, false, true, policy); });
+  };
+  compact("compaction_respects_allowed_types", CompactionPolicy::excluded);
+  compact("compaction_preserves_preferred_type", CompactionPolicy::preferred);
+  compact("compaction_keeps_storage_free_app_on_compute", CompactionPolicy::storageFree);
   testUnfinishedFailureBundlesGoFirst(suite);
   testGrownShardGroupCountWaitsForDurability(suite);
   testShardGroupCullRechecksAfterLostHealth(suite);
@@ -22266,6 +24830,12 @@ static void testDeploymentAuditFixes(TestSuite& suite)
     testLostDrainingPredecessorReleasesItsSuccessor(local, false);
   });
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
+  for (bool handsOver : {false, true})
+    expectChildScenario(suite, "scale_up_beside_a_client_handover",
+                        [handsOver](TestSuite& local) { testScaleUpStartsBesideACopyThatHandsOver(local, handsOver); });
+  for (HandoverRollout kind : {HandoverRollout::constructive, HandoverRollout::destroyFirst, HandoverRollout::newMaster})
+    expectChildScenario(suite, "rollout_beside_client_handovers",
+                        [kind](TestSuite& local) { testRolloutGoesOnWhileCopiesHandOver(local, kind); });
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
   expectChildScenario(suite, "canary_lifetime_restarts", testCanaryLifetimeRestartsAfterAnIgnoredExpiry);
   expectChildScenario(suite, "expired_windows_wait_for_the_authority", testExpiredWindowsWaitForTheAuthority);
@@ -22340,10 +24910,20 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   for (bool routesConfirmed : {false, true})
     expectChildScenario(suite, "replica_lost_during_a_restored_route_wait_is_replaced",
                         [=](TestSuite& local) { testReplicaLostDuringARestoredRouteWaitIsReplaced(local, routesConfirmed); });
+  expectChildScenario(suite, "voluntary_drain_waits_for_promotion", testVoluntaryDrainWaitsForPromotion);
   expectChildScenario(suite, "moving_replica_that_fails",
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::running); });
   expectChildScenario(suite, "moving_replica_that_fails_in_a_rollout",
                       [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::deploying); });
+  expectChildScenario(suite, "recovered_stateless_drain_surplus", [](TestSuite& child) { testRecoveredStatelessDrainSurplus(child, false); });
+  expectChildScenario(suite, "recovered_leased_drain_surplus", [](TestSuite& child) { testRecoveredStatelessDrainSurplus(child, true); });
+  expectChildScenario(suite, "recovered_stateful_drain_surplus", testRecoveredStatefulDrainSurplus);
+  expectChildScenario(suite, "recovered_drain_beside_a_crash_loop", testRecoveredDrainBesideACrashLoop);
+  for (bool crashes : {false, true})
+    expectChildScenario(suite, "recovered_drain_of_a_copy_that_does_not_serve",
+                        [&](TestSuite& child) { testRecoveredDrainOfACopyThatDoesNotServe(child, crashes); });
+  for (LeavingPlace place : {LeavingPlace::open, LeavingPlace::starting, LeavingPlace::crashLoop, LeavingPlace::surplus, LeavingPlace::crashed})
+    expectChildScenario(suite, "recovered_drain_of_one_shard_group", [&](TestSuite& child) { testRecoveredDrainOfOneShardGroup(child, place); });
   for (LostReplacement loss : {LostReplacement::cannotStart, LostReplacement::machineLost, LostReplacement::cannotStartOneOfTwo,
                                LostReplacement::machineOfTwoLost, LostReplacement::machineLostNewerVersion, LostReplacement::machineOfTwoLostNewerVersion})
     expectChildScenario(suite, "move_without_a_replacement_keeps_the_member",
@@ -22430,6 +25010,8 @@ static void serialize(S&& serializer, LegacyApiCredentialPolicy& legacy)
   serializer.value1b(legacy.refreshPushEnabled);
 }
 
+#include <prodigy/dev/tests/retire_placement_tests.h>
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -22442,6 +25024,7 @@ int main(void)
         "queued-inplace-reservation",
         "raw-cloned-child-credentials",
         "replacement-wait-lifetime",
+        "retire-placement",
         "retained-hot-chain",
         "retained-store-failure",
         "routed-registered-wormhole-placement",
@@ -22493,6 +25076,12 @@ int main(void)
     testContainerStorageQuotaFailsClosed(suite);
     leavePrivateContainersStorageSandbox();
     dprintf(STDOUT_FILENO, "storage_quota passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "retire-placement") == 0)
+  {
+    testRetirePlacement(suite);
+    dprintf(STDOUT_FILENO, "retire_placement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector != nullptr && std::strcmp(selector, "deployment-audit") == 0)
@@ -22716,6 +25305,7 @@ int main(void)
   if (selector != nullptr && std::strcmp(selector, "stateful-inplace-capacity") == 0)
   {
     testStatefulInplaceCapacity(suite);
+    testRefusedResizeAndRolledBackGrowth(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite, true);
     dprintf(STDOUT_FILENO, "stateful_inplace_capacity passed=%d failed=%d\n",
             suite.passed, suite.failed);
@@ -26149,9 +28739,9 @@ int main(void)
       info.si_status = SIGSEGV;
       info.si_pid = container.pid;
 
-      // The crash loop below fails a millisecond apart from here, and a log
-      // request leaves out a failure that is still to come.
-      const int64_t failureTimeMs = Time::now<TimeResolution::ms>() - 1'000;
+      // Collection ignores future timestamps, even for the newest bundle in the loop.
+      constexpr uint32_t restarts = containerLogsMaximumEntries + 5;
+      const int64_t failureTimeMs = Time::now<TimeResolution::ms>() - restarts;
       String retainedBundlePath = {};
       String failure = {};
       bool preserved = ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
@@ -26203,7 +28793,7 @@ int main(void)
       // once a log request could no longer return them.
       const std::filesystem::path loopPath = retainedPath.parent_path();
       bool looped = true;
-      for (uint32_t index = 1; index <= containerLogsMaximumEntries + 5; index += 1)
+      for (uint32_t index = 1; index <= restarts; index += 1)
       {
         looped = looped && ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
             retentionRoot.path, &container, info, failureTimeMs + index, SIGSEGV, &retainedBundlePath, &failure);
@@ -35096,11 +37686,13 @@ int main(void)
 
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+  testRetirePlacement(suite);
   testDeploymentAuditFixes(suite);
   testQueuedInPlaceReservation(suite);
   testSmallStorageGrantChargesBacking(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceRollbackKeepsTheGrownVolumeCharged(suite);
+  testRefusedResizeAndRolledBackGrowth(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
   testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(suite);

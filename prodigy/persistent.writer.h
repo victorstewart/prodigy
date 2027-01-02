@@ -22,6 +22,9 @@
 class ProdigyPersistentStateWriter {
 public:
   static constexpr uint64_t maximumRetainedBytes = ProdigyArtifactIO::maximumBytes;
+  // Metric history may use this share of the budget. Control state never waits
+  // for it: a snapshot whose history costs more is saved without it.
+  static constexpr uint64_t maximumMetricBytes = maximumRetainedBytes / 8;
   static constexpr uint32_t maximumPendingRequests = ProdigyArtifactIO::maximumJobs;
   struct Result {
     uint64_t sequence = 0;
@@ -215,8 +218,7 @@ public:
     if (!value.authorityEnrollment.valid()) return 0;
     if (!value.metricCapture) return retainedBytesFor<ProdigyPersistentBrainSnapshot>(value);
     // Measure the ordinary schema with its empty flat vector, then charge the
-    // immutable graph, checkpoint frame and encoded sample bytes. No
-    // live sample is visited, copied or serialized for admission accounting.
+    // immutable graph, checkpoint frame and encoded sample bytes.
     struct RestoreCapture {
       ProdigyPersistentBrainSnapshot& snapshot;
       std::shared_ptr<const MetricsStore::Snapshot> capture;
@@ -224,18 +226,24 @@ public:
     } restore {value, std::move(value.metricCapture)};
     if (!value.metricSamples.empty()) return 0;
     const uint64_t base = retainedBytesFor<ProdigyPersistentBrainSnapshot>(value);
-    const uint64_t count = restore.capture->sampleCount();
-    if (!base || count > UINT32_MAX) return 0;
+    const uint64_t extra = metricBytesFor(*restore.capture);
+    if (!base || extra > maximumRetainedBytes || base > maximumRetainedBytes - extra) return 0;
+    return base + extra;
+  }
+
+  // The part of a snapshot's charge that its metric history adds. No live
+  // sample is visited, copied or serialized for admission accounting.
+  static uint64_t metricBytesFor(const MetricsStore::Snapshot& capture)
+  {
     // Admit the worst case (a base rollover), even if this generation becomes
     // a tiny delta. Each point holds a timestamp and value. Allow alignment,
     // frame encoding, output growth, and transient per-series cursor entries.
-    const uint64_t captured = restore.capture->retainedBytes();
-    const uint64_t series = restore.capture->seriesViews().size();
+    const uint64_t captured = capture.retainedBytes();
+    const uint64_t count = capture.sampleCount();
+    const uint64_t series = capture.seriesViews().size();
     constexpr uint64_t perSample = sizeof(ProdigyMetricCheckpointPoint) + 3 * (sizeof(int64_t) + sizeof(float));
-    if (captured > maximumRetainedBytes / 2 || series > UINT32_MAX) return 0;
-    const uint64_t extra = 2 * captured + count * perSample + 512 * series + 32;
-    if (extra > maximumRetainedBytes || base > maximumRetainedBytes - extra) return 0;
-    return base + extra;
+    if (captured > maximumRetainedBytes / 2 || count > UINT32_MAX || series > UINT32_MAX) return UINT64_MAX;
+    return 2 * captured + count * perSample + 512 * series + 32;
   }
 
 public:

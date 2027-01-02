@@ -13,7 +13,9 @@ public:
     upsert,
     remove,
     presentTXT,
-    cleanupTXT
+    cleanupTXT,
+    addValue,
+    removeValues
   };
 
   class Ticket
@@ -221,6 +223,12 @@ private:
             break;
           case Action::remove:
             success = co_await operation.provider->remove(&coroutine, operation.record, credential, failure);
+            break;
+          case Action::addValue:
+            success = co_await operation.provider->addValue(&coroutine, operation.record, credential, failure);
+            break;
+          case Action::removeValues:
+            success = co_await operation.provider->removeValues(&coroutine, operation.record, credential, failure);
             break;
           case Action::presentTXT:
             success = co_await operation.provider->presentTXT(&coroutine, operation.record, credential, failure);

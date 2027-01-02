@@ -2834,6 +2834,7 @@ private:
   // protected machine, even when later listings no longer include it.
   struct ClusterSweepExclusions {
     Vector<String> cloudIDs;
+    bool *foundMachine = nullptr;
     bool seen = false;
 
     bool observe(std::string_view id)
@@ -4027,6 +4028,7 @@ private:
             // A skipped machine keeps its boot block too.
             continue;
           }
+          if (skipped.foundMachine) *skipped.foundMachine = true;
           cloudIDs.push_back(cloudID);
         }
         if (labels)
@@ -4049,11 +4051,11 @@ private:
                                                       const String& requestedClusterUUID,
                                                       uint32_t& destroyed,
                                                       String& error,
-                                                      const Vector<String>& exclusions)
+                                                      const Vector<String>& exclusions, bool *foundMachine)
   {
     String clusterUUID;
     clusterUUID.assign(requestedClusterUUID);
-    ClusterSweepExclusions skipped = {prodigyOwnSweepExclusions(exclusions)};
+    ClusterSweepExclusions skipped = {prodigyOwnSweepExclusions(exclusions), foundMachine};
     destroyed = 0;
     error.reset();
     if (clusterUUID.empty())
@@ -4263,9 +4265,9 @@ private:
 public:
 
   void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
-                              const Vector<String>& skipCloudIDs = {}) override
+                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override
   {
-    if (!co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs) && error.empty())
+    if (!co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs, foundMachine) && error.empty())
       error.assign("vultr cluster cleanup incomplete"_ctv);
   }
 

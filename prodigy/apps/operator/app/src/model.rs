@@ -570,6 +570,10 @@ impl Issue {
         self.detail.starts_with("Unknown wear: ")
     }
 
+    fn out_of_reach(&self) -> bool {
+        self.detail.starts_with("Out of reach: ")
+    }
+
     /// Prodigy replaces a machine with worn drives and does not get on. The
     /// subject is "10.0.0.5 replacement".
     fn replacement_waits(&self) -> bool {
@@ -585,6 +589,7 @@ impl Issue {
                 let word = words.get(count as usize).map_or_else(|| count.to_string(), |word| (*word).to_owned());
                 format!("{name} needs {word} more machine{}", if count == 1 { "" } else { "s" })
             }
+            "machineUnavailable" if self.out_of_reach() => format!("{} can't be reached", self.subject),
             "machineUnavailable" if self.awaits_update() => format!("{} could not start its OS update", self.subject),
             "machineUnavailable" if self.updates_stopped() => format!("{} {}", self.subject, if self.open() { "are stopped" } else { "were stopped" }),
             "machineUnavailable" => format!("{} stopped answering", self.subject),
@@ -593,6 +598,8 @@ impl Issue {
                 format!("{machine} disks {} nearly worn out", if self.open() { "are" } else { "were" })
             }
             "machineHardware" if self.disks_failing() => format!("{} {} failing", self.subject, if self.open() { "are" } else { "were" }),
+            "machineHardware" if self.subject == "Clocks" && self.detail.starts_with("Clock: ") => "Clocks disagree".into(),
+            "machineHardware" if self.detail.starts_with("Clock: ") => format!("{} is wrong", self.subject),
             "machineHardware" if self.wear_unknown() => format!("{} can't be read on some machines", self.subject),
             "machineHardware" if self.replacement_waits() => {
                 let machine = self.subject.trim_end_matches(" replacement");
@@ -600,6 +607,7 @@ impl Issue {
             }
             "machineHardware" => format!("Hardware failed in {}", self.subject),
             "deploymentFailed" => format!("{} failed", self.subject),
+            "applicationDegraded" if self.detail.starts_with("Behind: ") => format!("{} is behind", self.subject),
             "applicationDegraded" => format!("{} {} short of containers", self.subject, if self.open() { "is" } else { "was" }),
             "credential" => match self.detail.as_str() {
                 "Expires soon" => format!("{} expires soon", self.subject),
@@ -619,7 +627,7 @@ impl Issue {
                     _ => format!("The budget for {schema} machines is used up."),
                 }
             }
-            "machineUnavailable" if !self.awaits_update() && !self.updates_stopped() => "Its containers move to other machines while it is away.".into(),
+            "machineUnavailable" if !self.out_of_reach() && !self.awaits_update() && !self.updates_stopped() => "Its containers move to other machines while it is away.".into(),
             "credential" => "Replace it before the app that uses it stops working.".into(),
             _ => sentence(&self.detail),
         }
@@ -716,6 +724,12 @@ mod tests {
         assert_eq!(issue("deploymentFailed", "Links version 18", "It crashed").text(), "It crashed.");
         assert_eq!(issue("credential", "Push credential apple", "Expired").title(), "Push credential apple expired");
         assert_eq!(issue("machineUnavailable", "10.0.0.5", "Not answering, state missing").title(), "10.0.0.5 stopped answering");
+        let peer = issue("machineUnavailable", "Cluster east", "Out of reach: timed out");
+        assert_eq!(peer.title(), "Cluster east can't be reached");
+        assert_eq!(peer.text(), "Out of reach: timed out.");
+        let stream = issue("applicationDegraded", "Inventory to east", "Behind: 16 min, 4096 bytes");
+        assert_eq!(stream.title(), "Inventory to east is behind");
+        assert_eq!(stream.text(), "Behind: 16 min, 4096 bytes.");
         let update = issue("machineUnavailable", "10.0.0.5", "OS update not started, trying again: disk full");
         assert_eq!(update.title(), "10.0.0.5 could not start its OS update");
         assert_eq!(update.text(), "OS update not started, trying again: disk full.");
@@ -726,6 +740,10 @@ mod tests {
         assert_eq!((worn.title().as_str(), worn.health()), ("10.0.0.5 disks are nearly worn out", Health::Warn));
         let failing = issue("machineHardware", "10.0.0.5 disks", "Failing: sda has 12% of its rated writes used, the drive no longer accepts writes. Replace the machine");
         assert_eq!((failing.title().as_str(), failing.health()), ("10.0.0.5 disks are failing", Health::Bad));
+        let clock = issue("machineHardware", "second clock", "Clock: 7200 s ahead of the other machines");
+        assert_eq!(clock.title(), "second clock is wrong");
+        let pair = issue("machineHardware", "Clocks", "Clock: 7200 s apart");
+        assert_eq!(pair.title(), "Clocks disagree");
         let stuck = issue("machineHardware", "10.0.0.5 replacement", "Replacement waits: machine 10.0.0.6 is not in service");
         assert_eq!((stuck.title().as_str(), stuck.health()), ("Replacing 10.0.0.5 is stuck", Health::Warn));
         assert_eq!(stuck.text(), "Replacement waits: machine 10.0.0.6 is not in service.");

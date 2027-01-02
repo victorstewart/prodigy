@@ -48,6 +48,15 @@ static inline DistributableExternalSubnet prodigyFleetSharedSubnet(const IPPrefi
   return subnet;
 }
 
+static inline DistributableExternalSubnet prodigyFleetOwnSubnetEntry(const IPPrefix& prefix)
+{
+  DistributableExternalSubnet subnet = prodigyFleetSharedSubnet(prefix);
+  subnet.uuid = prodigyFleetOwnIPv6UUID;
+  subnet.name.assign("fleet-own-ipv6"_ctv);
+  subnet.usage = ExternalSubnetUsage::fleetOwn;
+  return subnet;
+}
+
 // The shared client prefixes of a fleet: its tag 0 slice, and its IPv4 prefix
 // if it has one.
 static inline void prodigyFleetSharedPrefixes(const ProdigyFleetRoster& roster, Vector<IPPrefix>& prefixes)
@@ -78,7 +87,7 @@ static inline bool prodigyFleetPlanUsesSharedAddress(const DeploymentPlan& plan,
   return false;
 }
 
-// Brings the shared entries of a cluster's routable prefixes in step with the
+// Brings the fleet entries of a cluster's routable prefixes in step with the
 // roster; null for a cluster in no fleet. Returns whether `subnets` changed.
 //
 // `leased` says whether an address of an entry is in use. An entry in use stays
@@ -90,17 +99,26 @@ static inline bool prodigyFleetPlanUsesSharedAddress(const DeploymentPlan& plan,
 // what keeps one out.
 template <typename Leased>
 static inline bool prodigyReconcileFleetSharedSubnets(const ProdigyFleetRoster *roster, Vector<DistributableExternalSubnet>& subnets,
-                                                      Leased&& leased, bool& usable, String& problem)
+                                                      Leased&& leased, bool& usable, String& problem, uint8_t tag = 0)
 {
   usable = false;
   problem.clear();
   Vector<IPPrefix> wanted;
   if (roster) prodigyFleetSharedPrefixes(*roster, wanted);
+  IPPrefix own = {};
+  const bool wantOwn = roster && prodigyFleetOwnSubnet(roster->aggregate, tag, own);
+  bool haveOwn = false;
   bool changed = false;
   for (auto it = subnets.begin(); it != subnets.end();)
   {
-    const bool stays = it->usage != ExternalSubnetUsage::fleetShared || leased(it->uuid) ||
-        std::any_of(wanted.begin(), wanted.end(), [&](const IPPrefix& prefix) { return prefix.equals(it->subnet); });
+    bool stays = true;
+    if (it->usage == ExternalSubnetUsage::fleetOwn)
+    {
+      stays = (wantOwn && it->subnet.equals(own)) || leased(it->uuid);
+      haveOwn = haveOwn || stays;
+    }
+    else if (it->usage == ExternalSubnetUsage::fleetShared)
+      stays = leased(it->uuid) || std::any_of(wanted.begin(), wanted.end(), [&](const IPPrefix& prefix) { return prefix.equals(it->subnet); });
     changed = changed || !stays;
     it = stays ? it + 1 : subnets.erase(it);
   }
@@ -111,6 +129,7 @@ static inline bool prodigyReconcileFleetSharedSubnets(const ProdigyFleetRoster *
     const DistributableExternalSubnet *other = nullptr;
     for (DistributableExternalSubnet& existing : subnets)
     {
+      if (existing.usage == ExternalSubnetUsage::fleetOwn) continue;
       if (existing.subnet.equals(prefix)) same = &existing;
       else if (existing.uuid == shared.uuid || existing.name.equals(shared.name) || ipPrefixesOverlap(existing.subnet, prefix)) other = &existing;
     }
@@ -137,6 +156,13 @@ static inline bool prodigyReconcileFleetSharedSubnets(const ProdigyFleetRoster *
       changed = true;
     }
     usable = true;
+  }
+  // This entry lies inside the advertised slice. It does not make a shared
+  // prefix usable and it can overlap an operator's prefix.
+  if (wantOwn && !haveOwn)
+  {
+    subnets.push_back(prodigyFleetOwnSubnetEntry(own));
+    changed = true;
   }
   return changed;
 }
@@ -229,6 +255,13 @@ static void serialize(S&& serializer, ProdigyFleetClientReport& report)
                        [](auto& nested, ProdigyFleetQuicKeys& keys) { nested.object(keys); });
 }
 
+// What a store is to the applications that use it, from the best to the worst.
+enum class StatefulStoreState : uint8_t {
+  serves = 0, // a majority serves in each group it needs
+  starting,   // its first rollout has yet to reach that
+  lost        // a group that clients may have written to has no majority
+};
+
 // An application of this cluster as the Brain sees it now.
 struct ProdigyFleetClientLocalApplication {
   uint16_t applicationID = 0;
@@ -236,6 +269,7 @@ struct ProdigyFleetClientLocalApplication {
   bool healthy = false;      // an instance of it can take a client
   bool served = false;       // one could, by the word of the master before, but that machine does not answer
   uint32_t shardGroups = 0;  // of a stateful application whose plan replicates, otherwise 0
+  StatefulStoreState stores = StatefulStoreState::serves; // the worst of those it uses
   DeploymentFleet fleet;
   Vector<ProdigyFleetQuicKeys> quicKeys; // one for each shared address and port
 };
@@ -251,7 +285,9 @@ enum class ProdigyFleetClientReason : uint8_t {
   applicationUnhealthy,
   applicationMissing, // a peer serves one that this cluster does not have yet
   behind,             // a peer still holds writes for this cluster
-  resuming            // ready, and waits to see that it stays so
+  resuming,           // ready, and waits to see that it stays so
+  storeUnavailable,
+  storeStarting
 };
 
 static inline const char *prodigyFleetClientReasonName(ProdigyFleetClientReason reason)
@@ -269,6 +305,8 @@ static inline const char *prodigyFleetClientReasonName(ProdigyFleetClientReason 
     case ProdigyFleetClientReason::applicationMissing: return "an application that another cluster serves is not healthy here yet";
     case ProdigyFleetClientReason::behind: return "another cluster still holds writes for this one";
     case ProdigyFleetClientReason::resuming: return "ready, and waiting to see that it stays so";
+    case ProdigyFleetClientReason::storeUnavailable: return "a store that an application at a shared address uses has lost the majority of a shard group";
+    case ProdigyFleetClientReason::storeStarting: return "a store that an application at a shared address uses has no majority yet";
   }
   return "unknown";
 }
@@ -288,6 +326,7 @@ public:
   // report of a connected one.
   static constexpr int64_t settleMs = 15'000;
   static constexpr int64_t unhealthyGraceMs = 5'000;
+  static constexpr int64_t storesLostGraceMs = 15'000;
   // A serving cluster pauses only once it is this far behind, and starts or
   // resumes only below the lower mark. A store confirms every few seconds, so
   // the oldest write it waits for is up to 10 seconds old when all is well.
@@ -416,6 +455,8 @@ public:
         application.unhealthySinceMs = nowMs - unhealthyGraceMs;
       }
       else if (application.unhealthySinceMs < 0) application.unhealthySinceMs = nowMs;
+      if (value.stores != StatefulStoreState::lost) application.storesLostSinceMs = -1;
+      else if (application.storesLostSinceMs < 0) application.storesLostSinceMs = nowMs;
       updated.push_back(std::move(application));
     }
     std::sort(updated.begin(), updated.end(),
@@ -570,6 +611,7 @@ private:
     // is no reason to send the clients of all the others away.
     bool everHealthy = false;
     int64_t unhealthySinceMs = -1;
+    int64_t storesLostSinceMs = -1;
   };
 
   struct Progress {
@@ -653,6 +695,17 @@ private:
       if (!application.value.shared || application.value.healthy) continue;
       if (lenient && (!application.everHealthy || nowMs - application.unhealthySinceMs < unhealthyGraceMs)) continue;
       reason = ProdigyFleetClientReason::applicationUnhealthy;
+      return false;
+    }
+    // An answering application can still serve as a last resort.
+    for (const Application& application : applications)
+    {
+      if (!application.value.shared || !application.value.healthy || application.value.stores == StatefulStoreState::serves) continue;
+      // A store that is starting moves no clients away, but a cluster that
+      // does not serve yet waits for it.
+      const bool starting = application.value.stores == StatefulStoreState::starting;
+      if (lenient && (starting || nowMs - application.storesLostSinceMs < storesLostGraceMs)) continue;
+      reason = starting ? ProdigyFleetClientReason::storeStarting : ProdigyFleetClientReason::storeUnavailable;
       return false;
     }
     for (const Peer& peer : peers)

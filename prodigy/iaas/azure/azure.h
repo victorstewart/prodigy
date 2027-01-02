@@ -3610,7 +3610,7 @@ private:
                                                       const String& requestedClusterUUID,
                                                       uint32_t& destroyed,
                                                       String& error,
-                                                      const Vector<String>& exclusions)
+                                                      const Vector<String>& exclusions, bool *foundMachine)
   {
     String clusterUUID;
     clusterUUID.assign(requestedClusterUUID);
@@ -3670,6 +3670,7 @@ private:
             {
               String id(cloudIDView);
               if (!skipCloudIDs.empty() && skipCloudIDs.contains(azureVMKey(id))) continue;
+              if (foundMachine) *foundMachine = true;
               cloudIDs.push_back(std::move(id));
             }
           }
@@ -3743,9 +3744,9 @@ private:
 public:
 
   void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
-                              const Vector<String>& skipCloudIDs = {}) override
+                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override
   {
-    (void)co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs);
+    (void)co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs, foundMachine);
     co_return;
   }
 

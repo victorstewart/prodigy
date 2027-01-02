@@ -257,16 +257,24 @@
 #endif
 
 // Local maintenance intervals.
+// History that every deployment keeps for its autoscaler. One whose scalers
+// look further back keeps twice their longest lookback, up to the maximum.
 #ifndef PRODIGY_BRAIN_METRIC_RETENTION_MS
-#define PRODIGY_BRAIN_METRIC_RETENTION_MS (6ull * 60ull * 60ull * 1000ull)
+#define PRODIGY_BRAIN_METRIC_RETENTION_MS (30ull * 60ull * 1000ull)
+#endif
+
+#ifndef PRODIGY_BRAIN_METRIC_RETENTION_MAXIMUM_MS
+#define PRODIGY_BRAIN_METRIC_RETENTION_MAXIMUM_MS (6ull * 60ull * 60ull * 1000ull)
 #endif
 
 #ifndef PRODIGY_BRAIN_METRIC_TRIM_MIN_INTERVAL_MS
 #define PRODIGY_BRAIN_METRIC_TRIM_MIN_INTERVAL_MS 1000u
 #endif
 
+// Each save rewrites the whole Brain state, so metric history alone saves it
+// rarely. A change of control state requests its own save.
 #ifndef PRODIGY_BRAIN_METRIC_PERSIST_MIN_INTERVAL_MS
-#define PRODIGY_BRAIN_METRIC_PERSIST_MIN_INTERVAL_MS 1000u
+#define PRODIGY_BRAIN_METRIC_PERSIST_MIN_INTERVAL_MS 60'000u
 #endif
 
 #ifndef PRODIGY_BRAIN_AUTOSCALE_INTERVAL_MS
@@ -327,6 +335,8 @@ constexpr inline uint32_t prodigyBrainContainerLaunchConfirmationTimeoutMs = PRO
 static_assert(prodigyBrainContainerLaunchConfirmationTimeoutMs > 0, "container launch confirmation timeout must be non-zero");
 
 constexpr inline uint64_t prodigyBrainMetricRetentionMs = PRODIGY_BRAIN_METRIC_RETENTION_MS;
+constexpr inline uint64_t prodigyBrainMetricRetentionMaximumMs = PRODIGY_BRAIN_METRIC_RETENTION_MAXIMUM_MS;
+static_assert(prodigyBrainMetricRetentionMs <= prodigyBrainMetricRetentionMaximumMs, "metric retention must not exceed its maximum");
 constexpr inline uint32_t prodigyBrainMetricTrimMinIntervalMs = PRODIGY_BRAIN_METRIC_TRIM_MIN_INTERVAL_MS;
 constexpr inline uint32_t prodigyBrainMetricPersistMinIntervalMs = PRODIGY_BRAIN_METRIC_PERSIST_MIN_INTERVAL_MS;
 constexpr inline uint32_t prodigyBrainAutoscaleIntervalMs = PRODIGY_BRAIN_AUTOSCALE_INTERVAL_MS;

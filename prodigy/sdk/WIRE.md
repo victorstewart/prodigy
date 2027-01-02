@@ -248,17 +248,19 @@ Payload: empty
 
 #### `pong`
 
-The answer to a container's `ping`. Payload: empty from an older Neuron, otherwise `capabilities: u64`. Bit 0 says the Neuron accepts `credentialFailing`, bit 1 `applicationMetrics` and bit 2 `pairingHandover`; readers ignore unknown bits.
+The answer to a container's `ping`. Payload: empty from an older Neuron, otherwise `capabilities: u64`. Bit 0 says the Neuron accepts `credentialFailing`, bit 1 `applicationMetrics`, bit 2 `pairingHandover` and bit 3 `clientHandover`; readers ignore unknown bits.
 
 #### `stop`
 
 Payload: empty
 
-`stop` is the only shutdown and drain signal; no application opts in to
-draining. For a stateless container whose TCP wormholes are being replaced by
-a successor deployment, Neuron sends `stop` only after every router has
-stopped admitting new flows to it, so the application can finish its existing
-connections and exit. A stateless container that has not exited 15 seconds
+`stop` is the only shutdown signal; no application opts in to draining. In a
+planned stop of a stateless container whose public ports other copies serve
+too, Neuron sends `stop` only after every router has stopped admitting new
+flows to it, so the application can finish its existing connections and exit.
+An application that wants more time for that takes part in
+[`clientHandover`](#clienthandover), which then comes before `stop`. A
+stateless container that has not exited 15 seconds
 after `stop` (or sooner, if its `sTilKillable` is shorter) is killed with
 every process in its cgroup. Stateful and task containers are killed when
 their own `sTilKillable` expires: Mothership accepts 1 to 120000 seconds.
@@ -441,6 +443,11 @@ Payload length must be a multiple of 16 bytes.
 
 One frame carries at most 1024 pairs. The Neuron closes the stream on a larger one. Every SDK's publish and queue calls split more pairs into several frames, in order; the functions that build a single frame do not.
 
+A metric key is the 64-bit FNV-1a hash of the metric's name with the offset basis `1469598103934665603`, which is one digit shorter than the usual one; `runtime.users.connected` has the key `0x0634e4ece47afe6e`. An application chooses its own names, and a plan's scalers read them. Prodigy itself reads two that an application may report if it wants the effect. Report them at least every 10 seconds, zero included: a copy that has been silent for about 35 seconds counts as unknown.
+
+- `runtime.users.connected`: the people connected to this container. With a plan that says how many one copy may hold, they decide the number of copies (see [Scaling on connected people](../docs/reference/configuration.md#scaling-on-connected-people)).
+- `runtime.ingress.load.udp.<port>` and `runtime.ingress.load.tcp.<port>`, one for each container port of a wormhole, with the port in decimal: how full this container is for that port, in thousandths of its own limit. Copies that are emptier than the others behind the same public port then get more of its new connections. A container that never reports it keeps an equal share. Prodigy keeps no history of it (see [Shares of new connections](../docs/reference/configuration.md#shares-of-new-connections)).
+
 #### `credentialsRefresh`
 
 Payload: empty, or raw `CredentialApplyAck` encoded with `PRDCAC01` (a resumption-only acknowledgement carries no TLS identity results)
@@ -581,6 +588,25 @@ Both tags are nonzero and different. The container reports each stream at most o
 
 Fixtures: `payload.cousin_progress.sending.bin` and `frame.cousin_progress.sending.bin`.
 
+#### `clientHandover`
+
+Topic value: `48`. Before a planned stop, a copy moves its clients to the other copies a few at a time, instead of losing all of them at the stop. Taking part is optional; a container that does not declare it gets `stop` as described above. Only Prodigy's own C++ hub (`prodigy/neuron.hub.h`) offers it so far.
+
+The container declares that it takes part with an empty payload, once per Neuron connection, and only after a `pong` on that connection carried 8 bytes with bit 3 set. An older Neuron closes the stream on this topic.
+
+The Neuron sends the request only to a container that declared, and only once every router has stopped sending new flows to it. Payload, packed, exactly 8 bytes:
+
+1. `per_second: u32`, about how many clients to move each second, at most 2000
+2. `remaining_ms: u32`, the time that is left, at most 600000
+
+The container then closes connections that are idle, about `per_second` of them a second, so that these clients connect again and reach another copy. It serves the others as before. The request comes again, with the time that is left, when the pace changes and on every new connection after the declaration. With `remaining_ms` `0` the container stays after all: it closes no more connections and gets new ones again.
+
+The container reports how many clients are left, about once a second. Payload, exactly 4 bytes:
+
+1. `remaining: u32`
+
+`stop` follows after a report of `0`, or when the time has passed. The clients that are left then get the same bounded time as in any other stop.
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.
@@ -616,6 +642,7 @@ These checks should be enforced even in high-performance implementations.
   [`fleetClusters`](#fleetclusters)
 - `cousinProgress` payloads are exactly 20 bytes; builders reject a zero tag, two equal tags and a `state`
   outside `1`-`4`
+- `clientHandover` requests must be exactly 8 bytes; a container sends either nothing or exactly 4 bytes
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob

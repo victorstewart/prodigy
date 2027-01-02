@@ -23,6 +23,22 @@ A stateless plan may populate only one scaler array. Its replica floor is `state
 
 A stateful plan scales through vertical CPU, memory and storage upscale rules. A fired rule grows its resource in place when every member's machine has room, otherwise by moving members to machines where the larger shape fits, otherwise by requesting a larger authorized machine and waiting. A shard group is added only when a rule fires on a resource that already fills the largest authorized machine shape (off-cloud and in test clusters, the largest machine the fleet offers). A budget that blocks a larger authorized shape is a request, never a reason to add a group. A `neverShard` store never adds a group. On shared CPUs a CPU rule raises each member's shared grant (its `cpu.max` ceiling and `cpu.weight` floor, see [runtime](../runtime.md)) in place by `increment` cores' worth of millicores, bounded by the machine's cores and the shared pool, while the worker count it implies holds; a step that changes the worker count builds a new cohort, as a dedicated-CPU step does. If a new cohort stalls before it takes over, Prodigy stops it and the old members serve on. It does so after ten recovery stall windows without any progress, at least 30 minutes, or after 24 hours if a member of the cohort reports no recovery progress. A majority of the old members of every shard group must hold the data. The deployment report says when the same number of cores is tried again: after an hour, then after pauses that double up to 24 hours. Another number of cores or a new version does not wait, and memory and storage keep growing. Mothership refuses stateful horizontal rules; Prodigy disables and reports any rule without an evaluation interval. A CPU `increment` may not exceed 65,535 logical cores.
 
+### Scaling on connected people
+
+A stateless application can also be scaled by the people connected to it. Queue waits do not show the memory and idle work that they need. All of these must hold, and without any one of them nothing changes:
+
+- the plan has `horizontalScalers`;
+- a wormhole of the plan sets `userCapacity.max`, the people one copy may hold. The largest one counts, because all wormholes lead into the same process;
+- the copies report the metric [`runtime.users.connected`](../../sdk/WIRE.md#statistics).
+
+The master Brain adds up the latest report of every live copy every 15 seconds:
+
+- **Copies are added** once the copies are more than 80% full on average, or, if there are more people than one copy may hold, once the others could no longer hold them all after the loss of one copy. The new number leaves room for 10% more people. They start together as surge copies, but one look at most doubles the copies that serve. Copies that still start count as room, and what is needed beyond them starts once they serve.
+- **A copy is removed** only by the plan's downscale rules, and only if 20% more people would still fit into the others with the same margins. It also waits while another copy is leaving, or while a serving copy has not reported for 35 seconds. A spot copy goes first, then the one with the fewest people.
+- `horizontalScalers[].maxValue` limits these copies too. Set it high enough for the people you expect: 10 million people at 65,536 per copy need 210 copies.
+
+Nothing is added or removed during a rollout.
+
 ### Growth maximums
 
 All three settings are optional. Without them, an application grows until its rules stop firing, the machine budget is spent or the fleet is full.
@@ -52,6 +68,21 @@ Prodigy raises a growth alert when an application:
 
 An alert never changes scaling. Each one is written once to the Brain log and the deployment's Mothership progress when it starts, and stays in the deployment report's `rolloutHold` as `growth alert: ...` while it lasts. Prodigy sends no push notification or email for it. The one-hour and three-step histories belong to the master Brain and start again after a failover.
 
+### Shares of new connections
+
+The copies behind one public port share its new connections by the `userCapacity` of their wormhole: `min`, or `max` without it, or equal shares without both. A copy that says how full it is shifts those shares while it runs. It needs no setting in the plan.
+
+It publishes the statistic `runtime.ingress.load.<udp|tcp>.<containerPort>` every 5 to 10 seconds, for example `runtime.ingress.load.udp.443`: how full that port is, in thousandths of what the copy can hold there. The Brain then compares all copies behind the port, whatever version they run:
+
+- An emptier copy gets more new connections, a fuller one fewer: between a quarter and two and a half times an equal share, and never more than 75% of all.
+- A new copy starts with an equal share at most and reaches its full share after two minutes.
+- A copy at 970 or more gets none until it is below 930. A copy that is stopping gets none either. If no other copy is left, they serve on.
+- A copy that never reports counts as average. One that stops reporting for 30 seconds gets no more than an equal share, and no more than before.
+- TCP shares stay as planned until a copy reports 750 or more on that port. A TCP connection whose routing entry is lost follows the current shares and could reach another copy.
+- Established connections stay where they are.
+
+Shares change at most every 30 seconds, except when a copy starts or stops taking new connections. The numbers stay in the master Brain's memory: a new master listens for up to 90 seconds before it changes anything. Without any master for 5 minutes, the planned shares return.
+
 ### A new shard group that loses every member
 
 A new shard group copies its share of the data from the earlier groups, which keep their copy until every new member is healthy and the group takes over. If all its members are lost before that, Prodigy starts the group again from the earlier groups. No command is needed.
@@ -65,6 +96,26 @@ A new shard group copies its share of the data from the earlier groups, which ke
 The deployment report's `rolloutHold` says what the group waits for. The next version waits until the new members are healthy, and autoscaling until the group has taken over. After a change of master the new one follows the same rules. If it cannot tell whether a member had been healthy, it assumes so.
 
 All connected Brains must run a Prodigy version that supports this. Until they do, the group stays held after a change of master. The earlier groups delete their copy only after the end of the growth is recorded: by a majority of Brains where the cluster elects its master by authority state, and by every Brain elsewhere, so there a Brain that is down delays it.
+
+## Machine types
+
+By default, after checking capacity, rack spread and placement limits, Prodigy favors a machine whose proportions of CPU, memory and storage suit the container. This leaves storage-rich machines available for workloads that need them. A cluster with a single machine type keeps its existing placement order.
+
+Add an optional top-level object to a deployment plan to control which types it can use. For example, this application can run on either listed type and tries `type-b` first.
+
+```json
+{
+  "machineTypes": {
+    "allowed": ["type-a", "type-b"],
+    "preferred": ["type-b"]
+  }
+}
+```
+
+- Use exact `machineSchemas[].schema` names. Each list accepts up to 16 distinct names of 1 to 256 bytes.
+- Omit `allowed` or leave it empty to allow every machine, including untyped machines. A nonempty list excludes untyped machines and must name at least one known cluster type. It may also name future types.
+- `preferred` ranks eligible types in order, before resource fit breaks ties. Unlisted types come last. With a nonempty `allowed` list, every preference must appear there. When renting, Prodigy tries the first preferred type that fits and has budget, then the existing comparison of machine count, unused capacity and type name.
+- Nonempty lists require Brain version 82 or later. The lists apply to new placements. A list-only edit to a running release is currently refused to avoid restarting its containers. Before downgrading Prodigy to a release that does not read the lists, redeploy the application without them, together with another change.
 
 ## Panels
 

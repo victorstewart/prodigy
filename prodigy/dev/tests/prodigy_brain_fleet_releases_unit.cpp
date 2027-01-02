@@ -518,6 +518,62 @@ static void takesReleases(void)
   fx.start();
   expect(brain.fleetReleases->releases.catalogue.entries.size() == 2 && fx.row() != nullptr && fx.row()->credentialsGeneration == 1,
          "a_restarted_brain_has_all_of_it");
+
+  const uint64_t generation = set.setGeneration;
+  ApiCredentialSetUpsertRequest local = {};
+  local.applicationID = app;
+  local.upsertCredentials.push_back(key);
+  local.upsertCredentials[0].generation = 8;
+  local.upsertCredentials[0].material.assign("local"_ctv);
+  ApiCredentialSetUpsertResponse result = {};
+  expect(fx.ask(MothershipTopic::upsertApiCredentialSet, local, result) && !result.success && result.applicationID == app &&
+         result.failure.equals("the fleet holds the credentials of this application, so change them with the target fleet"_ctv),
+         "a_cluster_cannot_replace_fleet_credentials");
+  const auto& kept = brain.apiCredentialSetsByApp[app];
+  expect(kept.setGeneration == generation && kept.credentials.size() == 1 && kept.credentials[0].generation == 7 &&
+         kept.credentials[0].material.equals(key.material), "the_credential_set_and_its_generation_are_unchanged");
+  local.applicationID = other;
+  result = {};
+  expect(fx.ask(MothershipTopic::upsertApiCredentialSet, local, result) && result.success, "other_applications_keep_local_credentials");
+
+  TlsVaultFactoryUpsertRequest tls = {};
+  tls.applicationID = app;
+  TlsVaultFactoryUpsertResponse created = {};
+  expect(fx.ask(MothershipTopic::upsertTlsVaultFactory, tls, created) && created.success, "an_authority_can_still_be_local");
+  ProdigyFleetAuthority authority = {};
+  authority.scheme = uint8_t(CryptoScheme::p256);
+  authority.rootCertPem = created.generatedRootCertPem;
+  authority.rootKeyPem = created.generatedRootKeyPem;
+  authority.intermediateCertPem = created.generatedIntermediateCertPem;
+  authority.intermediateKeyPem = created.generatedIntermediateKeyPem;
+
+  key.generation = 9;
+  key.material.assign("rotated"_ctv);
+  ProdigyFleetPublish update = {};
+  update.entries.push_back(fx.sign(ProdigyFleetEntryKind::credentials, 2, credentials));
+  update.entries.push_back(fx.sign(ProdigyFleetEntryKind::authority, 1, authority));
+  reply = {};
+  expect(fx.ask(MothershipTopic::publishFleetRelease, update, reply) && reply.success && fx.until([&] {
+    return fx.row() != nullptr && fx.row()->credentialsGeneration == 2 && fx.row()->authorityGeneration == 1;
+  }), "the_fleets_own_stream_can_still_change_both");
+  const ApiCredential *rotated = brain.findApiCredential(brain.apiCredentialSetsByApp[app], key.name);
+  expect(rotated != nullptr && rotated->generation == 9 && rotated->material.equals(key.material), "a_later_fleet_generation_is_applied");
+
+  ApplicationTlsVaultFactory replacement = {};
+  expect(Brain::generateManagedTlsVaultFactoryMaterial(replacement), "a_new_authority_is_available");
+  tls.mode = prodigyTlsVaultImport;
+  tls.importRootCertPem = replacement.rootCertPem;
+  tls.importRootKeyPem = replacement.rootKeyPem;
+  tls.importIntermediateCertPem = replacement.intermediateCertPem;
+  tls.importIntermediateKeyPem = replacement.intermediateKeyPem;
+  TlsVaultFactoryUpsertResponse refused = {};
+  expect(fx.ask(MothershipTopic::upsertTlsVaultFactory, tls, refused) && !refused.success && refused.applicationID == app &&
+         refused.failure.equals("the fleet holds the certificate authority of this application, so change it with the target fleet"_ctv),
+         "a_cluster_cannot_replace_the_fleet_authority");
+  tls.mode = prodigyTlsVaultImportAtOnce;
+  TlsVaultFactoryUpsertResponse emergency = {};
+  expect(fx.ask(MothershipTopic::upsertTlsVaultFactory, tls, emergency) && emergency.success &&
+         brain.tlsVaultFactoriesByApp[app].rootCertPem.equals(replacement.rootCertPem), "an_emergency_import_can_drop_the_old_authority");
 }
 
 static void startsReleases(void)

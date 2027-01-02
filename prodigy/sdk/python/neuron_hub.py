@@ -478,6 +478,10 @@ class ContainerTopic(IntEnum):
    FLEET_CLUSTERS = 46
    # Container -> Neuron only: how far one cousin stream has got.
    COUSIN_PROGRESS = 47
+   # Move the clients to other copies before the stop. This SDK does not take
+   # part yet, so the Neuron never asks; it accepts the topic and ignores the
+   # body.
+   CLIENT_HANDOVER = 48
 
 
 class CredentialKind(IntEnum):
@@ -2296,6 +2300,7 @@ class NeuronHub:
          ContainerTopic.STATEFUL_SHARD_GROUPS,
          ContainerTopic.APPLICATION_METRICS,
          ContainerTopic.PANEL,
+         ContainerTopic.CLIENT_HANDOVER,
       ):
          pass
       else:

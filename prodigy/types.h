@@ -1005,7 +1005,9 @@ enum class ExternalSubnetUsage : uint8_t {
   // A client prefix that every cluster of a fleet shares. Each Brain derives
   // it from the fleet's roster (prodigy/fleet.client.h). It serves wormholes,
   // and a machine announces it only while fleetRouting says so.
-  fleetShared = 4
+  fleetShared = 4,
+  // Derived from the cluster slice. The slice already covers it on BGP.
+  fleetOwn = 5
 };
 
 enum class RoutableIngressScope : uint8_t {
@@ -2982,12 +2984,15 @@ struct ProdigyMachineDeployableCapacity {
 };
 
 // Kinds 0 and 1 keep their original bytes when no capacity is supplied.
-// A tagged kind carries a complete net shape, never a partially known one.
+// Bit 7 carries a complete net shape. Bit 6 marks a stored schema retiring.
+// Older readers and schema patches keep bit 6 in the kind and reject it.
 template <typename S>
 static void prodigySerializeManagedMachineKind(S& serializer, MachineConfig::MachineKind& kind,
-                                              ProdigyMachineDeployableCapacity& deployable)
+                                              ProdigyMachineDeployableCapacity& deployable,
+                                              bool *retiring = nullptr)
 {
   uint8_t encoded = uint8_t(kind) | (deployable.empty() ? 0 : 0x80);
+  if (retiring && *retiring) encoded |= 0x40;
   serializer.value1b(encoded);
   if (encoded & 0x80)
   {
@@ -2998,7 +3003,8 @@ static void prodigySerializeManagedMachineKind(S& serializer, MachineConfig::Mac
   }
   if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
   {
-    kind = MachineConfig::MachineKind(encoded & 0x7f);
+    if (retiring) *retiring = (encoded & 0x40) != 0;
+    kind = MachineConfig::MachineKind(encoded & (retiring ? 0x3f : 0x7f));
     if (!(encoded & 0x80)) deployable = {};
     if ((kind != MachineConfig::MachineKind::bareMetal && kind != MachineConfig::MachineKind::vm) ||
         ((encoded & 0x80) && !deployable.valid()))
@@ -3023,10 +3029,11 @@ public:
   MachineSchemaCpuCapability cpu;
   uint32_t budget = 0;
   ProdigyMachineDeployableCapacity deployable = {};
+  bool retiring = false;
 
   bool operator==(const ProdigyManagedMachineSchema& other) const
   {
-    return schema.equals(other.schema) && kind == other.kind && lifetime == other.lifetime && ipxeScriptURL.equals(other.ipxeScriptURL) && vmImageURI.equals(other.vmImageURI) && gcpInstanceTemplate.equals(other.gcpInstanceTemplate) && gcpInstanceTemplateSpot.equals(other.gcpInstanceTemplateSpot) && providerMachineType.equals(other.providerMachineType) && providerReservationID.equals(other.providerReservationID) && region.equals(other.region) && zone.equals(other.zone) && cpu == other.cpu && budget == other.budget && deployable == other.deployable;
+    return schema.equals(other.schema) && kind == other.kind && lifetime == other.lifetime && ipxeScriptURL.equals(other.ipxeScriptURL) && vmImageURI.equals(other.vmImageURI) && gcpInstanceTemplate.equals(other.gcpInstanceTemplate) && gcpInstanceTemplateSpot.equals(other.gcpInstanceTemplateSpot) && providerMachineType.equals(other.providerMachineType) && providerReservationID.equals(other.providerReservationID) && region.equals(other.region) && zone.equals(other.zone) && cpu == other.cpu && budget == other.budget && deployable == other.deployable && retiring == other.retiring;
   }
 
   bool operator!=(const ProdigyManagedMachineSchema& other) const
@@ -3039,7 +3046,7 @@ template <typename S>
 static void serialize(S&& serializer, ProdigyManagedMachineSchema& schema)
 {
   serializer.text1b(schema.schema, UINT32_MAX);
-  prodigySerializeManagedMachineKind(serializer, schema.kind, schema.deployable);
+  prodigySerializeManagedMachineKind(serializer, schema.kind, schema.deployable, &schema.retiring);
   serializer.value1b(schema.lifetime);
   serializer.text1b(schema.ipxeScriptURL, UINT32_MAX);
   serializer.text1b(schema.vmImageURI, UINT32_MAX);
@@ -3114,6 +3121,11 @@ static void serialize(S&& serializer, ProdigyManagedMachineSchemaPatch& patch)
   serializer.value4b(patch.budget);
 }
 
+static inline bool prodigyAnyMachineSchemaRetiring(const Vector<ProdigyManagedMachineSchema>& machineSchemas)
+{
+  return std::any_of(machineSchemas.begin(), machineSchemas.end(), [](const auto& schema) { return schema.retiring; });
+}
+
 static inline ProdigyManagedMachineSchema *prodigyFindManagedMachineSchema(Vector<ProdigyManagedMachineSchema>& machineSchemas, const String& schema)
 {
   for (ProdigyManagedMachineSchema& candidate : machineSchemas)
@@ -3161,6 +3173,12 @@ static inline bool prodigyUpsertManagedMachineSchema(
     {
       failure->assign("schema required"_ctv);
     }
+    return false;
+  }
+
+  if (patch.hasKind && patch.kind != MachineConfig::MachineKind::bareMetal && patch.kind != MachineConfig::MachineKind::vm)
+  {
+    if (failure) failure->assign("invalid managed machine kind"_ctv);
     return false;
   }
 
@@ -9473,11 +9491,12 @@ static inline bool wormholesShareTarget(const Wormhole& lhs, const Wormhole& rhs
 
 // A port may have one IPv4 and one IPv6 wormhole: the container's replies tell
 // them apart by their family. A plan gives the family by the address, or by the
-// shared fleet prefix that the address will come from.
+// fleet prefix that the address will come from.
 static inline bool wormholeFamiliesDiffer(const Wormhole& lhs, const Wormhole& rhs)
 {
   auto family = [](const Wormhole& wormhole) -> uint8_t {
     if (!wormhole.externalAddress.isNull()) return wormhole.externalAddress.is6 ? 6 : 4;
+    if (prodigyFleetOwnPrefixUUID(wormhole.routablePrefixUUID)) return 6;
     if (!prodigyFleetSharedPrefixUUID(wormhole.routablePrefixUUID)) return 0;
     return prodigyFleetSharedPrefixUUIDIs6(wormhole.routablePrefixUUID) ? 6 : 4;
   };
@@ -9800,7 +9819,7 @@ static inline bool distributableExternalSubnetCanAllocateAddresses(const Distrib
 static inline bool distributableExternalSubnetAllowsWormholes(const DistributableExternalSubnet& subnet)
 {
   return subnet.usage == ExternalSubnetUsage::wormholes || subnet.usage == ExternalSubnetUsage::both ||
-      subnet.usage == ExternalSubnetUsage::fleetShared;
+      subnet.usage == ExternalSubnetUsage::fleetShared || subnet.usage == ExternalSubnetUsage::fleetOwn;
 }
 
 static inline bool distributableExternalSubnetAllowsWhiteholes(const DistributableExternalSubnet& subnet)
@@ -9819,7 +9838,7 @@ static inline bool interClusterRoutableSubnetValid(const DistributableExternalSu
 static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
   return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
-      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared;
+      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared || usage == ExternalSubnetUsage::fleetOwn;
 }
 
 // Any machine of the fleet can receive the replies to a whitehole on a fleet
@@ -10036,6 +10055,24 @@ enum class ProdigyCredentialKind : uint8_t {
 constexpr static uint64_t ProdigyNeuronCapabilityCredentialFailing = uint64_t(1) << 0;
 constexpr static uint64_t ProdigyNeuronCapabilityApplicationMetrics = uint64_t(1) << 1;
 constexpr static uint64_t ProdigyNeuronCapabilityPairingHandover = uint64_t(1) << 2;
+constexpr static uint64_t ProdigyNeuronCapabilityClientHandover = uint64_t(1) << 3;
+
+// NeuronTopic::clientHandover and ContainerTopic::clientHandover.
+struct ProdigyClientHandover {
+  enum class State : uint8_t {
+    unsupported = 0, // the container does not take part, or cannot be asked
+    running = 1,
+    done = 2,
+    expired = 3 // the limit passed
+  };
+  // The container has not said yet how many clients are left.
+  constexpr static uint32_t uncounted = UINT32_MAX;
+  // A copy must be able to empty itself: 65,536 clients at 200 a second, and
+  // two minutes for those that never come back.
+  constexpr static uint32_t limitMs = 10 * 60 * 1000;
+  constexpr static uint32_t perSecond = 200; // per copy that receives them
+  constexpr static uint32_t maximumPerSecond = 2000;
+};
 
 // One number an application reports about itself, such as today's new users
 // (ContainerTopic::applicationMetrics). Prodigy passes it on without reading
@@ -13554,7 +13591,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     State& state,
     Vector<BrainReplicatedContainerRuntimeState> *containerRuntimeStates,
     ProdigyServingRuntimeStates *servingRuntimeStates,
-    ProdigyAuthorityRuntimeProjection *projection = nullptr);
+    ProdigyAuthorityRuntimeProjection *projection = nullptr,
+    bool plansNameMachineTypes = false);
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyMasterAuthorityRuntimeState& state)
@@ -13686,6 +13724,12 @@ public:
   constexpr static const char *runtimeStatefulTopologyCutoverReadyName = "runtime.stateful.topology.cutover.ready";
   constexpr static const char *runtimeStatefulTopologyCutoverSourceEpochName = "runtime.stateful.topology.cutover.source_epoch";
   constexpr static const char *runtimeStatefulTopologyCutoverTargetEpochName = "runtime.stateful.topology.cutover.target_epoch";
+  // An application that reports its connected people is scaled by them
+  // (prodigy/user.capacity.h).
+  constexpr static const char *runtimeUsersConnectedName = "runtime.users.connected";
+  // Followed by udp or tcp, a dot and the container port: how full this copy
+  // is for that port, in thousandths (prodigy/ingress.weights.h).
+  constexpr static const char *runtimeIngressLoadPrefix = "runtime.ingress.load.";
 
   static uint64_t stableMetricHash(const uint8_t *bytes, uint64_t length)
   {
@@ -13719,6 +13763,18 @@ public:
       length += 1;
     }
     return stableMetricHash(bytes, length);
+  }
+
+  static uint64_t runtimeUsersConnectedKey(void)
+  {
+    return metricKeyForName(runtimeUsersConnectedName);
+  }
+
+  static uint64_t runtimeIngressLoadKey(bool udp, uint16_t containerPort)
+  {
+    char name[48] = {};
+    snprintf(name, sizeof(name), "%s%s.%u", runtimeIngressLoadPrefix, udp ? "udp" : "tcp", unsigned(containerPort));
+    return metricKeyForName(name);
   }
 
   static const char *nameForBuiltin(Builtin metric)
@@ -14727,7 +14783,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     State& state,
     Vector<BrainReplicatedContainerRuntimeState> *containerRuntimeStates,
     ProdigyServingRuntimeStates *servingRuntimeStates,
-    ProdigyAuthorityRuntimeProjection *projection)
+    ProdigyAuthorityRuntimeProjection *projection,
+    bool plansNameMachineTypes)
 {
   auto& updateSelf = projection ? projection->updateSelf : state.updateSelf;
   auto& followerConcurrency = projection ? projection->followerConcurrency : state.updateSelfFollowerConcurrency;
@@ -14851,7 +14908,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Version 54 appends the stateful data that members left behind, written
   // only while there is any. It also carries all of the above.
   constexpr uint64_t statefulCopiesVersion = 54;
-  constexpr uint64_t explicitVersion = statefulCopiesVersion;
+  // Version 55 has no tail of its own. It says that a machine type is being
+  // retired, or that a plan stored in the same package names machine types,
+  // and is written only while one does. An earlier reader refuses the mark and
+  // misreads the plan. It also carries all of the above.
+  constexpr uint64_t machineTypesVersion = 55;
+  constexpr uint64_t explicitVersion = machineTypesVersion;
   static_assert(explicitVersion == prodigyMasterAuthorityStateReaderVersion, "the upgrade contract must declare the newest layout");
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -14969,16 +15031,19 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid() ||
         !prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers) ||
         !prodigyClientTrustsValid(state.clientTrusts) || !prodigyStatefulCopyRecordsValid(state.statefulCopies)) return;
+    const bool machineTypesMarked = plansNameMachineTypes || prodigyAnyMachineSchemaRetiring(state.machineSchemas);
     const bool copiesLeft = !state.statefulCopies.empty();
     const bool clientsTrusted = !state.clientTrusts.empty();
     const bool growing = !state.shardGrowths.empty() || !state.supersededMembers.empty();
     const bool hasDevices = !state.operatorDevices.empty();
     const bool osUpdateStopped = state.osUpdateStop.active();
     const bool compacted = state.transportCredentialsCompactedThrough != 0;
-    if (copiesLeft || clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen || !state.machineBudgetReceipts.empty())
+    if (machineTypesMarked || copiesLeft || clientsTrusted || growing || compacted || osUpdateStopped || hasDevices || frozen ||
+        !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = copiesLeft ? statefulCopiesVersion
+      version = machineTypesMarked ? machineTypesVersion
+                : copiesLeft ? statefulCopiesVersion
                 : clientsTrusted ? clientTrustVersion
                 : growing ? shardGrowthVersion
                 : compacted ? credentialCompactionVersion
@@ -15788,6 +15853,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.statefulCopies.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
+    // A v55 record exists only to say one of the two.
+    if (version == machineTypesVersion && !plansNameMachineTypes && !prodigyAnyMachineSchemaRetiring(state.machineSchemas))
+    {
+      serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
     // v45 and later carry purchase attempts and confirmations only when present.
     if (((version == purchaseAttemptsVersion || version == confirmedCloudIDsVersion) && !hasAttempts) ||
         (version == confirmedCloudIDsVersion && !hasConfirmed) ||
@@ -15865,6 +15936,59 @@ static void serialize(S&& serializer, DeploymentPanel& panel)
 
 #include <prodigy/deployment.fleet.h>
 
+struct MachineTypePolicy {
+  static constexpr uint32_t maximumNames = 16;
+
+  Vector<String> allowed;
+  Vector<String> preferred;
+
+  bool empty() const { return allowed.empty() && preferred.empty(); }
+
+  bool allows(const String& slug) const
+  {
+    if (allowed.empty()) return true;
+    for (const String& name : allowed)
+      if (name.equals(slug)) return true;
+    return false;
+  }
+
+  size_t preference(const String& slug) const
+  {
+    for (size_t index = 0; index < preferred.size(); ++index)
+      if (preferred[index].equals(slug)) return index;
+    return SIZE_MAX;
+  }
+
+  bool valid() const
+  {
+    for (const auto *list : {&allowed, &preferred})
+    {
+      if (list->size() > maximumNames) return false;
+      for (size_t index = 0; index < list->size(); ++index)
+      {
+        const String& name = (*list)[index];
+        if (name.empty() || name.size() > prodigyMachineBudgetSchemaMaximumBytes) return false;
+        for (size_t earlier = 0; earlier < index; ++earlier)
+          if ((*list)[earlier].equals(name)) return false;
+      }
+    }
+    for (const String& name : preferred)
+      if (!allows(name)) return false;
+    return true;
+  }
+
+  bool operator==(const MachineTypePolicy& other) const
+  {
+    const auto same = [](const Vector<String>& a, const Vector<String>& b) {
+      if (a.size() != b.size()) return false;
+      for (size_t index = 0; index < a.size(); ++index)
+        if (!a[index].equals(b[index])) return false;
+      return true;
+    };
+    return same(allowed, other.allowed) && same(preferred, other.preferred);
+  }
+};
+
 class DeploymentPlan {
 public:
 
@@ -15934,8 +16058,25 @@ public:
   VerticalScalingFloor verticalFloor;
 
   Vector<DeploymentPanel> panels;
-
   DeploymentFleet fleet;
+  MachineTypePolicy machineTypes;
+
+  // The people one copy may hold, or zero if the plan does not say. The
+  // wormholes are doors into one process, so they are not added up.
+  uint32_t usersPerCopy(void) const
+  {
+    uint32_t most = 0;
+    for (const Wormhole& wormhole : wormholes) most = std::max(most, wormhole.userCapacity.maximum);
+    return most;
+  }
+
+  // People can set a target only when the plan has a horizontal scaler
+  // to carry it through failover. The metric filter uses the same rule.
+  uint32_t scaledPeoplePerCopy(void) const
+  {
+    if (isStateful || config.type == ApplicationType::task || horizontalScalers.empty()) return 0;
+    return usersPerCopy();
+  }
 
   // The most total copies (base plus surge) a stateless plan may scale to,
   // or zero for no maximum.
@@ -16046,15 +16187,17 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   // The next bit says the same of the fleet section, which follows the panels.
   constexpr uint8_t hasPanels = 0x80;
   constexpr uint8_t hasFleet = 0x40;
+  constexpr uint8_t hasMachineTypes = 0x20;
   uint8_t networkAccess = uint8_t(plan.networkAccess);
   if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
   {
     if (!plan.panels.empty()) networkAccess |= hasPanels;
     if (!plan.fleet.absent()) networkAccess |= hasFleet;
+    if (!plan.machineTypes.empty()) networkAccess |= hasMachineTypes;
   }
   serializer.value1b(networkAccess);
   if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~(hasPanels | hasFleet)));
+    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~(hasPanels | hasFleet | hasMachineTypes)));
 
   serializer.value1b(plan.useHostNetworkNamespace);
 
@@ -16089,6 +16232,15 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
       else wormhole.quicCidKeyState.chain = {};
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.fleet = {};
+  if ((networkAccess & hasMachineTypes) != 0)
+  {
+    auto name = [](auto& nested, String& slug) { nested.text1b(slug, prodigyMachineBudgetSchemaMaximumBytes); };
+    serializer.container(plan.machineTypes.allowed, MachineTypePolicy::maximumNames, name);
+    serializer.container(plan.machineTypes.preferred, MachineTypePolicy::maximumNames, name);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+      if (plan.machineTypes.empty() || !plan.machineTypes.valid()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.machineTypes = {};
 }
 
 // A plan never carries config.versionID. The master Brain assigns it per
@@ -16553,8 +16705,10 @@ static void serialize(S&& serializer, ProdigyPersistentMasterAuthorityPackage& p
   serializer.value2b(package.nextReservableApplicationID);
   serializer.object(package.deploymentPlans);
   serializer.object(package.failedDeployments);
+  const bool plansNameMachineTypes = std::any_of(package.deploymentPlans.begin(), package.deploymentPlans.end(),
+      [](const auto& entry) { return !entry.second.machineTypes.empty(); });
   prodigySerializeMasterAuthorityRuntimeState(
-      serializer, package.runtimeState, &package.containerRuntimeStates, &package.servingRuntimeStates);
+      serializer, package.runtimeState, &package.containerRuntimeStates, &package.servingRuntimeStates, nullptr, plansNameMachineTypes);
 }
 
 // One service this member advertises, as its startup parameters name it.

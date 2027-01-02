@@ -6,6 +6,7 @@
 #include <networking/multiplexer.h>
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/neuron/storage.steps.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/test_selector.h>
 #include <prodigy/dev/tests/test_btrfs_fixture.h>
@@ -204,6 +205,7 @@ public:
 
 class TestNeuron final : public Neuron {
 public:
+  using Neuron::driveStorageCheck;
   using Neuron::ProcessPeerIdentity;
   using Neuron::WorkerExecEndpointProof;
   using Neuron::WorkerExecSnapshot;
@@ -286,6 +288,21 @@ public:
         !reportRefusedWorkerBundlePreparation(refusedWorkerBundlePreparation);
   }
 
+  using Neuron::storageChecks;
+  using Neuron::storageChecksPaused;
+  using Neuron::plannedStorageMounts;
+  using Neuron::stopStorageTelemetry;
+  using Neuron::ensureStorageTelemetryIO;
+  using Neuron::internetBenchmarkClockMs;
+
+  bool refuseWorkerOnSilentStorageForTest()
+  {
+    validatedWorkerBundleTransition.operationID = acceptedWorkerBundleTransitionOperationID = 1;
+    transitionToNewBundle();
+    return !bundleExecQuiescing && !storageChecksPaused && !acceptedWorkerBundleTransitionOperationID &&
+        refusedWorkerBundlePreparation.operationID == 1;
+  }
+
   void exerciseUnboundBundleTransitionForTest()
   {
     acceptedWorkerBundleTransitionOperationID = 0;
@@ -338,6 +355,7 @@ public:
     brain->wBuffer.clear();
     return answers;
   }
+  bool scanningStatefulCopiesForTest() const { return statefulCopyScanInFlight; }
   void replaceStatefulCopyMasterForTest() { ++brain->ioGeneration; }
   std::string statefulCopiesUnlistedForTest(void) const
   {
@@ -891,11 +909,21 @@ public:
 
   bool storageTelemetryInFlightForTest(void) const { return storageTelemetryInFlight != 0; }
 
-  bool queueStorageTelemetryBlockerForTest(std::atomic<bool>& entered, std::atomic<bool>& release)
+  void queueStorageTelemetryBlockerForTest(std::atomic<bool>& entered, std::atomic<bool>& release, Vector<String> mounts = {})
   {
-    return ensureStorageTelemetryIO() && storageTelemetryIO->submit(0,
-        [&entered, &release] { entered.store(true); while (!release.load()) usleep(1'000); },
-        [] {}, [](std::exception_ptr) {});
+    ensureStorageTelemetryIO().submit({}, std::move(mounts),
+        [&entered, &release](String *) {
+          entered.store(true);
+          while (!release.load()) usleep(1'000);
+          return true;
+        }, {});
+  }
+
+  using Neuron::nextStorageTelemetryRequestGeneration;
+
+  void refreshStorageTelemetryForTest()
+  {
+    ensureStorageTelemetryIO().refresh(silentStorageMounts);
   }
 
   uint32_t storageMetricMessagesForTest(uint128_t first, uint128_t second) const
@@ -1084,6 +1112,225 @@ static void runRingUntil(ArtifactRing& ring, const std::function<bool()>& done, 
   ring.arm(guardMs);
   Ring::start();
   Ring::exit = false;
+}
+
+// A worker can't outlive its gate, even on the timeout path.
+struct StorageGate {
+  std::atomic<bool> entered = false, release = false;
+  bool wait(String *)
+  {
+    entered = true;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!release && std::chrono::steady_clock::now() < end) usleep(1000);
+    return release.load();
+  }
+};
+
+static void testStorageStepOrder(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv, b = "/b"_ctv;
+  StorageGate first;
+  std::vector<int> order;
+  unsigned blocked = 0;
+  ProdigyStorageSteps steps;
+  auto work = [](String *) { return true; };
+  auto done = [&](int id) {
+    return [&, id](bool ok, int, String) {
+      order.push_back(ok ? id : -id);
+      steps.reap(); // Never reclaim the worker from its own callback.
+    };
+  };
+  steps.submit({1}, {a}, [&](String *reason) { return first.wait(reason); }, done(1), false, [&] {
+    ++blocked;
+    steps.submit({5}, {b}, work, done(5));
+  });
+  steps.submit({7}, {a}, work, done(2), false, [&] { ++blocked; });
+  steps.submit({1}, {b}, work, done(3));
+  steps.submit({2, 4}, {a, b}, work, done(4), false, [&] { ++blocked; });
+  steps.submit({4}, {b}, work, done(6));
+  runRingUntil(ring, [&] {
+    if (!first.entered) return false;
+    if (!blocked) steps.refresh({a});
+    if (!first.release && !order.empty())
+    {
+      suite.expect(steps.setAside() && steps.blockedMount() == a && blocked == 3 &&
+                       order == std::vector<int>{5}, "storage_only_independent_healthy_work_passes");
+      steps.refresh({a});
+      first.release = true;
+    }
+    if (order.size() == 3 && steps.blockedMount() == a)
+    {
+      suite.expect(order == std::vector<int>{5, 1, 3} && blocked == 3, "storage_keeps_container_until_worker_returns");
+      steps.refresh({});
+    }
+    steps.reap();
+    return order.size() == 6 && steps.quiesceForExec();
+  }, 5000);
+  first.release = true;
+  suite.expect(!ring.timedOut && order == std::vector<int>{5, 1, 3, 2, 4, 6} && steps.blockedMount().empty(),
+               "storage_both_replacement_ids_wait_for_the_striped_step");
+}
+
+static void testStorageStepAbandonment(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv;
+  auto scan = std::make_shared<StorageGate>();
+  std::atomic<bool> queuedReadRan = false;
+  int refused = 0, published = 0;
+  ProdigyStorageSteps steps;
+  auto report = [&](bool ok, int error, String reason) {
+    if (ok) ++published;
+    else if (error == ETIMEDOUT && reason == a) ++refused;
+  };
+  steps.submit({}, {a}, [scan](String *reason) { return scan->wait(reason); }, report, true);
+  runRingUntil(ring, [&] {
+    if (!scan->entered) return false;
+    if (!scan->release)
+    {
+      steps.refresh({a});
+      steps.submit({}, {a}, [&](String *) { queuedReadRan = true; return true; }, report, true);
+      suite.expect(steps.setAside() && refused == 2 && !published, "storage_silent_reads_report_the_mount_once");
+      steps.refresh({});
+      scan->release = true;
+    }
+    steps.reap();
+    return !steps.setAside() && steps.quiesceForExec();
+  }, 5000);
+  scan->release = true;
+  suite.expect(!ring.timedOut && !queuedReadRan && refused == 2 && !published,
+               "storage_abandoned_scan_drops_late_publication");
+}
+
+static void testStorageStepDrop(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv;
+  StorageGate started;
+  std::atomic<bool> droppedRan = false;
+  std::vector<int> order;
+  ProdigyStorageSteps steps;
+  auto done = [&](int id) {
+    return [&, id](bool ok, int error, String reason) {
+      order.push_back(ok ? id : error == ETIMEDOUT && reason == a ? -id : 0);
+    };
+  };
+  auto always = [] { return true; };
+  steps.submit({1}, {a}, [&](String *reason) { return started.wait(reason); }, done(1), false, {}, always);
+  steps.submit({2}, {a}, [&](String *) { droppedRan = true; return true; }, done(2), false, {}, always);
+  steps.submit({3}, {a}, [](String *) { return true; }, done(3));
+  runRingUntil(ring, [&] {
+    if (!started.entered) return false;
+    if (!started.release)
+    {
+      steps.refresh({a});
+      suite.expect(steps.setAside() && order == std::vector<int>{-2}, "storage_drops_only_the_droppable_step_that_waits");
+      started.release = true;
+    }
+    if (order.size() == 2) steps.refresh({});
+    steps.reap();
+    return order.size() == 3 && steps.quiesceForExec();
+  }, 5000);
+  started.release = true;
+  suite.expect(!ring.timedOut && !droppedRan && order == std::vector<int>{-2, 1, 3},
+               "storage_droppable_step_that_started_finishes_late");
+}
+
+static void testStorageStepKeepsItsPlace(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv, b = "/b"_ctv;
+  StorageGate first;
+  std::atomic<bool> droppedRan = false;
+  std::vector<int> order;
+  unsigned blocked = 0;
+  bool answers = false;
+  ProdigyStorageSteps steps;
+  auto done = [&](int id) {
+    return [&, id](bool ok, int error, String reason) {
+      order.push_back(ok ? id : error == ETIMEDOUT && reason == b ? -id : 0);
+    };
+  };
+  steps.submit({1}, {a}, [&](String *reason) { return first.wait(reason); }, done(1));
+  steps.submit({2}, {a}, [](String *) { return true; }, done(2), false, [&] { ++blocked; }, [&] { return answers; });
+  steps.submit({3}, {a, b}, [&](String *) { droppedRan = true; return true; }, done(3), false, [&] { ++blocked; },
+               [&] { return answers; });
+  runRingUntil(ring, [&] {
+    if (!first.entered) return false;
+    if (!blocked)
+    {
+      steps.refresh({a, b});
+      steps.refresh({a, b});
+      suite.expect(steps.setAside() && order.empty() && blocked == 2, "storage_droppable_steps_wait_while_no_disk_answers");
+      answers = true;
+      steps.refresh({b});
+    }
+    if (order.size() == 2) first.release = true;
+    steps.reap();
+    return order.size() == 3 && steps.quiesceForExec();
+  }, 5000);
+  first.release = true;
+  suite.expect(!ring.timedOut && !droppedRan && order == std::vector<int>{-3, 2, 1} && blocked == 2,
+               "storage_droppable_step_leaves_or_runs_once_a_disk_answers");
+}
+
+static void testStorageStepLimit(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv, b = "/b"_ctv;
+  StorageGate gates[33];
+  unsigned started = 0, finished = 0, heldTicks = 0;
+  std::atomic<bool> passed = false;
+  bool drained = false;
+  auto threads = [] {
+    return std::distance(std::filesystem::directory_iterator("/proc/self/task"), std::filesystem::directory_iterator{});
+  };
+  const auto baseline = threads();
+  ProdigyStorageSteps steps;
+  runRingUntil(ring, [&] {
+    steps.reap();
+    if (started && !gates[started - 1].entered) return false;
+    if (started < 33)
+    {
+      if (started) steps.refresh({a});
+      steps.refresh({});
+      const unsigned index = started++;
+      steps.submit({index + 1}, {a}, [&, index](String *reason) { return gates[index].wait(reason); },
+                   [&](bool ok, int, String) { if (ok) ++finished; });
+      return false;
+    }
+    if (!heldTicks)
+    {
+      steps.refresh({a});
+      steps.submit({34}, {b}, [&](String *) { passed = true; return true; },
+                   [&](bool ok, int, String) { if (ok) ++finished; });
+    }
+    if (++heldTicks == 10)
+    {
+      suite.expect(!passed && !finished && steps.setAside(), "storage_keeps_worker_after_32_set_aside");
+      gates[0].release = true;
+    }
+    if (heldTicks >= 10 && passed && !gates[1].release)
+    {
+      suite.expect(!gates[32].release, "storage_resumes_when_one_worker_retires");
+      for (auto& gate : gates) gate.release = true;
+      steps.refresh({});
+    }
+    if (!drained) drained = finished == 34 && !steps.setAside() && threads() == baseline + 1;
+    return drained && steps.quiesceForExec() && threads() == baseline;
+  }, 8000);
+  for (auto& gate : gates) gate.release = true;
+  suite.expect(!ring.timedOut && finished == 34 && threads() == baseline, "storage_reaps_every_finished_worker");
+}
+
+static void testStorageSteps(TestSuite& suite)
+{
+  testStorageStepOrder(suite);
+  testStorageStepAbandonment(suite);
+  testStorageStepDrop(suite);
+  testStorageStepKeepsItsPlace(suite);
+  testStorageStepLimit(suite);
 }
 
 class ArtifactMaterializationTask final {
@@ -1490,22 +1737,90 @@ static void listStatefulCopiesForTest(StatefulCopyListing& listing, bool owned, 
   listing.done = true;
 }
 
-// Holds the artifact worker as a disk that hangs does. Ring has taken every
+// Holds the storage worker as a disk that hangs does. Ring has taken every
 // earlier result once reached is set.
 struct HeldWorker {
   std::shared_ptr<bool> reached = std::make_shared<bool>(false);
   std::shared_ptr<std::atomic<bool>> entered = std::make_shared<std::atomic<bool>>(false), release = std::make_shared<std::atomic<bool>>(false);
-  bool submitted = false;
-  explicit HeldWorker(ProdigyArtifactIO *io)
+  explicit HeldWorker(ProdigyStorageSteps& steps)
   {
-    submitted = io && io->submit(0, [] {}, [reached = reached] { *reached = true; }, [](std::exception_ptr) {}) && io->submit(0, [entered = entered, release = release] {
+    steps.submit({}, {}, [](String *) { return true; }, [reached = reached](bool ok, int, String) { *reached = ok; });
+    steps.submit({}, {}, [entered = entered, release = release](String *) {
       entered->store(true);
       const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(10);
       while (!release->load() && std::chrono::steady_clock::now() < cap) usleep(1'000);
-    }, [] {}, [](std::exception_ptr) {});
+      return release->load();
+    }, [](bool, int, String) {});
   }
   ~HeldWorker() { release->store(true); }
 };
+
+static void testStorageMountDiscovery(TestSuite& suite)
+{
+  ScopedArtifactStore store;
+  if (!suite.require(store.root.size() != 0, "storage_discovery_scratch")) return;
+  const auto base = std::filesystem::absolute(store.root.c_str());
+  ScopedContainersRoot roots(prodigyStringFromFilesystemPath(base));
+  const auto block = base / "block", table = base / "mounts";
+  std::filesystem::create_directories(block);
+  std::ofstream(table) << "";
+  Container member = {};
+  member.plan.uuid = 71234;
+  member.name.assignItoa(member.plan.uuid);
+  String root;
+  prodigyContainerStorageRootPathForName(member.name, root);
+  Vector<String> configured;
+  for (const char *disk : {"a", "b", "c"}) configured.push_back(prodigyStringFromFilesystemPath(base / disk));
+  auto image = [&](unsigned index) {
+    String path;
+    prodigyContainerStorageBackingFilePathForMount(configured[index], member.name, path);
+    return std::string(path.c_str());
+  };
+  Vector<String> mounts;
+  String failure;
+  bool fresh = false;
+  auto discover = [&] {
+    return ContainerManager::discoverStorageMounts(member.name, configured, mounts, fresh, &failure, block.c_str(), table.c_str());
+  };
+  suite.expect(discover() && fresh && mounts.size() == 3, "storage_discovery_new_uses_configured_candidates");
+  std::filesystem::create_directories(root.c_str());
+  suite.expect(discover() && !fresh && mounts.size() == 3, "storage_discovery_unmounted_grant_needs_all");
+
+  auto attach = [&](const char *device, const std::string& path) {
+    const auto loop = block / device / "loop";
+    std::filesystem::create_directories(loop);
+    std::ofstream(loop / "backing_file") << path << '\n';
+  };
+  std::ofstream(table) << "/dev/loop0 " << root.c_str() << " btrfs rw 0 0\n";
+  attach("loop0", image(2));
+  attach("loop1", image(0));
+  attach("loop2", (base / "b" / "171234.btrfs.loop").string());
+  std::filesystem::create_directories(block / "loop3");
+  suite.expect(discover() && !fresh && mounts.size() == 2 && mounts[0].equals(configured[0]) && mounts[1].equals(configured[2]),
+               "storage_discovery_mounted_uses_all_matching_loops_in_configured_order");
+
+  ContainerManager::StatefulStorage record = {member.plan.uuid, 1, 0, 512, 0, {image(1)}};
+  suite.expect(ContainerManager::writeStatefulStorage(record) && discover() && !fresh && mounts.size() == 1 &&
+                   mounts[0].equals(configured[1]), "storage_discovery_record_precedes_loops");
+  record.images.push_back((base / "other" / "71234.btrfs.loop").string());
+  suite.expect(ContainerManager::writeStatefulStorage(record) && !discover() && mounts.empty() && !fresh,
+               "storage_discovery_never_uses_partial_record");
+
+  std::ofstream(table) << "";
+  std::filesystem::remove(root.c_str());
+  record.images.clear();
+  suite.expect(ContainerManager::writeStatefulStorage(record) && discover() && !fresh && mounts.size() == 3,
+               "storage_discovery_empty_record_needs_all");
+  std::filesystem::remove(ContainerManager::statefulStoragePath(member.plan.uuid).c_str());
+  ContainerManager::recordStorageTeardown(&member);
+  suite.expect(discover() && !fresh && mounts.size() == 3, "storage_discovery_teardown_needs_all");
+
+  Container::StorageLoopDevice device = {};
+  device.mountPath = configured[2];
+  member.storageLoopDevices.push_back(std::move(device));
+  mounts = ContainerManager::knownStorageMounts(&member);
+  suite.expect(mounts.size() == 1 && mounts[0].equals(configured[2]), "storage_discovery_known_uses_grant");
+}
 
 static void testStatefulCopies(TestSuite& suite)
 {
@@ -1562,6 +1877,7 @@ static void testStatefulCopies(TestSuite& suite)
     {
       write(imageOf(disk, member));
       Container::StorageLoopDevice device = {};
+      device.mountPath.assign(disk.c_str());
       device.backingFilePath.assign(imageOf(disk, member).c_str());
       member.storageLoopDevices.push_back(std::move(device));
     }
@@ -1641,6 +1957,20 @@ static void testStatefulCopies(TestSuite& suite)
   (void)scan(false, named(member, deploymentID, 3), std::chrono::steady_clock::now() - ContainerManager::statefulCopyDecisionLifetime);
   suite.expect(settle() && std::filesystem::exists(imageOf(first, member)) && !std::filesystem::exists(teardownOf(member)),
                "copy_is_not_deleted_on_an_old_decision");
+  // Advance the clock during inspection, without delaying the test for ten seconds.
+  {
+    auto snapshot = ContainerManager::absentStorageOwner({member.plan.uuid, deploymentID, uint32_t(member.plan.config.storageMB)});
+    ContainerManager::StatefulCopyDeletion decision = {};
+    decision.decidedAt = std::chrono::steady_clock::now();
+    unsigned reads = 0;
+    auto now = [&] { return decision.decidedAt + ContainerManager::statefulCopyDecisionLifetime * reads++; };
+    String failure = {};
+    suite.expect(!ContainerManager::teardownUnprovenStorageNow(snapshot.get(), &decision, &failure, now) &&
+                     failure.equal("the decision to delete it is too old"_ctv) && !std::filesystem::exists(teardownOf(member)) &&
+                     std::filesystem::exists(imageOf(first, member)) && std::filesystem::exists(imageOf(second, member)) &&
+                     std::filesystem::exists(rootOf(member)),
+                 "decision_expires_during_storage_inspection");
+  }
   suite.expect(remove(member, deploymentID, 3) && settle() && !std::filesystem::exists(imageOf(first, member)) && !std::filesystem::exists(imageOf(second, member)) &&
                    !std::filesystem::exists(rootOf(member)) && !std::filesystem::exists(teardownOf(member)),
                "named_copy_is_deleted");
@@ -1670,12 +2000,54 @@ static void testStatefulCopies(TestSuite& suite)
   copies = list();
   suite.expect(copies.copies.size() == 1 && copies.copies[0].paths.size() == 2, "copy_with_a_disk_away_is_listed");
   (void)remove(neighbour, deploymentID, 3);
-  suite.expect(settle() && std::filesystem::exists(imageOf(first, neighbour)), "copy_with_a_disk_away_is_not_deleted");
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, neighbour)) && !std::filesystem::exists(teardownOf(neighbour)),
+               "copy_with_a_disk_away_is_not_deleted");
   std::filesystem::rename(base / "away", second);
   (void)list();
-  suite.expect(settle() && !std::filesystem::exists(imageOf(first, neighbour)) && !std::filesystem::exists(imageOf(second, neighbour)) &&
-                   list().copies.empty(),
-               "copy_is_deleted_once_its_disk_is_back");
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, neighbour)) && std::filesystem::exists(imageOf(second, neighbour)),
+               "returning_disk_requires_a_new_decision");
+  suite.expect(remove(neighbour, deploymentID, 3) && settle() && !std::filesystem::exists(imageOf(first, neighbour)) &&
+                   !std::filesystem::exists(imageOf(second, neighbour)) && list().copies.empty(),
+               "copy_is_deleted_on_a_new_decision_once_its_disk_is_back");
+
+  // A durable teardown resumes as soon as both disks answer.
+  Container committed = {};
+  launch(committed, 0xc011a2ff, 3);
+  ContainerManager::recordStorageTeardown(&committed);
+  std::filesystem::rename(second, base / "away");
+  (void)list();
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, committed)) && std::filesystem::exists(teardownOf(committed)),
+               "committed_teardown_waits_for_the_missing_disk");
+  std::filesystem::rename(base / "away", second);
+  (void)list();
+  suite.expect(settle() && !std::filesystem::exists(imageOf(first, committed)) && !std::filesystem::exists(imageOf(second, committed)) &&
+                   !std::filesystem::exists(teardownOf(committed)) && list().copies.empty(),
+               "committed_teardown_resumes_once_its_disk_is_back");
+
+  // A disk left the inventory while a copy still names its image there. Only
+  // that copy can't be deleted any more.
+  Container astray = {}, beside = {};
+  launch(astray, 0xc011a2f0, 3);
+  launch(beside, 0xc011a2f1, 3);
+  const std::string lost = imageOf(base / "disk3", astray).string();
+  std::filesystem::remove(imageOf(second, astray));
+  suite.expect(ContainerManager::writeStatefulStorage({astray.plan.uuid, deploymentID, 3, 512, 1, {imageOf(first, astray).string(), lost}}),
+               "stateful_copies_test_records_a_lost_image");
+  copies = list();
+  suite.expect(copies.complete && copies.copies.size() == 2 && std::any_of(copies.copies.begin(), copies.copies.end(), [&](const auto& copy) {
+                 return copy.containerUUID == astray.plan.uuid && copy.paths.size() == 2 && copy.paths[1].equals(String(lost.c_str()));
+               }),
+               "copy_on_a_disk_that_left_is_listed_in_a_complete_list");
+  suite.expect(remove(beside, deploymentID, 3) && settle() && !std::filesystem::exists(imageOf(first, beside)) &&
+                   !std::filesystem::exists(imageOf(second, beside)),
+               "copy_beside_one_on_a_disk_that_left_is_deleted");
+  (void)remove(astray, deploymentID, 3);
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, astray)) && !std::filesystem::exists(teardownOf(astray)),
+               "copy_on_a_disk_that_left_is_not_deleted");
+  std::filesystem::remove(imageOf(first, astray));
+  std::filesystem::remove(recordOf(astray));
+  std::filesystem::remove_all(rootOf(astray));
+  suite.expect(list().copies.empty(), "stateful_copies_test_clears_the_lost_copy");
 
   // A stop that keeps the storage, and one that does not.
   for (const bool keep : {true, false})
@@ -1713,6 +2085,7 @@ static void testStatefulCopies(TestSuite& suite)
   // A disk hangs, and the scan with it.
   ProdigyArtifactIO *io = neuron.containerArtifactIO();
   const auto jobs = [&] { return io->admissionState(0).retainedJobs; };
+  auto& steps = neuron.storageSteps;
   std::vector<ProdigyStatefulCopyList> answers;
   auto nextAnswer = [&] {
     ring.timedOut = false;
@@ -1734,16 +2107,64 @@ static void testStatefulCopies(TestSuite& suite)
   Container held = {};
   launch(held, 0xc011a207, 3);
   {
-    HeldWorker hang(io);
-    runRingUntil(ring, [&] { return *hang.reached; });
-    suite.expect(hang.submitted && waitForArtifactWorker(*hang.entered), "stateful_copies_test_hangs_the_worker");
+    // A late read would both date held and unlink gone if reads wrote.
+    ContainerManager::StatefulStorage gone = {0xc011a208, deploymentID, 3, 512, 0, {}};
+    suite.expect(ContainerManager::writeStatefulStorage(gone), "stateful_scan_prepares_gone_record");
+    auto late = std::make_shared<ContainerManager::StatefulCopyScan>();
+    ContainerManager::collectConfiguredContainerStorageMountPaths(late->mountPaths);
+    late->holders[held.plan.uuid] = {};
+    late->holders[gone.uuid] = {};
+    auto gate = std::make_shared<StorageGate>();
+    auto abandoned = std::make_shared<bool>(false);
+    const String silent = prodigyStringFromFilesystemPath(second);
+    steps.submit({}, late->mountPaths, [late, gate](String *reason) {
+      if (!gate->wait(reason)) return false;
+      ContainerManager::readStatefulCopies(*late);
+      return true;
+    }, [abandoned, silent](bool ok, int error, String reason) {
+      *abandoned = !ok && error == ETIMEDOUT && silent.equals(reason);
+    }, true);
+    ring.timedOut = false;
+    runRingUntil(ring, [&] { return gate->entered.load(); }, 5000);
+    suite.expect(!ring.timedOut && gate->entered, "stateful_scan_waits_on_second_disk");
+    Container healthy = {};
+    healthy.plan.uuid = 0xc011a20a;
+    healthy.name.assignItoa(healthy.plan.uuid);
+    write(imageOf(first, healthy));
+    suite.expect(ContainerManager::writeStatefulStorage({healthy.plan.uuid, deploymentID, 3, 512, 1,
+                                                        {imageOf(first, healthy).string()}}),
+                 "stateful_scan_prepares_healthy_copy");
+    neuron.silentStorageMounts.push_back(silent);
+    steps.refresh(neuron.silentStorageMounts);
+    suite.expect(*abandoned && steps.setAside(), "stateful_scan_abandoned_with_mount");
     neuron.askStatefulCopiesForTest();
-    suite.expect(neuron.takeStatefulCopyAnswersForTest().empty() && jobs() == 2, "hung_scan_does_not_hold_the_ring");
+    suite.expect(nextAnswer() && !answers[0].complete && copyIn(answers[0], held) == answers[0].copies.end() &&
+                     copyIn(answers[0], healthy) != answers[0].copies.end() &&
+                     neuron.statefulCopiesUnlistedForTest().find(second.string()) != std::string::npos,
+                 "stateful_scan_omits_striped_copy_and_names_silent_disk");
+    gate->release = true;
+    ring.timedOut = false;
+    runRingUntil(ring, [&] { return !steps.setAside(); });
+    suite.expect(!ring.timedOut && late->changes.contains(held.plan.uuid) && late->changes.contains(gone.uuid) &&
+                     ContainerManager::readStatefulStorage(held.plan.uuid, recorded) && recorded.sinceMs == 0 &&
+                     ContainerManager::readStatefulStorage(gone.uuid, recorded),
+                 "abandoned_stateful_scan_never_dates_or_unlinks_records");
+    std::filesystem::remove(imageOf(first, healthy));
+    std::filesystem::remove(recordOf(healthy));
+    neuron.silentStorageMounts.clear();
+    steps.refresh(neuron.silentStorageMounts);
+  }
+  {
+    HeldWorker hang(steps);
+    runRingUntil(ring, [&] { return *hang.reached; });
+    suite.expect(waitForArtifactWorker(*hang.entered), "stateful_copies_test_hangs_the_worker");
+    neuron.askStatefulCopiesForTest();
+    suite.expect(neuron.takeStatefulCopyAnswersForTest().empty() && jobs() == 0 && neuron.scanningStatefulCopiesForTest(), "hung_scan_does_not_hold_the_ring");
     neuron.askStatefulCopiesForTest();
     neuron.askStatefulCopiesForTest(named(held, deploymentID, 3));
     answers = neuron.takeStatefulCopyAnswersForTest();
     suite.expect(answers.size() == 2 && !answers[0].complete && answers[0].copies.empty() && !answers[1].complete && answers[1].copies.empty() &&
-                     answers[0].machineUUID == uint128_t(0xc0de) && jobs() == 2,
+                     answers[0].machineUUID == uint128_t(0xc0de) && jobs() == 0 && neuron.scanningStatefulCopiesForTest(),
                  "hung_scan_is_answered_with_an_incomplete_list_and_no_second_scan");
   }
   suite.expect(nextAnswer() && answers[0].complete && copyIn(answers[0], held) != answers[0].copies.end() && copyIn(answers[0], held)->deleting,
@@ -1752,7 +2173,7 @@ static void testStatefulCopies(TestSuite& suite)
   held.storageLoopDevices.clear();
   launch(held, 0xc011a207, 3);
   {
-    HeldWorker hang(io);
+    HeldWorker hang(steps);
     neuron.askStatefulCopiesForTest();
     neuron.askStatefulCopiesForTest(named(held, deploymentID, 3));
     neuron.replaceStatefulCopyMasterForTest();
@@ -1773,7 +2194,7 @@ static void testStatefulCopies(TestSuite& suite)
     std::optional<ContainerManager::StorageHandoff> handoff;
     std::optional<HeldWorker> hang;
     neuron.askStatefulCopiesForTest(named(held, deploymentID, 3));
-    hang.emplace(io);
+    hang.emplace(steps);
     ring.timedOut = false;
     runRingUntil(ring, [&] { return *hang->reached; });
     suite.expect(ring.timedOut == false, "stateful_copies_test_hangs_between_the_owners_and_the_scan");
@@ -1787,7 +2208,7 @@ static void testStatefulCopies(TestSuite& suite)
     if (meanwhile == Meanwhile::master)
     {
       ring.timedOut = false;
-      runRingUntil(ring, [&] { return jobs() == 0; });
+      runRingUntil(ring, [&] { return !neuron.scanningStatefulCopiesForTest(); });
       suite.expect(neuron.takeStatefulCopyAnswersForTest().empty() && settle() && std::filesystem::exists(imageOf(first, held)),
                    "copy_that_another_master_named_is_not_deleted");
       neuron.askStatefulCopiesForTest();
@@ -1799,7 +2220,8 @@ static void testStatefulCopies(TestSuite& suite)
     const bool kept = settle() && std::filesystem::exists(imageOf(first, held)) && !std::filesystem::exists(teardownOf(held));
     if (meanwhile == Meanwhile::nothing) suite.expect(deleting && !kept, "copy_without_a_new_owner_is_deleted_after_the_scan");
     else if (meanwhile == Meanwhile::master) suite.expect(answered && !deleting && kept, "new_master_is_answered_and_decides_itself");
-    else suite.expect(answered && usedIn(answers[0], held) && copyIn(answers[0], held) == answers[0].copies.end() && kept,
+    else suite.expect(answered && usedIn(answers[0], held) && copyIn(answers[0], held) == answers[0].copies.end() && kept &&
+                          ContainerManager::readStatefulStorage(held.plan.uuid, recorded) && recorded.sinceMs == 0,
                       "launch_that_begins_during_a_scan_keeps_its_storage");
     ContainerManager::heldInPlaceRecoveries.erase(held.plan.uuid);
     neuron.containers.erase(held.plan.uuid);
@@ -1823,11 +2245,14 @@ static void testStatefulCopies(TestSuite& suite)
   launch(held, 0xc011a207, 3);
   {
     neuron.askStatefulCopiesForTest(named(held, deploymentID, 3));
-    std::optional<HeldWorker> owners(std::in_place, io), teardown;
+    std::optional<HeldWorker> owners(std::in_place, steps), records, teardown;
     ring.timedOut = false;
     runRingUntil(ring, [&] { return *owners->reached; });
-    teardown.emplace(io);
+    records.emplace(steps);
     owners.reset();
+    runRingUntil(ring, [&] { return *records->reached; });
+    teardown.emplace(steps);
+    records.reset();
     suite.expect(nextAnswer() && waitForArtifactWorker(*teardown->entered) && copyIn(answers[0], held)->deleting &&
                      std::filesystem::exists(imageOf(first, held)) && !std::filesystem::exists(teardownOf(held)),
                  "stateful_copies_test_hangs_before_the_deletion");
@@ -2001,6 +2426,58 @@ public:
     completed = true;
   }
 };
+
+static void testDefragSkipsBlockedStorageOwners(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  neuron.lcoreCount = nReservedCores + 5;
+  std::memset(neuron.lcores, 0, sizeof(neuron.lcores));
+  Container first = {}, second = {}, requester = {};
+  requester.plan.config.nLogicalCores = 2;
+  uint16_t core = nReservedCores + 1;
+  for (Container *owner : {&first, &second})
+  {
+    owner->plan.uuid = 0xdef0 + core;
+    owner->plan.config.nLogicalCores = 1;
+    owner->lcores[0] = core;
+    owner->isolatedCoresHeld = true;
+    neuron.lcores[core] = 1;
+    neuron.containers.insert_or_assign(owner->plan.uuid, owner);
+    core += 2;
+  }
+  ContainerManager::StorageTurn low(&first), high(&second);
+  suite.expect(ContainerManager::tryAcquireStorageTurn(low) && ContainerManager::tryAcquireStorageTurn(high),
+               "defrag_test_holds_both_storage_turns");
+  IsolatedCoreRequest request = {};
+  request.start(&requester);
+  suite.expect(!request.completed && first.storageTurnWaiters.size() == 1 && second.storageTurnWaiters.empty(),
+               "defrag_waits_for_the_first_owner");
+  ContainerManager::markStorageBlocked(first.plan.uuid);
+  suite.expect(!request.completed && low.alive() && second.storageTurnWaiters.size() == 1,
+               "defrag_passes_an_owner_that_became_blocked_while_waiting");
+  ContainerManager::markStorageBlocked(second.plan.uuid);
+  suite.expect(request.completed && !request.result && low.alive() && high.alive(),
+               "defrag_finishes_without_taking_a_blocked_owners_turn");
+  ContainerManager::markStorageBlocked(first.plan.uuid);
+  ContainerManager::unmarkStorageBlocked(first.plan.uuid);
+  IsolatedCoreRequest next = {};
+  next.start(&requester);
+  suite.expect(next.completed && !next.result, "defrag_skips_owners_until_their_last_blocked_step_finishes");
+  ContainerManager::unmarkStorageBlocked(first.plan.uuid);
+  ContainerManager::unmarkStorageBlocked(second.plan.uuid);
+  IsolatedCoreRequest resumed = {};
+  resumed.start(&requester);
+  suite.expect(!resumed.completed, "defrag_waits_for_an_owner_again_after_recovery");
+  ContainerManager::releaseIsolatedCores(&first);
+  low.release();
+  high.release();
+  suite.expect(resumed.completed && resumed.result && !first.storageTurnHeld && !second.storageTurnHeld,
+               "defrag_rechecks_the_table_and_releases_interrupted_waits");
+  neuron.containers.clear();
+  thisNeuron = savedNeuron;
+}
 
 // The Brain places a launch on the cores of a container it has only just told
 // to stop. The launch waits for that process instead of failing, but never
@@ -2561,6 +3038,78 @@ static void testContainerArtifactVerificationYieldsAndFencesLaunch(TestSuite& su
   thisNeuron = savedNeuron;
 }
 
+static void testStorageBundleHandoff(TestSuite& suite)
+{
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  auto check = std::make_shared<ProdigyStorageCheckHandoff>();
+  check->result.path.assign("/fixture/disk-a"_ctv);
+  check->startedMs = neuron.internetBenchmarkClockMs();
+  neuron.storageChecks.push_back(check);
+  String failure;
+  suite.expect(!neuron.prepareStorageForBundleExec(failure) && failure.empty() && neuron.storageChecksPaused,
+               "bundle_exec_waits_for_running_check_without_starting_another");
+  check->startedMs -= prodigyStorageCheckSilentMs;
+  suite.expect(!neuron.prepareStorageForBundleExec(failure) && std::strstr(failure.c_str(), "/fixture/disk-a") &&
+                   neuron.refuseWorkerOnSilentStorageForTest(),
+               "bundle_exec_names_the_silent_mount_and_keeps_serving_and_checking");
+  check->ready.store(true);
+  suite.expect(neuron.prepareStorageForBundleExec(failure) && failure.empty() && neuron.storageChecksPaused,
+               "bundle_exec_can_proceed_as_soon_as_the_check_returns");
+  neuron.resumeStorageChecksAfterCancelledExec();
+
+  // A check can recover before the storage operation using that mount.
+  StorageGate gate;
+  bool finished = false;
+  neuron.storageSteps.submit({1}, {check->result.path}, [&](String *reason) { return gate.wait(reason); },
+      [&](bool ok, int, String) { finished = ok; });
+  runRingUntil(ring, [&] { return gate.entered.load(); }, 5000);
+  suite.expect(!neuron.prepareStorageForBundleExec(failure) && failure.empty() && !neuron.storageChecksPaused,
+               "bundle_exec_still_probes_an_active_storage_step");
+  bool queued = false;
+  neuron.storageSteps.submit({2}, {}, [](String *) { return true; },
+      [&](bool ok, int, String) { queued = ok; });
+  neuron.silentStorageMounts.push_back(check->result.path);
+  neuron.storageSteps.refresh(neuron.silentStorageMounts);
+  neuron.silentStorageMounts.clear();
+  neuron.storageSteps.refresh(neuron.silentStorageMounts);
+  suite.expect(!ring.timedOut && gate.entered.load() && !neuron.prepareStorageForBundleExec(failure) &&
+                   std::strstr(failure.c_str(), "/fixture/disk-a"),
+               "bundle_exec_names_the_set_aside_step_even_after_the_mount_answers");
+  suite.expect(!neuron.storageSteps.running() && !queued, "bundle_exec_holds_new_work_before_sealing");
+  neuron.resumeStorageChecksAfterCancelledExec();
+  runRingUntil(ring, [&] { return queued; }, 5000);
+  suite.expect(queued && !finished, "bundle_exec_cancellation_resumes_healthy_storage");
+  gate.release = true;
+  runRingUntil(ring, [&] { return finished; }, 5000);
+  suite.expect(!ring.timedOut && neuron.prepareStorageForBundleExec(failure) && failure.empty(),
+               "bundle_exec_can_proceed_after_the_set_aside_step_returns");
+  neuron.resumeStorageChecksAfterCancelledExec();
+
+  // Only the handoff ends this walk.
+  auto& walks = neuron.ensureStorageTelemetryIO();
+  std::atomic<bool> walking = false;
+  bool cut = false, resumed = false, ready = false;
+  walks.submit({3}, {}, [&](String *) {
+    walking = true;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (!neuron.stopStorageTelemetry && std::chrono::steady_clock::now() < end) usleep(1000);
+    return neuron.stopStorageTelemetry.load();
+  }, [&](bool ok, int, String) { cut = ok; }, true);
+  walks.submit({3}, {}, [&](String *) { return !neuron.stopStorageTelemetry; },
+      [&](bool ok, int, String) { resumed = ok; }, true);
+  runRingUntil(ring, [&] { return walking.load(); }, 5000);
+  runRingUntil(ring, [&] { return ready = neuron.prepareStorageForBundleExec(failure); }, 2000);
+  suite.expect(!ring.timedOut && ready && cut && !resumed, "bundle_exec_cuts_a_running_walk_short");
+  ring.timedOut = false;
+  neuron.resumeStorageChecksAfterCancelledExec();
+  runRingUntil(ring, [&] { return resumed; }, 10'000);
+  suite.expect(!ring.timedOut && resumed, "bundle_exec_cancellation_lets_the_next_walk_run");
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(!ring.timedOut && neuron.storageChecksPaused, "bundle_exec_drains_storage_workers_with_checks_paused");
+}
+
 static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
 {
   ArtifactRing ring = {};
@@ -2619,7 +3168,8 @@ static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
   ring.timedOut = false;
   neuron.clearBrainBufferForStorageTelemetryTest();
   std::atomic<bool> entered {false}, release {false};
-  suite.expect(neuron.queueStorageTelemetryBlockerForTest(entered, release) && waitForArtifactWorker(entered),
+  neuron.queueStorageTelemetryBlockerForTest(entered, release);
+  suite.expect(waitForArtifactWorker(entered),
                "storage_telemetry_test_blocks_only_telemetry_worker");
   neuron.sampleStorageTelemetryForTest(nowNs + cadenceNs);
   neuron.advanceBrainGenerationForReplyTest();
@@ -2646,8 +3196,8 @@ static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
   const std::filesystem::path replacementPath = std::filesystem::path(store.root.c_str()) / "storage-replacement";
   std::filesystem::create_directories(replacementPath);
   std::ofstream(replacementPath / "payload") << "replacement";
-  suite.expect(neuron.queueStorageTelemetryBlockerForTest(replacementEntered, replacementRelease) &&
-                   waitForArtifactWorker(replacementEntered),
+  neuron.queueStorageTelemetryBlockerForTest(replacementEntered, replacementRelease);
+  suite.expect(waitForArtifactWorker(replacementEntered),
                "storage_telemetry_test_blocks_replaced_volume_completion");
   neuron.sampleStorageTelemetryForTest(nowNs + 4 * cadenceNs);
   first.storagePayloadPath.assign(replacementPath.c_str());
@@ -2655,6 +3205,31 @@ static void testStorageTelemetryAsyncFairnessAndSessionFence(TestSuite& suite)
   runRingUntil(ring, [&] { return !neuron.storageTelemetryInFlightForTest(); });
   suite.expect(!ring.timedOut && neuron.storageMetricMessagesForTest(first.plan.uuid, second.plan.uuid) == 0,
                "storage_telemetry_rejects_replaced_volume_completion");
+
+  ring.timedOut = false;
+  neuron.clearBrainBufferForStorageTelemetryTest();
+  first.storageLoopDevices.emplace_back().mountPath.assign("disk-a"_ctv);
+  second.storageLoopDevices.emplace_back().mountPath.assign("disk-b"_ctv);
+  std::atomic<bool> stalled {false}, recovered {false};
+  neuron.queueStorageTelemetryBlockerForTest(stalled, recovered, {"disk-a"_ctv});
+  suite.expect(waitForArtifactWorker(stalled),
+               "storage_telemetry_stalls_one_mount");
+  neuron.sampleStorageTelemetryForTest(nowNs + 5 * cadenceNs);
+  neuron.trackContainerForStorageTelemetryTest(&second);
+  neuron.silentStorageMounts.push_back("disk-a"_ctv);
+  neuron.refreshStorageTelemetryForTest();
+  runRingUntil(ring, [&] { return !neuron.storageTelemetryInFlightForTest(); });
+  suite.expect(!ring.timedOut && neuron.storageMetricMessagesForTest(second.plan.uuid, second.plan.uuid) == 1 &&
+                   !neuron.storageMetricMessagesForTest(first.plan.uuid, first.plan.uuid),
+               "storage_telemetry_skips_silent_mount_and_samples_another_before_recovery");
+  neuron.untrackContainerForStorageTelemetryTest(second.plan.uuid);
+  const auto generation = neuron.nextStorageTelemetryRequestGeneration;
+  neuron.sampleStorageTelemetryForTest(nowNs + 6 * cadenceNs);
+  suite.expect(generation == neuron.nextStorageTelemetryRequestGeneration,
+               "storage_telemetry_never_submits_another_walk_on_a_silent_mount");
+  recovered.store(true);
+  neuron.silentStorageMounts.clear();
+  neuron.refreshStorageTelemetryForTest();
 
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
@@ -3589,6 +4164,173 @@ public:
   }
 };
 
+static void testInPlaceImageTurnOnSilentMount(TestSuite& suite)
+{
+  ScopedArtifactStore store;
+  ArtifactRing ring;
+  TestNeuron neuron = {};
+  auto *saved = thisNeuron;
+  thisNeuron = &neuron;
+  if (suite.require(neuron.startForArtifactTest(store.root), "inplace_storage_image_worker"))
+  {
+    auto *io = neuron.containerArtifactIO();
+    ProdigyArtifactIO::ImageLease first, second;
+    io->whenImageTurnAvailable([&](auto lease) { first = std::move(lease); });
+    io->whenImageTurnAvailable([&](auto lease) { second = std::move(lease); });
+    suite.expect(first && !second, "inplace_staging_holds_the_image_turn");
+    StorageGate gate;
+    StorageStepTask one, two;
+    String reason;
+    one.start([&] {
+      return ContainerManager::runDataStep({1}, {"/a"_ctv}, [&](String *why) { return gate.wait(why); },
+                                            &reason, false, ContainerManager::releaseImageWhenBlocked(first));
+    });
+    runRingUntil(ring, [&] { return gate.entered.load(); });
+    neuron.storageSteps.refresh({"/a"_ctv});
+    runRingUntil(ring, [&] { return bool(second); });
+    suite.expect(second && !first && !one.completed && ContainerManager::blockedStorageSteps.contains(1),
+                 "inplace_second_update_takes_image_while_first_waits_for_disk");
+    two.start([&] {
+      return ContainerManager::runDataStep({2}, {"/b"_ctv}, [](String *) { return true; },
+                                            &reason, false, ContainerManager::releaseImageWhenBlocked(second));
+    });
+    runRingUntil(ring, [&] { return two.completed; });
+    suite.expect(two.result && second && !one.completed, "second_update_finishes_storage_before_first_disk_returns");
+    Container member = {};
+    ContainerManager::StorageTurn resize(&member), update(&member);
+    suite.expect(ContainerManager::tryAcquireStorageTurn(resize), "resize_holds_turn_before_update");
+    StorageStepTask waiting;
+    waiting.start([&] { return ContainerManager::acquireInPlaceStorageTurn(update, second); });
+    suite.expect(!waiting.completed && !second, "inplace_update_releases_image_while_waiting_for_resize");
+    resize.release();
+    suite.expect(waiting.result && update.alive(), "inplace_update_resumes_after_resize");
+    update.release();
+    gate.release = true;
+    neuron.storageSteps.refresh({});
+    runRingUntil(ring, [&] { return one.completed && neuron.storageSteps.quiesceForExec(); });
+    suite.expect(one.result && !ContainerManager::blockedStorageSteps.contains(1), "inplace_owner_unmarked_on_recovery");
+  }
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(!ring.timedOut, "inplace_image_queue_drained");
+  thisNeuron = saved;
+}
+
+// These grants reach the queue while their disks still answer. They end before
+// a device is made, because both scratch disks lie on the disk of /containers.
+static void testFreshGrantLeavesSilentMount(TestSuite& suite)
+{
+  ScopedArtifactStore store;
+  ArtifactRing ring;
+  TestNeuron neuron = {};
+  StorageGate onA, onB, again, alone; // outlive the drain below
+  auto *saved = thisNeuron;
+  thisNeuron = &neuron;
+  if (suite.require(store.root.size() && neuron.startForArtifactTest(store.root), "fresh_grant_worker"))
+  {
+    const auto base = std::filesystem::absolute(store.root.c_str());
+    ScopedContainersRoot roots(prodigyStringFromFilesystemPath(base));
+    for (const char *disk : {"a", "b"}) std::filesystem::create_directory(base / disk);
+    const String a = prodigyStringFromFilesystemPath(base / "a"), b = prodigyStringFromFilesystemPath(base / "b");
+    const std::string disks = (base / "a").string() + ":" + (base / "b").string();
+    ::setenv("PRODIGY_DEV_MODE", "1", 1);
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", disks.c_str(), 1);
+    auto silence = [&](const Vector<String>& mounts) {
+      neuron.silentStorageMounts = mounts;
+      neuron.storageSteps.refresh(mounts);
+    };
+    Container existing = {}, fresh = {}, stranded = {}, replanned = {}, single = {};
+    uint128_t uuid = 0xc011a300;
+    for (Container *member : {&existing, &fresh, &stranded, &replanned, &single})
+    {
+      member->plan.uuid = ++uuid;
+      member->name.assignItoa(uuid);
+      member->plan.config.applicationID = 62'904;
+      member->plan.config.versionID = 7;
+      member->plan.config.storageMB = 512;
+    }
+    StorageStepTask waits, moves, strands, replans, stays, strandedSettled, singleSettled;
+    String waited, moved, ended, settled;
+    // Returns once the grant waits behind a step that hangs on `mount`.
+    auto queueBehind = [&](StorageGate& gate, uint128_t id, const String& mount, size_t disks, Container& member, StorageStepTask& task) {
+      ring.timedOut = false;
+      neuron.plannedStorageMounts.clear();
+      ended.clear();
+      neuron.storageSteps.submit({id}, {mount}, [&gate](String *why) { return gate.wait(why); }, {});
+      task.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&member, &ended, false); });
+      runRingUntil(ring, [&] { return gate.entered && neuron.plannedStorageMounts.size() == disks; }, 5000);
+    };
+    // The artifact worker takes its work in order. A grant that left the queue
+    // before this has its disks, or its refusal, afterwards.
+    auto settle = [&](StorageStepTask& marker) {
+      marker.start([&] { return ContainerManager::runStorageStepOnWorker([](String *) { return true; }, &settled); });
+      runRingUntil(ring, [&] { return marker.completed; }, 5000);
+    };
+    neuron.storageSteps.submit({1}, {a}, [&](String *why) { return onA.wait(why); }, {});
+    // The artifact worker resolves them in this order, and planning the
+    // mounts is the last act before the grant is queued.
+    waits.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&existing, &waited, true); });
+    moves.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&fresh, &moved, false); });
+    runRingUntil(ring, [&] { return onA.entered && neuron.plannedStorageMounts.size() == 2; }, 5000);
+    suite.expect(!ring.timedOut && !waits.completed && !moves.completed, "fresh_grant_waits_behind_the_disk_that_hangs");
+    silence({a});
+    runRingUntil(ring, [&] { return moves.completed; }, 5000);
+    suite.expect(!ring.timedOut && !onA.release && std::strstr(moved.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_that_waits_runs_on_the_disk_that_answers");
+    suite.expect(!waits.completed, "existing_storage_keeps_waiting_for_its_disk");
+
+    // Planned on B alone, because A is silent.
+    queueBehind(onB, 2, b, 1, stranded, strands);
+    silence({a, b});
+    settle(strandedSettled);
+    suite.expect(!ring.timedOut && !strands.completed && ContainerManager::blockedStorageSteps.contains(stranded.plan.uuid),
+                 "fresh_grant_without_an_answering_disk_keeps_waiting");
+    silence({b});
+    runRingUntil(ring, [&] { return strands.completed; }, 5000);
+    suite.expect(!ring.timedOut && !onB.release && std::strstr(ended.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_runs_on_an_answering_disk_outside_its_plan");
+
+    ring.timedOut = false;
+    onA.release = onB.release = true;
+    silence({});
+    runRingUntil(ring, [&] { return waits.completed && moves.completed && strands.completed; }, 5000);
+    suite.expect(!ring.timedOut && waited.equal("retained direct storage is unavailable"_ctv),
+                 "existing_storage_runs_once_its_disk_answers");
+
+    queueBehind(again, 3, a, 2, replanned, replans);
+    neuron.plannedStorageMounts.clear();
+    silence({a});
+    silence({a, b});
+    runRingUntil(ring, [&] { return replans.completed || neuron.plannedStorageMounts.size() == 2; }, 5000);
+    suite.expect(!ring.timedOut && !replans.completed, "fresh_grant_waits_when_the_last_disk_falls_silent_meanwhile");
+    silence({a});
+    runRingUntil(ring, [&] { return replans.completed; }, 5000);
+    suite.expect(!ring.timedOut && !again.release && std::strstr(ended.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_planned_twice_runs_on_the_disk_that_answers");
+    again.release = true;
+
+    silence({});
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", (base / "a").c_str(), 1);
+    queueBehind(alone, 4, a, 1, single, stays);
+    silence({a});
+    settle(singleSettled);
+    suite.expect(!ring.timedOut && !stays.completed, "fresh_grant_waits_for_the_only_disk");
+    silence({});
+    runRingUntil(ring, [&] { return stays.completed; }, 5000);
+    suite.expect(!ring.timedOut && std::strstr(ended.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_runs_once_the_only_disk_answers");
+    alone.release = true;
+    ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+    ::unsetenv("PRODIGY_DEV_MODE");
+  }
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(!ring.timedOut, "fresh_grant_queues_drained");
+  thisNeuron = saved;
+}
+
+#include "prodigy_hung_disk_fixture.h"
+
 static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
 {
   const char *sizes = std::getenv("PRODIGY_TEST_STORAGE_STALL_MB");
@@ -3704,7 +4446,7 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
       return grown;
     });
     // The same callers as Neuron runs them now: each returns to Ring at
-    // once and the step completes on the artifact worker while Ring keeps
+    // once and the step completes on the storage worker while Ring keeps
     // serving its 5 ms tick. callMs is how long the caller held Ring.
     auto onRing = [&](const char *name, const std::function<void()>& begin, const std::function<bool()>& done,
                       const std::function<bool()>& accepted) {
@@ -3734,7 +4476,7 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
     onRing("inplace-grow-async",
            [&] {
              grow.start([&] {
-               return ContainerManager::runStorageStepOnWorker(
+               return ContainerManager::runContainerDataStep(&live,
                    [&](String *stepFailure) { return ContainerManager::resizeContainerStorage(&live, grownMB, stepFailure); }, nullptr);
              });
            },
@@ -4473,11 +5215,22 @@ int main()
         "container-materialization-async",
         "container-start-ring",
         "hardware-inventory-retry",
+        "hung-disk",
         "isolated-core-defrag-live",
         "post-exec-digest-fault",
+        "storage-steps",
         "storage-telemetry",
         "worker-exec-carrier"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "storage-steps") == 0)
+  {
+    TestSuite suite = {};
+    testStorageSteps(suite);
+    testInPlaceImageTurnOnSilentMount(suite);
+    testFreshGrantLeavesSilentMount(suite);
+    std::printf("STORAGE_STEPS passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "isolated-core-defrag-live") == 0)
   {
     TestSuite suite = {};
@@ -4486,6 +5239,7 @@ int main()
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "container-start-ring") == 0)
   {
     TestSuite suite = {};
+    testDefragSkipsBlockedStorageOwners(suite);
     testStartupHandshakeWaitsOnTheRing(suite);
     testFailedStartChildIsReapedOnTheRing(suite);
     testDeletedContainerStartClosesItsDescriptors(suite);
@@ -4502,7 +5256,8 @@ int main()
     std::fprintf(stderr, "WORKER_EXEC_CARRIER failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
-  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "btrfs-image-install") == 0)
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only &&
+      (!std::strcmp(only, "btrfs-image-install") || !std::strcmp(only, "hung-disk")))
   {
     const char *root = std::getenv("PRODIGY_TEST_BTRFS_CONTAINERS_ROOT");
     const int fixture = root ? prodigyTestOpenBtrfsFixture(root) : -1;
@@ -4517,6 +5272,7 @@ int main()
     ScopedContainerStoreRoot storeRoots(btrfsString("store"), btrfsString("system-store"));
     if (ContainerStoreTestRoot::requireIsolated("btrfs image install") == false) return EXIT_FAILURE;
     TestSuite suite = {};
+    if (!std::strcmp(only, "hung-disk")) return testHungDisk(suite);
     testBtrfsImageInstall(suite);
     std::fprintf(stderr, "BTRFS_IMAGE_INSTALL passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 && suite.passed ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -4555,14 +5311,17 @@ int main()
       only != nullptr && strcmp(only, "storage-telemetry") == 0)
   {
     TestSuite suite = {};
+    testStorageBundleHandoff(suite);
     testStorageTelemetryAsyncFairnessAndSessionFence(suite);
     std::printf("STORAGE_TELEMETRY_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   TestSuite suite = {};
+  testStorageBundleHandoff(suite);
   testBoundedStorageCommands(suite);
   testFramesDeferredBehindRestart(suite);
   testLaunchWaitsForStoppingContainersCores(suite);
+  testDefragSkipsBlockedStorageOwners(suite);
   {
     NeuronContainerBootstrap bootstrap = {};
     auto& plan = bootstrap.plan;
@@ -4624,7 +5383,11 @@ int main()
     }
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
+  testStorageSteps(suite);
+  testInPlaceImageTurnOnSilentMount(suite);
+  testFreshGrantLeavesSilentMount(suite);
   testAdoptedStorageDestroyedBeforeInventory(suite);
+  testStorageMountDiscovery(suite);
   testStatefulCopies(suite);
   testForgottenMembersGiveTheirDiskBack(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);

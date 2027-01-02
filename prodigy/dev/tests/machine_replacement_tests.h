@@ -412,6 +412,23 @@ static void testWornMachineIsReplaced(TestSuite& suite)
     f.look();
     expect(f.record().wornUUID == worn && f.record().orderID == 0 && f.iaas.spinCalls == 0 && f.record().isBrain == isBrain,
            "replacement_is_recorded_before_anything_is_rented");
+    if (isBrain)
+    {
+      auto replacement = f.record();
+      replacement.orderID = 17;
+      Vector<CreateMachinesInstruction> order;
+      auto& instruction = order.emplace_back();
+      instruction.isBrain = true;
+      instruction.count = 1;
+      instruction.cloud.schema = replacement.schema;
+      String failure = {};
+      expect(Brain::validateAddMachinesBrainCount(f.brain.authoritativeTopology, replacement, false, 3, failure, order, 0, 17),
+             "the_recorded_brain_order_replaces_a_staying_voter");
+      failure.clear();
+      expect(!Brain::validateAddMachinesBrainCount(f.brain.authoritativeTopology, replacement, false, 3, failure, order, 0, 18) &&
+                 textContains(failure, "got 4"),
+             "another_order_cannot_spend_the_brain_replacement");
+    }
     f.look();
     expect(f.iaas.spinCalls == 1 && f.iaas.spinCounts.front() == 1 && f.record().orderID != 0 && f.record().newCloudID.equals("i-new-1"_ctv) &&
                f.brain.authoritativeTopology.machines.size() == 5,

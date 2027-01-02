@@ -1,6 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
+import { fileURLToPath } from "node:url"
 import * as net from "node:net"
 import process from "node:process"
 
@@ -25,6 +26,7 @@ import {
 } from "../neuron_hub.ts"
 
 const EXCHANGE_COUNT = 3
+const SUBSCRIBER_TIMEOUT_MS = 45_000
 const CONNECT_TIMEOUT_MS = 2_000
 const RETRY_DELAY_MS = 250
 const STAT_PAIRINGS = 1n
@@ -35,18 +37,24 @@ const STAT_DATACENTER_TAG = 5n
 // The subscriber dials the advertiser application's `clients` service.
 const ADVERTISER_APPLICATION = "TypeScriptMeshPingPongAdvertiser"
 
-const Event = {
+export const Event = {
    PairingsChanged: "pairings-changed",
    MeshReady: "mesh-ready",
 } as const
 
-type Event = (typeof Event)[keyof typeof Event]
+export type Event = (typeof Event)[keyof typeof Event]
 type Role = "advertiser" | "subscriber"
 
-class PairingDispatch extends DefaultDispatch
+function isAdvertiserClients(pairing: SubscriptionPairing): boolean
+{
+   return pairing.peerApplicationName === ADVERTISER_APPLICATION && pairing.role === ServiceRole.Clients
+}
+
+export class PairingDispatch extends DefaultDispatch
 {
    readonly advertisementPairings: AdvertisementPairing[] = []
    readonly subscriptionPairings: SubscriptionPairing[] = []
+   subscriberDeadline?: number
    private readonly onPairingsChanged: () => void
    private readonly tlsIdentities = new Map<string, TlsIdentity>()
    private pairingEvents = 0
@@ -146,6 +154,10 @@ class PairingDispatch extends DefaultDispatch
       this.pairingEvents += 1
       if (pairing.activate)
       {
+         if (isAdvertiserClients(pairing))
+         {
+            this.subscriberDeadline ??= performance.now() + SUBSCRIBER_TIMEOUT_MS
+         }
          upsertSubscriptionPairing(this.subscriptionPairings, pairing)
          return
       }
@@ -154,7 +166,7 @@ class PairingDispatch extends DefaultDispatch
    }
 }
 
-class MeshPingPong
+export class MeshPingPong
 {
    private readonly dispatch: PairingDispatch
    private readonly sink: ReactorSink<Event>
@@ -164,7 +176,10 @@ class MeshPingPong
    private server: net.Server | null = null
    private ready = false
    private closed = false
-   private connectInFlight = false
+   private readonly tried = new Set<SubscriptionPairing>()
+   private dial?: { pairing: SubscriptionPairing, socket: net.Socket }
+   private retry?: NodeJS.Timeout
+   private deadline?: NodeJS.Timeout
    private readonly sockets = new Set<net.Socket>()
 
    constructor(
@@ -225,6 +240,8 @@ class MeshPingPong
    async close(): Promise<void>
    {
       this.closed = true
+      clearTimeout(this.retry)
+      clearTimeout(this.deadline)
       for (const socket of this.sockets)
       {
          socket.destroy()
@@ -244,20 +261,46 @@ class MeshPingPong
 
    refresh(): void
    {
-      if (this.closed || this.ready || this.role !== "subscriber" || this.connectInFlight)
+      if (this.closed || this.ready || this.role !== "subscriber")
       {
          return
       }
 
-      const pairing = this.dispatch.subscriptionPairings.find((value) =>
-         value.peerApplicationName === ADVERTISER_APPLICATION && value.role === ServiceRole.Clients)
-      if (pairing === undefined)
+      const expires = this.dispatch.subscriberDeadline
+      if (this.deadline === undefined && expires !== undefined)
       {
+         this.deadline = setTimeout(() => {
+            void this.close()
+            this.sink.error(new Error("mesh subscriber timed out"))
+         }, expires - performance.now())
+      }
+
+      const active = this.dispatch.subscriptionPairings
+      if (this.dial !== undefined)
+      {
+         if (!active.includes(this.dial.pairing))
+         {
+            this.dial.socket.destroy(new Error("pairing withdrawn"))
+         }
          return
       }
 
-      this.connectInFlight = true
-      void this.runSubscriber(pairing)
+      const pairing = active.find((value) => !this.tried.has(value) && isAdvertiserClients(value))
+      if (pairing !== undefined)
+      {
+         clearTimeout(this.retry)
+         this.retry = undefined
+         this.tried.add(pairing)
+         void this.runSubscriber(pairing)
+      }
+      else if (this.tried.size > 0 && this.retry === undefined)
+      {
+         this.retry = setTimeout(() => {
+            this.retry = undefined
+            this.tried.clear()
+            this.refresh()
+         }, RETRY_DELAY_MS)
+      }
    }
 
    private track(socket: net.Socket): void
@@ -314,35 +357,36 @@ class MeshPingPong
 
    private async runSubscriber(pairing: SubscriptionPairing): Promise<void>
    {
-      let socket: net.Socket | null = null
-      const session = AegisSession.fromSubscription(pairing)
-
+      const socket = new net.Socket()
+      this.dial = { pairing, socket }
+      this.track(socket)
+      // Bound the exchange too: an advertiser can accept but never reply.
+      const timeout = setTimeout(() => socket.destroy(new Error("mesh attempt timed out")), CONNECT_TIMEOUT_MS)
       try
       {
-         socket = await connectMeshPeer(
-            formatIPv6Address(pairing.address.bytes),
-            pairing.port,
-            this.localPrivate6Address,
-            CONNECT_TIMEOUT_MS,
-         )
-         this.track(socket)
-         await drivePingPong(socket, session)
-         this.signalMeshReady()
+         socket.connect({
+            family: 6,
+            host: formatIPv6Address(pairing.address.bytes),
+            port: pairing.port,
+            localAddress: this.localPrivate6Address,
+         })
+         await drivePingPong(socket, AegisSession.fromSubscription(pairing))
+         if (!this.closed && this.dispatch.subscriptionPairings.includes(pairing))
+         {
+            this.signalMeshReady()
+         }
       }
       catch
       {
-         if (!this.ready && !this.closed)
-         {
-            setTimeout(() => {
-               this.sink.app(Event.PairingsChanged)
-            }, RETRY_DELAY_MS)
-         }
+         // Try the next active pairing below.
       }
       finally
       {
-         this.connectInFlight = false
-         socket?.destroy()
+         clearTimeout(timeout)
+         socket.destroy()
+         this.dial = undefined
       }
+      this.refresh()
    }
 
    private signalMeshReady(): void
@@ -352,6 +396,7 @@ class MeshPingPong
          return
       }
 
+      clearTimeout(this.deadline)
       this.ready = true
       this.sink.app(Event.MeshReady)
    }
@@ -449,13 +494,18 @@ function removeAdvertisementPairing(pairings: AdvertisementPairing[], target: Ad
    }
 }
 
+function sameEndpoint(left: SubscriptionPairing, right: SubscriptionPairing): boolean
+{
+   return left.port === right.port && Buffer.from(left.address.bytes).equals(right.address.bytes)
+}
+
 function upsertSubscriptionPairing(pairings: SubscriptionPairing[], next: SubscriptionPairing): void
 {
    const key = subscriptionPairingKey(next)
    const index = pairings.findIndex((value) => subscriptionPairingKey(value) === key)
    if (index >= 0)
    {
-      pairings[index] = next
+      if (!sameEndpoint(pairings[index], next)) pairings[index] = next
       return
    }
 
@@ -488,38 +538,7 @@ function subscriptionPairingKey(pairing: SubscriptionPairing): string
    return Buffer.from(pairing.secret.bytes).toString("hex")
 }
 
-async function connectMeshPeer(
-   host: string,
-   port: number,
-   localAddress: string,
-   timeoutMs: number,
-): Promise<net.Socket>
-{
-   return await new Promise((resolve, reject) => {
-      const socket = net.createConnection({
-         family: 6,
-         host,
-         port,
-         localAddress,
-      })
-
-      const fail = (error: unknown): void =>
-      {
-         socket.destroy()
-         reject(error instanceof Error ? error : new Error(String(error)))
-      }
-
-      socket.setTimeout(timeoutMs, () => fail(new Error("mesh connect timeout")))
-      socket.once("error", fail)
-      socket.once("connect", () => {
-         socket.setTimeout(0)
-         socket.removeListener("error", fail)
-         resolve(socket)
-      })
-   })
-}
-
-async function servePingPong(socket: net.Socket, session: AegisSession): Promise<void>
+export async function servePingPong(socket: net.Socket, session: AegisSession): Promise<void>
 {
    const reader = new FrameReader(socket)
 
@@ -652,7 +671,11 @@ async function writeFrame(socket: net.Socket, frame: Buffer): Promise<void>
    })
 }
 
-await main().catch((error: unknown) => {
-   console.error(error)
-   process.exitCode = 1
-})
+if (process.argv[1] === fileURLToPath(import.meta.url))
+{
+   await main().catch((error: unknown) => {
+      console.error(error)
+      // The Neuron's stream and listener stay open and would keep it running.
+      process.exit(1)
+   })
+}

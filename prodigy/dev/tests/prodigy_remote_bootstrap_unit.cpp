@@ -8,6 +8,7 @@
 #include <prodigy/brain.reachability.h>
 #include <prodigy/command.capture.h>
 #include <prodigy/mothership/mothership.ssh.h>
+#include <prodigy/mothership/mothership.upgrade.kernel.h>
 #include <services/debug.h>
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
@@ -415,7 +416,7 @@ public:
   uint16_t port = 0;
   pid_t pid = -1;
 
-  ScopedSilentTCPPeer()
+  ScopedSilentTCPPeer(int silenceSeconds = 2)
   {
     int listener = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listener < 0)
@@ -445,7 +446,7 @@ public:
       int peer = ::accept(listener, nullptr, nullptr);
       if (peer >= 0)
       {
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::this_thread::sleep_for(std::chrono::seconds(silenceSeconds));
         ::close(peer);
       }
       ::close(listener);
@@ -659,6 +660,119 @@ public:
     return pid > 0 && failure.size() == 0;
   }
 };
+
+// Let sshd record the actual commands and supply controlled uname output.
+// Only the live topology and the local uname result stand in for Mothership.
+static void testUpgradeKernels(TestSuite& suite, const ScopedSSHD& fixture)
+{
+  String firstLog = {}, secondLog = {}, answer = {}, firstCommand = {}, secondCommand = {};
+  firstLog.snprintf<"{}/first.commands"_ctv>(fixture.root);
+  secondLog.snprintf<"{}/second.commands"_ctv>(fixture.root);
+  answer.snprintf<"{}/release"_ctv>(fixture.root);
+  firstCommand.snprintf<"ForceCommand echo \"$SSH_ORIGINAL_COMMAND\" >> {}; echo 7.2.14\n"_ctv>(firstLog);
+  secondCommand.snprintf<"ForceCommand echo \"$SSH_ORIGINAL_COMMAND\" >> {}; cat {}\n"_ctv>(secondLog, answer);
+  ScopedSSHD first(firstCommand.c_str()), second(secondCommand.c_str());
+  suite.expect(first.ready() && second.ready(), "upgrade_kernel_fixtures_ready");
+  if (!first.ready() || !second.ready()) return;
+
+  MothershipProdigyCluster cluster = {};
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  cluster.bootstrapSshUser.assign("root"_ctv);
+  cluster.bootstrapSshPrivateKeyPath = prodigyTestClientSSHPrivateKeyPath();
+  cluster.bootstrapSshHostKeyPackage.publicKeyOpenSSH.assign(fixture.hostPublicKeyOpenSSH);
+  ClusterTopology live = {};
+  ClusterMachine member = {};
+  member.uuid = 0xa1;
+  member.ssh.address.assign("127.0.0.1"_ctv);
+  member.ssh.port = first.port;
+  live.machines.push_back(member);
+  member.uuid = 0xb2;
+  member.ssh.port = second.port;
+  live.machines.push_back(member);
+
+  struct utsname local = {};
+  std::strcpy(local.sysname, "Linux");
+  std::strcpy(local.release, "7.1.3");
+  Vector<ClusterMachinePeerAddress> candidates = {};
+  String failure = {}, machine = {};
+  machine.assignItoh(member.uuid);
+  auto check = [&](const MothershipProdigyCluster *target) {
+    return mothershipRequireSupportedUpgradeKernels(target, local, failure,
+        [&](const MothershipProdigyCluster&, ClusterTopology& topology,
+            Vector<ClusterMachinePeerAddress>& addresses, String&) {
+          topology = live;
+          addresses = candidates;
+          return true;
+        });
+  };
+  auto checkAnswer = [&](const char *reply, bool supported, const char *diagnostic, const char *test) {
+    suite.expect(writeFileWithMode(answer, String(reply), 0600) &&
+                     writeFileWithMode(firstLog, {}, 0600) && writeFileWithMode(secondLog, {}, 0600),
+                 "upgrade_kernel_answer_installed");
+    const bool admitted = check(&cluster);
+    String a = {}, b = {};
+    suite.expect(admitted == supported &&
+                     (supported ? failure.empty() : stringContains(failure, machine.c_str()) && stringContains(failure, diagnostic)) &&
+                     readFile(firstLog, a) && a.equals("uname -r\n"_ctv) &&
+                     readFile(secondLog, b) && b.equals("uname -r\n"_ctv), test);
+  };
+  checkAnswer("7.3.2-generic\n", true, "", "upgrade_checks_every_member_before_admission");
+  checkAnswer("7.0.12\n", false, "7.0.12", "upgrade_refuses_7_0_before_dispatch");
+  checkAnswer("7.2.13\n", false, "7.2.13", "upgrade_refuses_7_2_before_dispatch");
+  checkAnswer("7.3.1\n", false, "7.3.1", "upgrade_refuses_7_3_before_dispatch");
+  checkAnswer("", false, "malformed", "upgrade_refuses_empty_kernel");
+  checkAnswer("7.1.3\nextra\n", false, "malformed", "upgrade_refuses_second_kernel_line");
+
+  // The second member rejects admission. Finish the four probes already
+  // started but never contact the fifth member in the next batch.
+  for (unsigned i = 0; i < 3; ++i)
+  {
+    ClusterMachine extra = live.machines[0];
+    extra.uuid = 0xc0 + i;
+    live.machines.push_back(extra);
+  }
+  String batchLog = {};
+  suite.expect(writeFileWithMode(firstLog, {}, 0600) && writeFileWithMode(answer, "7.2.13\n"_ctv, 0600) &&
+                   !check(&cluster) && stringContains(failure, machine.c_str()) && stringContains(failure, "7.2.13") &&
+                   readFile(firstLog, batchLog) && batchLog.equals("uname -r\nuname -r\nuname -r\n"_ctv),
+               "upgrade_finishes_only_the_rejected_batch");
+
+  live.machines.clear();
+  suite.expect(!check(&cluster) && stringContains(failure, "no machines"), "upgrade_refuses_empty_topology");
+  live.machines.push_back(member);
+  auto checkUnavailable = [&](uint16_t port, const char *reason, const char *test) {
+    live.machines[0].ssh.port = port;
+    const auto start = std::chrono::steady_clock::now();
+    suite.expect(port != 0 && !check(&cluster) && stringContains(failure, machine.c_str()) &&
+                     stringContains(failure, member.ssh.address.c_str()) && stringContains(failure, reason) &&
+                     std::chrono::steady_clock::now() - start < std::chrono::seconds(12), test);
+  };
+  checkUnavailable(reserveLoopbackPort(), "failed to connect", "upgrade_refuses_unreachable_member");
+  {
+    ScopedSilentTCPPeer silent(15);
+    checkUnavailable(silent.port, "timed out", "upgrade_bounds_silent_member");
+  }
+
+  // The member's SSH endpoint is unavailable. Its own kernel still decides.
+  candidates.push_back(ClusterMachinePeerAddress{member.ssh.address, 8});
+  suite.expect(check(&cluster) && failure.empty(), "upgrade_local_member_needs_no_ssh");
+  std::strcpy(local.release, "7.0.12");
+  suite.expect(!check(&cluster) && stringContains(failure, machine.c_str()) && stringContains(failure, local.release),
+               "upgrade_checks_local_member_kernel");
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  suite.expect(!check(&cluster) && !check(nullptr), "upgrade_checks_linux_test_and_unregistered_clusters");
+
+  // A deliberately rejected release proves Darwin never enters the Linux
+  // version rule, even when the client shares an address with a member.
+  std::strcpy(local.sysname, "Darwin");
+  suite.expect(check(&cluster) && check(nullptr) && failure.empty(), "upgrade_skips_unknown_guest_kernel_on_mac");
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  live.machines[0].ssh.port = first.port;
+  String remoteLog = {};
+  suite.expect(writeFileWithMode(firstLog, {}, 0600) && check(&cluster) && failure.empty() &&
+                   readFile(firstLog, remoteLog) && remoteLog.equals("uname -r\n"_ctv),
+               "upgrade_mac_checks_registered_member_by_ssh");
+}
 
 static void appendRootedPath(const String& root, const String& absolutePath, String& rootedPath)
 {
@@ -1951,6 +2065,7 @@ int main(void)
 
   ScopedSSHD sshd = {};
   suite.expect(sshd.ready(), "blocking_ssh_fixture_ready");
+  if (sshd.ready()) testUpgradeKernels(suite, sshd);
   if (sshd.ready()) testRemoteBootstrapStopRunsOnTheRing(suite, sshd);
   if (sshd.ready()) testBlockingSSHFailuresAreBounded(suite, sshd);
   if (sshd.ready() == false && sshd.failure.size() > 0)
@@ -3080,6 +3195,9 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "ufw allow 313/tcp"), "plan_install_command_ufw_allows_brain_port");
   suite.expect(stringContains(singleSeedPlan.installCommand, "315/tcp") == false, "plan_install_command_does_not_open_retired_pair_control_port");
   suite.expect(stringContains(singleSeedPlan.installCommand, "ufw default allow routed"), "plan_install_command_ufw_allows_bpf_validated_container_routing");
+  suite.expect(stringContains(singleSeedPlan.installCommand,
+                              "if command -v timedatectl >/dev/null 2>&1; then timedatectl set-ntp true || true; fi && systemctl daemon-reload"),
+               "plan_install_enables_time_synchronisation_if_available");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl daemon-reload"), "plan_install_command_daemon_reload");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl enable prodigy"), "plan_install_command_enable");
   {

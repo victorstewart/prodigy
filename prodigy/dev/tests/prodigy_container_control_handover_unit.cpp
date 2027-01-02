@@ -62,6 +62,7 @@ static void testRecords()
   absent.error = ECONNREFUSED;
   absent.absentSinceMs = 123;
   absent.reportedReason = text("why");
+  connected.clientHandover = {.declared = true, .startedAtMs = 5'000, .limitMs = 60'000, .perSecond = 200, .remaining = 17};
   written.records.push_back(connected);
   written.records.push_back(absent);
 
@@ -82,7 +83,27 @@ static void testRecords()
     expect(second.fd == -1 && second.absence == ProdigyContainerControlAbsence::notListening && second.error == ECONNREFUSED &&
                second.absentSinceMs == 123 && second.reportedReason.equals(absent.reportedReason),
            "handover_keeps_why_a_container_has_no_connection");
+    using State = ProdigyClientHandover::State;
+    ProdigyContainerClientHandover clients = first.clientHandover;
+    expect(clients.declared && clients.startedAtMs == 5'000 && clients.limitMs == 60'000 && clients.perSecond == 200 && clients.remaining == 17 &&
+               !second.clientHandover.declared && second.clientHandover.remaining == ProdigyClientHandover::uncounted,
+           "handover_keeps_how_a_client_handover_stands");
+    expect(clients.leftMs(4'000) == 60'000 && clients.leftMs(35'000) == 30'000 && clients.leftMs(65'000) == 0 &&
+               clients.state(35'000) == State::running && clients.state(65'000) == State::expired,
+           "client_handover_ends_at_its_limit");
+    clients.remaining = 0;
+    expect(clients.state(35'000) == State::done && clients.state(65'000) == State::done, "client_handover_ends_with_the_last_client");
+    expect(second.clientHandover.state(65'000) == State::running, "client_handover_that_nobody_asked_for_never_ends");
   }
+  // The version before client handovers, which an older image wrote.
+  ProdigyContainerControlHandover older = written;
+  older.protocolVersion = 1;
+  String olderBytes = {}, bytes = {};
+  (void)BitseryEngine::serialize(olderBytes, older);
+  (void)BitseryEngine::serialize(bytes, written);
+  expect(decode(older, 41, 977, read) && read.records.size() == 2 && !read.records[0].clientHandover.declared &&
+             read.records[0].received.equals(connected.received) && olderBytes.size() < bytes.size(),
+         "handover_of_the_first_version_is_read");
 
   expect(!decode(written, 42, 977, read) && read.records.empty() && !decode(written, 41, 978, read),
          "handover_of_another_process_is_refused");
@@ -92,6 +113,7 @@ static void testRecords()
     expect(!decode(changed, 41, 977, read) && read.records.empty(), name);
   };
   refused([](auto& value) { value.protocolVersion += 1; }, "handover_of_a_later_version_is_refused");
+  refused([](auto& value) { value.protocolVersion = 0; }, "handover_without_a_version_is_refused");
   refused([](auto& value) { value.records[1].containerUUID = value.records[0].containerUUID; }, "handover_with_a_container_twice_is_refused");
   refused([&](auto& value) { value.records[1].fd = sockets[0]; value.records[1].socketInode = inodeOf(sockets[0]); },
           "handover_with_a_descriptor_twice_is_refused");

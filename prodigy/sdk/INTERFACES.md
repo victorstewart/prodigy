@@ -296,6 +296,7 @@ Topic values:
 - `45`: `pairingHandover` (sent only to a container that declared it; every SDK)
 - `46`: `fleetClusters` (Neuron -> container only, to a container whose plan has a `fleet` section; every SDK)
 - `47`: `cousinProgress` (container -> Neuron only, after a `fleetClusters` on the same connection; every SDK)
+- `48`: `clientHandover` (sent only to a container that declared it, which no SDK does so far; each accepts it and ignores the body)
 
 Inbound semantics for the shared frame handler:
 
@@ -308,7 +309,7 @@ Inbound semantics for the shared frame handler:
   - meaning: keepalive
   - handler behavior: return exactly one empty `ping` response frame and do not surface a callback by default
 - `pong`
-  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`, bit 1: `applicationMetrics`, bit 2: `pairingHandover`)
+  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`, bit 1: `applicationMetrics`, bit 2: `pairingHandover`, bit 3: `clientHandover`)
   - meaning: the answer to a container's `ping`
   - handler behavior: with bit 0 set, send the unsent credential failure reports; with bit 2 set, send the pairing handover declaration if the application made it and this connection has not carried it; otherwise no-op
 - `stop`

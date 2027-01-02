@@ -138,7 +138,9 @@ Prodigy never formats a disk of an adopted server. Prepare `/containers` and the
 
 ### Servers that Prodigy keeps
 
-Deleting a server at Vultr deletes its disks. So on every provider, Prodigy keeps a server that it has retired while a database shard group of that server has no healthy member anywhere, because the server may hold the last copy. A new master does not know what the server hosted, and keeps it while any database shard group lacks a healthy member. The database's application report names the server and the shard group. The server is still billed. While it is kept, Prodigy does not replace it as a Brain by itself. If the schema's budget has room for one more server, raising the budget with `deltaMachineBudget` buys the replacement, and a new master may buy it too.
+Deleting a server at Vultr deletes its disks. So on every provider, Prodigy keeps a server that it has retired while a database shard group of that server has no healthy member anywhere, because the server may hold the last copy. A new master does not know what the server hosted, and keeps it while any database shard group lacks a healthy member. The database's application report names the server and the shard group. While the server is kept, Prodigy does not replace it as a Brain by itself.
+
+The provider still bills for the server, so it counts against its machine type's budget until deletion. `growMachines` excludes it from the number of machines you asked to own. If the budget has no room for a replacement, raise it with `deltaMachineBudget` and retry the request.
 
 Prodigy deletes the server once the shard group has a healthy member again. If the data is lost or not needed, run `confirmMachineGone <cluster> <machineUUID>` with the UUID from the report. Prodigy then deletes the server and its disks. Do the same when you already deleted the server at the provider, because Prodigy does not notice that by itself. If the master changes before the deletion, run the command again.
 

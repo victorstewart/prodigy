@@ -66,14 +66,24 @@ public:
     co_return co_await deleteRecord(coro, record, credential, url, failure);
   }
 
+  ProdigyHostTask<bool> addValue(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    co_return co_await changeValues(coro, ProdigyDNSValueChange::addValue, record, credential, failure);
+  }
+
+  ProdigyHostTask<bool> removeValues(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
+  {
+    co_return co_await changeValues(coro, ProdigyDNSValueChange::removeValues, record, credential, failure);
+  }
+
   ProdigyHostTask<bool> presentTXT(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
-    co_return co_await changeTXT(coro, false, record, credential, failure);
+    co_return co_await changeValues(coro, ProdigyDNSValueChange::presentTXT, record, credential, failure);
   }
 
   ProdigyHostTask<bool> cleanupTXT(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
-    co_return co_await changeTXT(coro, true, record, credential, failure);
+    co_return co_await changeValues(coro, ProdigyDNSValueChange::cleanupTXT, record, credential, failure);
   }
 
 private:
@@ -117,10 +127,9 @@ private:
     return true;
   }
 
-  ProdigyHostTask<bool> changeTXT(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)
+  ProdigyHostTask<bool> changeValues(CoroutineStack *coro, ProdigyDNSValueChange change, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)
   {
-    String value = {};
-    if (prodigyDNSRecordSingleTXTValue(record, value, failure) == false)
+    if (!prodigyDNSValidateValueChange(record, change, failure))
     {
       co_return false;
     }
@@ -131,30 +140,19 @@ private:
     }
     Vector<String> values = {};
     bool found = false;
-    if (co_await loadRecord(coro, record, credential, url, values, found, failure) == false)
+    uint32_t oldTTL = 0;
+    if (co_await loadRecord(coro, record, credential, url, values, found, failure, &oldTTL) == false)
     {
       co_return false;
     }
-    if (removing)
+    if (!prodigyDNSChangeRecordValues(record, change, values, oldTTL, false))
     {
-      if (found == false || prodigyDNSRemoveProviderValue(record, values, value) == false)
-      {
-        failure.clear();
-        co_return true;
-      }
-      if (values.size() == 0)
-      {
-        co_return co_await deleteRecord(coro, record, credential, url, failure);
-      }
+      failure.clear();
+      co_return true;
     }
-    else
+    if (values.size() == 0)
     {
-      if (prodigyDNSValuesContain(record, values, value))
-      {
-        failure.clear();
-        co_return true;
-      }
-      values.push_back(value);
+      co_return co_await deleteRecord(coro, record, credential, url, failure);
     }
     co_return co_await putRecord(coro, record, credential, url, values, failure);
   }

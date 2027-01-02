@@ -1763,6 +1763,181 @@ static void testMasterNamesItsContainersToAReconciledPeer(TestSuite& suite)
   brain.brains.erase(&peer);
 }
 
+// The Brain that takes over counts on the members its records call healthy, so
+// a loss of health must reach the followers and this master's own store as
+// promptly as a gain, wherever it happens and also when no metric arrives.
+static void testMasterRecordsLostHealthOfItsContainers(TestSuite& suite)
+{
+  RetiredElsewhereFixture fixture;
+  TestBrain& brain = fixture.cluster.brain;
+  Machine& machine = fixture.cluster.machine;
+  ContainerView *crashing = fixture.add(fixture.deployment, 0x62661, 161);
+  ContainerView *unready = fixture.add(fixture.deployment, 0x62662, 162);
+  ContainerView *leaving = fixture.add(fixture.deployment, 0x62663, 163);
+  BrainView peer = {};
+  authorizeMasterPeerForTest(brain, peer, 45, uint128_t(0x62664), 62'664);
+  peer.isMasterBrain = false;
+  peer.existingMasterUUID = 0;
+  peer.retainedContainersCapabilityAcknowledged = true;
+  brain.brains.insert(&peer);
+  const auto sent = [&]() {
+    Vector<BrainReplicatedContainerRuntimeState> records = {};
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *frame) {
+      if (BrainTopic(frame->topic) != BrainTopic::replicateContainerRuntimeState) return;
+      uint8_t *args = frame->args;
+      String serialized = {};
+      Message::extractToStringView(args, serialized);
+      BrainReplicatedContainerRuntimeState record = {};
+      if (BitseryEngine::deserializeSafe(serialized, record)) records.push_back(std::move(record));
+    });
+    peer.wBuffer.clear();
+    return records;
+  };
+  // Returns the number of snapshots that this heartbeat requested.
+  const auto beat = [&]() {
+    const uint32_t before = brain.persistCalls;
+    brain.runBrainMaintenanceTick();
+    return brain.persistCalls - before;
+  };
+  suite.expect(beat() == 1 && sent().size() == 3, "container_records_carry_members_no_follower_knows");
+  suite.expect(beat() == 0 && sent().empty(), "container_records_go_out_once");
+
+  const uint32_t beforeCrash = brain.persistCalls;
+  String frame = {};
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::containerFailed, crashing->uuid,
+      Time::now<TimeResolution::ms>(), int(11), ""_ctv, true));
+  Vector<BrainReplicatedContainerRuntimeState> records = sent();
+  suite.expect(records.size() == 1 && records[0].plan.uuid == crashing->uuid &&
+                   records[0].plan.state == ContainerState::crashedRestarting && records[0].plan.runtimeReady == false,
+               "container_records_tell_followers_of_a_crash_at_once");
+  suite.expect(beat() >= 1 && brain.persistCalls > beforeCrash && sent().empty(), "container_records_save_a_crash_on_the_next_beat");
+  suite.expect(beat() == 0, "container_records_save_a_crash_once");
+  if (records.size() == 1)
+  {
+    // The follower that takes over holds the member as lost.
+    TestBrain follower = {};
+    follower.iaas = &fixture.cluster.iaas;
+    follower.weAreMaster = false;
+    follower.brainConfig.datacenterFragment = 1;
+    ApplicationDeployment owner = {};
+    owner.plan = fixture.deployment.plan;
+    Machine same = {};
+    same.uuid = machine.uuid;
+    same.private4 = machine.private4;
+    same.fragment = machine.fragment;
+    same.state = MachineState::healthy;
+    same.rack = &fixture.cluster.rack;
+    follower.machines.insert(&same);
+    follower.machinesByUUID.insert_or_assign(same.uuid, &same);
+    follower.deployments.insert_or_assign(owner.plan.config.deploymentID(), &owner);
+    BrainReplicatedContainerRuntimeState served = records[0];
+    served.plan.state = ContainerState::healthy;
+    served.plan.runtimeReady = true;
+    follower.applyReplicatedContainerRuntimeState(served);
+    auto held = follower.containers.find(crashing->uuid);
+    const bool wasHealthy = held != follower.containers.end() && held->second->state == ContainerState::healthy;
+    follower.applyReplicatedContainerRuntimeState(records[0]);
+    held = follower.containers.find(crashing->uuid);
+    suite.expect(wasHealthy && held != follower.containers.end() && held->second->state == ContainerState::crashedRestarting &&
+                     held->second->runtimeReady == false && follower.persistCalls == 2,
+                 "container_records_make_a_follower_drop_lost_health");
+    if (held != follower.containers.end())
+    {
+      ContainerView *view = held->second;
+      owner.containers.erase(view);
+      follower.containers.erase(view->uuid);
+      same.removeContainerIndexEntry(view->deploymentID, view);
+      delete view;
+    }
+    follower.deployments.clear();
+    follower.machinesByUUID.clear();
+    follower.machines.clear();
+  }
+
+  // As an inventory or a lost machine leaves it: no record of its own.
+  unready->runtimeReady = false;
+  suite.expect(beat() == 1, "container_records_save_lost_readiness");
+  records = sent();
+  suite.expect(records.size() == 1 && records[0].plan.uuid == unready->uuid && records[0].plan.runtimeReady == false,
+               "container_records_tell_followers_of_lost_readiness");
+
+  // A refused or failed snapshot leaves the change due.
+  brain.persistSucceeds = false;
+  unready->runtimeReady = true;
+  const bool retried = beat() == 1 && beat() == 1;
+  brain.persistSucceeds = true;
+  suite.expect(retried && beat() == 1 && beat() == 0, "container_records_retry_a_failed_save");
+
+  // Changes during a save share the one that follows it.
+  brain.holdRuntimePersistence = true;
+  unready->runtimeReady = false;
+  const uint32_t first = beat();
+  unready->runtimeReady = true;
+  const uint32_t during = beat();
+  unready->runtimeReady = false;
+  const uint32_t stillDuring = beat();
+  brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  suite.expect(first == 1 && during == 0 && stillDuring == 0 && beat() == 1 && beat() == 0,
+               "container_records_keep_one_save_in_flight");
+  (void)sent();
+
+  // An update in place has its own record, which names both versions.
+  ProdigyStatefulInPlaceUpdateOperation update = {};
+  update.containerUUID = crashing->uuid;
+  brain.statefulInPlaceUpdateRuntimeState.push_back(update);
+  crashing->state = ContainerState::healthy;
+  suite.expect(beat() == 1 && sent().empty(), "container_records_leave_an_update_in_place_to_its_own_record");
+  suite.expect(beat() == 0 && sent().empty(), "container_records_do_not_repeat_an_intermediate_version");
+  brain.statefulInPlaceUpdateRuntimeState.clear();
+  const uint32_t finalSave = beat();
+  records = sent();
+  suite.expect(finalSave == 1 && records.size() == 1 && records[0].plan.uuid == crashing->uuid &&
+                   records[0].plan.state == ContainerState::healthy && beat() == 0,
+               "container_records_publish_the_final_version_after_an_update");
+
+  // A member that is gone has no record; the list of the others says so.
+  uint32_t lists = 0;
+  peer.retainedContainersDue = false;
+  const uint128_t gone = leaving->uuid;
+  fixture.deployment.containers.erase(leaving);
+  machine.removeContainerIndexEntry(leaving->deploymentID, leaving);
+  brain.containers.erase(gone);
+  delete leaving;
+  ContainerView *arrival = fixture.add(fixture.deployment, 0x62665, 164);
+  suite.expect(beat() == 1, "container_records_save_a_removal");
+  brain.sendRetainedContainersWhereDue();
+  const Vector<uint128_t> named = retainedContainersNamed(peer.wBuffer, lists);
+  suite.expect(lists == 1 && named.size() == 3 && std::find(named.begin(), named.end(), gone) == named.end() &&
+                   std::find(named.begin(), named.end(), arrival->uuid) != named.end(),
+               "container_records_tell_followers_of_a_removal_despite_a_simultaneous_arrival");
+  brain.brains.erase(&peer);
+
+  // An old receipt must neither ask a follower to retry nor clear the next
+  // master's pending write. Hold an actual completion across both transitions.
+  brain.holdRuntimePersistence = true;
+  arrival->runtimeReady = false;
+  const uint32_t started = beat();
+  arrival->runtimeReady = true;
+  brain.recordContainerRuntimeStateChanges();
+  brain.advanceMasterAuthorityEpoch();
+  brain.weAreMaster = false;
+  const uint32_t before = brain.persistCalls;
+  brain.saveContainerRuntimeStatesWhereDue();
+  suite.expect(started == 1 && brain.persistCalls == before && !brain.containerRuntimeStateSaveDue &&
+                   !brain.containerRuntimeStateSavePending, "container_records_drop_deferred_work_on_step_down");
+  brain.advanceMasterAuthorityEpoch();
+  brain.weAreMaster = true;
+  arrival->runtimeReady = false;
+  const uint32_t promoted = beat();
+  brain.finishRuntimePersistence(false);
+  suite.expect(promoted == 1 && brain.containerRuntimeStateSavePending && !brain.containerRuntimeStateSaveDue,
+               "container_records_ignore_a_failed_receipt_from_a_previous_epoch");
+  brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  suite.expect(!brain.containerRuntimeStateSavePending && beat() == 0, "container_records_settle_under_the_new_master");
+}
+
 // An advertiser and a subscriber on two machines that can confirm forwarding.
 struct ForwardingConfirmationFixture {
   MeshPairingTestCluster cluster;
@@ -2104,4 +2279,5 @@ static void runMeshPairingAuthorityTests(TestSuite& suite)
   testCullDropsAFormerMastersDeployment(suite);
   testFollowerForgetsContainersItsMasterNoLongerHas(suite);
   testMasterNamesItsContainersToAReconciledPeer(suite);
+  testMasterRecordsLostHealthOfItsContainers(suite);
 }

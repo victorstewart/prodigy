@@ -149,6 +149,25 @@ public:
   // This stream's Neuron runs the Brain's own bundle, so it answers
   // machineLoad and applicationMetrics.
   bool answersMonitoring = false;
+
+  // Delivery can make a clock look slow. Keep the least delayed report
+  // in each minute, including negative offsets for a clock that runs behind.
+  int64_t clockAheadMs = 0, previousClockAheadMs = 0;
+  int64_t clockMinuteStartMs = 0, lastClockSampleMs = -1;
+
+  void observeClock(int64_t aheadMs, int64_t nowMs)
+  {
+    const int64_t elapsed = nowMs - clockMinuteStartMs;
+    if (lastClockSampleMs < 0 || elapsed >= 60'000)
+    {
+      previousClockAheadMs = lastClockSampleMs >= 0 && elapsed < 120'000 ? clockAheadMs : INT64_MIN;
+      clockMinuteStartMs = nowMs - nowMs % 60'000;
+      clockAheadMs = aheadMs;
+    }
+    else clockAheadMs = std::max(clockAheadMs, aheadMs);
+    lastClockSampleMs = nowMs;
+  }
+
   uint64_t transportPeerProjectionAuthorityEpoch = 0;
   uint128_t transportPeerProjectionNonce = 0;
   uint64_t transportPeerProjectionGeneration = 0;
@@ -167,6 +186,8 @@ public:
     transportCredentialLifecycleCapable = false;
     transportPeerProjectionIOGeneration = 0;
     answersMonitoring = false;
+    clockAheadMs = previousClockAheadMs = clockMinuteStartMs = 0;
+    lastClockSampleMs = -1;
     transportPeerProjectionAuthorityEpoch = 0;
     transportPeerProjectionNonce = 0;
     transportPeerProjectionGeneration = 0;
@@ -729,7 +750,8 @@ public:
     return projected.freshStorageFit(request.storageMB, budget);
   }
 
-  bool storageGrowthFits(const ApplicationConfig& current, const ApplicationConfig& target, int64_t count) const
+  bool storageGrowthFits(const ApplicationConfig& current, const ApplicationConfig& target, int64_t count,
+                         const StoragePools *planned = nullptr) const
   {
     if (!count) return true;
     const int64_t artifactGrowth = int64_t(target.filesystemMB) - current.filesystemMB;
@@ -744,13 +766,15 @@ public:
       // use the original width, never the wider split of a fresh grant.
       // Only Neuron can verify the actual retained devices on a new roster.
       StoragePools projected = storageReserved;
+      if (planned) projected.adjust(*planned, 1);
       projected.adjustData(current.storageMB, -count);
       projected.adjustData(target.storageMB, count, current.storageMB);
       if (!projected.mountsFit()) return false;
     }
-    return hasCurrentStorageInventory() &&
-           (artifactGrowth <= 0 || storageReserved.artifactMB + count * artifactGrowth <= storageCapacity.artifactMB) &&
-           (dataGrowth <= 0 || storageReserved.dataMB + count * dataGrowth <= storageCapacity.dataMB);
+    const int64_t artifactMB = storageReserved.artifactMB + (planned ? planned->artifactMB : 0);
+    const int64_t dataMB = storageReserved.dataMB + (planned ? planned->dataMB : 0);
+    return hasCurrentStorageInventory() && (artifactGrowth <= 0 || artifactMB + count * artifactGrowth <= storageCapacity.artifactMB) &&
+           (dataGrowth <= 0 || dataMB + count * dataGrowth <= storageCapacity.dataMB);
   }
 
   bool storageReservationsFit() const

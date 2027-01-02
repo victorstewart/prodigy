@@ -3,12 +3,15 @@
 
 import * as assert from "node:assert/strict"
 import { spawn, type ChildProcess } from "node:child_process"
+import { once } from "node:events"
 import * as fs from "node:fs"
 import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
+import { mock } from "node:test"
 import { fileURLToPath } from "node:url"
 
+import { Event, MeshPingPong, PairingDispatch, servePingPong } from "../examples/mesh_pingpong.ts"
 import * as sdk from "../neuron_hub.ts"
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -1679,6 +1682,40 @@ async function testFramesBeforeAClosedStream(dir: string): Promise<void>
    server.close()
 }
 
+// A subscriber that gives up ends its process, so that its container starts
+// again. The Neuron keeps the stream and the listener open all the time.
+async function testMeshProcessEndsAtItsDeadline(dir: string): Promise<void>
+{
+   const [neuronSocket, containerSocket] = await streamPair(dir, "mesh.pair.sock")
+   const listener = await listenUnix(path.join(dir, "mesh.listener.sock"))
+   const parametersPath = path.join(dir, "mesh.parameters")
+   fs.writeFileSync(parametersPath, encodeCurrentDemoContainerParameters())
+   const parameters = fs.openSync(parametersPath, "r")
+   // The child's timers run a hundred times faster, so its 45 s take 0.45 s.
+   const fastTimers = "const wait = globalThis.setTimeout; globalThis.setTimeout = (run, ms, ...args) => wait(run, ms / 100, ...args)"
+   const env = { ...process.env, PRODIGY_NEURON_LISTENER_FD: "3", PRODIGY_PARAMS_FD: "4" }
+   const child = spawn(process.execPath, ["--experimental-strip-types", "--import", `data:text/javascript,${encodeURIComponent(fastTimers)}`,
+      path.join(TEST_DIR, "..", "examples", "mesh_pingpong.ts")], {
+      env,
+      // The demo parameters name fd 9 as the Neuron stream.
+      stdio: ["ignore", "inherit", "pipe", handleFD(listener), parameters, "ignore", "ignore", "ignore", "ignore", handleFD(containerSocket)],
+   })
+   containerSocket.destroy()
+   fs.closeSync(parameters)
+   let errors = ""
+   child.stderr!.on("data", (chunk: Buffer) => { errors += chunk.toString("utf8") })
+   const neuron = new NeuronEnd(neuronSocket)
+   neuron.send(sdk.ContainerTopic.SubscriptionPairing, sdk.encodePairingPayload(
+      { ...demoSubscriptionPairing(), peerApplicationName: "TypeScriptMeshPingPongAdvertiser" }))
+   const timer = setTimeout(() => { child.kill("SIGKILL") }, 10_000)
+   const [code] = await once(child, "close")
+   clearTimeout(timer)
+   assert.match(errors, /mesh subscriber timed out/)
+   assert.equal(code, 1)
+   neuronSocket.destroy()
+   listener.close()
+}
+
 async function testAsyncNeuron(): Promise<void>
 {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
@@ -1701,10 +1738,92 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronSequentialListener(dir)
       await testAsyncNeuronUnclaimedListener(dir)
       await testAsyncNeuronHeldFrameBound(dir)
+      await testMeshProcessEndsAtItsDeadline(dir)
    }
    finally
    {
       fs.rmSync(dir, { recursive: true, force: true })
+   }
+}
+
+async function testMeshDeadlineSurvivesWithdrawal(): Promise<void>
+{
+   const parameters = sdk.decodeContainerParameters(encodeCurrentDemoContainerParameters())
+   const reactor = new sdk.Reactor<Event>()
+   const sink = reactor.sink()
+   const dispatch = new PairingDispatch(() => {})
+   const hub = new sdk.NeuronHub(dispatch, parameters, 0, false, { listenerFD: null, write: () => {} })
+   const subscriber = new MeshPingPong(parameters, dispatch, sink, "::1")
+   const pairing = { ...demoSubscriptionPairing(), peerApplicationName: "TypeScriptMeshPingPongAdvertiser" }
+   mock.timers.enable({ apis: ["setTimeout"] })
+   try
+   {
+      await subscriber.start()
+      dispatch.subscriptionPairing(hub, pairing)
+      dispatch.subscriptionPairing(hub, { ...pairing, activate: false })
+      subscriber.refresh()
+      mock.timers.tick(45_001)
+      sink.app(Event.PairingsChanged) // Bound the check if the timer never fired.
+      await assert.rejects(reactor.next(), /mesh subscriber timed out/)
+   }
+   finally
+   {
+      await subscriber.close()
+      mock.timers.reset()
+   }
+}
+
+async function testMeshSubscriber(withdraw: boolean): Promise<void>
+{
+   const parameters = sdk.decodeContainerParameters(encodeCurrentDemoContainerParameters())
+   const reactor = new sdk.Reactor<Event>()
+   const sink = reactor.sink()
+   const dispatch = new PairingDispatch(() => sink.app(Event.PairingsChanged))
+   const hub = new sdk.NeuronHub(dispatch, parameters, 0, false, { listenerFD: null, write: () => {} })
+   const subscriber = new MeshPingPong(parameters, dispatch, sink, "::1")
+   const first = {
+      ...demoSubscriptionPairing(),
+      peerApplicationName: "TypeScriptMeshPingPongAdvertiser",
+      address: new sdk.U128(Buffer.from("00000000000000000000000000000001", "hex")),
+   }
+   const second = { ...first, secret: withdraw ? first.secret : new sdk.U128(Buffer.alloc(16, 2)) }
+   let attempts = 0
+   const stalled = net.createServer((socket) => {
+      attempts += 1
+      socket.resume()
+      if (withdraw)
+      {
+         dispatch.subscriptionPairing(hub, { ...first, activate: false })
+      }
+      dispatch.subscriptionPairing(hub, second)
+   })
+   const advertiser = net.createServer((socket) => {
+      void servePingPong(socket, sdk.AegisSession.fromAdvertisement(second))
+         .catch((error) => sink.error(error)).finally(() => socket.destroy())
+   })
+
+   const timer = setTimeout(() => sink.error(new Error("subscriber stalled")), withdraw ? 1000 : 4000)
+   try
+   {
+      stalled.listen(0, "::1")
+      advertiser.listen(0, "::1")
+      await Promise.all([once(stalled, "listening"), once(advertiser, "listening")])
+      first.port = (stalled.address() as net.AddressInfo).port
+      second.port = (advertiser.address() as net.AddressInfo).port
+      await subscriber.start()
+      dispatch.subscriptionPairing(hub, first)
+      while ((await reactor.next()).app !== Event.MeshReady)
+      {
+         subscriber.refresh()
+      }
+      assert.equal(attempts, 1)
+   }
+   finally
+   {
+      clearTimeout(timer)
+      await subscriber.close()
+      stalled.close()
+      advertiser.close()
    }
 }
 
@@ -1875,6 +1994,9 @@ async function main(): Promise<void>
    assert.ok(sdk.applicationNameValid("Inventory") && sdk.applicationNameValid("a9"))
    assert.ok(!sdk.applicationNameValid("9lives") && !sdk.applicationNameValid("12345"))
 
+   await testMeshDeadlineSurvivesWithdrawal()
+   await testMeshSubscriber(false)
+   await testMeshSubscriber(true)
    await testAsyncNeuron()
 
    console.log("typescript prodigy-sdk tests passed")

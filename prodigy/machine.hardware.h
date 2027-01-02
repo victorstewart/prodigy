@@ -14,6 +14,7 @@
 #include <functional>
 #include <future>
 #include <limits.h>
+#include <mutex>
 #include <poll.h>
 #include <pwd.h>
 #include <random>
@@ -310,7 +311,54 @@ static inline bool prodigyDecodeMachineHardwareCommandStatus(int rawStatus, int 
   return false;
 }
 
-static inline bool prodigyRunBlockingLocalCommandCaptureStdout(const String& command, String& output, int *exitStatus = nullptr, String *failure = nullptr)
+// The inventory workers have no Ring. A child stuck in the kernel may
+// outlive the report, so share one reaper holding only unreaped child IDs.
+static inline void prodigyReapHardwareCommandLater(pid_t pid)
+{
+  static std::mutex mutex;
+  static std::vector<pid_t> children;
+  static std::jthread worker;
+  std::lock_guard lock(mutex);
+  children.push_back(pid);
+  if (children.size() == 1)
+  {
+    worker = std::jthread([](std::stop_token stop) {
+      while (!stop.stop_requested())
+      {
+        (void)::poll(nullptr, 0, 100);
+        std::lock_guard guard(mutex);
+        std::erase_if(children, [](pid_t child) {
+          const pid_t waited = ::waitpid(child, nullptr, WNOHANG);
+          return waited == child || (waited < 0 && errno == ECHILD);
+        });
+        if (children.empty()) return;
+      }
+    });
+  }
+}
+
+static inline bool prodigyWaitHardwareCommandUntil(pid_t pid, int64_t deadlineNs, int& status, int& error)
+{
+  for (;;)
+  {
+    const pid_t waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited == pid) return true;
+    if (waited < 0 && errno != EINTR)
+    {
+      error = errno;
+      status = -1;
+      return true;
+    }
+    const int64_t remaining = deadlineNs - prodigyMonotonicNs();
+    if (remaining <= 0) return false;
+    (void)::poll(nullptr, 0, int(std::min<int64_t>(5, (remaining + 999'999) / 1'000'000)));
+  }
+}
+
+// Most probes run for up to four seconds, plus timeout's one second
+// kill delay and a second for shell setup. Longer probes pass their limit.
+static inline bool prodigyRunBlockingLocalCommandCaptureStdout(
+    const String& command, String& output, int *exitStatus = nullptr, String *failure = nullptr, uint32_t timeoutMs = 6000)
 {
   output.clear();
   if (exitStatus)
@@ -392,7 +440,11 @@ static inline bool prodigyRunBlockingLocalCommandCaptureStdout(const String& com
   }
   if (spawnSetupRC == 0)
   {
-    spawnSetupRC = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    spawnSetupRC = posix_spawnattr_setpgroup(&attrs, 0);
+  }
+  if (spawnSetupRC == 0)
+  {
+    spawnSetupRC = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
   }
 
   pid_t pid = -1;
@@ -427,54 +479,58 @@ static inline bool prodigyRunBlockingLocalCommandCaptureStdout(const String& com
 
   (void)::close(pipeFDs[1]);
 
+  const int64_t deadline = prodigyMonotonicNs() + int64_t(timeoutMs) * 1'000'000;
+  struct pollfd pipe = {pipeFDs[0], POLLIN, 0};
   char buffer[4096];
+  bool readFailed = false;
+  int status = -1;
+  int error = 0;
   for (;;)
   {
-    ssize_t got = ::read(pipeFDs[0], buffer, sizeof(buffer));
+    const int64_t remaining = deadline - prodigyMonotonicNs();
+    if (remaining <= 0) break;
+    const int waitMs = int(std::min<int64_t>(INT_MAX, (remaining + 999'999) / 1'000'000));
+    const int ready = ::poll(&pipe, 1, waitMs);
+    if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+    if (ready < 0)
+    {
+      readFailed = true;
+      break;
+    }
+
+    // Drain buffered data even on POLLHUP. This is the pipe's only reader.
+    const ssize_t got = ::read(pipe.fd, buffer, sizeof(buffer));
     if (got > 0)
     {
       output.append(buffer, uint64_t(got));
       continue;
     }
-
-    if (got == 0)
+    if (got < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    readFailed = got < 0;
+    if (!readFailed && prodigyWaitHardwareCommandUntil(pid, deadline, status, error))
     {
-      break;
+      (void)::close(pipe.fd);
+      return prodigyDecodeMachineHardwareCommandStatus(status, error, exitStatus, failure);
     }
-
-    if (errno == EINTR)
-    {
-      continue;
-    }
-
     break;
   }
-  (void)::close(pipeFDs[0]);
 
-  int rc = -1;
-  int savedErrno = errno;
-  for (;;)
+  // Keep the group leader unreaped until after signalling the whole group.
+  (void)prodigySignalProcessGroup(pid, SIGKILL);
+  (void)::close(pipe.fd);
+  if (!prodigyWaitHardwareCommandUntil(pid, prodigyMonotonicNs() + 1'000'000'000, status, error))
   {
-    if (waitpid(pid, &rc, 0) == pid)
-    {
-      savedErrno = 0;
-      break;
-    }
-
-    if (errno == EINTR)
-    {
-      continue;
-    }
-
-    savedErrno = errno;
-    rc = -1;
-    break;
+    prodigyReapHardwareCommandLater(pid);
   }
-
-  return prodigyDecodeMachineHardwareCommandStatus(rc, savedErrno, exitStatus, failure);
+  if (failure)
+  {
+    if (readFailed) failure->assign("local command output read failed"_ctv);
+    else failure->assign("local command timed out"_ctv);
+  }
+  return false;
 }
 
-static inline void prodigyAppendCommandPrefix(String& command, uint32_t timeoutSeconds);
+static inline uint32_t prodigyAppendCommandPrefix(String& command, uint32_t timeoutSeconds);
 static inline void prodigyAppendMachineHardwareShellSingleQuoted(String& command, const String& text);
 
 static inline bool prodigyResolveSystemToolPath(const String& toolName, String& toolPath)
@@ -610,11 +666,12 @@ static inline bool prodigyRunRecordedLocalCommand(
     Vector<MachineToolCapture>& captures,
     String& output,
     int *exitStatus = nullptr,
-    String *failure = nullptr)
+    String *failure = nullptr,
+    uint32_t timeoutMs = 6000)
 {
   String commandFailure = {};
   int status = -1;
-  bool ok = prodigyRunBlockingLocalCommandCaptureStdout(command, output, &status, &commandFailure);
+  bool ok = prodigyRunBlockingLocalCommandCaptureStdout(command, output, &status, &commandFailure, timeoutMs);
   if (exitStatus)
   {
     *exitStatus = status;
@@ -637,14 +694,17 @@ static inline bool prodigyRunRecordedLocalCommand(
   return ok;
 }
 
-static inline void prodigyAppendCommandPrefix(String& command, uint32_t timeoutSeconds)
+static inline uint32_t prodigyAppendCommandPrefix(String& command, uint32_t timeoutSeconds)
 {
+  // Exec keeps timeout, which creates its own process group, at the
+  // spawned group leader's PID even on shells that would normally fork.
+  const uint32_t timeoutMs = uint32_t(std::min<uint64_t>(UINT32_MAX, (uint64_t(timeoutSeconds) + 2) * 1000));
   if (ProdigyHardwareInventoryShell::environment())
   {
-    command.snprintf<"timeout --preserve-status -k 1s {itoa}s sh -c "_ctv>(timeoutSeconds);
-    return;
+    command.snprintf<"exec timeout --preserve-status -k 1s {itoa}s sh -c "_ctv>(timeoutSeconds);
+    return timeoutMs;
   }
-  command.assign("env"_ctv);
+  command.assign("exec env"_ctv);
 
   String homeDirectory = {};
   if (prodigyResolveMachineHardwareCommandHomeDirectory(homeDirectory))
@@ -661,6 +721,7 @@ static inline void prodigyAppendCommandPrefix(String& command, uint32_t timeoutS
   }
 
   command.snprintf_add<" timeout --preserve-status -k 1s {itoa}s sh -lc "_ctv>(timeoutSeconds);
+  return timeoutMs;
 }
 
 static inline void prodigyAppendMachineHardwareShellSingleQuoted(String& command, const String& text)
@@ -1257,7 +1318,7 @@ static inline bool prodigyRunSysbenchCpuBenchmark(
   bool haveTaskset = prodigyResolveSystemToolPath("taskset"_ctv, tasksetCommand);
 
   String command = {};
-  prodigyAppendCommandPrefix(command, options.cpuBenchmarkWarmupSeconds + options.cpuBenchmarkSeconds + 2);
+  const uint32_t timeoutMs = prodigyAppendCommandPrefix(command, options.cpuBenchmarkWarmupSeconds + options.cpuBenchmarkSeconds + 2);
 
   String inner = {};
   if (haveTaskset && cpuList.size() > 0)
@@ -1278,7 +1339,7 @@ static inline bool prodigyRunSysbenchCpuBenchmark(
   String output = {};
   int rc = -1;
   String commandFailure = {};
-  if (prodigyRunRecordedLocalCommand("sysbench"_ctv, phase, command, cpu.captures, output, &rc, &commandFailure) == false)
+  if (prodigyRunRecordedLocalCommand("sysbench"_ctv, phase, command, cpu.captures, output, &rc, &commandFailure, timeoutMs) == false)
   {
     if (failure)
     {
@@ -1703,7 +1764,7 @@ static inline void prodigyCollectMemoryHardwareProfile(MachineMemoryHardwareProf
   }
 
   String command = {};
-  prodigyAppendCommandPrefix(command, options.memoryBenchmarkWarmupSeconds + options.memoryBenchmarkIterations + 2);
+  const uint32_t timeoutMs = prodigyAppendCommandPrefix(command, options.memoryBenchmarkWarmupSeconds + options.memoryBenchmarkIterations + 2);
   String inner = {};
   inner.append(latMemCommand);
   inner.snprintf_add<" -P 1 -W {itoa} -N {itoa} {itoa} 128"_ctv>(
@@ -1713,7 +1774,7 @@ static inline void prodigyCollectMemoryHardwareProfile(MachineMemoryHardwareProf
   prodigyAppendMachineHardwareShellSingleQuoted(command, inner);
 
   String output = {};
-  if (prodigyRunRecordedLocalCommand("lat_mem_rd"_ctv, "latency"_ctv, command, memory.captures, output))
+  if (prodigyRunRecordedLocalCommand("lat_mem_rd"_ctv, "latency"_ctv, command, memory.captures, output, nullptr, nullptr, timeoutMs))
   {
     (void)prodigyParseLatMemRdOutput(output, memory.latencyNs);
   }
@@ -1731,7 +1792,7 @@ static inline void prodigyCollectMemoryHardwareProfile(MachineMemoryHardwareProf
 
   output.clear();
   uint32_t bandwidth = 0;
-  if (prodigyRunRecordedLocalCommand("bw_mem"_ctv, "bandwidth"_ctv, command, memory.captures, output) && prodigyParseBwMemOutput(output, bandwidth))
+  if (prodigyRunRecordedLocalCommand("bw_mem"_ctv, "bandwidth"_ctv, command, memory.captures, output, nullptr, nullptr, timeoutMs) && prodigyParseBwMemOutput(output, bandwidth))
   {
     memory.readBandwidthMBps = bandwidth;
     memory.writeBandwidthMBps = bandwidth;
@@ -2246,7 +2307,7 @@ static inline void prodigyBuildDisksFromLsblkRows(const Vector<ProdigyLsblkRow>&
   prodigyAssignDiskMountPathsFromLsblkRows(rows, disks);
 }
 
-static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks);
+static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks, bool measureSize = true);
 
 // Container storage filesystems: the /containers store and each separate
 // data mount the Neuron would place container storage on, one entry per
@@ -2394,11 +2455,13 @@ static inline void prodigyDescribeIncompleteHardwareInventory(MachineHardwarePro
   }
   if (haveDisks == false && hardware.disks.size() == 0)
   {
-    hardware.inventoryFailure.append(" no storage"_ctv);
+    if (prodigyUnansweredToolRun(hardware.captures, "lsblk"_ctv)) hardware.inventoryFailure.append(" storage unknown"_ctv);
+    else hardware.inventoryFailure.append(" no storage"_ctv);
   }
   if (haveNetworkAddressing == false)
   {
-    hardware.inventoryFailure.append(" no addressed network interface"_ctv);
+    if (prodigyUnansweredToolRun(hardware.network.captures, "ip"_ctv)) hardware.inventoryFailure.append(" network addressing unknown"_ctv);
+    else hardware.inventoryFailure.append(" no addressed network interface"_ctv);
   }
   if (unanswered != nullptr)
   {
@@ -2425,7 +2488,7 @@ static inline bool prodigyDiskMountPathAlreadyTracked(const Vector<MachineDiskHa
   return false;
 }
 
-static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks)
+static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDiskHardwareProfile>& disks, bool measureSize)
 {
   if (prodigyMachineHardwareDevModeEnabled() == false)
   {
@@ -2462,7 +2525,7 @@ static inline void prodigyAppendDevContainerStorageMountPaths(Vector<MachineDisk
 
         std::string nativePath(reinterpret_cast<const char *>(mountPath.data()), mountPath.size());
         struct statvfs statbuf = {};
-        if (statvfs(nativePath.c_str(), &statbuf) == 0)
+        if (measureSize && statvfs(nativePath.c_str(), &statbuf) == 0)
         {
           disk.sizeMB = (uint64_t(statbuf.f_blocks) * uint64_t(statbuf.f_frsize)) / (1024ULL * 1024ULL);
         }
@@ -2598,7 +2661,7 @@ static inline bool prodigyBenchmarkDiskAtMountPathWithFio(const String& mountPat
 
   auto runFioPhase = [&](const char *rw, const char *bs, uint32_t ioDepth, bool sequentialPhase) -> bool {
     String command = {};
-    prodigyAppendCommandPrefix(command, options.diskBenchmarkSeconds + 4);
+    const uint32_t timeoutMs = prodigyAppendCommandPrefix(command, options.diskBenchmarkSeconds + 4);
     String inner = {};
     inner.append(fioCommand);
     inner.snprintf_add<" --name=prodigy --filename={}"_ctv>(filePath);
@@ -2617,7 +2680,7 @@ static inline bool prodigyBenchmarkDiskAtMountPathWithFio(const String& mountPat
     int rc = -1;
     String failure = {};
     String phase = sequentialPhase ? String(rw) : String(rw);
-    if (prodigyRunRecordedLocalCommand("fio"_ctv, phase, command, benchmark.captures, output, &rc, &failure) == false)
+    if (prodigyRunRecordedLocalCommand("fio"_ctv, phase, command, benchmark.captures, output, &rc, &failure, timeoutMs) == false)
     {
       benchmark.failure = failure.size() > 0 ? failure : "fio phase failed"_ctv;
       return false;
@@ -5015,11 +5078,11 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
   };
 
   String command = {};
-  prodigyAppendCommandPrefix(command, options.gpuProbeTimeoutSeconds);
+  const uint32_t gpuTimeoutMs = prodigyAppendCommandPrefix(command, options.gpuProbeTimeoutSeconds);
   prodigyAppendMachineHardwareShellSingleQuoted(command, "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=pci.bus_id,name,memory.total --format=csv,noheader,nounits; else exit 127; fi"_ctv);
   String output = {};
   Vector<MachineToolCapture> captures = {};
-  if (prodigyRunRecordedLocalCommand("nvidia-smi"_ctv, "inventory"_ctv, command, captures, output))
+  if (prodigyRunRecordedLocalCommand("nvidia-smi"_ctv, "inventory"_ctv, command, captures, output, nullptr, nullptr, gpuTimeoutMs))
   {
     parseNvidiaInventory(output);
     if (gpus.empty() == false)
@@ -5027,10 +5090,10 @@ static inline void prodigyCollectGpuInventory(Vector<MachineGpuHardwareProfile>&
       // CUDA needs /dev/nvidia-uvm. nvidia-smi does not create it, the first
       // CUDA program on the machine does, and one in a container cannot.
       command.clear();
-      prodigyAppendCommandPrefix(command, 10);
+      const uint32_t timeoutMs = prodigyAppendCommandPrefix(command, 10);
       prodigyAppendMachineHardwareShellSingleQuoted(command, "test -e /dev/nvidia-uvm || nvidia-modprobe --unified-memory --create-nvidia-device-file=0"_ctv);
       output.clear();
-      (void)prodigyRunRecordedLocalCommand("nvidia-modprobe"_ctv, "unified-memory"_ctv, command, captures, output);
+      (void)prodigyRunRecordedLocalCommand("nvidia-modprobe"_ctv, "unified-memory"_ctv, command, captures, output, nullptr, nullptr, timeoutMs);
     }
     for (MachineGpuHardwareProfile& gpu : gpus)
     {
@@ -5298,10 +5361,10 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
     }
   }
 
-  const MachineToolCapture *unanswered = options.acceptUnansweredProbes ? nullptr : prodigyUnansweredInventoryProbe(hardware);
+  const MachineToolCapture *unanswered = prodigyUnansweredInventoryProbe(hardware);
   hardware.inventoryComplete =
       (hardware.cpu.logicalCores > 0 && hardware.memory.totalMB > 0 && (haveDisks || hardware.disks.size() > 0) && haveNetworkAddressing &&
-       unanswered == nullptr);
+       (options.acceptUnansweredProbes || unanswered == nullptr));
 
   if (hardware.inventoryComplete == false)
   {

@@ -198,6 +198,9 @@ public:
   // ones, by call; past the end, 0, or sweepAlwaysFinds when set.
   Vector<uint32_t> sweepFindsByCall = {};
   uint32_t sweepAlwaysFinds = 0;
+  bool failList = false;
+  bool alreadyShuttingDown = false;
+  uint128_t sweptUUID = 0;
   Vector<uint32_t> namedMachinesByCall = {};
 
   bool removeDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) override
@@ -320,15 +323,23 @@ public:
   }
 
   bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines,
-                                   bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr) override
+                                   bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr, bool *foundMachine = nullptr) override
   {
-    (void)cluster;
+    sweptUUID = cluster.clusterUUID;
     namedMachinesByCall.push_back(uint32_t(machines.size()));
     sweepRequestedByCall.push_back(sweepClusterTag);
     sweepExclusionsByCall.push_back(skipCloudIDs);
     fullOrder.push_back("destroy"_ctv);
+    if (foundMachine && alreadyShuttingDown && !destroyCreatedCalls) *foundMachine = true;
+    if (failList)
+    {
+      ++destroyCreatedCalls;
+      if (failure) failure->assign("provider list failed"_ctv);
+      return false;
+    }
     if (failDestroyCalls > 0)
     {
+      if (foundMachine) *foundMachine = true;
       failDestroyCalls -= 1;
       destroyCreatedCalls += 1;
       if (failure) failure->assign("provider destroy failed"_ctv);
@@ -336,6 +347,7 @@ public:
     }
     uint32_t swept = destroyCreatedCalls < sweepFindsByCall.size() ? sweepFindsByCall[destroyCreatedCalls] : sweepAlwaysFinds;
     if (sweepClusterTag == false) swept = 0;
+    if (foundMachine && swept) *foundMachine = true;
     destroyCreatedCalls += 1;
     callOrder.push_back("destroy"_ctv);
     destroyed = uint32_t(machines.size()) + swept;
@@ -1645,6 +1657,72 @@ int main(void)
     suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && failure.empty() && summary.wipedAdoptedMachines == 3 &&
                      hooks.freezes == 0 && hooks.destroyCreatedCalls == 0 && equalStrings(hooks.callOrder, {"dns", "adopted", "adopted", "adopted"}),
                  "remove_without_provider_wipes_every_machine");
+  }
+
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.clusterUUID = 0x4321;
+    cluster.lastRefreshFailure = "creation interrupted"_ctv;
+    cluster.machines.push_back(makeAdoptedMachine("adopted"_ctv, false, ClusterMachineBacking::cloud));
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    FakeRemoveHooks late;
+    late.failLiveTopologyRead = true;
+    late.sweepFindsByCall.push_back(0);
+    late.sweepFindsByCall.push_back(2);
+    suite.expect(mothershipRemoveClusterRuntime(cluster, late, summary, &failure) &&
+                     late.sweptUUID == cluster.clusterUUID && summary.destroyedCreatedCloudMachines == 2 &&
+                     late.destroyCreatedCalls == 4 && !late.liveTopologyReads && !late.freezes && !late.checkpoint.removalCommitted &&
+                     !late.removeDNSCalls && !late.subnetReads && !late.stopAdoptedCalls && late.stoppedSSHAddresses.empty(),
+                 "open_purchase_finds_late_machines_without_other_teardown");
+    for (size_t i = 0; i < late.sweepRequestedByCall.size(); ++i)
+      suite.expect(late.sweepRequestedByCall[i] && !late.namedMachinesByCall[i] &&
+                       equalStrings(late.sweepExclusionsByCall[i], {"adopted"}),
+                   "open_purchase_excludes_adopted_machine_every_round");
+
+    FakeRemoveHooks ending;
+    ending.alreadyShuttingDown = true;
+    suite.expect(mothershipRemoveClusterRuntime(cluster, ending, summary, &failure) &&
+                     summary.convergedBySweep && !summary.destroyedCreatedCloudMachines && summary.openPurchaseWarning.empty(),
+                 "open_purchase_confirms_disappearance_without_another_delete");
+    FakeRemoveHooks partial;
+    partial.alreadyShuttingDown = true;
+    partial.failList = true;
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, partial, summary, &failure, nullptr, true) &&
+                     stringContains(failure, "provider list failed") && summary.openPurchaseWarning.empty(),
+                 "open_purchase_incomplete_inventory_after_sighting_keeps_record_even_with_override");
+
+    for (bool overrideRemoval : {false, true})
+    {
+      FakeRemoveHooks empty;
+      suite.expect(mothershipRemoveClusterRuntime(cluster, empty, summary, &failure, nullptr, overrideRemoval) == overrideRemoval &&
+                       summary.convergedBySweep && empty.destroyCreatedCalls == 2 &&
+                       (overrideRemoval ? stringContains(summary.openPurchaseWarning, "no machine found") &&
+                                          stringContains(summary.openPurchaseWarning, "4321")
+                                        : stringContains(failure, "--brains-unreachable")),
+                   "open_purchase_empty_requires_operator_confirmation");
+      FakeRemoveHooks unavailable;
+      unavailable.failList = true;
+      suite.expect(mothershipRemoveClusterRuntime(cluster, unavailable, summary, &failure, nullptr, overrideRemoval) == overrideRemoval &&
+                       unavailable.destroyCreatedCalls == 1 && !summary.convergedBySweep &&
+                       (overrideRemoval ? stringContains(summary.openPurchaseWarning, "could not list") &&
+                                          stringContains(summary.openPurchaseWarning, "4321")
+                                        : stringContains(failure, "provider list failed")),
+                   "open_purchase_failed_list_requires_operator_confirmation");
+      FakeRemoveHooks refused;
+      refused.failDestroyCalls = 1;
+      suite.expect(!mothershipRemoveClusterRuntime(cluster, refused, summary, &failure, nullptr, overrideRemoval) &&
+                       stringContains(failure, "provider destroy failed") && !refused.checkpoint.removalCommitted,
+                   "open_purchase_failed_delete_keeps_record_even_with_override");
+    }
+    cluster.machines[0].isBrain = true;
+    FakeRemoveHooks adopted;
+    adopted.failLiveTopologyRead = true;
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, adopted, summary, &failure) &&
+                     adopted.liveTopologyReads == 1 && !adopted.destroyCreatedCalls,
+                 "listed_brain_with_failed_refresh_is_not_an_open_purchase");
   }
 
   // Removal reads the topology Brain holds before any teardown and destroys

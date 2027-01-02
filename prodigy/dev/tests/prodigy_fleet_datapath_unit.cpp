@@ -326,12 +326,12 @@ void joinSender(const Object& egress)
 }
 
 // The programs of a machine of cluster 2 that receives at the gateway.
-void joinGateway(const Object& router)
+void joinGateway(const Object& router, const char *gateway = gatewayB)
 {
   router.set("lc_subnet", uint32_t(0), subnetOf(2, 0x0b, 0x0b, 0x01));
   switchboard_fleet_config config = {};
   config.tag = 2;
-  std::memcpy(config.gateway6, address6(gatewayB).data(), 16);
+  std::memcpy(config.gateway6, address6(gateway).data(), 16);
   router.set("flt_config", uint32_t(0), config);
   router.set("flt_recv", uint32_t(1), receiveRow(epochNow() - 2));
   switchboard_overlay_machine_route route = {};
@@ -773,6 +773,53 @@ struct SharedPortal {
   }
 };
 
+void testOwnAddress(void)
+{
+  Object balancer("balancer.ebpf.o");
+  if (balancer.object == nullptr) return;
+  constexpr const char *gateway = "2001:db8:2:ffff::1";
+  constexpr const char *own = "2001:db8:2:ffff:0:1:0:2a";
+  joinGateway(balancer, gateway);
+  switchboard_owned_routable_prefix6_key prefix = {};
+  prefix.prefixlen = 96;
+  std::memcpy(prefix.addr, address6(own).data(), 12);
+  balancer.set("owned_pfx6", prefix, uint8_t(SWITCHBOARD_OWNED_SHARED));
+  portal_definition portal = {};
+  std::memcpy(portal.addr6, address6(own).data(), 16);
+  portal.proto = IPPROTO_UDP;
+  portal.port = htons(443);
+  portal_meta meta = {};
+  meta.slot = 7;
+  balancer.set("ext_portals", portal, meta);
+
+  // A single target on the other machine of this cluster.
+  const container_id target = {{2, 0x0b, 0x0b, 0x02, 3}, true};
+  const int ring = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(uint32_t), sizeof(target), RING_SIZE, nullptr);
+  bool ready = ring >= 0;
+  for (uint32_t i = 0; ready && i < RING_SIZE; ++i) ready = bpf_map_update_elem(ring, &i, &target, BPF_ANY) == 0;
+  if (ready) balancer.set("cid_rings", meta.slot, ring);
+  if (ring >= 0) ::close(ring);
+  if (!ready) return expect(false, "client: prepare the cluster address ring");
+  switchboard_wormhole_target_key binding = {};
+  binding.slot = meta.slot;
+  std::memcpy(binding.container, target.value, sizeof(target.value));
+  balancer.set("wh_targets", binding, __be16(htons(8443)));
+
+  auto send = [&](const char *address) {
+    return runXDP(balancer, packet6("2001:db8:900::9", address, IPPROTO_UDP, 5555, 443, 8));
+  };
+  const Result routed = send(own);
+  constexpr size_t offset = sizeof(ethhdr) + sizeof(ipv6hdr);
+  switchboard_wormhole_overlay_header header = {};
+  if (routed.frame.size() >= offset + sizeof(header)) std::memcpy(&header, routed.frame.data() + offset, sizeof(header));
+  expect(routed.verdict == XDP_TX && switchboardWormholeOverlayHeaderValid(&header) &&
+             std::memcmp(header.container, target.value, sizeof(target.value)) == 0,
+         "client: the cluster address finds its wormhole");
+  const uint64_t malformed = balancer.counted(SWITCHBOARD_FLEET_MALFORMED);
+  expect(send(gateway).verdict == XDP_DROP && balancer.counted(SWITCHBOARD_FLEET_MALFORMED) == malformed + 1,
+         "client: the gateway still expects a fleet wrapper");
+}
+
 void testClient(void)
 {
   Object routerA("host.ingress.router.ebpf.o"), balancerA("balancer.ebpf.o"), balancerB("balancer.ebpf.o");
@@ -887,6 +934,7 @@ int main(void)
   testGateway();
   testGatewayXDP();
   testHostEgress();
+  testOwnAddress();
   testClient();
   return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

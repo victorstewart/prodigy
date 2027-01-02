@@ -10,6 +10,7 @@
 #include <limits>
 #include <numeric>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -300,6 +301,69 @@ inline double metricsPercentileSelect(Vector<float>& samples, double percentile)
   }
 #endif
   return metricsPercentileSelectScalar(samples, percentile);
+}
+
+// The reported histogram keys that the two ingress scaler metrics are computed from.
+struct MetricsIngressKeySet {
+  uint64_t queueWaitComposite = 0;
+  uint64_t handlerComposite = 0;
+
+  uint64_t queueWaitFineBuckets[32] = {};
+  uint64_t handlerFineBuckets[32] = {};
+
+  MetricsIngressKeySet()
+  {
+    queueWaitComposite = ProdigyMetrics::runtimeIngressQueueWaitCompositeKey();
+    handlerComposite = ProdigyMetrics::runtimeIngressHandlerCompositeKey();
+
+    for (uint32_t index = 0; index < 32; index++)
+    {
+      std::string indexText = std::to_string(index);
+
+      String queueFineName;
+      queueFineName.assign("runtime.ingress.queue_wait_us.fine.bucket."_ctv);
+      queueFineName.append(indexText.data(), indexText.size());
+      queueWaitFineBuckets[index] = ProdigyMetrics::metricKeyForName(queueFineName);
+
+      String handlerFineName;
+      handlerFineName.assign("runtime.ingress.handler_us.fine.bucket."_ctv);
+      handlerFineName.append(indexText.data(), indexText.size());
+      handlerFineBuckets[index] = ProdigyMetrics::metricKeyForName(handlerFineName);
+    }
+  }
+};
+
+inline const MetricsIngressKeySet& metricsIngressKeySet(void)
+{
+  static const MetricsIngressKeySet keys;
+  return keys;
+}
+
+// What a scaler reads of the samples reported under one key.
+enum class MetricsUse : uint8_t {
+  none,
+  positive, // an empty histogram bucket adds nothing to a percentile
+  all
+};
+
+inline MetricsUse metricsUseByScaler(uint64_t scalerKey, uint64_t metricKey)
+{
+  const MetricsIngressKeySet& ingress = metricsIngressKeySet();
+  const auto bucketOf = [&](const uint64_t (&keys)[32]) {
+    return std::find(std::begin(keys), std::end(keys), metricKey) != std::end(keys) ? MetricsUse::positive : MetricsUse::none;
+  };
+  if (scalerKey == ingress.queueWaitComposite) return bucketOf(ingress.queueWaitFineBuckets);
+  if (scalerKey == ingress.handlerComposite) return bucketOf(ingress.handlerFineBuckets);
+  if (scalerKey == ProdigyMetrics::kvStorageUsablePressurePctKey())
+    return metricKey == ProdigyMetrics::kvStorageAllocatedBytesKey() || metricKey == ProdigyMetrics::kvStorageGrantBytesKey() ||
+                   metricKey == ProdigyMetrics::kvStorageWriteReserveBytesKey()
+               ? MetricsUse::all : MetricsUse::none;
+  return scalerKey == metricKey ? MetricsUse::all : MetricsUse::none;
+}
+
+inline bool metricsSampleUsed(MetricsUse use, double value)
+{
+  return use == MetricsUse::all || (use == MetricsUse::positive && value > 0);
 }
 
 class MetricRing {
@@ -655,6 +719,25 @@ public:
     }
   }
 
+  // The sample measured last, but not after nowMs. The index never holds a time
+  // before the measured one, so the search from the end stops at the first
+  // index that is not above what it has: normally after one sample.
+  bool latestMeasured(int64_t nowMs, int64_t& measuredAtMs, float& value) const
+  {
+    bool found = false;
+    for (uint64_t end = tailIndex; end > headIndex && (!found || timestampAt(end - 1) > measuredAtMs); --end)
+    {
+      const Block& block = *blocks[blockSlot(end - 1)];
+      const size_t slot = (end - 1) & (samplesPerBlock - 1);
+      const int64_t ms = block.measuredAt(slot);
+      if (ms > nowMs || (found && ms <= measuredAtMs)) continue;
+      found = true;
+      measuredAtMs = ms;
+      value = block.values[slot];
+    }
+    return found;
+  }
+
   // Valid only while the ring holds a sample.
   int64_t oldestArrivalMs(void) const { return timestampAt(headIndex); }
   int64_t newestArrivalMs(void) const { return timestampAt(tailIndex - 1); }
@@ -750,10 +833,16 @@ public:
   // Trim retention by timestamp: remove entries older than nowMs - retentionMs
   void trimRetention(int64_t nowMs, int64_t retentionMs)
   {
-    const int64_t cutoff = nowMs - retentionMs;
+    trimRetention(nowMs, [=](uint64_t) { return retentionMs; });
+  }
 
+  // The same with a retention for each deployment ID.
+  template <typename RetentionMsFor> requires std::is_invocable_v<RetentionMsFor&, uint64_t>
+  void trimRetention(int64_t nowMs, RetentionMsFor&& retentionMsFor)
+  {
     for (auto depIt = series.begin(); depIt != series.end();)
     {
+      const int64_t cutoff = nowMs - retentionMsFor(depIt->first);
       auto& byContainer = depIt->second;
       for (auto containerIt = byContainer.begin(); containerIt != byContainer.end();)
       {
@@ -793,6 +882,7 @@ public:
 
     for (auto depIt = fleetSeries.begin(); depIt != fleetSeries.end();)
     {
+      const int64_t cutoff = nowMs - retentionMsFor(depIt->first);
       auto& byMetric = depIt->second;
       for (auto metricIt = byMetric.begin(); metricIt != byMetric.end();)
       {
@@ -964,6 +1054,17 @@ public:
     }
   }
 
+  // What one container reported last, however long ago within the retention.
+  bool latestMeasured(uint64_t dep, uint128_t uuid, uint64_t key, int64_t nowMs, int64_t& measuredAtMs, float& value) const
+  {
+    const auto deployment = series.find(dep);
+    if (deployment == series.end()) return false;
+    const auto container = deployment->second.find(uuid);
+    if (container == deployment->second.end()) return false;
+    const auto ring = container->second.find(key);
+    return ring != container->second.end() && ring->second.latestMeasured(nowMs, measuredAtMs, value);
+  }
+
   uint64_t countSamplesSince(int64_t cutoffMs) const
   {
     uint64_t count = 0;
@@ -1045,6 +1146,13 @@ public:
 
   void importSamples(const Vector<ProdigyMetricSample>& samples)
   {
+    importSamples(samples, [](const ProdigyMetricSample&) { return true; });
+  }
+
+  // Replaces the store with the samples that keep() accepts, asked in order.
+  template <typename Keep>
+  void importSamples(const Vector<ProdigyMetricSample>& samples, Keep&& keep)
+  {
     clear();
     // Snapshots are grouped per container. Replaying them in that order would
     // feed each fleet ring a non-monotonic stream, and MetricRing::push clamps
@@ -1054,7 +1162,7 @@ public:
     ordered.reserve(samples.size());
     for (const ProdigyMetricSample& sample : samples)
     {
-      ordered.push_back(&sample);
+      if (keep(sample)) ordered.push_back(&sample);
     }
     std::stable_sort(ordered.begin(), ordered.end(), [](const ProdigyMetricSample *left, const ProdigyMetricSample *right) {
       return left->ms < right->ms;

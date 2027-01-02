@@ -392,6 +392,14 @@ public:
     return {};
   }
 
+  String materialRefusal(ProdigyFleetEntryKind kind, uint16_t applicationID, const Mothership *from) const
+  {
+    if (from == &stream || !releases.owns(applicationID) || releases.catalogue.find(kind, applicationID) == nullptr) return {};
+    if (kind == ProdigyFleetEntryKind::credentials)
+      return String("the fleet holds the credentials of this application, so change them with the target fleet"_ctv);
+    return String("the fleet holds the certificate authority of this application, so change it with the target fleet"_ctv);
+  }
+
   bool refusesClients(uint16_t applicationID) const
   {
     return clientsRefused.contains(applicationID);
@@ -606,6 +614,11 @@ inline String Brain::fleetAdmissionRefusal(const DeploymentPlan& plan, const Mot
   return fleetReleases == nullptr ? String() : fleetReleases->refusal(plan, stream);
 }
 
+inline String Brain::fleetMaterialRefusal(ProdigyFleetEntryKind kind, uint16_t applicationID, const Mothership *stream) const
+{
+  return fleetReleases == nullptr ? String() : fleetReleases->materialRefusal(kind, applicationID, stream);
+}
+
 inline DeploymentFleet Brain::currentFleet(const DeploymentPlan& plan) const
 {
   return fleetReleases == nullptr ? plan.fleet : fleetReleases->releases.current(plan);
@@ -614,6 +627,12 @@ inline DeploymentFleet Brain::currentFleet(const DeploymentPlan& plan) const
 inline bool Brain::applicationStopping(uint16_t applicationID) const
 {
   return fleetReleases != nullptr && fleetReleases->releases.stopping(applicationID);
+}
+
+inline bool Brain::fleetBringsStore(uint16_t applicationID, uint8_t tag) const
+{
+  const ProdigyFleetRelease *release = fleetReleases == nullptr || tag == 0 ? nullptr : fleetReleases->releases.catalogue.release(applicationID);
+  return release != nullptr && release->plan.isStateful && release->runsIn(tag);
 }
 
 inline bool Brain::clientsRefused(uint16_t applicationID) const

@@ -25,10 +25,12 @@
 #include <signal.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -188,6 +190,10 @@ public:
   using Neuron::queueNeuronStateUpload;
   using Neuron::reportStorageFailure;
   using Neuron::storageHealth;
+  using Neuron::driveStorageCheck;
+  using Neuron::startStorageMountCheck;
+  using Neuron::storageChecks;
+  using Neuron::storageChecksPaused;
   String root = {};
   bool restore = false;
   // Whether a failed restore blames the container itself (else the host).
@@ -1359,6 +1365,53 @@ static void testHardwareFailureReportCarriesPayload(TestSuite& suite)
   neuron.detachBrain();
 }
 
+static void testOneSilentStorageMount(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (!suite.require(!scratch.root.empty(), "storage mount scratch created")) return;
+  RetainedRestoreNeuron neuron = {};
+  neuron.attachBusyBrain();
+
+  // Hold one result back without blocking a kernel thread. The other check
+  // uses a real scratch directory, including its first planned write.
+  auto held = std::make_shared<ProdigyStorageCheckHandoff>();
+  held->result.path.assign("held"_ctv);
+  held->startedMs = neuron.internetBenchmarkClockMs() - 20'000;
+  neuron.storageChecks.push_back(held);
+  neuron.startStorageMountCheck(held->result.path);
+  const String path(scratch.root.c_str());
+  neuron.planStorageMount(path);
+  neuron.startStorageMountCheck(path);
+  suite.expect(neuron.storageChecks.size() == 2, "one check per mount even when a worker is stuck");
+  const auto other = neuron.storageChecks.back();
+  for (uint32_t waited = 0; waited < 5'000 && !other->ready.load(); ++waited) ::usleep(1000);
+
+  neuron.storageChecksPaused = true;
+  neuron.driveStorageCheck();
+  neuron.driveStorageCheck();
+  std::error_code error;
+  suite.expect(neuron.storageChecks.size() == 1 && neuron.storageChecks.front() == held &&
+                   std::filesystem::file_size(scratch.root + "/.prodigy/storage-check", error) == 4096,
+               "a planned mount completes a flushed write while another check hangs");
+  suite.expect(neuron.storageChecksRunning() && neuron.silentStorageMounts.size() == 1 &&
+                   neuron.storageMountSilent(held->result.path) && !neuron.storageMountSilent(path) && neuron.brainOutput().empty(),
+               "only the held mount falls silent at twenty seconds without reporting a failure");
+
+  held->result.error = EIO;
+  held->ready.store(true);
+  neuron.driveStorageCheck();
+  suite.expect(!neuron.storageChecksRunning() && neuron.silentStorageMounts.empty() && neuron.brainOutput().empty(),
+               "even an error ends silence and a paused check is not restarted");
+  neuron.detachBrain();
+
+  // A read-only answer counts only after this mount has worked.
+  for (uint32_t i = 0; i < prodigyStorageCheckFailures; ++i) neuron.storageHealth.note({path, EROFS});
+  String failed = {};
+  int reason = 0;
+  suite.expect(neuron.storageHealth.failure(failed, reason) && failed.equals(path) && reason == EROFS,
+               "a completed mount's success was noted independently");
+}
+
 // A failure stands after three checks in a row, and only what a filesystem
 // answers after its disk failed counts.
 static void testFailedContainerStorageIsReported(TestSuite& suite)
@@ -1435,6 +1488,49 @@ static void testFailedContainerStorageIsReported(TestSuite& suite)
   suite.expect(prodigyCheckStorage(String(root)) == 0 && std::filesystem::file_size(mount + "/.prodigy/storage-check") == 4096,
                "container storage is checked with a flushed write");
   std::filesystem::remove_all(mount);
+}
+
+// In a private mount namespace the data volume is a read-only tmpfs. Its
+// source is a device node that nothing opens, and a private /sys/dev/block
+// gives that device the name and the UUID of an installed volume.
+static bool enterReadOnlyDataVolume()
+{
+  const std::string volume = "/mnt/volume", names = "/sys/dev/block/4000:1/dm";
+  const String data = prodigyDataVolumeMountPath;
+  const std::string mountPath(reinterpret_cast<const char *>(data.data()), data.size());
+  std::error_code error;
+  if (::unshare(CLONE_NEWNS) != 0 || ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+      ::mount("tmpfs", "/mnt", "tmpfs", 0, nullptr) != 0 || ::mount("tmpfs", "/sys/dev/block", "tmpfs", 0, nullptr) != 0 ||
+      ::mknod(volume.c_str(), S_IFBLK | 0600, makedev(4'000, 1)) != 0 || ::mkdir(mountPath.c_str(), 0755) != 0 ||
+      !std::filesystem::create_directories(names, error)) return false;
+  std::ofstream(names + "/name") << "prodigy-data\n";
+  std::ofstream(names + "/uuid") << "LVM-test\n";
+  return ::mount(volume.c_str(), mountPath.c_str(), "tmpfs", MS_RDONLY, nullptr) == 0;
+}
+
+static void testVolumeReadOnlyFromTheFirstCheckHasFailed(TestSuite& suite)
+{
+  if (!runBoundedChild(enterReadOnlyDataVolume, 5000))
+  {
+    std::puts("SKIP: the read-only volume check needs root and a private mount namespace");
+    return;
+  }
+  const bool failed = runBoundedChild([]() -> bool {
+    if (!enterReadOnlyDataVolume()) return false;
+    ProdigyStorageHealth health;
+    String path;
+    int error = 0;
+    for (uint32_t round = 0; round < prodigyStorageCheckFailures; ++round)
+    {
+      if (health.failure(path, error)) return false;
+      ProdigyStorageCheckResult result;
+      result.path.assign(prodigyDataVolumeMountPath);
+      prodigyRunStorageCheck(result, false);
+      health.note(result);
+    }
+    return health.failure(path, error) && path.equal(prodigyDataVolumeMountPath) && error == EROFS;
+  }, 5000);
+  suite.expect(failed, "an installed volume that is read-only from the first check has failed after three");
 }
 
 // A container frame larger than any container topic allows is refused when
@@ -2875,7 +2971,9 @@ int main()
   testGrownStorageKeepsItsDeviceLayout(suite);
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
   testHardwareFailureReportCarriesPayload(suite);
+  testOneSilentStorageMount(suite);
   testFailedContainerStorageIsReported(suite);
+  testVolumeReadOnlyFromTheFirstCheckHasFailed(suite);
   testOversizedContainerFrameIsRefused(suite);
   testUnauthenticatedAcceptKeepsBrainStream(suite);
   testRuntimeBPFJournalRecordsItsBoot(suite);

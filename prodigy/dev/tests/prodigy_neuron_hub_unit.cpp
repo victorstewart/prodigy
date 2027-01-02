@@ -72,6 +72,17 @@ public:
     metricsRequested = requestID;
   }
 
+  uint32_t handoverRequests = 0;
+  uint32_t handoverPerSecond = 0;
+  uint32_t handoverRemainingMs = 0;
+
+  void clientHandover(uint32_t perSecond, uint32_t remainingMs) override
+  {
+    handoverRequests += 1;
+    handoverPerSecond = perSecond;
+    handoverRemainingMs = remainingMs;
+  }
+
   void beginShutdown(void) override
   {}
 };
@@ -110,6 +121,7 @@ static bool neuronHubReplayContainsReadyTopics(const uint8_t *bytes, size_t size
 class TestNeuronControlRuntime final : public Neuron {
 public:
 
+  using Neuron::containerControlNowMs;
   using Neuron::queueNeuronStateUpload;
 
   uint32_t rawPollCompletions = 0;
@@ -581,6 +593,36 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
       metrics[0].name.clear();
       suite.expect(!hub.answerApplicationMetrics(77, metrics) && hub.neuron.wBuffer.size() == 0, "neuron_hub_refuses_malformed_metrics");
 
+      // A client handover is declared once per connection, only to a Neuron
+      // that names it, and only by an application that takes part.
+      const auto handoverFrame = [&](uint32_t perSecond, uint32_t remainingMs) {
+        String payload = {};
+        ProdigyWire::Writer writer(payload);
+        writer.u32(perSecond);
+        writer.u32(remainingMs);
+        return packed(ContainerTopic::clientHandover, payload);
+      };
+      hub.neuron.wBuffer.clear();
+      pong(ProdigyNeuronCapabilityClientHandover, false);
+      suite.expect(hub.neuron.wBuffer.size() == 0 && hub.reportClientHandover(5) && hub.neuron.wBuffer.size() == 0,
+                   "neuron_hub_says_nothing_about_handovers_undeclared");
+      hub.declareClientHandover();
+      suite.expect(sent(packed(ContainerTopic::clientHandover, String {})), "neuron_hub_declares_client_handovers");
+      pong(ProdigyNeuronCapabilityClientHandover, false);
+      hub.declareClientHandover();
+      suite.expect(hub.neuron.wBuffer.size() == 0, "neuron_hub_declares_client_handovers_once");
+      String handover = handoverFrame(200, 600'000);
+      hub.neuronHandler(reinterpret_cast<Message *>(handover.data()));
+      suite.expect(dispatch.handoverRequests == 1 && dispatch.handoverPerSecond == 200 && dispatch.handoverRemainingMs == 600'000,
+                   "neuron_hub_passes_a_client_handover_on");
+      String remaining = {};
+      ProdigyWire::Writer(remaining).u32(5);
+      suite.expect(hub.reportClientHandover(5) && sent(packed(ContainerTopic::clientHandover, remaining)),
+                   "neuron_hub_reports_the_clients_that_are_left");
+      handover = handoverFrame(0, 0);
+      hub.neuronHandler(reinterpret_cast<Message *>(handover.data()));
+      suite.expect(dispatch.handoverRequests == 2 && dispatch.handoverRemainingMs == 0, "neuron_hub_passes_the_end_of_a_handover_on");
+
       // A panel read reaches the application, and one it refuses is not found.
       const auto framed = [&](const ProdigyPanelAnswer& answer) {
         String body = {}, payload = {};
@@ -1039,7 +1081,10 @@ static void testContainerRestartWaitsForControlRetirement(TestSuite& suite)
   container.setUnixPairHalf(sockets[0]);
   Ring::installFDIntoFixedFileSlot(&container);
   container.rBuffer.reserve(64);
-  const uint64_t receiveRoom = container.rBuffer.remainingCapacity();
+  // Stream buffers may round the reservation up to a full block.
+  const uint64_t receiveCapacity = container.rBuffer.remainingCapacity();
+  const auto *receiveStorage = container.rBuffer.pHead();
+  suite.expect(receiveStorage && receiveCapacity >= 64, "container_restart_retirement_reserves_recv_storage");
   container.wBuffer.append("pending", 7);
   Ring::queueRecv(&container);
   Ring::queueSend(&container);
@@ -1048,7 +1093,8 @@ static void testContainerRestartWaitsForControlRetirement(TestSuite& suite)
   suite.expect(container.restartAfterClose, "container_restart_retirement_records_deferred_restart");
   suite.expect(Ring::socketIsClosing(&container), "container_restart_retirement_queues_identity_close");
   suite.expect(container.wBuffer.outstandingBytes() == 7, "container_restart_retirement_preserves_send_storage_until_cqe");
-  suite.expect(receiveRoom >= 64 && container.rBuffer.remainingCapacity() == receiveRoom, "container_restart_retirement_preserves_recv_storage_until_cqe");
+  suite.expect(container.rBuffer.remainingCapacity() == receiveCapacity && container.rBuffer.pHead() == receiveStorage,
+               "container_restart_retirement_preserves_recv_storage_until_cqe");
 
   ::close(sockets[1]);
 }
@@ -1360,6 +1406,11 @@ static void testContainerControlContinuesAcrossBundleExec(TestSuite& suite)
                      container.wBuffer.outstandingBytes() > 0 && container.rBuffer.outstandingBytes() == half &&
                      container.offersApplicationMetrics == false,
                  "container_control_handover_quiesce_keeps_the_connection_and_its_bytes");
+    container.clientHandover.declared = true;
+    container.clientHandover.startedAtMs = TestNeuronControlRuntime::containerControlNowMs() - 60'000;
+    container.clientHandover.limitMs = 600'000;
+    container.clientHandover.perSecond = 200;
+    container.clientHandover.remaining = 17;
 
     Vector<int> descriptors;
     predecessor.exposeContainerControlsForBundleExec(descriptors);
@@ -1402,6 +1453,10 @@ static void testContainerControlContinuesAcrossBundleExec(TestSuite& suite)
   suite.expect(received.equal(expected), "container_control_handover_sends_every_byte_once_in_order");
   suite.expect(container.plan.runtimeReady && successor.workerExecContainerControlsReady() && container.pendingRecv,
                "container_control_handover_successor_knows_the_announcements_and_receives");
+  const uint32_t leftMs = container.clientHandover.leftMs(TestNeuronControlRuntime::containerControlNowMs());
+  suite.expect(container.clientHandover.declared && container.clientHandover.perSecond == 200 && container.clientHandover.remaining == 17 &&
+                   leftMs <= 540'000 && leftMs > 500'000,
+               "container_control_handover_keeps_the_clock_of_a_client_handover");
 
   // The connection still serves both directions.
   suite.expect(sendAll(process, ping.data(), ping.size()) && runRingUntil([&] {

@@ -9,7 +9,7 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/prodigy-secret-store.XXXXXX")
 failures=0
 at() { PRODIGY_MOTHERSHIP_TIDESDB_PATH=$scratch/$1 "$mothership" "${@:2}" 2>&1; }
 at_new() { "$mothership" "$@" 2>&1; }
-trap 'PRODIGY_MOTHERSHIP_TIDESDB_PATH=$scratch/b/first at_new stop >/dev/null; for machine in a b c d e; do at $machine stop >/dev/null; done; rm -rf "$scratch"' EXIT
+trap 'PRODIGY_MOTHERSHIP_TIDESDB_PATH=$scratch/b/first at_new stop >/dev/null; for machine in a b c d e f g; do at $machine stop >/dev/null; done; rm -rf "$scratch"' EXIT
 expect() { # name, text, pattern
   if [[ $2 == *"$3"* ]]; then echo "PASS: $1"; else echo "FAIL: $1"; printf '  wanted: %s\n  got: %s\n' "$3" "$2"; failures=$((failures + 1)); fi
 }
@@ -106,6 +106,29 @@ expect "a_recreated_credential_is_stored_by_the_same_sync" "$(at a syncSecretSto
 
 # The fleet: losing the key that signs its changes would freeze it for good.
 expect "a_new_fleet_is_copied_by_its_own_command" "$(at a createFleet 2602:fac0::/40; cat "$FAKE_OP_VAULT")" "Prodigy fleet"
+warning="only this Mothership has the key that signs the fleet's changes"
+mkdir -m 700 "$scratch/f" "$scratch/g"
+expect "a_fleet_without_a_vault_still_works" "$(at f createFleet 3fff::/40)" "createFleet success=1"
+expect "status_repeats_the_warning_without_a_vault" "$(at f fleetStatus)" "$warning"
+status=$(at a fleetStatus)
+expect "status_with_a_vault_works" "$status" "fleetStatus success=1"
+refuse "status_with_a_vault_is_quiet" "$status" "$warning"
+
+# Rehearse with an empty roster. Only read from the restored copy.
+vault_items() { python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["items"], sort_keys=True))' < "$FAKE_OP_VAULT"; }
+before=$(vault_items)
+restored=$(at g attachSecretStore Prodigy)
+expect "rehearsal_succeeds" "$restored" "attachSecretStore success=1"
+expect "rehearsal_restores_the_signing_key" "$restored" "item=fleet/"
+expect "rehearsal_keeps_identity_and_generation" "$(at g fleetStatus)" "$status"
+at g stop >/dev/null
+if [[ -n $before && $before == "$(vault_items)" ]]; then
+    echo "PASS: rehearsal_leaves_the_vault_alone"
+else
+    echo "FAIL: rehearsal_leaves_the_vault_alone"
+    failures=$((failures + 1))
+fi
+
 mkdir -p "$scratch/e"
 at e configureSecretStore Prodigy >/dev/null
 expect "another_mothership_restores_the_fleet" "$(at e restoreSecretStore)" "item=fleet/"
