@@ -52,7 +52,7 @@ partition() { local path="${work}/sys/devices/vdt/$1"; mkdir -p "${path}"; echo 
 # Another case: a 447 GiB disk with the system on its last partition.
 begin()
 {
-   rm -rf "${work}"/{sys,run,state,restart,refusal,stays,out,dev/vdt}
+   rm -rf "${work:?}"/{sys,run,state,restart,refusal,stays,out,dev/vdt}
    mkdir -p "${work}/sys/block" "${work}/sys/class/block" "${work}/run"
    echo ext4 >"${work}/type"; echo '100000000 99000000 4096' >"${work}/usage"
    block vdt 0; block vdu 0

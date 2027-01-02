@@ -16,7 +16,7 @@ for tool in ip unshare qemu-img qemu-system-x86_64 cloud-localds python3 falloca
 done
 # No fixture key is reachable from another host or even the host's loopback.
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-parent=$(readlink /proc/self/ns/net)
+parent="$(readlink /proc/self/ns/net) $(readlink /proc/self/ns/mnt)"
 exec unshare --user --map-root-user --mount --net --pid --fork --kill-child --mount-proc -- \
    python3 - "$here" "$image" "$unit" "$parent" <<'PY'
 import errno, json, os, select, shutil, signal, socket, subprocess as sp, sys, tempfile, time, uuid
@@ -27,7 +27,9 @@ def require(ok, reason):
     if not ok:
         raise RuntimeError(reason)
 
-require(os.readlink('/proc/self/ns/net') != sys.argv[4], 'network boundary')
+parent_net, parent_mnt = sys.argv[4].split()
+require(os.readlink('/proc/self/ns/net') != parent_net, 'network boundary')
+require(os.readlink('/proc/self/ns/mnt') != parent_mnt, 'mount boundary')
 require({name for _, name in socket.if_nameindex()} == {'lo'}, 'unexpected network device')
 os.umask(0o077)
 os.environ['LC_ALL'] = 'C'
