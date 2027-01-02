@@ -50,7 +50,6 @@ test_storage_device_count=0
 test_storage_device_mb=0
 duration=10
 brain_bootstrap_family="${PRODIGY_DEV_BRAIN_BOOTSTRAP_FAMILY:-ipv4}"
-internal_transport_profile="${PRODIGY_DEV_INTERNAL_TRANSPORT_PROFILE:-tls}"
 inter_container_mtu=9000
 enable_fake_ipv4_boundary="${PRODIGY_DEV_ENABLE_FAKE_IPV4_BOUNDARY:-0}"
 mothership_bin=
@@ -227,10 +226,6 @@ do
    case "$1" in
       --runtime-qualification=*)
          runtime_qualification="${1#*=}"
-         ;;
-      --internal-transport-profile=*)
-         internal_transport_profile="${1#*=}"
-         [[ "${internal_transport_profile}" == tls || "${internal_transport_profile}" == aegis-x25519-v1 ]] || fail "unsupported internal transport profile"
          ;;
       --ordinary-observer-mothership=*)
          ordinary_observer_mothership="${1#*=}"
@@ -843,7 +838,6 @@ then
 create_request="$(jq -nc \
    --arg name "${cluster_name}" \
    --arg family "${brain_bootstrap_family}" \
-   --arg transport "${internal_transport_profile}" \
    --arg managementAddress "${management_endpoint_address}" \
    --argjson managementPort "${management_endpoint_port}" \
    --arg fake "${enable_fake_ipv4_boundary}" \
@@ -867,7 +861,7 @@ create_request="$(jq -nc \
    '{
       name:$name,
       deploymentMode:"test",
-      internalTransportProfile:$transport,
+      internalTransportProfile:"aegis-x25519-v1",
       nBrains:$brains,
       autoscaleIntervalSeconds:$autoscale,
       machineSchemas:[{schema:"test-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],

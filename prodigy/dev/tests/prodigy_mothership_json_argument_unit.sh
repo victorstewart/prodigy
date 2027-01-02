@@ -75,6 +75,26 @@ do
    }
 done
 
+# A cluster's internal connections use AEGIS only. tls, the earlier default, is
+# refused with the way out, and naming AEGIS is still accepted: the request
+# then fails on its next, unknown field.
+refuse_profile()
+{
+   if PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/profile.tidesdb" \
+      "${mothership_bin}" createCluster "{\"internalTransportProfile\":\"$1\",\"unknownField\":1}" >"${workdir}/profile.log" 2>&1
+   then
+      echo "createCluster accepted internalTransportProfile $1 with an unknown field" >&2
+      exit 1
+   fi
+   grep -Fq -- "$2" "${workdir}/profile.log" || {
+      cat "${workdir}/profile.log" >&2
+      exit 1
+   }
+}
+refuse_profile tls 'leave internalTransportProfile out to use aegis-x25519-v1'
+refuse_profile plaintext 'createCluster.internalTransportProfile invalid: must be aegis-x25519-v1, or left out'
+refuse_profile aegis-x25519-v1 'createCluster invalid field'
+
 if PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/missing.tidesdb" \
    "${mothership_bin}" reserveApplicationID local "@${workdir}/missing.json" >"${workdir}/missing.log" 2>&1
 then
