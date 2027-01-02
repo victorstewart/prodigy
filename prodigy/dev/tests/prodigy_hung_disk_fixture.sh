@@ -2,6 +2,7 @@
 # The driver owns the suspended device. It must be able to resume it even
 # when the unit is stuck in the kernel, including during its own shutdown.
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh"
 export DM_DISABLE_UDEV=1
 
 skip() { echo "SKIP: $*" >&2; exit 77; }
@@ -38,7 +39,7 @@ fixture()
       trap - EXIT INT TERM HUP
       set +e
       if (( suspended )); then dmsetup resume "${maps[0]}" || status=1; fi
-      if [[ -n "${child:-}" ]]; then kill "$child" 2>/dev/null; wait "$child"; fi
+      if [[ -n "${child:-}" ]]; then prodigy_test_signal TERM "$child" 2>/dev/null; wait "$child"; fi
       for item in "$work"/probe-{a,b}; do
          if mountpoint -q "$item"; then umount "$item" || status=1; fi
       done
@@ -110,5 +111,5 @@ fixture()
    wait "$first"
    wait "$second"
 }
-export -f fixture
+export -f fixture prodigy_test_signal
 exec timeout -k 20s 270s unshare --mount --net --propagation private -- bash -c 'fixture "$1"' bash "$1"
