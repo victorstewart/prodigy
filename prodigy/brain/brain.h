@@ -24086,9 +24086,8 @@ public:
     String advice = {};
     for (const ProdigyManagedMachineSchema& schema : masterAuthorityRuntimeState.machineSchemas)
       if (schema.retiring) advice.snprintf<"; finish or cancel the retirement of machine type {} first"_ctv>(schema.schema);
-    // A change of these lists alone is refused (changesOnlyMachineTypes).
     if (const DeploymentPlan *plan = storedPlanWithMachineTypes(); advice.empty() && plan != nullptr)
-      advice.snprintf<"; deploy {} without machineTypes first, together with another change"_ctv>(
+      advice.snprintf<"; deploy {} without machineTypes first"_ctv>(
           operatorApplicationName(plan->config.applicationID));
     return advice;
   }
@@ -24424,35 +24423,6 @@ public:
       if (!warning.empty()) warning.append("; "_ctv);
       warning.snprintf_add<"machine type '{}' is not yet approved here"_ctv>(name);
     }
-  }
-
-  // A new release runs the rollout machinery even with an identical image.
-  // Do not start a rollout just to change a scheduling preference. The
-  // immutable deployment ID cannot be reused for a different retained plan.
-  bool changesOnlyMachineTypes(const DeploymentPlan& proposed, const String& artifact) const
-  {
-    const auto head = deploymentsByApp.find(proposed.config.applicationID);
-    if (head == deploymentsByApp.end() || !head->second || head->second->state != DeploymentState::running ||
-        proposed.config.type == ApplicationType::task) return false;
-    const auto& live = head->second->plan;
-    if (live.machineTypes == proposed.machineTypes || artifact.empty() ||
-        !live.config.containerBlobSHA256.equals(artifact)) return false;
-    auto sameRelease = [](DeploymentPlan plan) {
-      plan.machineTypes = {};
-      if (plan.verticalFloor.recorded())
-      {
-        applicationApplyCPUCoreTarget(plan.config, plan.verticalFloor.nLogicalCores);
-        plan.config.memoryMB = plan.verticalFloor.memoryMB;
-        plan.config.storageMB = plan.verticalFloor.storageMB;
-      }
-      plan.verticalFloor = {};
-      String digest;
-      if (!mothershipDeploymentPlanReleaseSHA256(plan, digest)) digest.clear();
-      return digest;
-    };
-    const auto expected = sameRelease(live);
-    const auto actual = sameRelease(proposed);
-    return expected.empty() || actual.empty() || expected.equals(actual);
   }
 
   // The plan-only part of spinApplication admission (deployment.plan.admission.h).
@@ -72560,11 +72530,6 @@ public:
           String trustedContainerBlobSHA256 = {};
           trustedContainerBlobSHA256.assign(pending->expectedDigest);
           uint64_t trustedContainerBlobBytes = pending->expectedBytes;
-          if (changesOnlyMachineTypes(deployment->plan, trustedContainerBlobSHA256))
-          {
-            rejectInvalidPlan("changing only machineTypes on a live release is unsupported, no rollout started"_ctv);
-            return;
-          }
 
           String taskFingerprint = {};
           if (deployment->plan.config.type == ApplicationType::task)

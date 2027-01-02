@@ -18568,6 +18568,7 @@ static void testSpinApplicationWormholeExternalPortChange(TestSuite& suite)
     uint16_t containerPort;
     bool admitted;
     bool quic = false;
+    bool onlyMachineTypes = false;
   };
   const Case cases[] = {
       {"moved_port", DeploymentState::running, 8444, 8443, false},
@@ -18575,6 +18576,7 @@ static void testSpinApplicationWormholeExternalPortChange(TestSuite& suite)
       {"own_container_port", DeploymentState::running, 8444, 9443, true},
       {"failed_predecessor", DeploymentState::failed, 8444, 8443, true},
       {"same_quic_port", DeploymentState::running, 443, 8443, true, true},
+      {"only_machine_types", DeploymentState::running, 443, 8443, true, false, true},
   };
   for (const Case& entry : cases)
   {
@@ -18635,14 +18637,22 @@ static void testSpinApplicationWormholeExternalPortChange(TestSuite& suite)
     successor.wormholes[0] = wormhole;
     successor.wormholes[0].externalPort = entry.externalPort;
     successor.wormholes[0].containerPort = entry.containerPort;
+    String containerBlob = prodigyDiscombobulatorBlobHeaderText();
+    containerBlob.append("wormhole-port-change"_ctv);
+    if (entry.onlyMachineTypes)
+    {
+      // The same image and plan as the running version.
+      suite.expect(prodigyComputeSHA256Hex(containerBlob, live->plan.config.containerBlobSHA256), named("hashes_the_image"));
+      live->plan.config.containerBlobBytes = containerBlob.size();
+      brain.masterAuthorityRuntimeState.machineSchemas.emplace_back().schema.assign("type-a"_ctv);
+      successor.machineTypes.allowed.emplace_back("type-a"_ctv);
+    }
     const uint64_t successorID = successor.config.deploymentID();
     const RoutableResourceLease lease = brain.routableResourceLeaseRuntimeState[0];
     const uint64_t authorityGeneration = brain.masterAuthorityRuntimeState.generation;
 
     String serializedPlan = {};
     BitseryEngine::serialize(serializedPlan, successor);
-    String containerBlob = prodigyDiscombobulatorBlobHeaderText();
-    containerBlob.append("wormhole-port-change"_ctv);
     String requestBuffer = {};
     brain.mothershipHandler(&mothership, buildMothershipMessage(
         requestBuffer, MothershipTopic::spinApplication, applicationID, serializedPlan, containerBlob));
@@ -66912,13 +66922,7 @@ static void testMachineTypeAdmission(TestSuite& suite)
   peer.registrationFresh = true;
   brain.brains.insert(&peer);
   String failure, warning;
-  ApplicationDeployment running;
-  seedDeployRequestPlan(running.plan, 0x3815);
-  running.plan.config.containerBlobSHA256.assign("fixture"_ctv);
-  running.state = DeploymentState::running;
-  auto candidate = running.plan;
-  candidate.config.versionID += 1;
-  auto& policy = candidate.machineTypes;
+  MachineTypePolicy policy = {};
   suite.expect(brain.validateMachineTypes(policy, failure), "old_brain_accepts_unrestricted_placement");
   policy.allowed.emplace_back("general"_ctv);
   suite.expect(!brain.validateMachineTypes(policy, failure) && textContains(failure, "connected Brain"),
@@ -66931,14 +66935,6 @@ static void testMachineTypeAdmission(TestSuite& suite)
   brain.appendMachineTypeWarning(policy, warning);
   suite.expect(brain.validateMachineTypes(policy, failure) && textContains(warning, "future") && !textContains(warning, "general"),
                "machine_types_accept_and_name_future_types");
-  brain.deploymentsByApp.insert_or_assign(running.plan.config.applicationID, &running);
-  suite.expect(brain.changesOnlyMachineTypes(candidate, running.plan.config.containerBlobSHA256) &&
-                   !brain.changesOnlyMachineTypes(candidate, "different"_ctv),
-               "machine_type_only_change_does_not_start_a_rollout");
-  candidate.config.memoryMB += 1;
-  suite.expect(!brain.changesOnlyMachineTypes(candidate, running.plan.config.containerBlobSHA256),
-               "machine_types_do_not_hide_a_resource_update");
-  brain.deploymentsByApp.clear();
   brain.brains.erase(&peer);
 }
 

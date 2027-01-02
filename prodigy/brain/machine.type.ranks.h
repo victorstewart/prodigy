@@ -5,12 +5,12 @@
 class ProdigyMachineTypeRanks {
   struct Rank {
     size_t preference = SIZE_MAX;
-    uint64_t storagePerCore = UINT64_MAX;
+    uint64_t size = UINT64_MAX;
     uint64_t imbalance = UINT64_MAX;
     bool operator<(const Rank& other) const
     {
       if (preference != other.preference) return preference < other.preference;
-      if (storagePerCore != other.storagePerCore) return storagePerCore < other.storagePerCore;
+      if (size != other.size) return size < other.size;
       return imbalance < other.imbalance;
     }
   };
