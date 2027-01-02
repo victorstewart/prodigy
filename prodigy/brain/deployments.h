@@ -6511,9 +6511,25 @@ public:
       groups = std::max({groups, uint32_t(version->nShardGroups), version->recoveredStatefulShardGroupCount(),
                          thisBrain->desiredStatefulShardGroupCount(version->plan.config.deploymentID())});
     }
+    // While a version waits behind a rollout, the members are two or more
+    // versions back, or in the failed versions beside one of those.
+    Vector<uint32_t> serving(groups, 0);
+    bytell_hash_set<const ContainerView *> seen;
+    auto from = [&](const ApplicationDeployment *owner) {
+      for (const ContainerView *member : owner->containers)
+        if (member && member->shardGroup < groups && statefulMemberLive(member) && !member->recoveryHeld &&
+            !statefulMemberReplaced(member) && !statefulStoreStale(member) && serves(member) && seen.insert(member).second)
+          ++serving[member->shardGroup];
+    };
+    for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
+    {
+      if (!version->plan.isStateful || version->plan.config.applicationID != plan.config.applicationID) continue;
+      from(version);
+      version->forEachFailedVersionHoldingMembers(from);
+    }
     for (uint32_t group = 0; group < groups; ++group)
     {
-      bool needed = false;
+      if (serving[group] * 2 > statefulShardGroupReplicaCount) continue;
       for (const ApplicationDeployment *version = this; version != nullptr; version = version->previous)
       {
         if (!version->shardGroupMayHoldData(group)) continue;
@@ -6521,15 +6537,8 @@ public:
         // group that is still being added to this version.
         const auto *growth = thisBrain->shardGrowth(version->plan.config.deploymentID());
         if (growth && growth->shardGroup == group) continue;
-        needed = true;
-        break;
+        return false;
       }
-      if (!needed) continue;
-      uint32_t serving = 0;
-      forEachStatefulGroupMember(group, [&](const ContainerView *member) {
-        if (!member->recoveryHeld && !statefulMemberReplaced(member) && !statefulStoreStale(member) && serves(member)) ++serving;
-      });
-      if (serving * 2 <= statefulShardGroupReplicaCount) return false;
     }
     return true;
   }

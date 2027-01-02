@@ -484,6 +484,32 @@ static void stores(void)
   f.run(120000, peer);
   expect(serving(), "a_restored_store_serves_again_before_the_master_changes");
 
+  // A third version waits for a rollout whose first member has just moved.
+  ApplicationDeployment second, third;
+  second.plan = third.plan = store.plan;
+  second.plan.config.versionID = 2;
+  third.plan.config.versionID = 3;
+  second.nShardGroups = 1;
+  store.state = DeploymentState::decommissioning;
+  second.state = DeploymentState::deploying;
+  third.state = DeploymentState::waitingToDeploy;
+  store.next = &second;
+  second.previous = &store;
+  second.next = &third;
+  third.previous = &second;
+  store.containers.erase(&members[0]);
+  second.containers.insert(&members[0]);
+  f.brain.servedDeploymentIDs.insert(store.plan.config.deploymentID());
+  f.brain.deploymentsByApp[storeID] = &third;
+  f.run(20000, peer);
+  expect(serving(), "a_store_keeps_serving_while_a_third_version_waits_behind_a_rollout");
+  f.brain.deploymentsByApp[storeID] = &store;
+  f.brain.servedDeploymentIDs.clear();
+  second.containers.clear();
+  store.containers.insert(&members[0]);
+  store.next = nullptr;
+  store.state = DeploymentState::running;
+
   // Before recounting, the recovered members prove group zero exists.
   // Only the durable growth record tells the new master about group one.
   store.nShardGroups = 0;
@@ -524,6 +550,75 @@ static void stores(void)
     machine->neuron.fslot = -1;
   }
   f.brain.machines.clear();
+}
+
+// Whose members count for a store, and which of its versions have data to lose.
+static void storeVersions(void)
+{
+  Fixture f;
+  ApplicationDeployment first, second, third, fourth;
+  ApplicationDeployment *const versions[] = {&first, &second, &third, &fourth};
+  for (uint16_t i = 0; i < 4; ++i)
+  {
+    versions[i]->plan.config.applicationID = Fixture::applicationID + 1;
+    versions[i]->plan.config.versionID = 1 + i;
+    versions[i]->plan.isStateful = true;
+    versions[i]->nShardGroups = 1;
+  }
+  ContainerView members[4] = {};
+  // Gives a healthy member to each version named.
+  auto hold = [&](std::initializer_list<ApplicationDeployment *> holders) {
+    for (ApplicationDeployment *version : versions) version->containers.clear();
+    ContainerView *member = members;
+    for (ApplicationDeployment *holder : holders)
+    {
+      member->uuid = 22 + (member - members);
+      member->deploymentID = holder->plan.config.deploymentID();
+      member->shardGroup = 0;
+      member->isStateful = true;
+      member->state = ContainerState::healthy;
+      holder->containers.insert(member++);
+    }
+  };
+  auto follows = [](ApplicationDeployment& version, ApplicationDeployment& successor) {
+    version.next = &successor;
+    successor.previous = &version;
+  };
+  auto serves = [](const ApplicationDeployment& head) { return head.statefulGroupsServe([](const ContainerView *) { return true; }); };
+
+  f.brain.servedDeploymentIDs.insert(first.plan.config.deploymentID());
+  first.state = DeploymentState::decommissioning;
+  second.state = DeploymentState::deploying;
+  third.state = DeploymentState::waitingToDeploy;
+  follows(first, second);
+  follows(second, third);
+  hold({&second, &first, &first});
+  expect(serves(third), "a_queued_version_counts_the_members_before_the_rollout");
+  hold({&first});
+  expect(!serves(third), "and_still_needs_a_majority_of_them");
+  first.nShardGroups = second.nShardGroups = 2;
+  hold({&first, &first, &second, &first});
+  members[2].shardGroup = members[3].shardGroup = 1;
+  const bool both = serves(third);
+  members[3].shardGroup = 0;
+  expect(both && !serves(third), "each_shard_group_needs_its_own");
+  first.nShardGroups = second.nShardGroups = 1;
+  second.state = DeploymentState::failed;
+  hold({&second, &first});
+  expect(serves(third), "a_version_queued_before_the_failure_counts_both_others");
+  hold({&second});
+  expect(!serves(third), "a_member_of_a_failed_version_counts_once");
+
+  // The third takes the failed second over, and a fourth waits behind it.
+  second.previous = second.next = nullptr;
+  third.failedRemnant = &second;
+  third.state = DeploymentState::deploying;
+  fourth.state = DeploymentState::waitingToDeploy;
+  follows(first, third);
+  follows(third, fourth);
+  hold({&second, &first});
+  expect(serves(fourth), "a_queued_version_counts_the_failed_one_being_taken_over");
+  hold({});
 }
 
 // The peer is serving too, but its fleet link never comes up. DNS for an
@@ -1020,6 +1115,7 @@ int main(void)
   peersCount();
   recovers();
   stores();
+  storeVersions();
   ownRecords();
   records();
   leaving();
