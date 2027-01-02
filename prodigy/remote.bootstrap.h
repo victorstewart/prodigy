@@ -3448,7 +3448,8 @@ static inline bool prodigyWriteLocalFile(const String& path, const uint8_t *byte
 
   std::string temporary(reinterpret_cast<const char *>(path.data()), size_t(path.size()));
   temporary.append(".tmp.XXXXXX");
-  int fd = ::mkostemp(temporary.data(), O_CLOEXEC | O_NOFOLLOW);
+  // It creates the file, so it follows no link. macOS refuses O_NOFOLLOW here.
+  int fd = ::mkostemp(temporary.data(), O_CLOEXEC);
   if (fd < 0)
   {
     if (failure)
@@ -3708,7 +3709,8 @@ static inline bool prodigyBuildPreparedRemoteBootstrapPayload(ProdigyPreparedRem
   prepared.localStagePayloadPath.snprintf<"{}/remote-bootstrap-payload.tar"_ctv>(prepared.localStagePayloadDirectoryPath);
 
   String archiveCommand = {};
-  archiveCommand.assign("tar --dereference -cf "_ctv);
+  // On macOS, tar would add a ._ file with extended attributes for each entry.
+  archiveCommand.assign("COPYFILE_DISABLE=1 tar --dereference -cf "_ctv);
   prodigyAppendShellSingleQuoted(archiveCommand, prepared.localStagePayloadPath);
   archiveCommand.append(" -C "_ctv);
   prodigyAppendShellSingleQuoted(archiveCommand, stagingRoot);

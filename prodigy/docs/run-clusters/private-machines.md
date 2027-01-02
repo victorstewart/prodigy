@@ -106,6 +106,6 @@ A lease can end, and a new router can hand every machine another address. The cl
 
 This needs a cluster whose `internalTransportProfile` is `aegis-x25519-v1`. With the default, `tls`, the Brains cannot find each other again if most of them move at once.
 
-It also works only between machines on one network, without a router in between. Prodigy refuses a Brain that calls from an unrecorded address on another network, because the recorded address is what keeps a removed Brain out. So if you move a machine to another network, remove it from the cluster and add it again there. Machines with a public SSH address, machines behind a forwarded SSH port, and machines of a cloud provider are not looked for at link-local addresses.
+It also works only between machines on one network, without a router in between. Prodigy refuses a Brain that calls from an unrecorded address on another network. So if you move a machine to another network, remove it from the cluster and add it again there. Machines with a public SSH address, machines behind a forwarded SSH port, and machines of a cloud provider are not looked for at link-local addresses.
 
 Give two machines different SSH host keys. A machine that was cloned from another one with its host key cannot be told apart from it. When such a machine moves, Mothership refuses to change the membership until you declare the address that the cluster has recorded. When you remove such a machine, wipe it by hand and run `confirmMachineGone`, because Mothership could otherwise wipe the other one.

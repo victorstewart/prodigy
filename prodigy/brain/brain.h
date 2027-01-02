@@ -31783,10 +31783,7 @@ public:
   }
 
   // Holds a stream from an address that names no member, so that it can prove
-  // one. Only a neighbour on the machine's own network gets that chance: every
-  // Brain has had the root from which all credentials derive, so a removed
-  // Brain's copy could still name a member that is enrolled, and the recorded
-  // address is what keeps it out. From elsewhere that stays so.
+  // one. Only a neighbour on the machine's own network gets that chance.
   bool holdProvisionalBrainPeer(const ScopedPeerAddress& source, int fslot)
   {
     if (fslot < 0 || thisNeuron == nullptr || Ring::getRingFD() <= 0 || internalTransportAEGISRequired() == false) return false;

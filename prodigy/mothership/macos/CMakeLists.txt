@@ -111,6 +111,11 @@ add_executable(prodigy_operator_monitoring_unit EXCLUDE_FROM_ALL "${PRODIGY_ROOT
 mothership_program(prodigy_operator_monitoring_unit)
 add_dependencies(tests prodigy_operator_monitoring_unit)
 add_test(NAME prodigy_operator_monitoring_unit COMMAND prodigy_operator_monitoring_unit)
+# How Mothership reaches and sets up a machine, against a local sshd.
+add_executable(prodigy_remote_bootstrap_unit EXCLUDE_FROM_ALL "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_remote_bootstrap_unit.cpp")
+mothership_program(prodigy_remote_bootstrap_unit)
+add_dependencies(tests prodigy_remote_bootstrap_unit)
+add_test(NAME prodigy_remote_bootstrap_unit COMMAND prodigy_remote_bootstrap_unit)
 # The apps' device client, and the pretend cluster they are developed against.
 add_executable(prodigy_operator_client_unit EXCLUDE_FROM_ALL "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_operator_client_unit.cpp"
    "${PRODIGY_ROOT}/prodigy/apps/operator/client/operator.client.cpp")
