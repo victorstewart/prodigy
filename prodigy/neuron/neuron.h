@@ -335,7 +335,8 @@ protected:
   // Storage accounting walks a container filesystem and can take arbitrarily
   // longer than a metric cadence.  Keep it off both the Ring and the artifact
   // worker: deploy/download progress must not sit behind telemetry.
-  std::unique_ptr<ProdigyArtifactIO> storageTelemetryIO;
+  // Its queue also lets grants progress during a long directory walk.
+  std::unique_ptr<ProdigyStorageSteps> storageTelemetryIO;
   // Receipt-driven operations may complete after their control stream was
   // replaced.  The callback must not touch a destroyed Neuron.
   std::shared_ptr<uint8_t> asyncOperationLifetime = std::make_shared<uint8_t>(0);
@@ -1217,13 +1218,14 @@ protected:
   // Container storage is checked off the ring, because a failing disk can
   // block whoever touches it.
   NeuronWake *storageCheckWake = nullptr;
-  std::shared_ptr<ProdigyStorageCheckHandoff> storageCheckHandoff;
-  int64_t storageCheckStartedMs = 0;
-  bool storageCheckHangLogged = false;
+  Vector<std::shared_ptr<ProdigyStorageCheckHandoff>> storageChecks;
+  bytell_hash_set<String> plannedStorageMounts;
+  bool storageChecksPaused = false;
   ProdigyStorageHealth storageHealth;
   int64_t storageFailureReportedMs = 0;
   uint64_t storageFailureReportedOn = 0;
 
+  struct StorageMetricScan;
   struct ContainerMetricSampleState {
 
     uint64_t lastSampleNs = 0;
@@ -1231,6 +1233,8 @@ protected:
     uint64_t lastCpuWaitUs = 0;
     uint64_t lastStorageRequestNs = 0;
     uint64_t storageRequestGeneration = 0;
+    // A mount can answer again before its abandoned walk returns.
+    std::weak_ptr<StorageMetricScan> storageScan;
     bool hasLastCpuUsage = false;
     bool hasLastCpuWait = false;
     // The background child (see prodigyBackgroundChildAdmitsMemorySample).
@@ -3532,34 +3536,35 @@ protected:
                                            uint32_t(std::clamp<int64_t>(delayMs, 1'000, maximumDelayMs)));
   }
 
-  // Take the last check's results, start the next one, and report a failure
-  // that stands. A check that hangs holds up only the next one.
   void driveStorageCheck(void)
   {
     const int64_t nowMs = internetBenchmarkClockMs();
-    bool running = storageCheckHandoff != nullptr;
-    if (running)
+    for (auto it = storageChecks.begin(); it != storageChecks.end();)
     {
-      const std::shared_ptr<ProdigyStorageCheckHandoff> handoff = storageCheckHandoff;
-      std::lock_guard<std::mutex> lock(handoff->mutex);
-      if (handoff->ready)
+      const auto& check = **it;
+      const String& path = check.result.path;
+      if (check.ready.load(std::memory_order_acquire))
       {
-        for (const ProdigyStorageCheckResult& result : handoff->results) storageHealth.note(result);
-        storageCheckHandoff.reset();
-        storageCheckHangLogged = false;
-        running = false;
+        storageHealth.note(check.result);
+        auto silent = std::find_if(silentStorageMounts.begin(), silentStorageMounts.end(), [&](const String& mount) { return mount.equals(path); });
+        if (silent != silentStorageMounts.end())
+        {
+          basics_log("neuron storage mount %.*s answers again (error=%d)\n", int(path.size()), reinterpret_cast<const char *>(path.data()), check.result.error);
+          silentStorageMounts.erase(silent);
+        }
+        it = storageChecks.erase(it);
+        continue;
       }
+      if (nowMs - check.startedMs >= prodigyStorageCheckSilentMs && !storageMountSilent(path))
+      {
+        silentStorageMounts.emplace_back().assign(path);
+        basics_log("neuron storage mount %.*s is silent\n", int(path.size()), reinterpret_cast<const char *>(path.data()));
+      }
+      ++it;
     }
-    if (running && !storageCheckHangLogged && nowMs - storageCheckStartedMs >= 60'000)
-    {
-      storageCheckHangLogged = true;
-      basics_log("neuron container storage check does not return: a disk may be hanging\n");
-    }
-    if (!running)
-    {
-      storageCheckStartedMs = nowMs;
-      startStorageCheckWorker();
-    }
+    storageSteps.refresh(silentStorageMounts);
+    if (storageTelemetryIO) storageTelemetryIO->refresh(silentStorageMounts);
+    if (!storageChecksPaused) startStorageCheckWorker();
     reportStorageFailure(nowMs);
     if (storageCheckWake == nullptr && Ring::getRingFD() > 0)
     {
@@ -3567,26 +3572,27 @@ protected:
     }
   }
 
+  void startStorageMountCheck(const String& path)
+  {
+    for (const auto& check : storageChecks)
+      if (check->result.path.equals(path)) return;
+    auto check = std::make_shared<ProdigyStorageCheckHandoff>();
+    check->result.path.assign(path);
+    check->startedMs = internetBenchmarkClockMs();
+    storageChecks.push_back(check);
+    std::thread([check, planned = plannedStorageMounts.contains(path)]() {
+      check->result.error = prodigyCheckStorage(check->result.path, planned);
+      if (check->result.error == EROFS) check->result.managedVolume = prodigyManagedStorageVolume(check->result.path);
+      check->ready.store(true, std::memory_order_release);
+    }).detach();
+  }
+
   virtual void startStorageCheckWorker(void)
   {
     Vector<String> paths = {};
     ContainerManager::collectConfiguredContainerStorageMountPaths(paths);
     paths.push_back(String(ContainerStoreRoot::containers()));
-    auto handoff = std::make_shared<ProdigyStorageCheckHandoff>();
-    storageCheckHandoff = handoff;
-    std::thread([handoff, paths = std::move(paths)]() {
-      Vector<ProdigyStorageCheckResult> results = {};
-      for (const String& path : paths)
-      {
-        ProdigyStorageCheckResult& result = results.emplace_back();
-        result.path.assign(path);
-        result.error = prodigyCheckStorage(path);
-        if (result.error == EROFS) result.managedVolume = prodigyManagedStorageVolume(path);
-      }
-      std::lock_guard<std::mutex> lock(handoff->mutex);
-      handoff->results = std::move(results);
-      handoff->ready = true;
-    }).detach();
+    for (const String& path : paths) startStorageMountCheck(path);
   }
 
   // Said again to every new master, and every minute, because the master may
@@ -4815,7 +4821,6 @@ protected:
     uint64_t storageTurnGeneration = 0;
     String path = {};
     uint64_t usageBytes = 0;
-    bool collected = false;
   };
 
   void completeStorageMetricScan(uint128_t containerUUID, uint64_t requestGeneration,
@@ -4829,6 +4834,8 @@ protected:
       const uint64_t nowNs = monotonicNowNs();
       if (nowNs > 0) queueDueStorageMetricScan(nowNs);
     };
+    // A set-aside walk still owns its result. Never read it on abandonment.
+    if (!scan) { scheduleNext(); return; }
     const auto found = containers.find(containerUUID);
     if (found == containers.end()) { scheduleNext(); return; }
     ContainerMetricSampleState *state = nullptr;
@@ -4839,7 +4846,7 @@ protected:
     if (state == nullptr || state->storageRequestGeneration != requestGeneration ||
         brain != requestStream || requestStream == nullptr || requestStream->ioGeneration != streamGeneration ||
         !streamIsActive(requestStream) || (activeMetricsMask(found->second) &
-        ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 || !scan->collected ||
+        ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 ||
         scan->owner.lock() != found->second->storageLifetime ||
         scan->storageTurnGeneration != found->second->storageTurnGeneration ||
         found->second->plan.config.deploymentID() != deploymentID || storageLimitBytes == 0 ||
@@ -4863,15 +4870,19 @@ protected:
     scheduleNext();
   }
 
-  bool ensureStorageTelemetryIO(void)
+  ProdigyStorageSteps& ensureStorageTelemetryIO(void)
   {
-    if (storageTelemetryIO != nullptr) return true;
-    storageTelemetryIO = ProdigyArtifactIO::startOwned();
-    return storageTelemetryIO != nullptr;
+    if (!storageTelemetryIO)
+    {
+      storageTelemetryIO = std::make_unique<ProdigyStorageSteps>();
+      storageTelemetryIO->refresh(silentStorageMounts);
+    }
+    return *storageTelemetryIO;
   }
 
   void queueDueStorageMetricScan(uint64_t sampleTimeNs)
   {
+    if (storageSteps.dispatchPaused()) return;
     if (storageTelemetryInFlight || stopStorageTelemetry.load(std::memory_order_relaxed) || brain == nullptr || !streamIsActive(brain)) return;
 
     Container *selected = nullptr;
@@ -4880,7 +4891,10 @@ protected:
       if (container == nullptr || (activeMetricsMask(container) &
           ProdigyMetrics::maskForScalingDimension(ScalingDimension::storage)) == 0 ||
           container->plan.config.storageMB == 0 || !prodigyStoragePayloadPublished(*container)) return false;
+      for (const auto& device : container->storageLoopDevices)
+        if (storageMountSilent(device.mountPath)) return false;
       ContainerMetricSampleState& state = metricSampleStateByContainer[uuid];
+      if (!state.storageScan.expired()) return false;
       const uint64_t cadenceNs = uint64_t(normalizedMetricsCadenceMs(container)) * 1'000'000ULL;
       return state.storageRequestGeneration == 0 ||
           (sampleTimeNs > state.lastStorageRequestNs && sampleTimeNs - state.lastStorageRequestNs >= cadenceNs);
@@ -4910,7 +4924,6 @@ protected:
     if (containerStoragePayloadPath(selected, storagePath) == false) return;
     const uint64_t storageLimitBytes = uint64_t(selected->plan.config.storageMB) * 1024ULL * 1024ULL;
     if (storageLimitBytes == 0) return;
-    if (ensureStorageTelemetryIO() == false) return;
     ContainerMetricSampleState& state = metricSampleStateByContainer[selectedUUID];
     const uint64_t requestGeneration = ++nextStorageTelemetryRequestGeneration;
     const uint64_t deploymentID = selected->plan.config.deploymentID();
@@ -4921,23 +4934,23 @@ protected:
     scan->owner = selected->storageLifetime;
     scan->storageTurnGeneration = selected->storageTurnGeneration;
     scan->path = std::move(storagePath);
-    if (!storageTelemetryIO->submit(0,
-          [scan, stop = &stopStorageTelemetry] { scan->collected = approximateDirectoryUsageBytes(scan->path, scan->usageBytes, stop); },
-          [this, lifetime, selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan] {
-            if (lifetime.expired()) return;
-            completeStorageMetricScan(selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan);
-          },
-          [this, lifetime, selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan](std::exception_ptr) {
-            scan->collected = false;
-            if (lifetime.expired()) return;
-            completeStorageMetricScan(selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan);
-          })) return;
-
+    // Publish before submit, which can synchronously refuse a scan.
+    state.storageScan = scan;
     state.lastStorageRequestNs = sampleTimeNs;
     state.storageRequestGeneration = requestGeneration;
     storageTelemetryCursor = selectedUUID;
     storageTelemetryCursorSet = true;
     storageTelemetryInFlight = true;
+    ensureStorageTelemetryIO().submit({selectedUUID}, ContainerManager::knownStorageMounts(selected),
+        [scan, stop = &stopStorageTelemetry](String *) {
+          return approximateDirectoryUsageBytes(scan->path, scan->usageBytes, stop);
+        },
+        [this, lifetime, selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes, scan]
+        (bool ok, int, String) {
+          if (lifetime.expired()) return;
+          completeStorageMetricScan(selectedUUID, requestGeneration, requestStream, streamGeneration, deploymentID, storageLimitBytes,
+                                    ok ? scan : nullptr);
+        }, true);
   }
 
   void returnStrayContainerThreads(void)
@@ -7192,6 +7205,13 @@ protected:
   }
 
 public:
+
+  void planStorageMount(const String& path) override
+  {
+    plannedStorageMounts.insert(path);
+  }
+
+  bool storageChecksRunning(void) const { return !storageChecks.empty(); }
 
   // Guardian shutdown does not rely on C++ destruction. Release the exact
   // runtime-owned restart pins, then the optional ingress, while this Neuron
@@ -10124,13 +10144,42 @@ public:
     return artifactIO.get();
   }
 
+  bool prepareStorageForBundleExec(String& failure) override
+  {
+    // No new grant or walk may start after the last successful probe.
+    // Keep probing a running worker until it finishes or a mount goes silent.
+    storageSteps.pauseDispatch(true);
+    if (storageTelemetryIO) storageTelemetryIO->pauseDispatch(true);
+    storageChecksPaused = !storageSteps.running() && (!storageTelemetryIO || !storageTelemetryIO->running());
+    if (storageChecksPaused && storageChecksRunning()) driveStorageCheck();
+    String mount = storageSteps.blockedMount();
+    if (mount.empty() && storageTelemetryIO) mount = storageTelemetryIO->blockedMount();
+    failure.clear();
+    if (!mount.empty())
+    {
+      failure.snprintf<"storage work has not returned on {}"_ctv>(mount);
+      return false;
+    }
+    return storageChecksPaused && !storageChecksRunning();
+  }
+
+  void resumeStorageChecksAfterCancelledExec() override
+  {
+    storageChecksPaused = false;
+    storageSteps.pauseDispatch(false);
+    if (storageTelemetryIO) storageTelemetryIO->pauseDispatch(false);
+  }
+
   bool quiesceArtifactIOForBundleExec(void) override
   {
+    storageChecksPaused = true;
+    const bool storageReady = storageSteps.quiesceForExec();
+    if (storageChecksRunning()) driveStorageCheck();
     stopStorageTelemetry.store(true, std::memory_order_relaxed);
     const bool artifactsReady = !artifactIO || artifactIO->quiesceForExec();
     const bool storageTelemetryReady = !storageTelemetryIO || storageTelemetryIO->quiesceForExec();
     const bool ringsReady = !switchboard || switchboard->quiesceRingPreparationForExec();
-    return artifactsReady && storageTelemetryReady && ringsReady;
+    return storageReady && !storageChecksRunning() && artifactsReady && storageTelemetryReady && ringsReady;
   }
 
   // The successor adopts the connections when it reads what this image writes:
@@ -11137,6 +11186,7 @@ public:
 
   void cancelPreparedWorkerExec(const char *reason)
   {
+    resumeStorageChecksAfterCancelledExec();
     workerExecCarrierFD = -1;
     workerExecCarrierMemo.clear();
     workerExecSourceExecutableSHA256.clear();
@@ -11378,8 +11428,16 @@ public:
     {
       if (acceptedWorkerBundleTransitionOperationID == 0)
       {
+        resumeStorageChecksAfterCancelledExec();
         std::fprintf(stderr,
             "neuron rejected unbound live bundle transition; use the protected worker transition\n");
+        return;
+      }
+      String failure;
+      if (!prepareStorageForBundleExec(failure))
+      {
+        if (failure.empty()) queueBundleExecRetry();
+        else cancelPreparedWorkerExec(failure.c_str());
         return;
       }
       if (!workerExecInstall)

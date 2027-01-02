@@ -1,6 +1,6 @@
 #include <prodigy/containerstore.h>
 #include <prodigy/container.inplace.update.h>
-#include <prodigy/artifact.io.h>
+#include <prodigy/neuron/storage.steps.h>
 #include <prodigy/container.device.map.h>
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/machine.hardware.types.h>
@@ -126,6 +126,18 @@ public:
   double perCoreUtil[256] = {0.0}; // rolling avg per-core utilization estimate
   double nodeLoad[16] = {0.0}; // rolling avg per-node load
   bytell_hash_map<uint128_t, Container *> containers;
+
+  // Only the Ring plans storage and publishes changes in mount availability.
+  ProdigyStorageSteps storageSteps;
+  Vector<String> silentStorageMounts;
+  bool storageMountSilent(const String& path) const
+  {
+    for (const String& mount : silentStorageMounts)
+      if (mount.equals(path)) return true;
+    return false;
+  }
+  virtual void planStorageMount(const String&) {}
+
   // A spin coroutine can await its artifact before pushContainer publishes a
   // live Container. Preserve the canonical UUID and plan across that gap.
   bytell_hash_map<uint128_t, ContainerPlan> pendingContainerLaunchPlans;
@@ -650,6 +662,11 @@ public:
   {
     return nullptr;
   }
+
+  // Before withdrawing shared addresses or closing anything. False with
+  // no reason means a check is still running and the Ring must try again.
+  virtual bool prepareStorageForBundleExec(String&) { return true; }
+  virtual void resumeStorageChecksAfterCancelledExec() {}
 
   virtual bool quiesceArtifactIOForBundleExec(void)
   {

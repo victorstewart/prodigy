@@ -51907,7 +51907,11 @@ public:
   void cancelPreparedBundleExecInstall(const char *reason)
   {
     if (bundleExecCarrierSealed && thisNeuron) thisNeuron->cancelBrainMachineBundleExecCarrier(reason);
-    if (thisNeuron) thisNeuron->announceFleetSharedAgain();
+    if (thisNeuron)
+    {
+      thisNeuron->resumeStorageChecksAfterCancelledExec();
+      thisNeuron->announceFleetSharedAgain();
+    }
     bundleExecInstall.reset();
     bundleInstallPreparing = false;
     bundleInstallReady = false;
@@ -52093,12 +52097,21 @@ public:
       }
       bundleExecEnvironmentReady = true;
     }
-    if (!bundleExecCarrierChecked)
-      if (const uint32_t waitMs = thisNeuron ? thisNeuron->withdrawFleetSharedForRestart() : 0; waitMs > 0)
+    if (!bundleExecCarrierChecked && thisNeuron)
+    {
+      String failure;
+      if (!thisNeuron->prepareStorageForBundleExec(failure))
+      {
+        if (failure.empty()) queueBundleExecRetry();
+        else cancelPreparedBundleExecInstall(failure.c_str());
+        return;
+      }
+      if (const uint32_t waitMs = thisNeuron->withdrawFleetSharedForRestart(); waitMs > 0)
       {
         queueBundleExecRetry(waitMs);
         return;
       }
+    }
     if (!sealBundleExecCarrier())
     {
       cancelPreparedBundleExecInstall("cannot seal the bound exec carrier");

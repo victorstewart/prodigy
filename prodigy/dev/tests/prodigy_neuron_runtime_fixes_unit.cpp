@@ -188,6 +188,10 @@ public:
   using Neuron::queueNeuronStateUpload;
   using Neuron::reportStorageFailure;
   using Neuron::storageHealth;
+  using Neuron::driveStorageCheck;
+  using Neuron::startStorageMountCheck;
+  using Neuron::storageChecks;
+  using Neuron::storageChecksPaused;
   String root = {};
   bool restore = false;
   // Whether a failed restore blames the container itself (else the host).
@@ -1357,6 +1361,53 @@ static void testHardwareFailureReportCarriesPayload(TestSuite& suite)
                              message->topic, message->args, message->terminal()),
                "the hardware failure frame passes Brain's validator");
   neuron.detachBrain();
+}
+
+static void testOneSilentStorageMount(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (!suite.require(!scratch.root.empty(), "storage mount scratch created")) return;
+  RetainedRestoreNeuron neuron = {};
+  neuron.attachBusyBrain();
+
+  // Hold one result back without blocking a kernel thread. The other check
+  // uses a real scratch directory, including its first planned write.
+  auto held = std::make_shared<ProdigyStorageCheckHandoff>();
+  held->result.path.assign("held"_ctv);
+  held->startedMs = neuron.internetBenchmarkClockMs() - 20'000;
+  neuron.storageChecks.push_back(held);
+  neuron.startStorageMountCheck(held->result.path);
+  const String path(scratch.root.c_str());
+  neuron.planStorageMount(path);
+  neuron.startStorageMountCheck(path);
+  suite.expect(neuron.storageChecks.size() == 2, "one check per mount even when a worker is stuck");
+  const auto other = neuron.storageChecks.back();
+  for (uint32_t waited = 0; waited < 5'000 && !other->ready.load(); ++waited) ::usleep(1000);
+
+  neuron.storageChecksPaused = true;
+  neuron.driveStorageCheck();
+  neuron.driveStorageCheck();
+  std::error_code error;
+  suite.expect(neuron.storageChecks.size() == 1 && neuron.storageChecks.front() == held &&
+                   std::filesystem::file_size(scratch.root + "/.prodigy/storage-check", error) == 4096,
+               "a planned mount completes a flushed write while another check hangs");
+  suite.expect(neuron.storageChecksRunning() && neuron.silentStorageMounts.size() == 1 &&
+                   neuron.storageMountSilent(held->result.path) && !neuron.storageMountSilent(path) && neuron.brainOutput().empty(),
+               "only the held mount falls silent at twenty seconds without reporting a failure");
+
+  held->result.error = EIO;
+  held->ready.store(true);
+  neuron.driveStorageCheck();
+  suite.expect(!neuron.storageChecksRunning() && neuron.silentStorageMounts.empty() && neuron.brainOutput().empty(),
+               "even an error ends silence and a paused check is not restarted");
+  neuron.detachBrain();
+
+  // A read-only answer counts only after this mount has worked.
+  for (uint32_t i = 0; i < prodigyStorageCheckFailures; ++i) neuron.storageHealth.note({path, EROFS});
+  String failed = {};
+  int reason = 0;
+  suite.expect(neuron.storageHealth.failure(failed, reason) && failed.equals(path) && reason == EROFS,
+               "a completed mount's success was noted independently");
 }
 
 // A failure stands after three checks in a row, and only what a filesystem
@@ -2875,6 +2926,7 @@ int main()
   testGrownStorageKeepsItsDeviceLayout(suite);
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
   testHardwareFailureReportCarriesPayload(suite);
+  testOneSilentStorageMount(suite);
   testFailedContainerStorageIsReported(suite);
   testOversizedContainerFrameIsRefused(suite);
   testUnauthenticatedAcceptKeepsBrainStream(suite);
