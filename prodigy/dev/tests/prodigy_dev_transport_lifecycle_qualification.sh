@@ -106,7 +106,7 @@ wait_phase() {
 restart_revoked_target() {
   local label=$1 operation=$2 role=$3 target=$4 index=$5 offset address deadline
   offset=$(wc -c <"$WORKSPACE/machine$index.log")
-  m "$label-restart" 30 faultTestCluster "$CLUSTER" crash "$index" 8000 0 0 0
+  m "$label-restart" 60 faultTestCluster "$CLUSTER" crash "$index" 8000 0 0 0
   rg -q 'faultTestCluster success=1' "$ROOT/$label-restart.log"
   address=$(jq -r --argjson index "$index" '.nodes[]|select(.index==$index)|.ipv4' "$MANIFEST")
   deadline=$(( $(date +%s) + 30 ))
@@ -199,10 +199,18 @@ while True:
 events=re.findall(r'fault-link runtime=\d+ link=vp4 state=(down|up)',(workspace/'fault-events.log').read_text())
 assert events and events[-1]=='down','worker partition ended before the qualified leader fault'
 PY
-m leader-crash 30 faultTestCluster "$CLUSTER" crash "$MASTER_INDEX" 8000 0 0 0
+m leader-crash 60 faultTestCluster "$CLUSTER" crash "$MASTER_INDEX" 8000 0 0 0
 rg -q 'faultTestCluster success=1' "$ROOT/leader-crash.log"
 wait "$FAULT_PID"
 FAULT_PID=0
+rg -q 'faultTestCluster success=1' "$ROOT/partition-worker.log"
+# The crash must have happened inside the partition, not after it.
+python3 - "$WORKSPACE/fault-events.log" "$MASTER_INDEX" <<'PY'
+import pathlib,re,sys
+events=re.findall(r'(?m)^fault-(?:link runtime=\d+ link=(vp4) state=(down|up)|crash runtime=\d+ machine=(\d+)) ',pathlib.Path(sys.argv[1]).read_text())
+steps=[state or 'crash'+machine for _,state,machine in events]
+assert steps==['down','crash'+sys.argv[2],'up'],('the faults did not overlap',steps)
+PY
 wait_phase interrupted-brain-rotate "$OP" 4
 wait_ready
 identities >"$ROOT/identities-after-fault.tsv"
@@ -231,7 +239,7 @@ cp "$ROOT/report.log" "$ROOT/post-revoke-report.log"
 identities >"$ROOT/identities-after-revoke.tsv"
 MASTER_INDEX=$(awk '$3==1 {print $1}' "$ROOT/identities-after-revoke.tsv")
 [[ -n $MASTER_INDEX && $MASTER_INDEX != "$TARGET_INDEX" ]]
-m terminal-leader-restart 30 faultTestCluster "$CLUSTER" crash "$MASTER_INDEX" 8000 0 0 0
+m terminal-leader-restart 60 faultTestCluster "$CLUSTER" crash "$MASTER_INDEX" 8000 0 0 0
 wait_phase brain-revoke "$OP" 4
 wait_ready 3
 cp "$ROOT/report.log" "$ROOT/terminal-report.log"

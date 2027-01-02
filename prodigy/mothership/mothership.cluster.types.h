@@ -301,16 +301,27 @@ static void serialize(S&& serializer, MothershipProdigyClusterMachine& machine)
   serializer.object(machine.ownership);
 }
 
+// Only records of clusters that an older version created say tls.
 enum class MothershipInternalTransportProfile : uint8_t {
   tls = 0,
   aegisX25519V1 = 1,
 };
 
+// Every new cluster uses AEGIS. A request may still name the profile, and a
+// request for tls gets its own answer, because tls was the default before.
 static inline bool parseMothershipInternalTransportProfile(
-    const String& value, MothershipInternalTransportProfile& profile)
+    const String& value, MothershipInternalTransportProfile& profile, String& failure)
 {
-  if (value == "tls"_ctv) { profile = MothershipInternalTransportProfile::tls; return true; }
-  if (value == "aegis-x25519-v1"_ctv) { profile = MothershipInternalTransportProfile::aegisX25519V1; return true; }
+  failure.clear();
+  if (value == "aegis-x25519-v1"_ctv)
+  {
+    profile = MothershipInternalTransportProfile::aegisX25519V1;
+    return true;
+  }
+  if (value == "tls"_ctv)
+    failure.assign("tls is no longer available between the machines of a cluster; leave internalTransportProfile out to use aegis-x25519-v1"_ctv);
+  else
+    failure.assign("must be aegis-x25519-v1, or left out"_ctv);
   return false;
 }
 
@@ -489,7 +500,7 @@ public:
   String name;
   uint128_t clusterUUID = 0;
   MothershipClusterDeploymentMode deploymentMode = MothershipClusterDeploymentMode::local;
-  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::tls;
+  MothershipInternalTransportProfile internalTransportProfile = MothershipInternalTransportProfile::aegisX25519V1;
   // Only clusters of older versions have it; createCluster sets it to false.
   bool includeLocalMachine = true;
   MothershipClusterProvider provider = MothershipClusterProvider::unknown;

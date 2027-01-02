@@ -15813,7 +15813,7 @@ private:
   // from before it reads the record until the process exits, so overlapping
   // commands on one cluster run one after another and each reads what the
   // previous one wrote.  Commands are one per process, so nothing releases it
-  // early.
+  // early but a timed fault of a test cluster, which writes nothing back.
   struct HeldClusterMutationLock {
     uint128_t clusterUUID = 0;
     MothershipClusterRegistry::ClusterMutationLock lock;
@@ -15853,6 +15853,12 @@ private:
     heldClusterMutationLocks.push_back(std::move(held));
     failure.clear();
     return true;
+  }
+
+  // For a command that is done with the record and only waits from here on.
+  void releaseClusterMutationLock(uint128_t clusterUUID)
+  {
+    std::erase_if(heldClusterMutationLocks, [&](const auto& held) { return held->clusterUUID == clusterUUID; });
   }
 
   // A removed cluster's lock file goes with it; failing to delete it leaves
@@ -18686,7 +18692,11 @@ REMOTE_RUNTIME
 
     // The scoped registry read is closed before provider execution. Test
     // observers may now open the registry without racing fault admission;
-    // they must still independently observe the requested outage.
+    // they must still independently observe the requested outage. A timed fault
+    // lasts for minutes and changes no record, so other commands, a second
+    // fault among them, don't wait for its end. The provider binds every step
+    // to the runtime it started on.
+    if (durationMs != 0 || mode.equals("flap"_ctv)) releaseClusterMutationLock(cluster.clusterUUID);
     std::printf("faultTestCluster admitted=1 identity=%s mode=%s machineIndices=%s\n",
                 identity.c_str(), mode.c_str(), machineIndices.c_str());
     std::fflush(stdout);
@@ -30687,11 +30697,11 @@ LOCAL_RUNTIME
           basics_log("createCluster.internalTransportProfile requires string\n");
           exit(EXIT_FAILURE);
         }
-        String profile;
+        String profile, profileFailure;
         profile.setInvariant(field.value.get_c_str());
-        if (!parseMothershipInternalTransportProfile(profile, request.internalTransportProfile))
+        if (!parseMothershipInternalTransportProfile(profile, request.internalTransportProfile, profileFailure))
         {
-          basics_log("createCluster.internalTransportProfile invalid\n");
+          basics_log("createCluster.internalTransportProfile invalid: %s\n", profileFailure.c_str());
           exit(EXIT_FAILURE);
         }
       }
