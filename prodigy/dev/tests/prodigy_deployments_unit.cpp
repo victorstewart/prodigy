@@ -14721,6 +14721,46 @@ static void testRoutineStatefulInPlaceDeadlinesFireOnTheRing(TestSuite& suite)
 // seeds from surviving peers on another machine. Each predecessor retires
 // only after its own successor is healthy and runtime-ready. At least three
 // members stay healthy throughout the move.
+static void testRoutineStatefulChangeOfMachineTypes(TestSuite& suite)
+{
+  // Only the allowed machine types change. The member on a type that is no
+  // longer allowed moves, and the two others update in place.
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, 1);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "machine_types_rollout_fixture_ready");
+  if (!fixture.ready) return;
+  for (uint32_t index = 1; index < 4; ++index) successor->plan.machineTypes.allowed.push_back(fixture.machines[index].slug);
+  ContainerView *const moving = fixture.members[0];
+  ContainerView *const staying[] = {fixture.members[1], fixture.members[2]};
+
+  successor->deploy();
+  bool floor = true;
+  for (uint32_t round = 0; round < 8 && successor->state == DeploymentState::deploying; ++round)
+  {
+    floor = floor && fixture.healthyMembers() >= 2;
+    if (ContainerView *updating = routineStatefulPendingInPlaceMember(successor))
+    {
+      successor->containerInPlaceUpdateReceipt(updating, ContainerInPlaceUpdateResult::stopping, String());
+      successor->containerInPlaceUpdateReceipt(updating, ContainerInPlaceUpdateResult::applied, String());
+      successor->containerIsHealthy(updating);
+      successor->containerIsRuntimeReady(updating);
+    }
+    else if (ContainerView *launched = fixture.launchedSuccessor())
+    {
+      successor->containerIsHealthy(launched);
+      successor->containerIsRuntimeReady(launched);
+      fixture.acknowledgeRetired(moving);
+    }
+  }
+  const auto& now = successor->containers;
+  const bool moved = std::any_of(now.begin(), now.end(), [&](const ContainerView *member) { return member->machine == &fixture.machines[3]; });
+  suite.expect(successor->state == DeploymentState::running && !fixture.brain.failureCount && floor && now.size() == 3 && moved &&
+                   now.contains(staying[0]) && now.contains(staying[1]) && successor->countPerMachine.getIf(&fixture.machines[0]) == 0,
+               "machine_types_rollout_moves_only_the_member_on_an_excluded_type");
+  fixture.source = nullptr;
+}
+
 static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite& suite)
 {
   ScopedFreshRing ring;
@@ -23276,7 +23316,7 @@ static void testSuccessorKeepsItsPredecessorsGPU(TestSuite& suite)
 }
 
 enum class TypePlacement {
-  sameType, storageFree, store, allowed, untyped, preferred, full, spread, scale, drain, loss
+  sameType, storageFree, smallest, smallestStorageFree, store, allowed, untyped, preferred, full, spread, scale, drain, loss
 };
 
 static void testMachineTypePlacement(TestSuite& suite, TypePlacement scenario)
@@ -23307,6 +23347,19 @@ static void testMachineTypePlacement(TestSuite& suite, TypePlacement scenario)
   large->ownedStorageMB = large->totalStorageMB = large->storageMB_available = 16384;
   plan.config.storageMB = 0;
   Machine *expected = second;
+  if (scenario == TypePlacement::smallest || scenario == TypePlacement::smallestStorageFree)
+  {
+    // The type for databases has more of everything but storage.
+    large->totalStorageMB = large->ownedStorageMB = large->storageMB_available = 8192;
+    large->hardware.disks.back().sizeMB = 6144;
+    large->refreshStorageCapacity();
+    large->totalMemoryMB = large->ownedMemoryMB = large->memoryMB_available = 8 * small->totalMemoryMB;
+    large->hardware.cpu.logicalCores = large->ownedLogicalCores = large->totalLogicalCores = large->nLogicalCores_available = 4 * small->totalLogicalCores;
+    small->totalStorageMB = small->ownedStorageMB = small->storageMB_available = 16384;
+    small->hardware.disks.back().sizeMB = 14336;
+    small->refreshStorageCapacity();
+    if (scenario == TypePlacement::smallest) plan.config.storageMB = 256;
+  }
   if (scenario == TypePlacement::store)
   {
     plan.isStateful = true;
@@ -23414,6 +23467,7 @@ static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, 
   {
     host->slug = "compute"_ctv;
     receiver->slug = "storage"_ctv;
+    receiver->ownedStorageMB = receiver->totalStorageMB = 2 * host->totalStorageMB;
   }
 
   // Two four-core replicas fill the host. Only the donor's may move.
@@ -24774,6 +24828,8 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   };
   placement("machine_type_same_type", TypePlacement::sameType);
   placement("machine_type_storage_free", TypePlacement::storageFree);
+  placement("machine_type_smallest", TypePlacement::smallest);
+  placement("machine_type_smallest_storage_free", TypePlacement::smallestStorageFree);
   placement("machine_type_store", TypePlacement::store);
   placement("machine_type_allowed", TypePlacement::allowed);
   placement("machine_type_untyped", TypePlacement::untyped);
@@ -25243,6 +25299,7 @@ int main(void)
     testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
     testRoutineInPlaceRetirement(suite);
     testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
+    testRoutineStatefulChangeOfMachineTypes(suite);
     testRoutineStatefulUnsafeReplacementsRefused(suite);
     testRoutineStatefulMemoryOnlyDownsizeRelaunchesByPlanFlags(suite);
     testAllSubscriberFollowsInPlaceUpdate(suite);
@@ -37718,6 +37775,7 @@ int main(void)
   testRoutineInPlaceRetirement(suite);
   testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
   testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
+  testRoutineStatefulChangeOfMachineTypes(suite);
   testRoutineStatefulUnsafeReplacementsRefused(suite);
   testRoutineStatefulMemoryOnlyDownsizeRelaunchesByPlanFlags(suite);
   testAllSubscriberFollowsInPlaceUpdate(suite);

@@ -99,7 +99,7 @@ All connected Brains must run a Prodigy version that supports this. Until they d
 
 ## Machine types
 
-By default, after checking capacity, rack spread and placement limits, Prodigy favors a machine whose proportions of CPU, memory and storage suit the container. This leaves storage-rich machines available for workloads that need them. A cluster with a single machine type keeps its existing placement order.
+By default, after checking capacity, rack spread and placement limits, an application that is not stateful goes to the smallest machine type that fits. Storage counts twice in that comparison. This leaves large and storage-rich machines to the stores. For a store, Prodigy favors a machine whose proportions of CPU, memory and storage suit the container. A cluster with a single machine type keeps its existing placement order.
 
 Add an optional top-level object to a deployment plan to control which types it can use. For example, this application can run on either listed type and tries `type-b` first.
 
@@ -115,7 +115,7 @@ Add an optional top-level object to a deployment plan to control which types it 
 - Use exact `machineSchemas[].schema` names. Each list accepts up to 16 distinct names of 1 to 256 bytes.
 - Omit `allowed` or leave it empty to allow every machine, including untyped machines. A nonempty list excludes untyped machines and must name at least one known cluster type. It may also name future types.
 - `preferred` ranks eligible types in order, before resource fit breaks ties. Unlisted types come last. With a nonempty `allowed` list, every preference must appear there. When renting, Prodigy tries the first preferred type that fits and has budget, then the existing comparison of machine count, unused capacity and type name.
-- Nonempty lists require Brain version 82 or later. The lists apply to new placements. A list-only edit to a running release is currently refused to avoid restarting its containers. Before downgrading Prodigy to a release that does not read the lists, redeploy the application without them, together with another change.
+- Nonempty lists require Brain version 82 or later. A change of the lists is a new release like any other: deploy it, and a rollout replaces the containers and moves those on a type that is no longer allowed. A store that updates in place keeps its members on allowed machines and restarts them one by one. It moves the others only with `moveConstructively`, and without it refuses the change. Before downgrading Prodigy to a release that does not read the lists, redeploy the application without them.
 
 ## Panels
 

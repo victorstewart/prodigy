@@ -25808,6 +25808,13 @@ inline ProdigyMachineTypeRanks::ProdigyMachineTypeRanks(const ApplicationDeploym
     if (!inserted && machine->uuid < it->second->uuid) it->second = machine;
   }
   if (types.size() < 2) return;
+  uint64_t mostCores = 1, mostMemory = 1, mostStorage = 1;
+  for (const auto& [slug, machine] : types)
+  {
+    mostCores = std::max<uint64_t>(mostCores, machine->totalLogicalCores);
+    mostMemory = std::max<uint64_t>(mostMemory, machine->totalMemoryMB);
+    mostStorage = std::max<uint64_t>(mostStorage, machine->totalStorageMB);
+  }
   for (const auto& [slug, machine] : types)
   {
     auto& value = ranks[slug];
@@ -25816,9 +25823,14 @@ inline ProdigyMachineTypeRanks::ProdigyMachineTypeRanks(const ApplicationDeploym
     const uint64_t memory = machine->totalMemoryMB;
     const uint64_t storage = machine->totalStorageMB;
     if (!cores || !memory || !storage) continue;
-    // Without a data volume, preserve storage-rich machines for stores.
-    // Otherwise minimize the spread between shares, in millionths.
-    value.storagePerCore = request.storageMB ? 0 : storage * 1000000 / cores;
+    // An application that isn't a store takes the smallest type and leaves the
+    // larger ones to the stores. Each size counts as a share of the largest
+    // type's, in millionths, and storage twice: it is what stores need most.
+    // A store minimizes the spread between its shares of a machine. Without a
+    // data volume it first leaves storage-rich machines to the others.
+    if (!deployment->plan.isStateful)
+      value.size = cores * 1000000 / mostCores + memory * 1000000 / mostMemory + 2 * (storage * 1000000 / mostStorage);
+    else value.size = request.storageMB ? 0 : storage * 1000000 / cores;
     const uint64_t cpu = uint64_t(applicationRequestedCPUMillis(request)) * 1000000 / (cores * prodigyCPUUnitsPerCore);
     const uint64_t ram = uint64_t(request.totalMemoryMB()) * 1000000 / memory;
     const uint64_t disk = uint64_t(request.totalStorageMB()) * 1000000 / storage;
