@@ -3581,8 +3581,7 @@ protected:
     check->startedMs = internetBenchmarkClockMs();
     storageChecks.push_back(check);
     std::thread([check, planned = plannedStorageMounts.contains(path)]() {
-      check->result.error = prodigyCheckStorage(check->result.path, planned);
-      if (check->result.error == EROFS) check->result.managedVolume = prodigyManagedStorageVolume(check->result.path);
+      prodigyRunStorageCheck(check->result, planned);
       check->ready.store(true, std::memory_order_release);
     }).detach();
   }

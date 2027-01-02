@@ -25,10 +25,12 @@
 #include <signal.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1488,6 +1490,49 @@ static void testFailedContainerStorageIsReported(TestSuite& suite)
   std::filesystem::remove_all(mount);
 }
 
+// In a private mount namespace the data volume is a read-only tmpfs. Its
+// source is a device node that nothing opens, and a private /sys/dev/block
+// gives that device the name and the UUID of an installed volume.
+static bool enterReadOnlyDataVolume()
+{
+  const std::string volume = "/mnt/volume", names = "/sys/dev/block/4000:1/dm";
+  const String data = prodigyDataVolumeMountPath;
+  const std::string mountPath(reinterpret_cast<const char *>(data.data()), data.size());
+  std::error_code error;
+  if (::unshare(CLONE_NEWNS) != 0 || ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+      ::mount("tmpfs", "/mnt", "tmpfs", 0, nullptr) != 0 || ::mount("tmpfs", "/sys/dev/block", "tmpfs", 0, nullptr) != 0 ||
+      ::mknod(volume.c_str(), S_IFBLK | 0600, makedev(4'000, 1)) != 0 || ::mkdir(mountPath.c_str(), 0755) != 0 ||
+      !std::filesystem::create_directories(names, error)) return false;
+  std::ofstream(names + "/name") << "prodigy-data\n";
+  std::ofstream(names + "/uuid") << "LVM-test\n";
+  return ::mount(volume.c_str(), mountPath.c_str(), "tmpfs", MS_RDONLY, nullptr) == 0;
+}
+
+static void testVolumeReadOnlyFromTheFirstCheckHasFailed(TestSuite& suite)
+{
+  if (!runBoundedChild(enterReadOnlyDataVolume, 5000))
+  {
+    std::puts("SKIP: the read-only volume check needs root and a private mount namespace");
+    return;
+  }
+  const bool failed = runBoundedChild([]() -> bool {
+    if (!enterReadOnlyDataVolume()) return false;
+    ProdigyStorageHealth health;
+    String path;
+    int error = 0;
+    for (uint32_t round = 0; round < prodigyStorageCheckFailures; ++round)
+    {
+      if (health.failure(path, error)) return false;
+      ProdigyStorageCheckResult result;
+      result.path.assign(prodigyDataVolumeMountPath);
+      prodigyRunStorageCheck(result, false);
+      health.note(result);
+    }
+    return health.failure(path, error) && path.equal(prodigyDataVolumeMountPath) && error == EROFS;
+  }, 5000);
+  suite.expect(failed, "an installed volume that is read-only from the first check has failed after three");
+}
+
 // A container frame larger than any container topic allows is refused when
 // its header arrives, before Neuron reserves memory for it.
 static void testOversizedContainerFrameIsRefused(TestSuite& suite)
@@ -2928,6 +2973,7 @@ int main()
   testHardwareFailureReportCarriesPayload(suite);
   testOneSilentStorageMount(suite);
   testFailedContainerStorageIsReported(suite);
+  testVolumeReadOnlyFromTheFirstCheckHasFailed(suite);
   testOversizedContainerFrameIsRefused(suite);
   testUnauthenticatedAcceptKeepsBrainStream(suite);
   testRuntimeBPFJournalRecordsItsBoot(suite);

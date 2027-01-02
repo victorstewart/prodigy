@@ -100,6 +100,13 @@ static inline int prodigyCheckStorage(const String& path, bool planned = false)
   return error;
 }
 
+// One whole check of the filesystem at `result.path`, on its own worker.
+static inline void prodigyRunStorageCheck(ProdigyStorageCheckResult& result, bool planned)
+{
+  result.error = prodigyCheckStorage(result.path, planned);
+  if (result.error == EROFS) result.managedVolume = prodigyManagedStorageVolume(result.path);
+}
+
 // Only what a filesystem answers after its disk failed. A full, slow or
 // hanging filesystem never counts: that machine may be healthy.
 static inline bool prodigyStorageErrorIsFailure(int error)
