@@ -98,7 +98,7 @@ check keeps_the_system '[[ "$(cat "${work}/system/file")" == kept && $(gibibytes
 end
 
 begin 447G 4GiB 447G
-check grows_a_small_system_to_48_gib 'prepared && [[ $(gibibytes "${system}p2") == 48 && "$(cat "${work}/system/file")" == kept && $(df --output=size -BG "${work}/system" | tail -n 1) -ge 46 && "$(stripes)" == 2 ]]'
+check grows_a_small_system_to_48_gib 'prepared && [[ $(gibibytes "${system}p2") == 48 && "$(cat "${work}/system/file")" == kept && $(df --output=size -BG "${work}/system" | tail -n 1 | tr -dc 0-9) -ge 46 && "$(stripes)" == 2 ]]'
 end
 
 begin 447G + 447G

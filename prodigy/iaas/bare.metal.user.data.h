@@ -76,11 +76,13 @@ shrink() {
   [ $? -lt 4 ] && resize2fs "$part" 49148M && sync &&
     echo 'size=48GiB' | sfdisk --no-reread --no-tell-kernel -N "$number" "$disk"
 }
+# Others use names like /log here.
+log=/prodigy-system-disk.log
 for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
   if umount -R /oldroot; then
     outcome='The system keeps its whole disk: it could not shrink'
-    if shrink >/log 2>&1; then outcome='The system has 48 GiB of its disk'; fi
-    mount "$part" /oldroot && { echo "$outcome"; cat /log; } >"/oldroot$state"
+    if shrink >"$log" 2>&1; then outcome='The system has 48 GiB of its disk'; fi
+    mount "$part" /oldroot && { echo "$outcome"; cat "$log"; } >"/oldroot$state"
     umount /oldroot
     break
   fi

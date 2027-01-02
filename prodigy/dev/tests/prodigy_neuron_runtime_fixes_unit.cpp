@@ -1363,6 +1363,34 @@ static void testHardwareFailureReportCarriesPayload(TestSuite& suite)
 // answers after its disk failed counts.
 static void testFailedContainerStorageIsReported(TestSuite& suite)
 {
+  const auto readOnlyAtStart = [&](const String& path, const char *volume, const char *id, bool expected) {
+    ProdigyStorageHealth health;
+    const bool managed = prodigyStorageVolumeMatches(path, volume, id);
+    String failed;
+    int error = 0;
+    for (uint32_t index = 1; index < prodigyStorageCheckFailures; ++index)
+      health.note({path, EROFS, managed});
+    suite.expect(!health.failure(failed, error), "a read-only mount still needs three consecutive failures");
+    health.note({path, ENOSPC, managed});
+    for (uint32_t index = 1; index < prodigyStorageCheckFailures; ++index)
+      health.note({path, EROFS, managed});
+    suite.expect(!health.failure(failed, error), "a full disk interrupts a read-only streak");
+    health.note({path, EROFS, managed});
+    suite.expect(health.failure(failed, error) == expected && (!expected || (failed.equals(path) && error == EROFS)),
+                 "only the installed logical volumes must be writable from the first check");
+    health.note({path, 0, managed});
+    suite.expect(!health.failure(failed, error), "successful write clears the read-only failure");
+    for (uint32_t index = 0; index < prodigyStorageCheckFailures; ++index)
+      health.note({path, EROFS, managed});
+    suite.expect(health.failure(failed, error), "ordinary mounts still count read-only after a successful write");
+  };
+  readOnlyAtStart(ContainerStoreRoot::productionContainers, "prodigy-containers", "LVM-test", true);
+  readOnlyAtStart(prodigyDataVolumeMountPath, "prodigy-data", "LVM-test", true);
+  readOnlyAtStart(prodigyDataVolumeMountPath, "other-data", "LVM-test", false);
+  readOnlyAtStart(prodigyDataVolumeMountPath, "prodigy-data", "not-lvm", false);
+  readOnlyAtStart(ContainerStoreRoot::productionContainers, "prodigy-data", "LVM-test", false);
+  readOnlyAtStart("/other"_ctv, "prodigy-data", "LVM-test", false);
+
   RetainedRestoreNeuron neuron = {};
   neuron.attachBusyBrain();
   const auto rounds = [&](int error, uint32_t count) {
