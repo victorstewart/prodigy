@@ -33,6 +33,20 @@ static inline bool mothershipParseRetireOptions(int argc, char *argv[], Mothersh
   return true;
 }
 
+// The master empties the worker only while its type is marked, so that step is
+// one of the retirement. It can keep the worker at any time.
+template <typename Send>
+static inline bool mothershipSendRetirementDrain(const String& schema, const ProdigyMachinesLeave& question, Send&& send)
+{
+  if (question.action != ProdigyMachineLeaveAction::drain) return send(MothershipTopic::drainMachines, question);
+  RetireMachineType step = {};
+  step.clusterUUID = question.clusterUUID;
+  step.schema = schema;
+  step.action = RetireMachineTypeAction::drain;
+  step.machineUUID = question.machines.front().machineUUID;
+  return send(MothershipTopic::retireMachineType, step);
+}
+
 // The master owns the plan. Ask again after every order and immediately
 // before removing an emptied worker, even if the same master still answers.
 template <typename Ask, typename Membership, typename Say, typename Now, typename Sleep>
@@ -44,6 +58,8 @@ static inline bool mothershipRetireMachineType(uint128_t clusterUUID, const char
   RetireMachineType request = {}, reply = {};
   request.clusterUUID = clusterUUID;
   request.schema.assign(schema);
+  // The plan and the reason to wait that were printed last.
+  String planned = {}, waitingFor = {};
   auto query = [&](Action action) {
     request.action = action;
     reply = {};
@@ -59,6 +75,7 @@ static inline bool mothershipRetireMachineType(uint128_t clusterUUID, const char
       return false;
     }
     if (!reply.plan.empty() && (action == Action::check || !reply.success)) say(reply.plan);
+    if (reply.success && action == Action::check) (reply.waiting ? waitingFor : planned) = reply.plan;
     if (!reply.success) failure = reply.failure;
     return reply.success;
   };
@@ -67,7 +84,14 @@ static inline bool mothershipRetireMachineType(uint128_t clusterUUID, const char
   if (options.action == Action::check) return true;
   if (!query(Action::begin)) return false;
 
-  String waitingFor = {};
+  // The master waits for something that passes. Say once for what.
+  auto wait = [&](String reason) {
+    if (reason.empty()) reason.assign("waiting for replacement machines to be ready"_ctv);
+    if (!waitingFor.equals(reason)) say(reason);
+    waitingFor = reason;
+    failure.clear();
+    sleepMs(2000);
+  };
   while (nowMs() < deadline)
   {
     if (!query(Action::next)) return false;
@@ -75,31 +99,39 @@ static inline bool mothershipRetireMachineType(uint128_t clusterUUID, const char
     if (nowMs() >= deadline) break;
     if (reply.waiting)
     {
-      if (reply.plan.empty()) reply.plan.assign("waiting for replacement machines to be ready"_ctv);
-      if (!waitingFor.equals(reply.plan)) say(reply.plan);
-      waitingFor = reply.plan;
-      sleepMs(2000);
+      wait(reply.plan);
       continue;
     }
-    waitingFor.clear();
+    // Print the plan before the first step, and before every order that
+    // follows another plan than the one printed last.
+    if (!reply.plan.equals(planned) && (planned.empty() || !reply.growth.empty()))
+    {
+      planned = reply.plan;
+      say(planned);
+    }
     if (!reply.growth.empty())
     {
-      const GrowMachines& target = reply.growth[0];
-      GrowMachines grown = {};
-      if (!ask(MothershipTopic::growMachines, target, grown, failure)) return false;
-      if (!prodigyGrowMachinesResponseValid(target, grown))
+      waitingFor.clear();
+      // Order the whole plan before asking again. A part of it would be filled
+      // in another way, and the next plan could then need more machines.
+      for (const GrowMachines& target : reply.growth)
       {
-        failure.assign("invalid growMachines response"_ctv);
-        return false;
+        GrowMachines grown = {};
+        if (!ask(MothershipTopic::growMachines, target, grown, failure)) return false;
+        if (!prodigyGrowMachinesResponseValid(target, grown))
+        {
+          failure.assign("invalid growMachines response"_ctv);
+          return false;
+        }
+        if (!grown.success)
+        {
+          failure = grown.failure;
+          return false;
+        }
+        String progress = {};
+        progress.snprintf<"{} ordered {itoa} machines"_ctv>(target.schema, uint64_t(grown.ordered));
+        say(progress);
       }
-      if (!grown.success)
-      {
-        failure = grown.failure;
-        return false;
-      }
-      String progress = {};
-      progress.snprintf<"{} ordered {itoa} machines"_ctv>(target.schema, uint64_t(grown.ordered));
-      say(progress);
       sleepMs(2000);
       continue;
     }
@@ -124,8 +156,11 @@ static inline bool mothershipRetireMachineType(uint128_t clusterUUID, const char
     if (!mothershipEmptyMachines(leaving, uint32_t((remaining + 999) / 1000), false, drain, say, nowMs, sleepMs, timeout)) break;
     if (!empty)
     {
-      if (failure.empty()) failure.assign("drain did not confirm an empty worker"_ctv);
-      return false;
+      if (!failure.empty()) return false;
+      // Its Neuron can be disconnected for a moment. A worker that is down is
+      // never removed.
+      wait("waiting for the worker to confirm that it is empty"_ctv);
+      continue;
     }
 
     AddMachines current = {}, remove = {}, removed = {};
@@ -141,13 +176,25 @@ static inline bool mothershipRetireMachineType(uint128_t clusterUUID, const char
       return false;
     }
     if (!query(Action::next)) return false;
-    if (reply.machineUUID != uuid || reply.done || reply.waiting || !reply.growth.empty())
+    // The next round finds the same worker and renews its lease.
+    if (reply.waiting)
+    {
+      wait(reply.plan);
+      continue;
+    }
+    if (reply.machineUUID != uuid || reply.done || !reply.growth.empty())
     {
       failure.assign("retirement plan changed during drain, repeat the command"_ctv);
       return false;
     }
     if (nowMs() >= deadline) break;
-    if (!membership(remove, removed, failure)) return false;
+    if (!membership(remove, removed, failure))
+    {
+      if (!removed.isProgress) return false;
+      wait(removed.failure);
+      continue;
+    }
+    waitingFor.clear();
     if (!removed.hasTopology || std::any_of(removed.topology.machines.begin(), removed.topology.machines.end(),
                                             [&](const ClusterMachine& machine) { return machine.uuid == uuid; }))
     {

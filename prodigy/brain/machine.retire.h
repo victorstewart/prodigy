@@ -16,11 +16,20 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
     if (reply.plan.size() > reply.planLimit) reply.plan.resize(reply.planLimit);
     return false;
   };
-  if (!isActiveMaster() || !masterAuthorityEpoch || !budgetAuthorityDurable() ||
+  if (!isActiveMaster() || !masterAuthorityEpoch ||
       reply.clusterUUID != brainConfig.clusterUUID || state.generation >= UINT64_MAX - 1)
     return refuse("cluster authority is unavailable or the cluster identity changed"_ctv);
   auto *schema = prodigyFindManagedMachineSchema(state.machineSchemas, reply.schema);
   if (!schema) return refuse("unknown machine type"_ctv);
+  // A state that passes. Once the type is marked, the command asks again until
+  // it is over. Nothing starts in such a state, and it cancels nothing.
+  auto wait = [&](const String& reason) {
+    if (!schema->retiring || reply.action == Action::cancel) return refuse(reason);
+    reply.waiting = true;
+    reply.plan = reason;
+    return true;
+  };
+  if (!budgetAuthorityDurable()) return wait("waiting for the cluster state to be stored"_ctv);
   ClusterTopology topology = {};
   if (!loadAuthoritativeClusterTopology(topology) || !nBrains || clusterTopologyBrainCount(topology) != nBrains)
     return refuse("the Brain inventory is incomplete"_ctv);
@@ -31,7 +40,7 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
     if (member.isBrain && !clusterMachineMatchesThisBrain(member))
     {
       BrainView *peer = brainPeerForTopologyMember(member);
-      if (!masterHandoffPeerReady(peer)) return refuse("a Brain is away or not ready"_ctv);
+      if (!masterHandoffPeerReady(peer)) return wait("a Brain is away or not ready"_ctv);
       if (peer->version < ProdigyRetireMachineTypeMinimumVersion)
         return refuse("a staying Brain cannot read a retirement mark"_ctv);
     }
@@ -49,18 +58,12 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
   if (provisioningFrozen() || bundleUpdateOwnsMachineSet() || countActiveOSDrains() || hasPendingVMReimage())
     return refuse("cluster removal or a Prodigy or operating system update is open"_ctv);
   if (!statefulServingRecoveryReady() || recoveryPersistencePending || deploymentRecoveryOwed)
-    return refuse("cluster recovery is open"_ctv);
+    return wait("cluster recovery is open"_ctv);
   for (const auto& pending : state.pendingAddMachinesProvisioningIntents)
     if (machineOrderNeedsOperator(pending))
       return refuse("an order needs a decision in listMachinePurchases"_ctv);
   for (const auto& operation : state.pendingAddMachinesOperations)
     if (!operation.request.removedMachines.empty()) return refuse("a machine removal is open"_ctv);
-  auto wait = [&](const String& reason) {
-    if (!schema->retiring) return refuse(reason);
-    reply.waiting = true;
-    reply.plan = reason;
-    return true;
-  };
   if (!state.pendingAddMachinesOperations.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
       !state.pendingAutonomousProvisioningOperations.empty())
     return wait("waiting for the open order and its topology commit"_ctv);
@@ -94,11 +97,11 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
       return refuse("machine type differs between the topology and live inventory"_ctv);
     if (!target)
     {
-      if (!prodigyMachineReadyForScheduling(machine)) return refuse("another machine is leaving"_ctv);
+      if (!prodigyMachineReadyForScheduling(machine)) return wait("another machine is leaving"_ctv);
       if (ApplicationDeployment::currentPlacementInventory(machine)) existing.push_back(machine);
       continue;
     }
-    if (!machine->claims.empty()) return refuse("a placement claim has not settled on a leaving machine"_ctv);
+    if (!machine->claims.empty()) return wait("a placement claim has not settled on a leaving machine"_ctv);
     if (entry.isBrain || machine->isBrain)
       return refuse("a replacement Brain must be ready first, but adding a fourth voting Brain violates the odd membership rule"_ctv);
     for (const auto& prefix : brainConfig.distributableExternalSubnets)
@@ -133,7 +136,7 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
   for (const auto& [id, deployment] : deployments)
     if (deployment && (deployment->nHealthyBase < deployment->nTargetBase ||
                        !deployment->unlaunchedPlannerReservationsQuiescent()))
-      return refuse("a deployment has missing healthy members or outstanding placements"_ctv);
+      return wait("a deployment has missing healthy members or outstanding placements"_ctv);
   for (const auto& [uuid, member] : containers)
   {
     if (!member || !member->machine || member->state == ContainerState::destroyed ||
@@ -145,7 +148,7 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
         member->processLost || member->plannedWork || deployment->state != DeploymentState::running ||
         deployment->previous || deployment->next || deployment->lifecycleAwaitingPromotionResume() ||
         (member->isStateful && (statefulReseedRequired(member) || memberRelocation(member->deploymentID))))
-      return refuse("a member is unhealthy, moving, updating or still recovering"_ctv);
+      return wait("a member is unhealthy, moving, updating or still recovering"_ctv);
     if (!member->machine->slug.equals(schema->schema)) continue;
     if (std::find(leaving.begin(), leaving.end(), member->machine) == leaving.end())
       return refuse("a container belongs to an unpublished machine"_ctv);
@@ -251,7 +254,7 @@ inline void Brain::advanceRetiringWorker(Mothership *stream, const RetireMachine
   Machine *machine = findMachineByUUID(uuid);
   if (!isActiveMaster() || brainConfig.clusterUUID != request.clusterUUID || !machine ||
       !machineSchemaRetiring(request.schema) || !machine->slug.equals(request.schema) || machine->isBrain ||
-      !budgetAuthorityDurable() || !loadAuthoritativeClusterTopology(topology))
+      !loadAuthoritativeClusterTopology(topology))
     failure.assign("the retirement mark or worker is no longer current"_ctv);
   const auto worker = std::find_if(topology.machines.begin(), topology.machines.end(), [&](const auto& item) {
     return item.uuid == uuid && !item.isBrain && item.source == ClusterMachineSource::adopted &&
@@ -264,7 +267,7 @@ inline void Brain::advanceRetiringWorker(Mothership *stream, const RetireMachine
     question.clusterUUID = request.clusterUUID;
     question.machines.emplace_back().machineUUID = uuid;
     answer.clusterUUID = request.clusterUUID;
-    if (failure.empty() && (!statefulServingRecoveryReady() || bundleUpdateOwnsMachineSet() ||
+    if (failure.empty() && (!budgetAuthorityDurable() || !statefulServingRecoveryReady() || bundleUpdateOwnsMachineSet() ||
         !masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true)))
       failure.assign("the retirement is waiting for a ready cluster and Brain receipts"_ctv);
     if (failure.empty()) answerMachinesLeave(question, answer);
@@ -285,11 +288,20 @@ inline void Brain::advanceRetiringWorker(Mothership *stream, const RetireMachine
     check.action = RetireMachineTypeAction::check;
     check.machineUUID = 0;
     bool commit = false;
-    if (!planMachineTypeRetirement(check, commit, failure) || check.machineUUID != uuid ||
-        !machine->leavingUntilMs || machine->leavingUntilMs <= Time::msSinceBoot() ||
-        machineHasRemainingProcesses(machine) || machine->indexedContainerCount() || machine->leavesWithLoss ||
-        !masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true))
-      if (failure.empty()) failure.assign("the retiring worker is no longer confirmed empty and ready to leave"_ctv);
+    if (planMachineTypeRetirement(check, commit, failure))
+    {
+      // Progress tells Mothership that this step can succeed later.
+      if (check.waiting) failure = check.plan;
+      else if (check.machineUUID != uuid || !machine->leavingUntilMs || machine->leavingUntilMs <= Time::msSinceBoot() ||
+               machineHasRemainingProcesses(machine) || machine->indexedContainerCount() || machine->leavesWithLoss)
+        failure.assign("the retiring worker is no longer confirmed empty and ready to leave"_ctv);
+      else if (!masterAuthorityGenerationAcknowledgedByTopologyPeers(state.generation, true))
+      {
+        check.waiting = true;
+        failure.assign("waiting for Brain receipts"_ctv);
+      }
+      result.response.isProgress = check.waiting;
+    }
   }
   if (!failure.empty())
   {

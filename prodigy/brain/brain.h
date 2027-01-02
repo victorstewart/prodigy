@@ -70493,19 +70493,21 @@ public:
           }
           response.success = planMachineTypeRetirement(response, commit, failure);
           if (!response.success) refuseAuthorityReply(response, failure);
-          // All Brains must hold the mark before the operator proceeds.
+          // All Brains must hold the mark before the operator proceeds. One
+          // that only waits needs no receipts, and may wait for a Brain that
+          // is away.
           pending.requiredGeneration = masterAuthorityRuntimeState.generation + (commit ? 1 : 0);
-          if (response.success && boundedAuthorityEffects())
-          {
-            if (commit) commitMasterAuthorityStateChangeAsync({});
-            awaitAuthorityReply(std::move(pending), MothershipTopic::retireMachineType, "retirement-mark-recorded");
-            break;
-          }
-          if (!response.success)
+          if (!response.success || response.waiting)
           {
             String bytes = {};
             BitseryEngine::serialize(bytes, response);
             Message::construct(mothership->wBuffer, MothershipTopic::retireMachineType, bytes);
+            break;
+          }
+          if (boundedAuthorityEffects())
+          {
+            if (commit) commitMasterAuthorityStateChangeAsync({});
+            awaitAuthorityReply(std::move(pending), MothershipTopic::retireMachineType, "retirement-mark-recorded");
             break;
           }
           pending.deadlineMs = Time::msSinceBoot() + 30000;

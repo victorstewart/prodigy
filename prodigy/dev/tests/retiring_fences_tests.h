@@ -89,6 +89,29 @@ static void testRetiringWorkerResume(TestSuite& suite, const auto& prepareFresh,
       failure.clear();
       return brain.planMachineTypeRetirement(reply, commit, failure);
     };
+    // What the master answers to the step that removes an emptied worker.
+    const auto remove = [&](uint128_t uuid) {
+      Mothership stream;
+      stream.fslot = 31;
+      stream.isFixedFile = true;
+      stream.inProcess = [](bool) {};
+      brain.activeMotherships.insert(&stream);
+      RetireMachineType step = {};
+      step.clusterUUID = brain.brainConfig.clusterUUID;
+      step.schema = target;
+      step.action = Action::remove;
+      step.machineUUID = uuid;
+      brain.advanceRetiringWorker(&stream, step);
+      AddMachines answer = {};
+      forEachMessageInBuffer(stream.wBuffer, [&](Message *message) {
+        String bytes = {};
+        uint8_t *args = message->args;
+        Message::extractToStringView(args, bytes);
+        (void)BitseryEngine::deserializeSafe(bytes, answer);
+      });
+      brain.activeMotherships.erase(&stream);
+      return answer;
+    };
     const auto depart = [&](Machine& machine) {
       topology.machines.pop_back();
       ++topology.version;
@@ -97,6 +120,10 @@ static void testRetiringWorkerResume(TestSuite& suite, const auto& prepareFresh,
     };
     if (!resume)
     {
+      member.processLost = true;
+      suite.expect(!plan(Action::begin) && !commit && !reply.waiting && textContains(failure, "a member is unhealthy"),
+                   "retiring_begin_refuses_an_unhealthy_member");
+      member.processLost = false;
       suite.expect(plan(Action::begin) && commit && reply.machineUUID == 0x621 &&
                        textContains(reply.plan, "Adopted machine stays at the provider"),
                    "retiring_adopted_workers_begin_in_uuid_order");
@@ -111,12 +138,23 @@ static void testRetiringWorkerResume(TestSuite& suite, const auto& prepareFresh,
       // Process loss can be visible before the deployment count changes.
       member.processLost = true;
       depart(machines[2]);
-      suite.expect(!plan(Action::next) && !commit && !reply.machineUUID && state.machineSchemas.front().retiring &&
-                       textContains(failure, "a member is unhealthy"),
-                   "retiring_member_loss_blocks_second_worker");
+      suite.expect(plan(Action::next) && !commit && reply.waiting && !reply.machineUUID && reply.growth.empty() &&
+                       state.machineSchemas.front().retiring && textContains(reply.plan, "a member is unhealthy"),
+                   "retiring_member_loss_holds_second_worker");
+      auto answer = remove(0x622);
+      suite.expect(!answer.success && answer.isProgress && textContains(answer.failure, "a member is unhealthy"),
+                   "retiring_removal_says_what_it_waits_for");
       member.processLost = false;
-      suite.expect(plan(Action::next) && !commit && reply.machineUUID == 0x622,
+      brain.masterAuthorityRuntimeStateDurable = false;
+      suite.expect(plan(Action::next) && !commit && reply.waiting && !reply.machineUUID, "retiring_waits_for_a_state_write");
+      answer = remove(0x622);
+      suite.expect(!answer.success && answer.isProgress, "retiring_removal_waits_for_a_state_write");
+      brain.masterAuthorityRuntimeStateDurable = true;
+      suite.expect(plan(Action::next) && !commit && !reply.waiting && reply.machineUUID == 0x622,
                    "retiring_recovered_member_releases_second_worker");
+      answer = remove(0x622);
+      suite.expect(!answer.success && !answer.isProgress && textContains(answer.failure, "no longer confirmed empty"),
+                   "retiring_removal_refuses_a_worker_that_is_not_leaving");
       depart(machines[1]);
       const uint32_t needed = brain.requiredMasterAuthorityStateReaderVersion();
       suite.expect(plan(Action::next) && commit && reply.done && !state.machineSchemas.front().retiring &&
@@ -207,6 +245,44 @@ static void testRetiringFences(TestSuite& suite, const auto& prepareFresh, const
                    textContains(failure, "cannot read a retirement mark"),
                "retiring_command_refuses_an_older_connected_brain");
   brain.brains.erase(&old);
+
+  // A Brain that is away may return, so the command waits. It cannot confirm a
+  // cancellation, and the answer that says so needs no receipt of that Brain.
+  auto& away = brain.authoritativeTopology.machines.emplace_back();
+  away.uuid = 0x613;
+  away.isBrain = true;
+  ++brain.nBrains;
+  requestMark.action = RetireMachineTypeAction::cancel;
+  failure.clear();
+  suite.expect(!brain.planMachineTypeRetirement(requestMark, commit, failure) && !commit && !requestMark.waiting &&
+                   textContains(failure, "a Brain is away") && state.machineSchemas.front().retiring,
+               "retiring_cancel_refuses_while_a_brain_is_away");
+  {
+    Mothership stream;
+    stream.fslot = 31;
+    stream.isFixedFile = true;
+    stream.inProcess = [](bool) {};
+    brain.activeMotherships.insert(&stream);
+    RetireMachineType next = {}, answer = {};
+    next.clusterUUID = requestMark.clusterUUID;
+    next.schema = requestMark.schema;
+    next.action = RetireMachineTypeAction::next;
+    String body = {}, frame = {};
+    BitseryEngine::serialize(body, next);
+    brain.mothershipHandler(&stream, buildMothershipMessage(frame, MothershipTopic::retireMachineType, body));
+    forEachMessageInBuffer(stream.wBuffer, [&](Message *message) {
+      String bytes = {};
+      uint8_t *args = message->args;
+      Message::extractToStringView(args, bytes);
+      (void)BitseryEngine::deserializeSafe(bytes, answer);
+    });
+    suite.expect(answer.success && answer.waiting && textContains(answer.plan, "a Brain is away") && brain.pendingMachineTypeReplies.empty(),
+                 "retiring_command_waits_for_a_brain_that_is_away");
+    brain.pendingMachineTypeReplies.clear();
+    brain.activeMotherships.erase(&stream);
+  }
+  brain.authoritativeTopology.machines.pop_back();
+  --brain.nBrains;
   requestMark.action = RetireMachineTypeAction::cancel;
   failure.clear();
   const uint32_t needed = brain.requiredMasterAuthorityStateReaderVersion();
