@@ -3716,9 +3716,8 @@ static void testMetricHistoryNeverRefusesStateSave(TestSuite& suite)
   record(7, 2, 3);
   suite.expect(savedAs("small"_ctv, 6), "metric_budget_saves_a_small_history");
 
-  // The series of 10 million users: 77 application copies and 186 databases.
-  record(8, 77, 189);
-  record(9, 186, 78);
+  // More series than the writer's whole budget can hold.
+  record(8, 100, 300);
   ProdigyPersistentBrainSnapshot whole = {};
   whole.brainConfig = brain.brainConfig;
   whole.metricCapture = brain.metrics.captureSnapshot();
