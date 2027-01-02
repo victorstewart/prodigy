@@ -200,6 +200,40 @@ static void testFrontierElectionVotes(TestSuite& suite)
                  "frontier_vote_restarted_brain_adopts_the_master_once_it_registers");
   }
 
+  // With one of three Brains gone, the other two elect only while they hold the
+  // same content. What a Brain keeps in its record also depends on the peers it
+  // has heard from, and a restarted one has heard from none.
+  for (const bool peerIsMaster : {false, true})
+  {
+    ScopedRing ring = {};
+    ElectionVoteCluster cluster(true);
+    TestBrain& brain = cluster.brain;
+    brain.servedDeploymentHistoryKnown = true;
+    brain.masterAuthorityRuntimeState.servedDeploymentHistoryKnown = true;
+    uint64_t generation = 0, keptGeneration = 0;
+    String saved = {}, kept = {}, frame = {};
+    suite.require(brain.localAuthorityElectionFrontier(generation, saved) && brain.lateLaunchHealthGracePeersCapable() == false,
+                  "frontier_restart_saves_a_revision_before_it_hears_from_a_peer");
+    // As at the end of a start.
+    brain.refreshMasterAuthorityRuntimeStateWithinRevision();
+    suite.require(cluster.connect(cluster.follower, cluster.followerUUID), "frontier_restart_authenticates_survivor");
+    cluster.registers(cluster.follower, peerIsMaster ? cluster.followerUUID : uint128_t(0));
+    cluster.follower.authorityElectionRequestMs = 0;
+    brain.runBrainPeerHeartbeatTick();
+    brain.brainHandler(&cluster.follower, buildBrainMessage(frame, BrainTopic::observeAuthorityElection, uint8_t(1),
+        cluster.follower.authorityElectionRequestNonce, generation, saved));
+    if (peerIsMaster)
+    {
+      suite.expect(cluster.follower.isMasterBrain && brain.localAuthorityElectionFrontier(keptGeneration, kept) &&
+                       keptGeneration == generation && kept.equals(saved),
+                   "frontier_restarted_brain_keeps_the_revision_when_it_follows_a_master");
+    }
+    else
+    {
+      suite.expect(brain.weAreMaster, "frontier_restarted_brain_is_elected_with_the_only_other_survivor");
+    }
+  }
+
   if (hadSocketPath) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocketPath.c_str(), 1);
   else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
   ::unlink(socketPath);

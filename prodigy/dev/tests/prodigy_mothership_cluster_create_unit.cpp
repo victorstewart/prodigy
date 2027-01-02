@@ -376,7 +376,7 @@ public:
   ProdigyPersistentBootState lastLocalBootState = {};
   ProdigyPersistentLocalBrainState lastInitialLocalState = {};
   bool localBootstrapReceivedInitialLocalState = false;
-  ClusterMachine localSeedMachine = {};
+  ClusterMachine localSeedMachine = makeTopologyMachine("local-seed"_ctv, "fd00:60::1"_ctv, true, ClusterMachineSource::adopted);
   CreateMachinesInstruction lastCreateSeedInstruction = {};
   ClusterMachine createdSeedMachine = {};
   ClusterMachine lastDestroyedSeedMachine = {};

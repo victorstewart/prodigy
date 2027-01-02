@@ -187,7 +187,9 @@ container starts with what the master has registered, so do submit it again. Lea
 a generation that a container already holds. Set `pushNow` again when replacing a
 leaked credential, because the withdrawal may be what was lost.
 
-With the `tls` internal transport, the default, the Brain with the lowest UUID
+Every new cluster uses the `aegis` internal transport, where a Brain that lacks a
+confirmed registration is not elected. In a cluster that an older version created
+with the `tls` internal transport, the default then, the Brain with the lowest UUID
 becomes master, and it may lack a confirmed registration. It therefore first takes
 the newest credential sets of a majority of Brains, itself included. Until then it
 refuses registrations and deployments that require credentials, sends none to
@@ -202,8 +204,7 @@ be lost in two cases:
   Its set then has the highest generation and replaces the confirmed one.
 
 After either, compare the registered generation and expiry of each credential with
-what you last registered, and register it again if they differ. With `aegis` a
-Brain that lacks a confirmed registration is not elected.
+what you last registered, and register it again if they differ.
 
 A delivery that a container does not acknowledge is repeated five times, after 5,
 10, 20, 40 and 80 minutes, and then counts as received; the Brain logs the

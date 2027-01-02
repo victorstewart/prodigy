@@ -104,7 +104,7 @@ A lease can end, and a new router can hand every machine another address. The cl
 - The machine's Neuron reports its new addresses. The master records them for the whole cluster and sends every machine the new routes for container traffic. The cluster can only follow an address that it saw on the machine. So if a machine moved to another subnet while an older Prodigy version ran the cluster, remove it from the cluster, wipe it, and add it again at its new address. `confirmMachineGone` settles the removal if Mothership cannot reach the old address.
 - Mothership takes the new addresses from the cluster, also for the machines you declared. It knows a declared machine by its pinned SSH host key. If no Brain answers at its recorded address, Mothership tries the link-local addresses too.
 
-This needs a cluster whose `internalTransportProfile` is `aegis-x25519-v1`. With the default, `tls`, the Brains cannot find each other again if most of them move at once.
+Every cluster created by this version can do this. In a cluster that an older version created with the `tls` internal transport, the default then, the Brains cannot find each other again if most of them move at once.
 
 It also works only between machines on one network, without a router in between. Prodigy refuses a Brain that calls from an unrecorded address on another network. So if you move a machine to another network, remove it from the cluster and add it again there. Machines with a public SSH address, machines behind a forwarded SSH port, and machines of a cloud provider are not looked for at link-local addresses.
 

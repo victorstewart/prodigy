@@ -1036,7 +1036,6 @@ run_machine_addresses_case()
    build_blob_with_binary "${prefix}.container.zst" "${stateless_app_id}" "$(next_version_id)" "${PINGPONG_BIN}"
    run_harness_case "${case_name}" 600 \
       --machines=4 \
-      --internal-transport-profile=aegis-x25519-v1 \
       --fault-mode=renumber \
       --fault-targets="${targets}" \
       --fault-start=2 \

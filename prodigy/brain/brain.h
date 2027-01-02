@@ -5050,7 +5050,7 @@ public:
             return;
           }
 
-          refreshMasterAuthorityRuntimeStateFromLiveFields();
+          refreshMasterAuthorityRuntimeStateWithinRevision();
           if (masterAuthorityRuntimeState != pending->baseRuntimeState)
           {
             Vector<ProdigyMachineFragmentAssignment> merged =
@@ -5115,7 +5115,7 @@ public:
       return MachineFragmentAssignmentPersistence::pending;
     }
 
-    refreshMasterAuthorityRuntimeStateFromLiveFields();
+    refreshMasterAuthorityRuntimeStateWithinRevision();
     if (masterAuthorityRuntimeState.generation == UINT64_MAX ||
         !masterAuthorityMachineFragmentAssignmentsPreserved(assignments))
     {
@@ -5421,7 +5421,16 @@ public:
     return cursor == terminal;
   }
 
-  void refreshMasterAuthorityRuntimeStateFromLiveFields(void)
+  // For a caller that opens no new revision. What the record holds also
+  // depends on which Brains are connected and what they can read, and that
+  // must not change a saved revision: the Brains that hold it refuse other
+  // content under its generation, and count as a split in an election.
+  void refreshMasterAuthorityRuntimeStateWithinRevision(void)
+  {
+    refreshMasterAuthorityRuntimeStateFromLiveFields(false);
+  }
+
+  void refreshMasterAuthorityRuntimeStateFromLiveFields(bool openingRevision = true)
   {
     if (nextMintedClientTlsGeneration == 0)
     {
@@ -5447,28 +5456,31 @@ public:
 
     masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations = statefulWorkerTopologyUpgradeRuntimeState;
     masterAuthorityRuntimeState.deferredStatefulScaleIntents = deferredStatefulScaleIntentRuntimeState;
-    if (shardGrowthRecordWithheld && shardGrowthReadersCurrent()) shardGrowthRecordWithheld = false;
-    masterAuthorityRuntimeState.shardGrowths = shardGrowthRecordWithheld ? Vector<ProdigyShardGrowth>{} : shardGrowthRuntimeState;
-    masterAuthorityRuntimeState.supersededMembers = shardGrowthRecordWithheld ? Vector<ProdigySupersededMember>{} : supersededMembers;
-    if (statefulCopyRecordsWithheld && statefulCopyReadersCurrent()) statefulCopyRecordsWithheld = false;
-    masterAuthorityRuntimeState.statefulCopies = statefulCopyRecordsWithheld ? Vector<ProdigyStatefulCopyRecord>{} : statefulCopyRecords;
     masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
-    // A pre-v38 follower cannot decode the slot and would stop acknowledging
-    // every later generation.  While one is in the topology the holds stay
-    // on this master only; a successor re-awaits those launches itself.
-    if (lateLaunchHealthGracePeersCapable())
+    if (openingRevision)
     {
-      masterAuthorityRuntimeState.lateLaunchHealthGraces = lateLaunchHealthGraces;
-      masterAuthorityRuntimeState.servedDeployments = servedDeploymentRecord();
-      masterAuthorityRuntimeState.servedDeploymentHistoryKnown = servedDeploymentHistoryKnown;
-    }
-    else
-    {
-      // A successor adopts an unknown history and prefers replacing a
-      // member to failing a deployment that may have served.
-      masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
-      masterAuthorityRuntimeState.servedDeployments.clear();
-      masterAuthorityRuntimeState.servedDeploymentHistoryKnown = false;
+      if (shardGrowthRecordWithheld && shardGrowthReadersCurrent()) shardGrowthRecordWithheld = false;
+      masterAuthorityRuntimeState.shardGrowths = shardGrowthRecordWithheld ? Vector<ProdigyShardGrowth>{} : shardGrowthRuntimeState;
+      masterAuthorityRuntimeState.supersededMembers = shardGrowthRecordWithheld ? Vector<ProdigySupersededMember>{} : supersededMembers;
+      if (statefulCopyRecordsWithheld && statefulCopyReadersCurrent()) statefulCopyRecordsWithheld = false;
+      masterAuthorityRuntimeState.statefulCopies = statefulCopyRecordsWithheld ? Vector<ProdigyStatefulCopyRecord>{} : statefulCopyRecords;
+      // A pre-v38 follower cannot decode the slot and would stop acknowledging
+      // every later generation.  While one is in the topology the holds stay
+      // on this master only; a successor re-awaits those launches itself.
+      if (lateLaunchHealthGracePeersCapable())
+      {
+        masterAuthorityRuntimeState.lateLaunchHealthGraces = lateLaunchHealthGraces;
+        masterAuthorityRuntimeState.servedDeployments = servedDeploymentRecord();
+        masterAuthorityRuntimeState.servedDeploymentHistoryKnown = servedDeploymentHistoryKnown;
+      }
+      else
+      {
+        // A successor adopts an unknown history and prefers replacing a
+        // member to failing a deployment that may have served.
+        masterAuthorityRuntimeState.lateLaunchHealthGraces.clear();
+        masterAuthorityRuntimeState.servedDeployments.clear();
+        masterAuthorityRuntimeState.servedDeploymentHistoryKnown = false;
+      }
     }
     masterAuthorityRuntimeState.statelessAutoscaleStates = statelessAutoscaleRuntimeState;
     masterAuthorityRuntimeState.singleHolders = singleHolderRuntimeState;
@@ -12704,7 +12716,7 @@ public:
                                                     bool refreshLiveFields = true)
   {
     if (refreshLiveFields && !onlyUnacknowledged)
-      refreshMasterAuthorityRuntimeStateFromLiveFields();
+      refreshMasterAuthorityRuntimeStateWithinRevision();
     if (!ownsAuthorityReplication() || nBrains <= 1 || !applicationIDFrontierReady())
     {
       return;
@@ -44160,7 +44172,7 @@ public:
     masterUUIDText.snprintf<"{itoa}"_ctv>(brain->uuid);
     basics_log("electBrainToMaster uuid=%s\n", masterUUIDText.c_str());
 
-    refreshMasterAuthorityRuntimeStateFromLiveFields();
+    refreshMasterAuthorityRuntimeStateWithinRevision();
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t incarnation = brain->ioGeneration;
@@ -61340,7 +61352,7 @@ public:
           releaseRoutableResourceLeasesForDeployment(deploymentID);
           if (removeTlsResumptionStateForDeployment(deploymentID, false) > 0)
           {
-            refreshMasterAuthorityRuntimeStateFromLiveFields();
+            refreshMasterAuthorityRuntimeStateWithinRevision();
           }
           ContainerStore::destroy(deploymentID);
           // Rows still waiting for this plan have no owner any more.
@@ -61476,7 +61488,10 @@ public:
             retain.encode(serializedRetain);
             Message::construct(bv->wBuffer, BrainTopic::replicateDeploymentCancellation, serializedRetain);
           }
-          refreshMasterAuthorityRuntimeStateFromLiveFields();
+          // The live fields are not copied into the record here. That would
+          // change a saved revision without a new generation, for example
+          // while this peer has not acknowledged its capabilities yet. Brains
+          // that hold the revision refuse other content under its generation.
           appendApplicationIDs(bv, true);
           if (!authorityCommitTimeoutMs) appendReservedApplicationServices(bv);
           appendTlsVaults(bv, true);

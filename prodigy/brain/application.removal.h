@@ -141,7 +141,7 @@ inline bool Brain::removeApplication(uint16_t applicationID)
   applicationRemovals.erase(applicationID);
   machineCapacityFreed = true;
   basics_log("removed applicationID=%u versions=%u\n", unsigned(applicationID), unsigned(versions.size()));
-  refreshMasterAuthorityRuntimeStateFromLiveFields();
+  refreshMasterAuthorityRuntimeStateWithinRevision();
   persistLocalRuntimeStateAsync();
   return true;
 }
