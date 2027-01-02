@@ -46855,9 +46855,11 @@ public:
             : other->inPlaceUpdateReceiptPending || other->statefulInPlaceUpdateOpen ? "is being updated"
             : !other->runtimeReady ? "is not runtime-ready"
             : !copies && (other->machine == nullptr || other->machine->state != MachineState::healthy ||
-                          other->machine->hardwareFailureReport.size() > 0) ? "is on a machine that may be lost too"
+                          other->machine->hardwareFailureReport.size() > 0 || !machineContainersReported(other->machine)) ? "is on a machine that may be lost too"
             : starting && (other->machine == nullptr || other->machine->state != MachineState::healthy ||
                            other->machine->hardwareFailureReport.size() > 0) ? "is on a machine that is not in service"
+            : !owner->second->plan.moveConstructively && other->machine != nullptr &&
+                  prodigyStorageFailed(other->machine->hardwareFailureReport) ? "is on a machine whose storage failed"
             : nullptr;
         if (weak == nullptr) ++whole;
         else if (blocker == nullptr) { blocker = other; why = weak; }

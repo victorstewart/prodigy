@@ -2817,6 +2817,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_bare_metal_disk_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
    add_test(
+      NAME prodigy_bare_metal_disk_kvm
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_disk_kvm.sh "$ENV{PRODIGY_UBUNTU_CLOUD_IMAGE}"
+   )
+   set_tests_properties(prodigy_bare_metal_disk_kvm PROPERTIES TIMEOUT 2700 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+   add_test(
       NAME prodigy_bare_metal_first_boot_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bare_metal_first_boot_fixture.sh
               "$ENV{PRODIGY_UBUNTU_CLOUD_IMAGE}" $<TARGET_FILE:prodigy_remote_bootstrap_unit>

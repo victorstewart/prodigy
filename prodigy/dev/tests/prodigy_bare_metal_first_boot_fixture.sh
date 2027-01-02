@@ -16,10 +16,9 @@ for tool in ip unshare qemu-img qemu-system-x86_64 cloud-localds python3 falloca
 done
 # No fixture key is reachable from another host or even the host's loopback.
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-parent=$(readlink /proc/self/ns/net)
-parent_mount=$(readlink /proc/self/ns/mnt)
+parent="$(readlink /proc/self/ns/net) $(readlink /proc/self/ns/mnt)"
 exec unshare --user --map-root-user --mount --net --pid --fork --kill-child --mount-proc -- \
-   python3 - "$here" "$image" "$unit" "$parent" "$parent_mount" <<'PY'
+   python3 - "$here" "$image" "$unit" "$parent" <<'PY'
 import errno, json, os, select, shutil, signal, socket, subprocess as sp, sys, tempfile, time, uuid
 from pathlib import Path
 
@@ -28,8 +27,9 @@ def require(ok, reason):
     if not ok:
         raise RuntimeError(reason)
 
-require(os.readlink('/proc/self/ns/net') != sys.argv[4], 'network boundary')
-require(os.readlink('/proc/self/ns/mnt') != sys.argv[5], 'mount boundary')
+parent_net, parent_mnt = sys.argv[4].split()
+require(os.readlink('/proc/self/ns/net') != parent_net, 'network boundary')
+require(os.readlink('/proc/self/ns/mnt') != parent_mnt, 'mount boundary')
 require({name for _, name in socket.if_nameindex()} == {'lo'}, 'unexpected network device')
 os.umask(0o077)
 os.environ['LC_ALL'] = 'C'
@@ -159,8 +159,10 @@ def guest(case, phase, resets):
                     pass
             require(time.monotonic() < deadline, 'boot or SSH timed out')
             time.sleep(2)
-        remote(b'cloud-init status --wait\n. /etc/os-release\ntest "$VERSION_ID" = 26.04\n')
-        state = remote(b'head -n1 /var/lib/prodigy-system-disk\n', stdout=sp.PIPE).stdout
+        # 2 is done, with recoverable errors.
+        remote(b'cloud-init status --wait --long || [ "$?" = 2 ]\n. /etc/os-release\ntest "$VERSION_ID" = 26.04\n')
+        state = remote(b'cat /var/lib/prodigy-system-disk\n', stdout=sp.PIPE).stdout
+        print(f'{case} {phase}:', state.decode(errors='replace'), flush=True)
         if case == 'small':
             require(state.startswith(b'The system keeps its whole disk: its partition is smaller'), 'small disk changed')
         else:
@@ -178,6 +180,20 @@ def guest(case, phase, resets):
             remote(b'touch /containers/first-boot-test /mnt/prodigy-data/first-boot-test\n'
                    b'findmnt -nro UUID -M /containers >/var/tmp/first-boot-ids\n'
                    b'findmnt -nro UUID -M /mnt/prodigy-data >>/var/tmp/first-boot-ids\n')
+            # Starting Prodigy is what mounts both volumes after a restart.
+            remote(b'''cat >/etc/systemd/system/prodigy.service <<'UNIT'
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=mountpoint /containers
+ExecStart=mountpoint /mnt/prodigy-data
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl enable prodigy.service
+''')
+        if phase == 'remount':
+            remote(b'systemctl is-active prodigy.service\n')
         if phase in ('install', 'remount'):
             remote(b'''test "$(findmnt -nro FSTYPE -M /containers)" = btrfs
 test "$(findmnt -nro FSTYPE -M /mnt/prodigy-data)" = xfs
@@ -232,7 +248,14 @@ with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         identities = [uuid.uuid4().hex[:16] for _ in range(2)]
         start, full = prepare(100 if case == 'small' else 240)
         Path('meta').write_text(json.dumps({'instance-id': str(uuid.uuid4()), 'public-keys': [Path('client.pub').read_text().strip()]}))
-        run('cloud-localds', 'seed.iso', 'user-data', 'meta')
+        # The guest's network has no way out, so nothing may wait for it.
+        Path('network').write_text('{"version": 2, "ethernets": {"net": {"match": {"driver": "virtio_net"}, "dhcp4": true, "optional": true}}}')
+        if case == 'watchdog':
+            # Ubuntu blacklists watchdog drivers, so load this one by its name first.
+            part = b'--=prodigy=\nContent-Type: text/cloud-boothook\n'
+            before, after = Path('user-data').read_bytes().split(part)
+            Path('user-data').write_bytes(before + part + b'\n#!/bin/sh\nmodprobe i6300esb\n' + part + after)
+        run('cloud-localds', '--network-config=network', 'seed.iso', 'user-data', 'meta')
         if case == 'occupied':
             run('mkfs.ext4', '-q', '-F', 'other.raw')
             run('cp', '--reflink=auto', '--sparse=always', 'other.raw', 'saved.raw')

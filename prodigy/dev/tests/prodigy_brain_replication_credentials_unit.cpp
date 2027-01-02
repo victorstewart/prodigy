@@ -14220,6 +14220,10 @@ static void testFailedStorageRetiresOneSpareMachineAtATime(TestSuite& suite)
     suite.expect(fx.machines[0].state == MachineState::healthy && fx.says(fx.machines[0].hardwareFailureReport, "containers are not known yet"),
                  "failed_storage_waits_for_the_machines_container_list");
     noteContainersReported(fx);
+    fx.machines[0].runtimeReady = fx.machines[1].runtimeReady = true;
+    suite.expect(prodigyMachineServes(&fx.machines[0]) && !prodigyMachineReadyForScheduling(&fx.machines[0]) &&
+                     prodigyMachineReadyForScheduling(&fx.machines[1]),
+                 "a_machine_with_failed_storage_takes_no_new_containers");
     reportStorageFailure(fx.brain, fx.machines[1]);
     suite.expect(fx.machines[1].state == MachineState::healthy && iaas.reportHardwareFailureCalls == 0 &&
                      fx.says(fx.machines[1].hardwareFailureReport, "may be lost too"),
@@ -14227,6 +14231,15 @@ static void testFailedStorageRetiresOneSpareMachineAtATime(TestSuite& suite)
     suite.expect(fx.says(fx.brain.statefulDrainRefusal(&fx.machines[2], true), "not in service") &&
                      fx.brain.statefulDrainRefusal(&fx.machines[2], false).empty(),
                  "no_move_starts_beside_a_copy_on_a_failed_machine");
+    fx.deployment->plan.moveConstructively = false;
+    suite.expect(fx.says(fx.brain.statefulDrainRefusal(&fx.machines[2], false), "whose storage failed"),
+                 "a_member_that_leaves_first_needs_copies_on_working_storage");
+    fx.deployment->plan.moveConstructively = true;
+    fx.machines[0].hardwareFailureReport.clear();
+    fx.brain.containerRetirementInventoryByMachine.erase(fx.machines[0].uuid);
+    reportStorageFailure(fx.brain, fx.machines[1]);
+    suite.expect(fx.machines[1].state == MachineState::healthy && fx.says(fx.machines[1].hardwareFailureReport, "may be lost too"),
+                 "failed_storage_does_not_count_a_copy_on_a_machine_that_has_not_reported");
     fx.brain.iaas = nullptr;
   }
   {

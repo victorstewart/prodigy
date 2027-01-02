@@ -52,8 +52,9 @@ partition() { local path="${work}/sys/devices/vdt/$1"; mkdir -p "${path}"; echo 
 # Another case: a 447 GiB disk with the system on its last partition.
 begin()
 {
-   rm -rf "${work}"/{sys,run,state,restart,refusal,stays,out,dev/vdt}
-   mkdir -p "${work}/sys/block" "${work}/sys/class/block" "${work}/run"
+   rm -rf "${work:?}"/{sys,run,state,restart,refusal,stays,out,dev/vdt}
+   # The real one has a directory /log.
+   mkdir -p "${work}/sys/block" "${work}/sys/class/block" "${work}/run" "${pivot}/log"
    echo ext4 >"${work}/type"; echo '100000000 99000000 4096' >"${work}/usage"
    block vdt 0; block vdu 0
    truncate -s 447G "${work}/dev/vdt"
@@ -97,7 +98,7 @@ check leaves_a_busy_system_alone 'unchanged && grep -q "did not finish" "${work}
 for tool in e2fsck resize2fs
 do
    begin; first_start
-   printf '#!/bin/sh\nexit 8\n' >"${pivot}$(command -v "${tool}")"
+   printf '#!/bin/sh\nexit 8\n' >"${pivot}$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v "${tool}")"
    shutdown
    check "keeps_the_partition_when_${tool}_fails" 'unchanged && grep -q "could not shrink" "${work}/state" && grep -q "^ends with reboot" "${work}/out"'
 done
@@ -119,6 +120,12 @@ check starts_normally_when_a_restart_is_refused 'kept "cannot restart"'
 begin; : >"${work}/stays"; first_start; rm -f "${work}/restart"
 check starts_normally_when_the_restart_does_not_come 'kept "did not restart"'
 
+# The first free sector, aligned to 1 MiB, and the GiB behind the system.
+{ sed -n '/^  prodigy_free_space() {/,/^  }/p' "${here}/../../remote.bootstrap.h"; echo 'blockdev() { echo 512; }; prodigy_system_disk=$1; prodigy_free_space'; } >"${work}/free"
+free() { rm -f "${work}/disk"; truncate -s "$2" "${work}/disk"; printf "$3" | sfdisk --quiet "${work}/disk"; if [[ "$(sh "${work}/free" "${work}/disk" 2>&1 | tee "${work}/out")" == "$4" ]]; then echo "PASS bare_metal_free_$1"; else echo "FAIL bare_metal_free_$1"; cat "${work}/out"; failed=1; fi; }
+free finds_the_space_behind_the_system 447G 'label: gpt\nsize=513MiB\nsize=48GiB\n' '101715968 398'
+free finds_no_space_on_a_full_disk 100G 'label: gpt\nsize=513MiB\nsize=+\n' '0 0'
+free works_on_an_mbr_disk 100G 'label: dos\nsize=48GiB\n' '100665344 51'
 # "disk speed extents" in, "volume stripes extents disks" out; 32 MiB each.
 { sed -n '/^  prodigy_layout() {/,/^  }/p' "${here}/../../remote.bootstrap.h"; echo prodigy_layout; } >"${work}/layout"
 layout() { : >"${work}/state"; if [[ "$(printf '%b' "$2" | sh "${work}/layout" 2>&1 | tee "${work}/out")" == "$3" ]]; then echo "PASS bare_metal_layout_$1"; else echo "FAIL bare_metal_layout_$1"; cat "${work}/out"; failed=1; fi; }

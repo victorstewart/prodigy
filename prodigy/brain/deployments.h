@@ -247,7 +247,7 @@ static inline bool prodigyMachineServes(const Machine *machine)
 
 static inline bool prodigyMachineReadyForScheduling(const Machine *machine)
 {
-  return prodigyMachineServes(machine) && machine->leavingUntilMs == 0 &&
+  return prodigyMachineServes(machine) && machine->leavingUntilMs == 0 && !prodigyStorageFailed(machine->hardwareFailureReport) &&
       (!thisBrain || !thisBrain->machineSchemaRetiring(machine->slug));
 }
 
