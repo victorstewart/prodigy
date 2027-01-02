@@ -15452,6 +15452,9 @@ public:
 
   // An unprojected fit need not construct four empty vectors per machine.
   static inline const MachineResourcesDelta noResourceDelta = {};
+  // For default arguments: where a constant object is the default of a
+  // reference, clang 20 reads that object even if the caller passed another.
+  static const MachineResourcesDelta& unprojected(void) { return noResourceDelta; }
 
   // Placements off `machine`, which the machine that takes over from it does
   // not hold back, for as long as this lives.
@@ -15543,7 +15546,7 @@ public:
     return nullptr;
   }
 
-  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = noResourceDelta, const ApplicationConfig *configOverride = nullptr, bool providerClaim = false, bool reportExclusion = true)
+  static uint32_t nFitOnMachine(ApplicationDeployment *deployment, Machine *machine, uint32_t budget, const MachineResourcesDelta& deltas = unprojected(), const ApplicationConfig *configOverride = nullptr, bool providerClaim = false, bool reportExclusion = true)
   {
     if (deployment == nullptr || machine == nullptr || (thisBrain && thisBrain->machineSchemaRetiring(machine->slug)))
     {

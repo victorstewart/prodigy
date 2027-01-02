@@ -563,7 +563,7 @@ static inline bool prodigyMachineIdentityComesBefore(const Machine& lhs, const M
                                       rhs.type.data(), rhs.type.data() + rhs.type.size());
 }
 
-static inline void prodigyPopulateCreatedClusterMachineFromSnapshot(ClusterMachine& clusterMachine, Machine *snapshot, const CreateMachinesInstruction& instruction, const MachineConfig& machineConfig, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, const String& defaultSSHHostPublicKeyOpenSSH, const ProdigyMachineReservedResources& reservedResources = prodigyMachineReservedResources)
+static inline void prodigyPopulateCreatedClusterMachineFromSnapshot(ClusterMachine& clusterMachine, Machine *snapshot, const CreateMachinesInstruction& instruction, const MachineConfig& machineConfig, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, const String& defaultSSHHostPublicKeyOpenSSH, const ProdigyMachineReservedResources& reservedResources = {})
 {
   clusterMachine = {};
   clusterMachine.source = ClusterMachineSource::created;
@@ -641,7 +641,7 @@ static inline void prodigyPopulateCreatedClusterMachineFromSnapshot(ClusterMachi
   }
 }
 
-static inline void prodigyPopulateCreatedClusterMachineFromAcceptance(ClusterMachine& clusterMachine, const String& cloudID, const CreateMachinesInstruction& instruction, const MachineConfig& machineConfig, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, const String& defaultSSHHostPublicKeyOpenSSH, const ProdigyMachineReservedResources& reservedResources = prodigyMachineReservedResources)
+static inline void prodigyPopulateCreatedClusterMachineFromAcceptance(ClusterMachine& clusterMachine, const String& cloudID, const CreateMachinesInstruction& instruction, const MachineConfig& machineConfig, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, const String& defaultSSHHostPublicKeyOpenSSH, const ProdigyMachineReservedResources& reservedResources = {})
 {
   clusterMachine = {};
   clusterMachine.source = ClusterMachineSource::created;
@@ -670,7 +670,7 @@ static inline void prodigyPopulateCreatedClusterMachineFromAcceptance(ClusterMac
       reservedResources);
 }
 
-static inline void prodigyRefreshCreatedClusterMachineFromSnapshot(ClusterMachine& clusterMachine, Machine *snapshot, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, const String& defaultSSHHostPublicKeyOpenSSH, const ProdigyMachineReservedResources& reservedResources = prodigyMachineReservedResources)
+static inline void prodigyRefreshCreatedClusterMachineFromSnapshot(ClusterMachine& clusterMachine, Machine *snapshot, const String& defaultSSHUser, const String& defaultSSHPrivateKeyPath, const String& defaultSSHHostPublicKeyOpenSSH, const ProdigyMachineReservedResources& reservedResources = {})
 {
   ClusterMachine refreshed = clusterMachine;
   refreshed.ssh.address = snapshot->sshAddress;
@@ -1278,7 +1278,7 @@ static inline bool prodigyResolveMachineInternetSourceAddress(const Machine& mac
   return false;
 }
 
-static inline void prodigyApplyHardwareProfileToClusterMachine(ClusterMachine& machine, const MachineHardwareProfile& hardware, const ProdigyMachineReservedResources& reservedResources = prodigyMachineReservedResources)
+static inline void prodigyApplyHardwareProfileToClusterMachine(ClusterMachine& machine, const MachineHardwareProfile& hardware, const ProdigyMachineReservedResources& reservedResources = {})
 {
   machine.hardware = hardware;
   machine.hasInternetAccess = prodigyMachineHardwareHasInternetAccess(hardware);
@@ -1396,7 +1396,7 @@ static inline bool prodigyClusterTopologyDiffersAtMostInObservations(const Clust
 static inline void prodigyApplyHardwareProfileToMachine(
     Machine& machine,
     const MachineHardwareProfile& hardware,
-    const ProdigyMachineReservedResources& reservedResources = prodigyMachineReservedResources)
+    const ProdigyMachineReservedResources& reservedResources = {})
 {
   // A restarted Neuron reports its inventory before it re-measures the
   // Internet link. Keep the durable last result until a new attempt replaces

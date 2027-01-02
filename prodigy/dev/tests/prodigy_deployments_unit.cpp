@@ -8223,7 +8223,7 @@ static void testDedicatedPlacementNeverOvercommitsSharedPool(TestSuite& suite)
     config.sharedCPUMillis = n;
     return config;
   };
-  auto fit = [&](ApplicationDeployment& deployment, uint32_t nCores, const MachineResourcesDelta& deltas = ApplicationDeployment::noResourceDelta) {
+  auto fit = [&](ApplicationDeployment& deployment, uint32_t nCores, const MachineResourcesDelta& deltas = ApplicationDeployment::unprojected()) {
     if (applicationUsesSharedCPUs(deployment.plan.config) == false) deployment.plan.config.nLogicalCores = nCores;
     return ApplicationDeployment::nFitOnMachine(&deployment, &machine, 1, deltas, nullptr, false, false);
   };

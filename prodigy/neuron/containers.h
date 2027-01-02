@@ -20314,7 +20314,7 @@ public:
   }
 
   static uint32_t signalContainerCgroupTreeProcesses(int directoryFD, int signal,
-                                                     const ContainerCgroupSignalOps& ops = containerCgroupSignalOps,
+                                                     const ContainerCgroupSignalOps& ops = ContainerCgroupSignalOps(containerCgroupSignalOps),
                                                      uint32_t depth = 0)
   {
     uint32_t signalled = 0;
