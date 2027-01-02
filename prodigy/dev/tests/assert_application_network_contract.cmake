@@ -31,14 +31,10 @@ if(_harness MATCHES "addresses\\+=\\(\"10\\.0\\.0\\.")
    string(APPEND _violations "\n  prodigy_dev_netns_harness.sh probes machine addresses")
 endif()
 
-# Known stale, reported rather than fixed here: the manual ordinary
-# qualification drives Mothership directly with a host-network plan and probes
-# machine addresses. Remove it from this list when it moves to a wormhole.
-set(_known_stale prodigy_dev_ordinary_qualification.sh)
 file(GLOB _scripts "${_tests}/prodigy_dev_*.sh")
 foreach(_script IN LISTS _scripts)
    get_filename_component(_name "${_script}" NAME)
-   if(_name IN_LIST _known_stale OR _name STREQUAL "prodigy_dev_public_endpoint_unit.sh")
+   if(_name STREQUAL "prodigy_dev_public_endpoint_unit.sh")
       continue()
    endif()
    file(READ "${_script}" _body)
