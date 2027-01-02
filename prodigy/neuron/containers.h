@@ -12361,14 +12361,11 @@ public:
       if (!recorded && !unreadable && teardown) continue; // The storage of a member that ended with it.
 
       prodigyContainerStorageRootPathForName(name, root);
-      if (!statefulImagesIncluded(scan, name, storage.images))
-      {
-        if (scan.omitted.empty()) scan.unlisted = "storage image outside the configured mounts for " + std::string(name.c_str());
-        continue;
-      }
+      // With every disk answering, a copy that names an image of a disk which
+      // left this machine is listed like any other.
       if (!scan.omitted.empty())
       {
-        if (!recorded || storage.images.empty()) continue;
+        if (!recorded || storage.images.empty() || !statefulImagesIncluded(scan, name, storage.images)) continue;
         const int mounted = storageRootMounts(root);
         std::vector<std::string> attached;
         if (mounted < 0 || (mounted && (!mountedStorageImages("/sys/block", name, attached) ||

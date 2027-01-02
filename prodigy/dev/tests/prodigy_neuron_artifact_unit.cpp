@@ -1947,6 +1947,31 @@ static void testStatefulCopies(TestSuite& suite)
                    !std::filesystem::exists(teardownOf(committed)) && list().copies.empty(),
                "committed_teardown_resumes_once_its_disk_is_back");
 
+  // A disk left the inventory while a copy still names its image there. Only
+  // that copy can't be deleted any more.
+  Container astray = {}, beside = {};
+  launch(astray, 0xc011a2f0, 3);
+  launch(beside, 0xc011a2f1, 3);
+  const std::string lost = imageOf(base / "disk3", astray).string();
+  std::filesystem::remove(imageOf(second, astray));
+  suite.expect(ContainerManager::writeStatefulStorage({astray.plan.uuid, deploymentID, 3, 512, 1, {imageOf(first, astray).string(), lost}}),
+               "stateful_copies_test_records_a_lost_image");
+  copies = list();
+  suite.expect(copies.complete && copies.copies.size() == 2 && std::any_of(copies.copies.begin(), copies.copies.end(), [&](const auto& copy) {
+                 return copy.containerUUID == astray.plan.uuid && copy.paths.size() == 2 && copy.paths[1].equals(String(lost.c_str()));
+               }),
+               "copy_on_a_disk_that_left_is_listed_in_a_complete_list");
+  suite.expect(remove(beside, deploymentID, 3) && settle() && !std::filesystem::exists(imageOf(first, beside)) &&
+                   !std::filesystem::exists(imageOf(second, beside)),
+               "copy_beside_one_on_a_disk_that_left_is_deleted");
+  (void)remove(astray, deploymentID, 3);
+  suite.expect(settle() && std::filesystem::exists(imageOf(first, astray)) && !std::filesystem::exists(teardownOf(astray)),
+               "copy_on_a_disk_that_left_is_not_deleted");
+  std::filesystem::remove(imageOf(first, astray));
+  std::filesystem::remove(recordOf(astray));
+  std::filesystem::remove_all(rootOf(astray));
+  suite.expect(list().copies.empty(), "stateful_copies_test_clears_the_lost_copy");
+
   // A stop that keeps the storage, and one that does not.
   for (const bool keep : {true, false})
   {
