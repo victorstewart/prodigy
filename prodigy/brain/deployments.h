@@ -3704,7 +3704,13 @@ private:
               // Each lifetime's shortfall saturates at zero: a lifetime with
               // more deployed than targeted (downscale, demotion) must not
               // wrap into a huge budget for the others.
-              budget = lifetimeShortfall(nWantedBase(), nDeployedBase) + lifetimeShortfall(nTargetCanary, nDeployedCanary);
+              budget = lifetimeShortfall(nWantedBase(), nDeployedBase);
+              // A live instance that a drain moves takes its slot along, also above the target.
+              if (containersAreDead == false)
+                budget = std::max(budget, uint32_t(std::count_if(containersToRedeploy.begin(), containersToRedeploy.end(), [](const ContainerView *container) {
+                  return container->lifetime == ApplicationLifetime::base;
+                })));
+              budget += lifetimeShortfall(nTargetCanary, nDeployedCanary);
               if (scheduleSurgeOnReserved)
               {
                 budget += lifetimeShortfall(nWantedSurge(), nDeployedSurge); // schedule base, canary or surge
@@ -13702,64 +13708,78 @@ public:
   }
 
   // The old master's queued stop was transient. Reconstruct one only when
-  // the entire target serves elsewhere and the source is still leaving.
-  void retireRecoveredDrainSurplus(void)
+  // the entire target serves elsewhere, of a store that of its shard group,
+  // and the source is still leaving. False when the drain has to go on by
+  // itself: no work is open, and no leaving member has its place filled.
+  bool retireRecoveredDrainSurplus(void)
   {
-    if (state != DeploymentState::running || !nTargetBase || nDeployedBase <= nTargetBase ||
-        previous || next || failedRemnant || !toSchedule.empty() || !waitingOnContainers.empty() ||
-        schedulingStack.execution || waitingOnCompactions || machineWaits || holdForCredentials()) return;
-    if (plan.isStateful && (statefulWorkerTopologyUpgradePending || deployingNewShardGroup ||
-        thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) ||
-        thisBrain->memberRelocation(plan.config.deploymentID()))) return;
+    if (state != DeploymentState::running || !nTargetBase || nDeployedBase <= nTargetBase) return false;
+    // A recorded store moves its members one by one, and its drain says what that waits for.
+    if (plan.isStateful && (thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) ||
+        thisBrain->memberRelocation(plan.config.deploymentID()))) return false;
+    if (!toSchedule.empty() || !waitingOnContainers.empty() || schedulingStack.execution || waitingOnCompactions ||
+        machineWaits || statefulWorkerTopologyUpgradePending || deployingNewShardGroup || holdForCredentials()) return true;
+    if (previous || next || failedRemnant) return false;
 
     uint32_t serving = 0;
-    Vector<uint32_t> byGroup(plan.isStateful ? nShardGroups : 0, 0);
+    Vector<uint32_t> byGroup(plan.isStateful ? nShardGroups : 1, 0);
+    Vector<uint32_t> staying = byGroup;
     Vector<ContainerView *> leaving;
     for (ContainerView *member : containers)
     {
-      if (!member || member->lifetime != ApplicationLifetime::base || member->state != ContainerState::healthy ||
-          member->processLost || member->recoveryHeld || member->plannedWork || !member->machine ||
-          !member->runtimeReady || !containerWormholeRoutesApplied(member) ||
-          (plan.isStateful && member->shardGroup >= nShardGroups)) continue;
+      if (!member || member->lifetime != ApplicationLifetime::base || member->processLost || member->recoveryHeld ||
+          !member->machine || (plan.isStateful && member->shardGroup >= nShardGroups)) continue;
+      const bool serves = member->state == ContainerState::healthy && !member->plannedWork && member->runtimeReady &&
+          containerWormholeRoutesApplied(member);
+      // A leaving member holds its place until it stops, also while it does not serve.
+      const bool holds = !member->plannedWork && (member->state == ContainerState::scheduled ||
+          member->state == ContainerState::healthy || member->state == ContainerState::crashedRestarting);
+      const uint32_t group = plan.isStateful ? member->shardGroup : 0;
       Machine *machine = member->machine;
       if ((machine->leavingUntilMs != 0 && prodigyMachineServes(machine)) ||
           (machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued &&
            machine->runtimeReady && BrainBase::neuronControlStreamActive(machine)))
-        leaving.push_back(member);
+      {
+        if (holds) leaving.push_back(member);
+      }
       else if (prodigyMachineReadyForScheduling(machine))
       {
-        if (machine->compactionDonorRetiring) leaving.push_back(member);
-        else
+        if (machine->compactionDonorRetiring)
         {
-          ++serving;
-          if (plan.isStateful) ++byGroup[member->shardGroup];
+          if (holds) leaving.push_back(member);
+          continue;
         }
+        // One that restarts after a crash may never serve, and fills no place.
+        staying[group] += member->state == ContainerState::planned || member->state == ContainerState::scheduled ||
+            member->state == ContainerState::healthy;
+        byGroup[group] += serves;
+        serving += serves;
       }
     }
-    if (serving < nTargetBase)
-    {
-      if (!leaving.empty()) thisBrain->armDeploymentRecoveryRecheck();
-      return;
-    }
+    bool filled = false;
     for (ContainerView *source : leaving)
     {
-      if (plan.isStateful && byGroup[source->shardGroup] < desiredReplicaCountForShardGroup(source->shardGroup)) continue;
+      const uint32_t group = plan.isStateful ? source->shardGroup : 0;
+      const uint32_t target = plan.isStateful ? desiredReplicaCountForShardGroup(group) : nTargetBase;
+      filled |= staying[group] >= target;
+      if (byGroup[group] < target) continue;
       releaseContainerPlacementCounts(source);
       if (plan.isStateful) scheduleStatefulDestruction(source);
       else
       {
         // Rebuilding excluded a host updating its OS. Destruction subtracts
         // every healthy retiring member, so account for this one until then.
-        if (!recoveredStatelessContainerHostIsLive(source)) ++nHealthyBase;
+        if (source->state == ContainerState::healthy && !recoveredStatelessContainerHostIsLive(source)) ++nHealthyBase;
         scheduleStatelessDestruction(source);
       }
       if (leaving.size() > 1) thisBrain->armDeploymentRecoveryRecheck();
       schedule(nullptr);
-      return;
+      return true;
     }
     if (!leaving.empty()) thisBrain->armDeploymentRecoveryRecheck();
     else if (serving > nTargetBase)
       thisBrain->pushSpinApplicationProgressToMothership(this, "surplus healthy members retained: no machine is leaving"_ctv);
+    return filled;
   }
 
   // Reconcile pending work and close target deficits after master/brain recovery.
@@ -16927,14 +16947,11 @@ public:
       thisBrain->armDeploymentRecoveryRecheck();
       return;
     }
+    // A reasserted drain identifies the source even after a cold restart.
+    // Reconcile the surplus before requesting another replacement.
     if (recoveredCountersRebuilt && state == DeploymentState::running && nTargetBase &&
-        nDeployedBase > nTargetBase && (machine->state == MachineState::updatingOS || machine->leavingUntilMs != 0))
-    {
-      // A reasserted drain identifies the source even after a cold restart.
-      // Reconcile the surplus before requesting another replacement.
-      retireRecoveredDrainSurplus();
-      return;
-    }
+        nDeployedBase > nTargetBase && (machine->state == MachineState::updatingOS || machine->leavingUntilMs != 0) &&
+        retireRecoveredDrainSurplus()) return;
     drainMachine(machine, false);
   }
 

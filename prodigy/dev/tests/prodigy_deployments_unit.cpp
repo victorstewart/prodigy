@@ -20582,6 +20582,171 @@ static void testRecoveredStatelessDrainSurplus(TestSuite& suite, bool leased)
                "recovered_stateless_drain_keeps_the_target_serving");
 }
 
+// Another copy restarts again and again, so the surplus is no whole target.
+// The drain places a replacement instead of waiting for it.
+static void testRecoveredDrainBesideACrashLoop(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'292);
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.moveConstructively = true;
+  deployment.plan.stateless.nBase = deployment.nTargetBase = 2;
+  Machine *leaving = h.addMachine(MachineLifetime::owned, 1);
+  ContainerView *source = h.seedHealthy(leaving, ApplicationLifetime::base);
+  h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  ContainerView *crashing = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  deployment.containerFailed(crashing, 1, SIGSEGV, "crashed"_ctv, true);
+  leaving->state = MachineState::updatingOS;
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.ready && crashing->state == ContainerState::crashedRestarting && h.liveOn(spare, ApplicationLifetime::base) == 1 &&
+                   h.queuedTopic(NeuronTopic::spinContainer) == 1 && h.queuedTopic(NeuronTopic::killContainer) == 0 &&
+                   deployment.containers.contains(source),
+               "resumed_drain_places_a_replacement_beside_a_crash_loop");
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == 1 && h.live(ApplicationLifetime::base) == 4,
+               "resumed_drain_waits_for_the_replacement_that_it_placed");
+  suite.expect(h.markScheduledHealthy() == 1 && countQueuedNeuronTopic(*leaving, NeuronTopic::killContainer) == 1 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 1,
+               "resumed_drain_stops_the_source_behind_its_replacement");
+}
+
+// The place of the leaving copy is filled, and no other replacement starts,
+// also when the copy itself does not serve: its routes wait for a router, or it
+// restarts after a crash.
+static void testRecoveredDrainOfACopyThatDoesNotServe(TestSuite& suite, bool crashes)
+{
+  StatelessAutoscaleHarness h(suite, 31'293);
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.moveConstructively = true;
+  deployment.plan.stateless.nBase = deployment.nTargetBase = 2;
+  Machine *leaving = h.addMachine(MachineLifetime::owned, 1);
+  ContainerView *source = h.seedHealthy(leaving, ApplicationLifetime::base);
+  ContainerView *staying[2] = {};
+  for (ContainerView *& copy : staying) copy = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  if (crashes)
+  {
+    deployment.containerFailed(source, 1, SIGSEGV, "crashed"_ctv, true);
+    leaving->state = MachineState::updatingOS;
+  }
+  else
+  {
+    leaving->leavingUntilMs = Time::msSinceBoot() + 60'000;
+    source->runtimeReady = staying[0]->runtimeReady = staying[1]->runtimeReady = false;
+    const uint32_t rechecks = h.brain.recoveryRechecks;
+    deployment.drainResumedDeployment(leaving);
+    suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == 0 && h.queuedTopic(NeuronTopic::killContainer) == 0 &&
+                     h.brain.recoveryRechecks > rechecks,
+                 "resumed_drain_waits_while_no_copy_has_its_routes");
+    staying[0]->runtimeReady = staying[1]->runtimeReady = true;
+  }
+  deployment.drainResumedDeployment(leaving);
+  suite.expect(h.ready && h.queuedTopic(NeuronTopic::spinContainer) == 0 && h.liveOn(spare, ApplicationLifetime::base) == 0 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 1 && countQueuedNeuronTopic(*leaving, NeuronTopic::killContainer) == 1,
+               crashes ? "resumed_drain_stops_a_crashed_copy_whose_place_is_filled" : "resumed_drain_stops_a_copy_without_routes_whose_place_is_filled");
+  h.acknowledgeKills();
+  suite.expect(deployment.nHealthyBase == 2 && deployment.nDeployedBase == 2 && deployment.containers.size() == 2,
+               "resumed_drain_of_an_idle_copy_leaves_exactly_the_target");
+}
+
+// Each shard group is judged by itself: the surplus of one fills no place in
+// another, and a member that is missing in one keeps no surplus in another.
+enum class LeavingPlace { open, starting, crashLoop, surplus, crashed };
+static void testRecoveredDrainOfOneShardGroup(TestSuite& suite, LeavingPlace place)
+{
+  GrowthFixture f(suite, StatefulWriterMode::allMasters);
+  ApplicationDeployment& deployment = *f.deployment;
+  f.moreMachines();
+  deployment.plan.moveConstructively = true;
+  deployment.nShardGroups = 2;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  auto add = [&](uint32_t group, Machine& machine) {
+    auto *member = new ContainerView();
+    member->uuid = 0x19701300 + deployment.containers.size();
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = deployment.plan.config.applicationID;
+    member->machine = &machine;
+    member->isStateful = true;
+    member->shardGroup = group;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    member->fragment = uint8_t(40 + deployment.containers.size());
+    member->explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, member->applicationID, group);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(group, member);
+    deployment.racksByShardGroup[group].insert(machine.rack);
+    f.brain.containers.insert_or_assign(member->uuid, member);
+    machine.upsertContainerIndexEntry(member->deploymentID, member);
+    return member;
+  };
+  ContainerView *surplus = add(0, f.machines[6]);
+  ContainerView *second[3] = {};
+  for (uint32_t index = 0; index < 3; ++index) second[index] = add(1, f.machines[3 + index]);
+  ContainerView *successor = place == LeavingPlace::open || place == LeavingPlace::surplus ? nullptr : add(1, f.machines[7]);
+  deployment.state = DeploymentState::none;
+  deployment.recoverAfterReboot();
+  suite.expect(f.ready && deployment.state == DeploymentState::running && deployment.nDeployedBase > deployment.nTargetBase &&
+                   f.killsQueued() == 0, "recovered_shard_group_fixture_has_a_surplus");
+  const auto members = [&] { return deployment.containers.size(); };
+  const auto before = members();
+
+  if (place == LeavingPlace::surplus)
+  {
+    // The leaving member is of the group with the surplus. One of the other group does not serve.
+    second[0]->state = ContainerState::crashedRestarting;
+    second[0]->runtimeReady = false;
+    Machine *leaving = f.earlier[1]->machine;
+    leaving->state = MachineState::updatingOS;
+    deployment.drainResumedDeployment(leaving);
+    suite.expect(f.killsQueued() == 1 && countQueuedNeuronTopic(*leaving, NeuronTopic::killContainer) == 1 && members() == before - 1 &&
+                     surplus->state == ContainerState::healthy,
+                 "resumed_drain_stops_a_surplus_member_beside_another_group_that_is_not_whole");
+    return;
+  }
+  Machine& leaving = f.machines[4];
+  leaving.state = MachineState::updatingOS;
+  if (place == LeavingPlace::starting) successor->runtimeReady = false;
+  if (place == LeavingPlace::crashLoop)
+  {
+    successor->state = ContainerState::crashedRestarting;
+    successor->runtimeReady = false;
+  }
+  if (place == LeavingPlace::crashed)
+  {
+    // The leaving member itself restarts after a crash, and its replacement serves.
+    second[1]->state = ContainerState::crashedRestarting;
+    second[1]->runtimeReady = false;
+  }
+  const uint32_t rechecks = f.brain.recoveryRechecks;
+  deployment.drainResumedDeployment(&leaving);
+  if (place == LeavingPlace::crashed)
+  {
+    suite.expect(members() == before - 1 && f.killsQueued() == 1 && countQueuedNeuronTopic(leaving, NeuronTopic::killContainer) == 1,
+                 "resumed_drain_stops_a_crashed_member_whose_place_is_filled");
+    return;
+  }
+  if (place == LeavingPlace::starting)
+  {
+    suite.expect(members() == before && f.killsQueued() == 0 && f.brain.recoveryRechecks > rechecks,
+                 "resumed_drain_waits_for_a_replacement_that_starts");
+    successor->runtimeReady = true;
+    deployment.drainResumedDeployment(&leaving);
+    suite.expect(members() == before - 1 && f.killsQueued() == 1 && countQueuedNeuronTopic(leaving, NeuronTopic::killContainer) == 1,
+                 "resumed_drain_stops_the_member_once_its_replacement_serves");
+    return;
+  }
+  const bool placed = members() == before + 1 && f.newest().size() == (successor ? 5 : 4) && f.killsQueued() == 0 &&
+      second[1]->machine == &leaving;
+  deployment.drainResumedDeployment(&leaving);
+  suite.expect(placed && members() == before + 1 && f.killsQueued() == 0,
+               successor ? "resumed_drain_replaces_a_replacement_that_crashes_again_and_again" : "surplus_of_one_group_fills_no_place_in_another");
+}
+
 static void testRecoveredStatefulDrainSurplus(TestSuite& suite)
 {
   GrowthFixture f(suite, StatefulWriterMode::allMasters);
@@ -24727,6 +24892,12 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "recovered_stateless_drain_surplus", [](TestSuite& child) { testRecoveredStatelessDrainSurplus(child, false); });
   expectChildScenario(suite, "recovered_leased_drain_surplus", [](TestSuite& child) { testRecoveredStatelessDrainSurplus(child, true); });
   expectChildScenario(suite, "recovered_stateful_drain_surplus", testRecoveredStatefulDrainSurplus);
+  expectChildScenario(suite, "recovered_drain_beside_a_crash_loop", testRecoveredDrainBesideACrashLoop);
+  for (bool crashes : {false, true})
+    expectChildScenario(suite, "recovered_drain_of_a_copy_that_does_not_serve",
+                        [&](TestSuite& child) { testRecoveredDrainOfACopyThatDoesNotServe(child, crashes); });
+  for (LeavingPlace place : {LeavingPlace::open, LeavingPlace::starting, LeavingPlace::crashLoop, LeavingPlace::surplus, LeavingPlace::crashed})
+    expectChildScenario(suite, "recovered_drain_of_one_shard_group", [&](TestSuite& child) { testRecoveredDrainOfOneShardGroup(child, place); });
   for (LostReplacement loss : {LostReplacement::cannotStart, LostReplacement::machineLost, LostReplacement::cannotStartOneOfTwo,
                                LostReplacement::machineOfTwoLost, LostReplacement::machineLostNewerVersion, LostReplacement::machineOfTwoLostNewerVersion})
     expectChildScenario(suite, "move_without_a_replacement_keeps_the_member",
