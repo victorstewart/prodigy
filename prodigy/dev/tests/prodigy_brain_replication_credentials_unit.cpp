@@ -74186,6 +74186,7 @@ int main(void)
   testFailedStatefulMemberKeepsItsStorage(suite);
   testStatefulCopiesTakeStorage(suite);
   testStatefulCopyCommands(suite);
+  testFailedStorageWaitsForTheLastCopy(suite);
     testLostStatefulMemberIsProvenGone(suite);
     testRestartedShardGrowthIsAdmitted(suite);
     testMembersWithoutAClientListenerAreReplaced(suite);
@@ -74613,6 +74614,7 @@ int main(void)
   testFailedStatefulMemberKeepsItsStorage(suite);
   testStatefulCopiesTakeStorage(suite);
   testStatefulCopyCommands(suite);
+  testFailedStorageWaitsForTheLastCopy(suite);
   testLostStatefulMemberIsProvenGone(suite);
   testRestartedShardGrowthIsAdmitted(suite);
   testMembersWithoutAClientListenerAreReplaced(suite);

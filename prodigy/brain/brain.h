@@ -21016,6 +21016,8 @@ public:
     uint64_t authorityEpoch = 0;
     uint64_t ioGeneration = 0;
     int64_t askedAtMs = 0;
+    // Since when its list is not full.
+    int64_t partialSinceMs = 0;
     // Something changed there, so ask again soon.
     bool stale = false;
     // It answered on this connection, and knew each of its containers.
@@ -21027,7 +21029,12 @@ public:
   bytell_hash_map<uint128_t, StatefulCopyListing> statefulCopiesByMachine;
   // When this master last asked for the deletion of a copy.
   bytell_hash_map<uint128_t, int64_t> statefulCopyRemovalsAskedMs;
+  // Copies that nobody needs on a machine whose storage failed, because an
+  // operator gave them up or Prodigy had them deleted. It may not be able to
+  // delete them any more. The next master asks again.
+  bytell_hash_map<uint128_t, uint128_t> statefulCopiesGivenUp;
   static constexpr int64_t statefulCopyPollMs = 60'000;
+  static constexpr int64_t statefulCopyListingPatienceMs = 10 * 60'000;
   static constexpr int64_t statefulCopyStalePollMs = 2'000;
 
   bool statefulCopyReaderCurrent(const BrainView *peer) const
@@ -21125,6 +21132,8 @@ public:
     const bool served = container->reportedHealthy.value_or(true);
     bool changed = container->storageDeleted &&
         std::erase_if(statefulCopyRecords, [&](const auto& record) { return record.containerUUID == container->uuid; }) > 0;
+    if (container->storageDeleted && container->machine != nullptr && prodigyStorageFailed(container->machine->hardwareFailureReport))
+      statefulCopiesGivenUp.insert_or_assign(container->uuid, container->machine->uuid);
     const auto owner = deployments.find(container->deploymentID);
     uint32_t storageMB = 0;
     if (owner != deployments.end() && owner->second && container->shardGroup < owner->second->nShardGroups)
@@ -21237,6 +21246,26 @@ public:
     machineCapacityFreed = true;
   }
 
+  // Why this may be the last copy of its data, and only the operator can
+  // decide about it. Empty if that is not so.
+  String statefulCopyAwaitsOperator(uint128_t machineUUID, const ProdigyStatefulCopyName& copy) const
+  {
+    const ProdigyStatefulCopyRecord *record = statefulCopyRecord(copy.containerUUID);
+    if (record == nullptr) return "no Brain has a record of how its container ended"_ctv;
+    if (record->machineUUID != machineUUID || record->deploymentID != copy.deploymentID || record->shardGroup != copy.shardGroup)
+      return "the machine and the Brains describe it differently"_ctv;
+    if (record->doubt == ProdigyStatefulCopyDoubt::startedEmpty)
+      return "its shard group started again with an empty store, so this may be the only copy"_ctv;
+    if (record->doubt == ProdigyStatefulCopyDoubt::majorityLost)
+      return "its shard group lost a majority of its members, so this may be the only copy of the last writes"_ctv;
+    const auto head = deploymentsByApp.find(uint16_t(record->deploymentID >> 48));
+    if (head == deploymentsByApp.end() || head->second == nullptr) return "its application was removed"_ctv;
+    const auto serving = deployments.find(record->servingDeploymentID);
+    if (serving == deployments.end() || serving->second == nullptr || !serving->second->plan.isStateful)
+      return "no rollout to the version that runs now took its data over"_ctv;
+    return {};
+  }
+
   // Why the master does not delete this copy by itself. Empty if it may.
   // `lasts`: nothing but the operator ends that.
   String statefulCopyHold(uint128_t machineUUID, const ProdigyStatefulCopyName& copy, bool *lasts = nullptr) const
@@ -21252,34 +21281,123 @@ public:
         return "its container may still run: the stop waits until Prodigy is updated on that machine, because the older version would delete the data"_ctv;
       return "its machine has not confirmed that its container stopped"_ctv;
     }
-    *lasts = true;
+    if (const String why = statefulCopyAwaitsOperator(machineUUID, copy); !why.empty())
+    {
+      *lasts = true;
+      return why;
+    }
     const ProdigyStatefulCopyRecord *record = statefulCopyRecord(copy.containerUUID);
-    if (record == nullptr) return "no Brain has a record of how its container ended"_ctv;
-    if (record->machineUUID != machineUUID || record->deploymentID != copy.deploymentID || record->shardGroup != copy.shardGroup)
-      return "the machine and the Brains describe it differently"_ctv;
-    if (record->doubt == ProdigyStatefulCopyDoubt::startedEmpty)
-      return "its shard group started again with an empty store, so this may be the only copy"_ctv;
-    if (record->doubt == ProdigyStatefulCopyDoubt::majorityLost)
-      return "its shard group lost a majority of its members, so this may be the only copy of the last writes"_ctv;
-    const auto head = deploymentsByApp.find(uint16_t(record->deploymentID >> 48));
-    if (head == deploymentsByApp.end() || head->second == nullptr) return "its application was removed"_ctv;
     const auto serving = deployments.find(record->servingDeploymentID);
-    if (serving == deployments.end() || serving->second == nullptr || !serving->second->plan.isStateful)
-      return "no rollout to the version that runs now took its data over"_ctv;
-    *lasts = false;
     if (!isActiveMaster() || recoveringPersistedNeuronInventory || deploymentLifecycleRecoveryPending())
       return "the master is still recovering"_ctv;
-    if (head->second != serving->second) return "a version change of the application is open"_ctv;
+    if (deploymentsByApp.find(uint16_t(record->deploymentID >> 48))->second != serving->second) return "a version change of the application is open"_ctv;
     if (String open = serving->second->statefulCopyHold(record->shardGroup, record->nShardGroups); !open.empty()) return open;
     if (statefulCopyRecordsWithheld || !authorityRevisionHeld(statefulCopyRevision))
       return "a majority of the Brains does not have its record yet"_ctv;
     return {};
   }
 
+  // Empty once other machines have a healthy majority of this shard group, and
+  // so each write that it acknowledged. With another number of groups, the
+  // data can be in any of them.
+  String statefulGroupShortWithout(const Machine *machine, uint16_t applicationID, uint32_t shardGroup, uint32_t recordedShardGroups) const
+  {
+    if (recoveringPersistedNeuronInventory || deploymentLifecycleRecoveryPending()) return "the master is still recovering"_ctv;
+    const auto head = deploymentsByApp.find(applicationID);
+    uint32_t nGroups = 0;
+    for (const ApplicationDeployment *version = head == deploymentsByApp.end() ? nullptr : head->second; version != nullptr; version = version->previous)
+      if (version->plan.isStateful) nGroups = std::max(nGroups, uint32_t(version->nShardGroups));
+    if (nGroups == 0) return "the shard groups of its application are not known yet"_ctv;
+    String why = {};
+    for (uint32_t group = 0; group < nGroups; ++group)
+    {
+      if (group != shardGroup && nGroups == recordedShardGroups) continue;
+      const auto holding = std::count_if(containers.begin(), containers.end(), [&](const auto& entry) {
+        const ContainerView *member = entry.second;
+        return statefulMemberHoldsData(member) && member->applicationID == applicationID && member->shardGroup == group && member->machine != machine &&
+            member->machine->state == MachineState::healthy && member->machine->hardwareFailureReport.empty();
+      });
+      if (uint64_t(holding) * 2 > statefulShardGroupReplicaCount) continue;
+      why.snprintf<"only {itoa} healthy members of shard group {itoa} on other machines have its data, no majority"_ctv>(uint64_t(holding), uint64_t(group));
+      return why;
+    }
+    return why;
+  }
+
+  // A member that served on this machine, and that is lost or being stopped.
+  // No record names its data yet.
+  const ContainerView *endingStatefulMember(const Machine *machine, uint128_t containerUUID) const
+  {
+    const auto found = containers.find(containerUUID);
+    const ContainerView *member = found == containers.end() ? nullptr : found->second;
+    if (member == nullptr || !member->isStateful || member->machine != machine || !member->reportedHealthy.value_or(true)) return nullptr;
+    const bool stopping = member->state == ContainerState::aboutToDestroy || member->state == ContainerState::destroying;
+    return stopping || (member->processLost && ApplicationDeployment::statefulMemberLive(member)) ? member : nullptr;
+  }
+
+  // Why a machine whose storage failed may not leave yet, or empty. Its drives
+  // go with it, and they may have the last copy of what a former member wrote.
+  // A whole group is not needed: it may wait for the machine that replaces this one.
+  String statefulCopyOnFailedStorage(const Machine *machine)
+  {
+    String why = {};
+    const auto keep = [&](const ProdigyStatefulCopyName& copy, const String& hold) {
+      if (hold.empty()) return false;
+      String uuid = {};
+      uuid.assignItoh(copy.containerUUID);
+      why.snprintf<"it still has data of {} shard group {itoa}: {}. extractStatefulCopy saves it if it can still be read, and deleteStatefulCopy for container {} gives it up"_ctv>(
+          operatorApplicationName(uint16_t(copy.deploymentID >> 48)), uint64_t(copy.shardGroup), hold, uuid);
+      return true;
+    };
+    for (const auto& [uuid, view] : containers)
+    {
+      const ContainerView *member = statefulCopiesGivenUp.contains(uuid) ? nullptr : endingStatefulMember(machine, uuid);
+      if (member == nullptr) continue;
+      const auto owner = deployments.find(member->deploymentID);
+      const uint32_t nShardGroups = owner != deployments.end() && owner->second ? owner->second->nShardGroups : 0;
+      if (keep({uuid, member->deploymentID, member->shardGroup}, statefulGroupShortWithout(machine, member->applicationID, member->shardGroup, nShardGroups))) return why;
+    }
+    const StatefulCopyListing *listing = knownStatefulCopyListing(machine);
+    // Such storage may never be listed in full. After a while the records decide.
+    if (acceptsStatefulCopies(machine) && currentStatefulCopyListing(machine) == nullptr &&
+        (listing == nullptr || listing->ioGeneration != machine->neuron.ioGeneration ||
+         Time::now<TimeResolution::ms>() - listing->partialSinceMs < statefulCopyListingPatienceMs))
+    {
+      why.assign("it has not told yet what data former containers left there"_ctv);
+      return why;
+    }
+    const auto kept = [&](ProdigyStatefulCopyName copy) {
+      if (containers.contains(copy.containerUUID) || statefulCopiesGivenUp.contains(copy.containerUUID)) return false;
+      const ProdigyStatefulCopyRecord *record = statefulCopyRecord(copy.containerUUID);
+      // One that was never healthy has nothing that its group acknowledged.
+      if (record != nullptr && !record->served) return false;
+      // The storage no longer tells whose it is.
+      if (record != nullptr && copy.deploymentID == 0) copy = {record->containerUUID, record->deploymentID, record->shardGroup};
+      String hold = statefulCopyAwaitsOperator(machine->uuid, copy);
+      if (hold.empty()) hold = statefulGroupShortWithout(machine, uint16_t(copy.deploymentID >> 48), copy.shardGroup, record->nShardGroups);
+      return keep(copy, hold);
+    };
+    if (listing != nullptr)
+      for (const ProdigyStatefulCopy& copy : listing->list.copies)
+        if (!copy.deleting && kept({copy.containerUUID, copy.deploymentID, copy.shardGroup})) return why;
+    for (const ProdigyStatefulCopyRecord& record : statefulCopyRecords)
+      if (record.machineUUID == machine->uuid && kept({record.containerUUID, record.deploymentID, record.shardGroup})) return why;
+    return why;
+  }
+
+  bool statefulCopyGivenUp(const Machine *machine, uint128_t containerUUID) const
+  {
+    return machine != nullptr && prodigyStorageFailed(machine->hardwareFailureReport) && statefulCopiesGivenUp.contains(containerUUID);
+  }
+
   void askStatefulCopies(Machine *machine, Vector<ProdigyStatefulCopyName>&& remove, int64_t nowMs)
   {
     StatefulCopyListing& listing = statefulCopiesByMachine[machine->uuid];
-    if (listing.ioGeneration != machine->neuron.ioGeneration || listing.authorityEpoch != masterAuthorityEpoch) listing.complete = false;
+    if (listing.ioGeneration != machine->neuron.ioGeneration || listing.authorityEpoch != masterAuthorityEpoch)
+    {
+      if (listing.complete || listing.authorityEpoch != masterAuthorityEpoch) listing.partialSinceMs = nowMs;
+      listing.complete = false;
+    }
     if (listing.authorityEpoch != masterAuthorityEpoch) listing.list = {};
     listing.authorityEpoch = masterAuthorityEpoch;
     listing.ioGeneration = machine->neuron.ioGeneration;
@@ -21306,6 +21424,8 @@ public:
       commitStatefulCopyRecords(masterAuthorityRuntimeState.generation);
     for (auto it = statefulCopiesByMachine.begin(); it != statefulCopiesByMachine.end();)
       it = findMachineByUUID(it->first) == nullptr ? statefulCopiesByMachine.erase(it) : std::next(it);
+    for (auto it = statefulCopiesGivenUp.begin(); it != statefulCopiesGivenUp.end();)
+      it = findMachineByUUID(it->second) == nullptr ? statefulCopiesGivenUp.erase(it) : std::next(it);
     for (auto it = statefulCopyRemovalsAskedMs.begin(); it != statefulCopyRemovalsAskedMs.end();)
       it = nowMs - it->second >= statefulCopyPollMs || nowMs < it->second ? statefulCopyRemovalsAskedMs.erase(it) : std::next(it);
     for (Machine *machine : machines)
@@ -21345,6 +21465,19 @@ public:
                ? &listing->second : nullptr;
   }
 
+  // All that it told this master, also in part or on an earlier connection.
+  const StatefulCopyListing *knownStatefulCopyListing(const Machine *machine) const
+  {
+    const auto listing = machine ? statefulCopiesByMachine.find(machine->uuid) : statefulCopiesByMachine.end();
+    return listing != statefulCopiesByMachine.end() && listing->second.authorityEpoch == masterAuthorityEpoch ? &listing->second : nullptr;
+  }
+
+  // What an operator can name. Storage that failed may never be listed in full.
+  const StatefulCopyListing *operatorStatefulCopyListing(const Machine *machine) const
+  {
+    return machine != nullptr && prodigyStorageFailed(machine->hardwareFailureReport) ? knownStatefulCopyListing(machine) : currentStatefulCopyListing(machine);
+  }
+
   void listStatefulCopiesTo(StatefulCopies& response) const
   {
     Vector<StatefulCopyReport> copies;
@@ -21365,29 +21498,41 @@ public:
       copy.sinceMs = sinceMs;
       if (const auto application = reservedApplicationNamesByID.find(uint16_t(name.deploymentID >> 48)); application != reservedApplicationNamesByID.end())
         copy.applicationName.assign(application->second.substr(0, std::min<uint64_t>(application->second.size(), StatefulCopyReport::textLimit), Copy::yes));
-      copy.reason = statefulCopyHold(machineUUID, name);
+      copy.deleting = statefulCopyGivenUp(findMachineByUUID(machineUUID), name.containerUUID);
+      if (copy.deleting) copy.reason = "it was given up, and goes with its machine"_ctv;
+      else copy.reason = statefulCopyHold(machineUUID, name);
       return &copy;
     };
     for (const auto& [machineUUID, listing] : statefulCopiesByMachine)
     {
       const Machine *machine = findMachineByUUID(machineUUID);
-      if (currentStatefulCopyListing(machine) == nullptr) continue;
+      if (operatorStatefulCopyListing(machine) == nullptr) continue;
       for (const ProdigyStatefulCopy& copy : listing.list.copies)
         if (StatefulCopyReport *added = add(machineUUID, {copy.containerUUID, copy.deploymentID, copy.shardGroup}, copy.storageMB, copy.sinceMs))
         {
           added->onMachine = true;
-          added->deleting = copy.deleting;
+          added->deleting = added->deleting || copy.deleting;
         }
+    }
+    for (const auto& [uuid, machineUUID] : statefulCopiesGivenUp)
+    {
+      const Machine *machine = findMachineByUUID(machineUUID);
+      const ContainerView *member = statefulCopyGivenUp(machine, uuid) ? endingStatefulMember(machine, uuid) : nullptr;
+      const StatefulCopyListing *listing = operatorStatefulCopyListing(machine);
+      if (member == nullptr ||
+          (listing && std::any_of(listing->list.copies.begin(), listing->list.copies.end(), [&](const auto& copy) { return copy.containerUUID == uuid; }))) continue;
+      if (StatefulCopyReport *added = add(machineUUID, {uuid, member->deploymentID, member->shardGroup}, 0, 0)) added->onMachine = true;
     }
     for (const ProdigyStatefulCopyRecord& record : statefulCopyRecords)
     {
       const Machine *machine = findMachineByUUID(record.machineUUID);
       if (containers.contains(record.containerUUID)) continue;
-      if (const StatefulCopyListing *listing = currentStatefulCopyListing(machine);
+      if (const StatefulCopyListing *listing = operatorStatefulCopyListing(machine);
           listing && std::any_of(listing->list.copies.begin(), listing->list.copies.end(), [&](const auto& copy) { return copy.containerUUID == record.containerUUID; }))
         continue;
       StatefulCopyReport *added = add(record.machineUUID, {record.containerUUID, record.deploymentID, record.shardGroup}, record.storageMB, record.endedAtMs);
-      if (added == nullptr || memberSuperseded(record.containerUUID)) continue;
+      if (added != nullptr && added->deleting) added->onMachine = true;
+      if (added == nullptr || added->deleting || memberSuperseded(record.containerUUID)) continue;
       if (machine == nullptr || !neuronControlStreamActive(machine)) added->reason = "its machine is away"_ctv;
       else if (!acceptsStatefulCopies(machine)) added->reason = "Prodigy on its machine is too old to list or delete it"_ctv;
       else if (const StatefulCopyListing *listing = currentStatefulCopyListing(machine);
@@ -21408,18 +21553,31 @@ public:
     const Machine *machine = findMachineByUUID(request.machineUUID);
     if (machine == nullptr) return "no machine of this cluster has that UUID"_ctv;
     if (!neuronControlStreamActive(machine)) return "the machine is away; repeat the command when it is back"_ctv;
-    if (!acceptsStatefulCopies(machine)) return "Prodigy on that machine is too old to delete one copy; update it first"_ctv;
-    if (recoveringPersistedNeuronInventory || currentMachineInventory(machine) == nullptr || currentStatefulCopyListing(machine) == nullptr)
+    // Failed storage may never list it, and nothing needs to be deleted there.
+    // The record names it too, or the member that is lost or being stopped.
+    const bool failed = prodigyStorageFailed(machine->hardwareFailureReport);
+    const ProdigyStatefulCopyRecord *record = failed ? statefulCopyRecord(request.containerUUID) : nullptr;
+    if (record != nullptr && record->machineUUID != machine->uuid) record = nullptr;
+    const ContainerView *ending = failed ? endingStatefulMember(machine, request.containerUUID) : nullptr;
+    const bool named = record != nullptr || ending != nullptr;
+    if (!acceptsStatefulCopies(machine) && !named) return "Prodigy on that machine is too old to delete one copy; update it first"_ctv;
+    const StatefulCopyListing *listing = operatorStatefulCopyListing(machine);
+    if (recoveringPersistedNeuronInventory || currentMachineInventory(machine) == nullptr || (listing == nullptr && !named))
       return "the machine has not reported all of its containers yet; repeat the command in a minute"_ctv;
-    if (containers.contains(request.containerUUID)) return "a container uses this data"_ctv;
-    const auto& copies = currentStatefulCopyListing(machine)->list.copies;
-    const auto copy = std::find_if(copies.begin(), copies.end(), [&](const auto& held) { return held.containerUUID == request.containerUUID; });
-    if (copy == copies.end()) return "the machine lists no copy of that container that is free to delete"_ctv;
-    name = {copy->containerUUID, copy->deploymentID, copy->shardGroup};
-    deleting = copy->deleting;
-    if (deleting) return {};
-    if (memberSuperseded(request.containerUUID)) return statefulCopyHold(request.machineUUID, name);
-    const String hold = statefulCopyHold(request.machineUUID, name);
+    if (containers.contains(request.containerUUID) && ending == nullptr) return "a container uses this data"_ctv;
+    const ProdigyStatefulCopy *listed = nullptr;
+    if (listing != nullptr)
+      for (const ProdigyStatefulCopy& copy : listing->list.copies)
+        if (copy.containerUUID == request.containerUUID) listed = &copy;
+    if (listed == nullptr && !named) return "the machine lists no copy of that container that is free to delete"_ctv;
+    if (listed != nullptr) name = {listed->containerUUID, listed->deploymentID, listed->shardGroup};
+    else if (ending != nullptr) name = {ending->uuid, ending->deploymentID, ending->shardGroup};
+    else name = {record->containerUUID, record->deploymentID, record->shardGroup};
+    deleting = listed != nullptr && listed->deleting;
+    if (deleting && !failed) return {};
+    String hold = statefulCopyHold(request.machineUUID, name);
+    if (ending != nullptr) hold = "its machine has not confirmed that its container stopped"_ctv;
+    if (memberSuperseded(request.containerUUID) && !failed) return hold;
     if (hold.empty() || request.acceptLastCopy) return {};
     String refusal;
     refusal.snprintf<"this may be the last copy of its data: {}. Extract it first with extractStatefulCopy, or repeat the command with acceptLastCopy to delete it"_ctv>(hold);
@@ -21437,14 +21595,18 @@ public:
       ProdigyStatefulCopyName name = {};
       bool deleting = false;
       failure = refuseStatefulCopyRemoval(response, name, deleting);
-      if (failure.empty() && !deleting)
+      Machine *machine = findMachineByUUID(response.machineUUID);
+      if (failure.empty() && prodigyStorageFailed(machine->hardwareFailureReport))
+        statefulCopiesGivenUp.insert_or_assign(name.containerUUID, machine->uuid);
+      if (failure.empty() && !deleting && acceptsStatefulCopies(machine) && !memberSuperseded(name.containerUUID) &&
+          !containers.contains(name.containerUUID))
       {
         basics_log("brain deletes the stateful copy uuid=%llu deploymentID=%llu shardGroup=%u for an operator\n",
                    (unsigned long long)name.containerUUID, (unsigned long long)name.deploymentID, unsigned(name.shardGroup));
         statefulCopyRemovalsAskedMs.insert_or_assign(name.containerUUID, nowMs);
         Vector<ProdigyStatefulCopyName> remove;
         remove.push_back(name);
-        askStatefulCopies(findMachineByUUID(response.machineUUID), std::move(remove), nowMs);
+        askStatefulCopies(machine, std::move(remove), nowMs);
       }
     }
     else
@@ -21452,7 +21614,7 @@ public:
       listStatefulCopiesTo(response);
       Machine *machine = findMachineByUUID(response.machineUUID);
       const StatefulCopyListing *listing = currentStatefulCopyListing(machine);
-      response.current = listing != nullptr && listing->answered;
+      response.current = (listing != nullptr && listing->answered) || statefulCopyGivenUp(machine, response.containerUUID);
       if (acceptsStatefulCopies(machine) && currentMachineInventory(machine) != nullptr && (listing == nullptr || nowMs - listing->askedAtMs >= 1'000 || nowMs < listing->askedAtMs))
         askStatefulCopies(machine, {}, nowMs);
     }
@@ -21468,6 +21630,20 @@ public:
         asked->second.authorityEpoch != masterAuthorityEpoch) return;
     // It does not know its containers yet. What it said before still counts.
     const bool complete = list.complete, answered = complete || !list.copies.empty();
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    if (answered && !complete)
+    {
+      if (asked->second.complete) asked->second.partialSinceMs = nowMs;
+      // Storage that fails can hide what it listed before, or whose it is.
+      for (ProdigyStatefulCopy& copy : asked->second.list.copies)
+      {
+        if (copy.deleting || statefulCopyRemovalsAskedMs.contains(copy.containerUUID) ||
+            std::find(list.inUse.begin(), list.inUse.end(), copy.containerUUID) != list.inUse.end()) continue;
+        const auto listed = std::find_if(list.copies.begin(), list.copies.end(), [&](const auto& other) { return other.containerUUID == copy.containerUUID; });
+        if (listed == list.copies.end()) list.copies.push_back(std::move(copy));
+        else if (listed->deploymentID == 0) *listed = std::move(copy);
+      }
+    }
     if (answered)
     {
       asked->second.complete = asked->second.answered = complete;
@@ -21475,7 +21651,6 @@ public:
     }
     const ProdigyStatefulCopyList& held = asked->second.list;
     // A member that just ended can take a few seconds to let go of its data.
-    const int64_t nowMs = Time::now<TimeResolution::ms>();
     asked->second.stale = asked->second.stale || std::any_of(held.copies.begin(), held.copies.end(), [](const auto& copy) { return copy.deleting; }) ||
         std::any_of(statefulCopyRecords.begin(), statefulCopyRecords.end(), [&](const ProdigyStatefulCopyRecord& record) {
           return record.machineUUID == machine->uuid && !containers.contains(record.containerUUID) &&
@@ -46288,7 +46463,8 @@ public:
   // healthy majority without it, and so do the Brains: several machines that
   // report this at once retire one after another. A master hands its role
   // over first, and its successor hears the report again. The only Brain of a
-  // cluster never retires its own machine.
+  // cluster never retires its own machine. What may be the last copy of a
+  // former member's data holds the machine, until the operator gives it up.
   void retireMachineWithFailedStorage(Machine *machine, const String& report)
   {
     if (!isActiveMaster() || machineIdentityIsRetiring(*machine) || machine->state == MachineState::hardwareFailure ||
@@ -46308,7 +46484,7 @@ public:
                       (other->state == MachineState::hardwareFailure || other->state == MachineState::decommissioning || machineIdentityIsRetiring(*other));
              })) wait.assign("another machine is being retired"_ctv);
     else if (osUpdateAwaitsBrains(machine, false)) wait.assign("the other Brains are not a majority yet"_ctv);
-    else wait = statefulDrainRefusal(machine, false, false);
+    else if (wait = statefulDrainRefusal(machine, false, false); wait.empty()) wait = statefulCopyOnFailedStorage(machine);
 
     machine->hardwareFailureReport.assign(report);
     if (wait.size() == 0)
