@@ -396,6 +396,19 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
                deployment.containers.size() == 6 && charged(0), "sequential_move_steady_only_after_both_receipts");
 }
 
+static VerticalScaler memoryGrowthRule()
+{
+  VerticalScaler memory = {};
+  memory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
+  memory.percentile = 90.;
+  memory.lookbackSeconds = 60;
+  memory.threshold = 80.;
+  memory.direction = Scaler::Direction::upscale;
+  memory.resource = ScalingDimension::memory;
+  memory.increment = 256;
+  return memory;
+}
+
 static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& previous, ApplicationDeployment& deployment,
                                         Machine *machines, ContainerView *source)
 {
@@ -417,15 +430,7 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   deployment.state = DeploymentState::running;
   deployment.recomputeStatefulBaseTargetFromShardGroups();
   deployment.nDeployedBase = deployment.nHealthyBase = 3;
-  VerticalScaler memory = {};
-  memory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
-  memory.percentile = 90.;
-  memory.lookbackSeconds = 60;
-  memory.threshold = 80.;
-  memory.direction = Scaler::Direction::upscale;
-  memory.resource = ScalingDimension::memory;
-  memory.increment = 256;
-  deployment.plan.verticalScalers.push_back(memory);
+  deployment.plan.verticalScalers.push_back(memoryGrowthRule());
   previous.deploymentPlans.insert_or_assign(id, deployment.plan);
   previous.finishRuntimePersistence(true);
 
@@ -767,6 +772,132 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
                "relocation_retirement_opens_the_rack_of_the_predecessor");
 }
 
+static void seatServingMember(TestBrain& brain, ApplicationDeployment& deployment, Machine& machine, ContainerView& container,
+                              uint32_t index, uint32_t shard, bool relocate)
+{
+  const ApplicationConfig& base = deployment.plan.config;
+  container.uuid = 0x7a512000 + index;
+  container.deploymentID = deployment.plan.config.deploymentID();
+  container.applicationID = deployment.plan.config.applicationID;
+  container.machine = &machine;
+  container.isStateful = true;
+  container.shardGroup = shard;
+  container.fragment = index + 1;
+  container.state = ContainerState::healthy;
+  container.runtimeReady = true;
+  container.lifetime = ApplicationLifetime::base;
+  container.runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(base));
+  container.runtime_memoryMB = base.totalMemoryMB();
+  container.runtime_storageMB = base.totalStorageMB();
+  container.setMeshAddress(
+      container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, container.fragment);
+  container.addresses.emplace_back(container.meshAddress, uint8_t(128));
+  container.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful,
+                                                                           deployment.plan.config.applicationID, shard);
+  container.explicitStatefulTopology.shardGroup = shard;
+  container.explicitStatefulTopology.topologyEpoch = 7;
+  container.explicitStatefulTopology.sourceEpoch = 7;
+  container.explicitStatefulTopology.targetEpoch = 7;
+  container.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::serve;
+  if (relocate)
+  {
+    deployment.countPerMachine[&machine]++;
+    deployment.countPerRack[machine.rack]++;
+    deployment.racksByShardGroup[shard].insert(machine.rack);
+    container.advertisements.emplace(container.explicitStatefulMeshRoles.seeding,
+        Advertisement(container.explicitStatefulMeshRoles.seeding, ContainerState::healthy,
+                      ContainerState::destroying, uint16_t(32000 + index)));
+  }
+  if (relocate || index % 3 == 0) container.advertisements.emplace(container.explicitStatefulMeshRoles.client,
+      Advertisement(container.explicitStatefulMeshRoles.client, ContainerState::healthy,
+                    ContainerState::destroying, uint16_t(31000 + index)));
+  brain.containers.insert_or_assign(container.uuid, &container);
+  machine.upsertContainerIndexEntry(container.deploymentID, &container);
+  deployment.containers.insert(&container);
+  deployment.containersByShardGroup.insert(shard, &container);
+}
+
+// What relocations and price checks ask of the Neuron of a machine.
+static void connectServingNeuron(TestBrain& brain, Machine& machine, uint32_t index)
+{
+  machine.neuron.machine = &machine;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = int(100 + index);
+  machine.neuron.connected = true;
+  machine.neuron.pendingSend = true;
+  machine.neuron.ioGeneration = 1;
+  machine.neuron.artifactCapabilityPending = false;
+  machine.neuron.artifactChunksEnabled = true;
+  machine.neuron.verifiedInstalledBundleSHA256.assign(
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
+  machine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+}
+
+static void runServingStore(StreamingTestBrain& brain, ApplicationDeployment& store, const Vector<Machine *>& machines)
+{
+  store.state = DeploymentState::running;
+  store.recomputeStatefulBaseTargetFromShardGroups();
+  store.nDeployedBase = store.nHealthyBase = 3;
+  brain.deploymentPlans.insert_or_assign(store.plan.config.deploymentID(), store.plan);
+  for (auto *each : store.containers) each->reconcileMeshAgainstState(false); // They offer a seed.
+  (void)brain.refreshStatefulServingMachineCapacity(machines);
+}
+
+static void settleServingStores(StreamingTestBrain& brain)
+{
+  for (int i = 0; i < 8; ++i)
+  {
+    (void)brain.reconcileContainerRetirements();
+    for (const auto& [storeID, store] : brain.deployments) store->resumeStatefulTopologyRetirement();
+    while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  }
+}
+
+// A second store on machines 1 to 3. Its member on machine 3 moves to machine 0,
+// and the replacement never becomes healthy.
+struct StuckServingStore {
+  StreamingTestBrain& brain;
+  ApplicationDeployment store = {};
+  uint64_t id = 0;
+  bool opened = false;
+
+  StuckServingStore(StreamingTestBrain& brain, const ApplicationDeployment& like, Machine *machines) : brain(brain)
+  {
+    store.plan = like.plan;
+    store.plan.config.applicationID = TestMesh::ReplicatedA::applicationID;
+    prodigyDeriveStatefulServicePrefixes(store.plan.stateful, store.plan.config.applicationID);
+    store.nShardGroups = 1;
+    id = store.plan.config.deploymentID();
+    brain.deployments.insert_or_assign(id, &store);
+    brain.deploymentsByApp.insert_or_assign(store.plan.config.applicationID, &store);
+    ContainerView *stuck = nullptr;
+    for (uint32_t i = 1; i < 4; ++i) seatServingMember(brain, store, machines[i], *(stuck = new ContainerView()), 16 + i, 0, true);
+    runServingStore(brain, store, {&machines[0], &machines[1], &machines[2], &machines[3]});
+    opened = brain.prepareMemberRelocations(&store, stuck, &machines[0], store.plan.config, {});
+    settleServingStores(brain);
+  }
+
+  bool stays() const
+  {
+    const auto *move = brain.memberRelocation(id);
+    return opened && move && move->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember && store.containers.size() == 4;
+  }
+
+  ~StuckServingStore()
+  {
+    for (auto *member : store.containers)
+    {
+      member->machine->removeContainerIndexEntry(member->deploymentID, member);
+      brain.containers.erase(member->uuid);
+      delete member;
+    }
+    store.containers.clear();
+    brain.deployments.erase(id);
+    brain.deploymentsByApp.erase(store.plan.config.applicationID);
+  }
+};
+
 // Included after TestBrain/StreamingTestBrain/TestSuite and the serving
 // authority helpers in prodigy_brain_replication_credentials_unit.cpp.
 // Every stateful application grows vertically
@@ -778,22 +909,21 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
 // constructively, the next evaluation moves that member to a machine where
 // the plan's grant fits, once, and decides no further growth meanwhile.
 static void testRefusedMemberRelocation(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
-                                        Machine *machines, ContainerView *source)
+                                        Machine *machines, ContainerView *source, bool anotherStoreMoves)
 {
   const uint64_t id = deployment.plan.config.deploymentID();
   const auto sourceUUID = source->uuid;
+  std::optional<StuckServingStore> another;
+  if (anotherStoreMoves)
+  {
+    brain.brainConfig.configBySlug.find(machines[0].slug)->second.nMemoryMB = 16'384;
+    another.emplace(brain, deployment, machines);
+    if (!suite.require(another->stays(), "refused_member_fixture_has_another_store_with_a_stuck_move")) return;
+  }
   deployment.state = DeploymentState::running;
   deployment.recomputeStatefulBaseTargetFromShardGroups();
   deployment.nDeployedBase = deployment.nHealthyBase = 3;
-  VerticalScaler memory = {};
-  memory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
-  memory.percentile = 90.;
-  memory.lookbackSeconds = 60;
-  memory.threshold = 80.;
-  memory.direction = Scaler::Direction::upscale;
-  memory.resource = ScalingDimension::memory;
-  memory.increment = 256;
-  deployment.plan.verticalScalers.push_back(memory);
+  deployment.plan.verticalScalers.push_back(memoryGrowthRule());
 
   // The step to 768 MB is committed in place; every member but the source
   // applied it.
@@ -807,12 +937,15 @@ static void testRefusedMemberRelocation(TestSuite& suite, StreamingTestBrain& br
   // One has a volume that an update grew before it was taken back.
   grown->keptStorageMB = deployment.plan.config.storageMB + 512;
   grown->runtime_storageMB += 512;
-  machines[3].memoryMB_available = 16'384;
   Machine& spare = machines[3];
-  spare.hardware.disks.front().model.assign(prodigyContainerQuotaRootModel);
-  spare.hardware.disks.front().sizeMB = deployment.plan.config.filesystemMB;
-  spare.hardware.disks.back().sizeMB = deployment.plan.config.storageMB;
-  spare.refreshStorageCapacity();
+  if (!another)
+  {
+    spare.memoryMB_available = 16'384;
+    spare.hardware.disks.front().model.assign(prodigyContainerQuotaRootModel);
+    spare.hardware.disks.front().sizeMB = deployment.plan.config.filesystemMB;
+    spare.hardware.disks.back().sizeMB = deployment.plan.config.storageMB;
+    spare.refreshStorageCapacity();
+  }
   ProdigyDeploymentTargetTestAccess::expectResize(deployment, sourceUUID);
   const int64_t now = Time::now<TimeResolution::ms>();
   const uint32_t reportsBefore = deployment.statefulResizeRefusalReports;
@@ -828,6 +961,7 @@ static void testRefusedMemberRelocation(TestSuite& suite, StreamingTestBrain& br
   suite.expect(move && move->relocationSourceUUID == sourceUUID && move->relocationMachineUUID == spare.uuid &&
                    move->targetConfig.memoryMB == 768 && deployment.plan.config.memoryMB == 768,
                "refused_member_moves_to_a_machine_where_the_grant_fits");
+  if (another) suite.expect(move && another->stays(), "refused_member_moves_beside_a_stuck_move_of_another_store");
   const auto operation = move ? move->operationID : 0;
   brain.finishRuntimePersistence(true);
   brain.metrics.record(id, sourceUUID, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), now + 1, 95.);
@@ -877,15 +1011,7 @@ static const ProdigyStatefulServingAuthority *reserveMemberRelocation(StreamingT
   deployment.state = DeploymentState::running;
   deployment.recomputeStatefulBaseTargetFromShardGroups();
   deployment.nDeployedBase = deployment.nHealthyBase = 3;
-  VerticalScaler memory = {};
-  memory.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
-  memory.percentile = 90.;
-  memory.lookbackSeconds = 60;
-  memory.threshold = 80.;
-  memory.direction = Scaler::Direction::upscale;
-  memory.resource = ScalingDimension::memory;
-  memory.increment = 256;
-  deployment.plan.verticalScalers.push_back(memory);
+  deployment.plan.verticalScalers.push_back(memoryGrowthRule());
   brain.deploymentPlans.insert_or_assign(id, deployment.plan);
   brain.finishRuntimePersistence(true);
   machines[0].totalMemoryMB = machines[0].ownedMemoryMB = 640;
@@ -2205,7 +2331,7 @@ struct ElectedMasterOfThree
 enum class AfterCutover : uint8_t { none, sourceLost, sourceLostRecorded, survivorLost, survivorAwaited, replacementLost, majorityLost,
                                     awaitedBeforeIt, queued, brainLost, rollout, rolloutBesideIt, survivorStale, survivorStaleBeforeIt,
                                     survivorLeaves, survivorUpdates, destinationLeaves, destinationUpdates, survivorUpdatesBeforeItGrows,
-                                    siblingLeavesSince, twoMachinesLeave, typeRetires };
+                                    siblingLeavesSince, twoMachinesLeave, typeRetires, anotherStoreMoves };
 
 static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
                                     Machine *machines, AfterCutover event)
@@ -2551,51 +2677,6 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
                    deployment.nHealthyBase == 3, "group_stays_whole_after_its_source_is_lost");
 }
 
-static void seatServingMember(StreamingTestBrain& brain, ApplicationDeployment& deployment, Machine& machine, ContainerView& container,
-                              uint32_t index, uint32_t shard, bool relocate)
-{
-  const ApplicationConfig& base = deployment.plan.config;
-  container.uuid = 0x7a512000 + index;
-  container.deploymentID = deployment.plan.config.deploymentID();
-  container.applicationID = deployment.plan.config.applicationID;
-  container.machine = &machine;
-  container.isStateful = true;
-  container.shardGroup = shard;
-  container.fragment = index + 1;
-  container.state = ContainerState::healthy;
-  container.runtimeReady = true;
-  container.lifetime = ApplicationLifetime::base;
-  container.runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(base));
-  container.runtime_memoryMB = base.totalMemoryMB();
-  container.runtime_storageMB = base.totalStorageMB();
-  container.setMeshAddress(
-      container_network_subnet6, brain.brainConfig.datacenterFragment, machine.fragment, container.fragment);
-  container.addresses.emplace_back(container.meshAddress, uint8_t(128));
-  container.explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful,
-                                                                           deployment.plan.config.applicationID, shard);
-  container.explicitStatefulTopology.shardGroup = shard;
-  container.explicitStatefulTopology.topologyEpoch = 7;
-  container.explicitStatefulTopology.sourceEpoch = 7;
-  container.explicitStatefulTopology.targetEpoch = 7;
-  container.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::serve;
-  if (relocate)
-  {
-    deployment.countPerMachine[&machine]++;
-    deployment.countPerRack[machine.rack]++;
-    deployment.racksByShardGroup[shard].insert(machine.rack);
-    container.advertisements.emplace(container.explicitStatefulMeshRoles.seeding,
-        Advertisement(container.explicitStatefulMeshRoles.seeding, ContainerState::healthy,
-                      ContainerState::destroying, uint16_t(32000 + index)));
-  }
-  if (relocate || index % 3 == 0) container.advertisements.emplace(container.explicitStatefulMeshRoles.client,
-      Advertisement(container.explicitStatefulMeshRoles.client, ContainerState::healthy,
-                    ContainerState::destroying, uint16_t(31000 + index)));
-  brain.containers.insert_or_assign(container.uuid, &container);
-  machine.upsertContainerIndexEntry(container.deploymentID, &container);
-  deployment.containers.insert(&container);
-  deployment.containersByShardGroup.insert(shard, &container);
-}
-
 // Machines with a member of a store that has a serving record are emptied. Its
 // members leave one after the other, and three serve all the time.
 static void testMembersLeaveTheirMachines(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
@@ -2604,22 +2685,7 @@ static void testMembersLeaveTheirMachines(TestSuite& suite, StreamingTestBrain& 
   const uint64_t id = deployment.plan.config.deploymentID();
   Vector<Machine *> all;
   for (int i = 0; i < (event == AfterCutover::twoMachinesLeave ? 5 : 4); ++i) all.push_back(&machines[i]);
-  auto run = [&](ApplicationDeployment& store) {
-    store.state = DeploymentState::running;
-    store.recomputeStatefulBaseTargetFromShardGroups();
-    store.nDeployedBase = store.nHealthyBase = 3;
-    brain.deploymentPlans.insert_or_assign(store.plan.config.deploymentID(), store.plan);
-    for (auto *each : store.containers) each->reconcileMeshAgainstState(false); // They offer a seed.
-    (void)brain.refreshStatefulServingMachineCapacity(all);
-  };
-  auto settle = [&] {
-    for (int i = 0; i < 8; ++i)
-    {
-      (void)brain.reconcileContainerRetirements();
-      for (const auto& [storeID, store] : brain.deployments) store->resumeStatefulTopologyRetirement();
-      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
-    }
-  };
+  auto settle = [&] { settleServingStores(brain); };
   auto whole = [&] {
     return deployment.state == DeploymentState::running && std::count_if(deployment.containers.begin(), deployment.containers.end(), [](const auto *member) {
       return member->state == ContainerState::healthy && member->runtimeReady && prodigyMachineServesOn(member->machine);
@@ -2659,7 +2725,7 @@ static void testMembersLeaveTheirMachines(TestSuite& suite, StreamingTestBrain& 
 
   // The first move leaves a serving record and frees the first machine.
   brain.brainConfig.configBySlug.find(machines[0].slug)->second.nMemoryMB = 16'384;
-  run(deployment);
+  runServingStore(brain, deployment, all);
   (void)brain.prepareMemberRelocations(&deployment, memberOn(machines[0]), &machines[3], deployment.plan.config, {});
   settle();
   if (!suite.require(leaves(machines[0], machines[3]), "leaving_fixture_has_an_open_move")) return;
@@ -2712,6 +2778,17 @@ static void testMembersLeaveTheirMachines(TestSuite& suite, StreamingTestBrain& 
     deployment.drainMachine(&machines[1], false);
     suite.expect(leaves(machines[1], machines[0]) && finishMove(machines[1]) && memberOn(machines[2]) && memberOn(machines[3]),
                  "a_retiring_type_gives_up_one_member_at_a_time");
+  }
+  if (event == AfterCutover::anotherStoreMoves)
+  {
+    StuckServingStore another(brain, deployment, machines);
+    if (suite.require(another.stays(), "leaving_fixture_has_another_store_with_a_stuck_move"))
+    {
+      machines[1].leavingUntilMs = INT64_MAX;
+      deployment.drainMachine(&machines[1], false);
+      suite.expect(leaves(machines[1], machines[0]) && another.stays(), "drained_member_moves_beside_a_stuck_move_of_another_store");
+      suite.expect(finishMove(machines[1]) && another.stays(), "drained_machine_empties_beside_a_stuck_move_of_another_store");
+    }
   }
   for (Machine *machine : all) machine->leavingUntilMs = 0;
 }
@@ -2806,18 +2883,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
       machine.hardware.cpu.logicalCores = machine.totalLogicalCores;
     }
     if (count) machine.storageReserved.adjust(base, count);
-    machine.neuron.machine = &machine;
-    machine.neuron.isFixedFile = true;
-    machine.neuron.fslot = int(100 + i);
-    machine.neuron.connected = true;
-    machine.neuron.pendingSend = true;
-    machine.neuron.ioGeneration = 1;
-    machine.neuron.artifactCapabilityPending = false;
-    machine.neuron.artifactChunksEnabled = true;
-    machine.neuron.verifiedInstalledBundleSHA256.assign(
-        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-    machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
-    machine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+    connectServingNeuron(brain, machine, i);
     brain.machines.insert(&machine);
     brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
     brain.neurons.insert(&machine.neuron);
@@ -2842,6 +2908,11 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   if (relocate)
   {
     if (sequential) testSequentialMemberRelocations(suite, brain, deployment, machines, after == AfterCutover::queued);
+    else if (refused)
+    {
+      if (after == AfterCutover::none) testRefusedMemberStaysWithoutConstructiveMoves(suite, brain, deployment, moving);
+      testRefusedMemberRelocation(suite, brain, deployment, machines, moving, after == AfterCutover::anotherStoreMoves);
+    }
     else if (after >= AfterCutover::siblingLeavesSince) testMembersLeaveTheirMachines(suite, brain, deployment, machines, after);
     else if (after != AfterCutover::none) testMoveAfterItsCutover(suite, brain, deployment, machines, after);
     else if (removed)
@@ -2877,11 +2948,6 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
         for (auto event : {StaleMember::alone, StaleMember::underNewMaster, StaleMember::besideRollout})
           testStaleMemberUnderServingRecord(suite, brain, deployment, event);
       }
-    }
-    else if (refused)
-    {
-      testRefusedMemberStaysWithoutConstructiveMoves(suite, brain, deployment, moving);
-      testRefusedMemberRelocation(suite, brain, deployment, machines, moving);
     }
     else
     {
@@ -3779,6 +3845,9 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
                        AfterCutover::rollout, AfterCutover::rolloutBesideIt, AfterCutover::survivorStale,
                        AfterCutover::survivorStaleBeforeIt, AfterCutover::survivorLeaves, AfterCutover::survivorUpdates,
                        AfterCutover::destinationLeaves, AfterCutover::destinationUpdates, AfterCutover::survivorUpdatesBeforeItGrows,
-                       AfterCutover::siblingLeavesSince, AfterCutover::twoMachinesLeave, AfterCutover::typeRetires})
+                       AfterCutover::siblingLeavesSince, AfterCutover::twoMachinesLeave, AfterCutover::typeRetires,
+                       AfterCutover::anotherStoreMoves})
       testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, false, false, after);
+  if (relocate)
+    testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, true, false, AfterCutover::anotherStoreMoves);
 }

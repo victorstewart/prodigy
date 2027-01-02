@@ -11883,7 +11883,7 @@ private:
       if (admission != BrainBase::StatefulServingResourceAdjustmentAdmission::rejected)
       {
         if (grantsCores) coresWithoutRoom = {};
-        if (whole && roomWaits.sinceMs && !memberMoves() && !otherStoresChange()) roomWaits = {};
+        if (whole && roomWaits.sinceMs && !otherStoresChange()) roomWaits = {};
         deferredStepMask |= blocked;
       }
       if (whole) return;
@@ -11916,7 +11916,6 @@ private:
       sizes.back().memoryMB = plan.config.memoryMB;
     }
     bool shortfall = false;
-    bool moveBlocked = false;
     if (!stepped)
       for (const ApplicationConfig& size : sizes)
       {
@@ -11926,7 +11925,7 @@ private:
         shortfall = false;
         if (selectMemberRelocations(size, source, destination, pending, &shortfall))
         {
-          if (!memberMoves())
+          if (!otherStoresChange(true) || roomWaits.seen(nowMs, scalerPauseMs()) >= roomWaitMs)
           {
             // Check before admission opens our own move. Another store may
             // still be consuming the same wait even when our move fits.
@@ -11943,9 +11942,8 @@ private:
             }
             roomMovesRefused.push_back({uuid, 0, nowMs, std::max(refusedMoveIntervalMs, 2 * scalerPauseMs())});
           }
-          else moveBlocked = true;
-          // A busy move slot can postpone the move, but the same bounded
-          // wait as for other moves must still allow a capacity request.
+          // Held back or refused: a move of another member may make the room,
+          // and a machine is asked for only when none does.
           shortfall = true;
           break;
         }
@@ -11953,13 +11951,13 @@ private:
       }
     if (coresShort)
     {
-      if ((sizes.size() && makeRoomForStep(withCores(larger), nowMs, &moveBlocked)) ||
-          makeRoomForStep(withCores(plan.config), nowMs, &moveBlocked)) return;
+      if ((sizes.size() && makeRoomForStep(withCores(larger), nowMs)) ||
+          makeRoomForStep(withCores(plan.config), nowMs)) return;
     }
     for (const ApplicationConfig& size : sizes)
-      if (makeRoomForStep(size, nowMs, &moveBlocked)) return;
+      if (makeRoomForStep(size, nowMs)) return;
     if (stepped || (sizes.empty() && !coresShort)) return;
-    reportStepWithoutRoom(coresShort, nowMs, moveBlocked);
+    reportStepWithoutRoom(coresShort, nowMs);
     if (shortfall) requestStatefulShortfall(larger);
     // More load can pass again. Memory and storage never do. Each machine
     // that did not help has to prove itself needed anew.
@@ -12053,9 +12051,9 @@ public:
     roomAttempt = {};
   }
 
-  // A wait or an admitted move defers supply. An open move only prevents
-  // starting a second copy. Never grant a fresh wait for each refused member.
-  bool makeRoomForStep(const ApplicationConfig& next, int64_t nowMs, bool *moveBlocked = nullptr)
+  // A wait or an admitted move defers supply. Never grant a fresh wait for
+  // each refused member.
+  bool makeRoomForStep(const ApplicationConfig& next, int64_t nowMs)
   {
     roomJudgedAtMs = nowMs;
     const std::weak_ptr<uint8_t> alive = lifetime;
@@ -12066,21 +12064,14 @@ public:
     while (true)
     {
       const RoomVerdict verdict = planRoom(next, move, nullptr, 0, allowed);
-      const bool open = memberMoves();
       const bool changing = otherStoresChange() || verdict == RoomVerdict::waits;
-      if (!changing && !open) roomWaits = {};
-      if ((changing || open) && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs)
+      if (!changing) roomWaits = {};
+      if (changing && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs)
       {
         source = 0;
         break;
       }
       if (verdict != RoomVerdict::moves || !move.member || !move.destination) return false;
-      if (open)
-      {
-        // A later probe for a smaller step must not erase an earlier viable move.
-        if (moveBlocked) *moveBlocked = true;
-        return false;
-      }
       ApplicationDeployment *owner = move.owner;
       const std::weak_ptr<uint8_t> ownerAlive = owner->lifetime;
       ownerID = owner->plan.config.deploymentID();
@@ -12096,6 +12087,8 @@ public:
         owner->roomMovesRefused.push_back({source, 0, nowMs, interval});
         continue;
       }
+      // The next move waits for this one, also after a wait that is over.
+      if (owner != this) roomWaits = {};
       owner->roomAttempt = {source, to, nowMs, interval};
       if (const auto *relocation = thisBrain->memberRelocation(ownerID))
         owner->roomAttempt.replacement = relocation->replacementContainerUUID;
@@ -12116,7 +12109,7 @@ public:
   }
 
 private:
-  void reportStepWithoutRoom(bool cores, int64_t nowMs, bool moveBlocked)
+  void reportStepWithoutRoom(bool cores, int64_t nowMs)
   {
     String name;
     name.assign("stateful.stepWithoutRoom"_ctv);
@@ -12124,10 +12117,7 @@ private:
     if (stepWithoutRoom.seen(nowMs, scalerPauseMs()) > 0) return;
     String message = {}, resource = {};
     resource.assign(std::string_view(cores ? "cores" : "memory or storage"));
-    if (moveBlocked)
-      message.snprintf<"a rule asks for more {}. A move that could make room cannot start while another move is in progress"_ctv>(resource);
-    else
-      message.snprintf<"a rule asks for more {}, but no machine that holds a member has room, and moving members makes none"_ctv>(resource);
+    message.snprintf<"a rule asks for more {}, but no machine that holds a member has room, and moving members makes none"_ctv>(resource);
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
   }
 
@@ -23938,14 +23928,15 @@ public:
   }
 
   // Whether another store is changing. Its copies stay where they are until
-  // it has settled, and it can still take or leave room.
-  bool otherStoresChange(void) const
+  // it has settled, and it can still take or leave room. With `moving`, only
+  // whether a member of one is being replaced on another machine. A store that
+  // has been changing for longer than roomWaitMs holds up no other one.
+  bool otherStoresChange(bool moving = false) const
   {
     bool changing = false;
     // Observe every store so simultaneous waits overlap.
     for (const auto& [id, owner] : thisBrain->deployments)
     {
-      (void)id;
       if (!owner || owner == this || !owner->plan.isStateful) continue;
       if (owner->state == DeploymentState::failed || owner->state == DeploymentState::decommissioning || owner->movesSettled())
       {
@@ -23954,17 +23945,9 @@ public:
       }
       if (!owner->unsettledSinceMs || roomJudgedAtMs < owner->unsettledSinceMs)
         owner->unsettledSinceMs = roomJudgedAtMs;
-      changing |= roomJudgedAtMs - owner->unsettledSinceMs < roomWaitMs;
+      changing |= roomJudgedAtMs - owner->unsettledSinceMs < roomWaitMs && (!moving || thisBrain->memberRelocation(id));
     }
     return changing;
-  }
-
-  // Whether a member of any store is being replaced on another machine.
-  static bool memberMoves(void)
-  {
-    return std::any_of(thisBrain->deployments.begin(), thisBrain->deployments.end(), [](const auto& entry) {
-      return entry.second && thisBrain->memberRelocation(entry.first);
-    });
   }
 
   enum class RoomVerdict : uint8_t { moves, waits, none };

@@ -367,18 +367,21 @@ public:
   bool memberMayRelocate(ApplicationDeployment *, const ContainerView *) const override { return membersMayRelocate; }
   struct RequestedMove { ApplicationDeployment *owner; ContainerView *member; Machine *destination; ApplicationConfig target; };
   std::vector<RequestedMove> requestedMoves;
-  ProdigyStatefulServingAuthority openMove = {};
+  // The move accepted last, and one that goes on beside it.
+  ProdigyStatefulServingAuthority openMove = {}, stuckMove = {};
   const ProdigyStatefulServingAuthority *memberRelocation(uint64_t deploymentID) const override
   {
     if (openMemberMove) return &servingDecision;
-    return openMove.deploymentID == deploymentID && deploymentID ? &openMove : nullptr;
+    for (const auto *move : {&openMove, &stuckMove})
+      if (move->deploymentID == deploymentID && deploymentID) return move;
+    return nullptr;
   }
   bool prepareMemberRelocations(ApplicationDeployment *deployment, ContainerView *source, Machine *destination,
                                 const ApplicationConfig& target,
                                 const Vector<ProdigyMemberRelocationReservation>& pending) override
   {
     if (!acceptsRelocations) return BrainBase::prepareMemberRelocations(deployment, source, destination, target, pending);
-    if (openMove.deploymentID || !deployment->memberRelocationFits(source, destination, target)) return false;
+    if (memberRelocation(deployment->plan.config.deploymentID()) || !deployment->memberRelocationFits(source, destination, target)) return false;
     if (refusedMoves) return --refusedMoves, false;
     requestedMoves.push_back({deployment, source, destination, target});
     openMove.deploymentID = deployment->plan.config.deploymentID();
@@ -6814,7 +6817,8 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
 
   for (bool fixed : {false, true})
   {
-    // A useful move still fits when the wait expires. Only its start is blocked.
+    // Another store's move that never ends holds a move that makes room back
+    // for the whole wait, and then no longer. No machine is asked for.
     struct Provider : DevBrainIaaS {
       bool supportsAutoProvision() const override { return true; }
     } provider;
@@ -6823,45 +6827,99 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     f.brain.iaas = fixed ? &fixedFleet : &provider;
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
     f.machines[3].memoryMB_available = 8192;
-    f.brain.openMove.deploymentID = f.others[2].plan.config.deploymentID();
+    f.brain.stuckMove.deploymentID = f.others[2].plan.config.deploymentID();
     f.stayHigh({memory}, 30); // Evaluations at minutes 0 through 28.
-    const bool waited = f.reported("stateful.makingRoom") && !f.brain.scaleRequests && !f.brain.progressCount;
+    const bool waited = f.brain.requestedMoves.empty() && f.reported("stateful.makingRoom") && !f.brain.scaleRequests && !f.brain.progressCount;
     f.stayHigh({memory}, 2);
-    suite.expect(f.ready && waited && f.brain.requestedMoves.empty() && f.deployment.nShardGroups == 1 &&
-                     f.reported("stateful.stepWithoutRoom") && f.brain.progressContaining("another move is in progress") == 1,
-                 fixed ? "fixed_fleet_reports_a_blocked_move_at_the_deadline" : "provider_reports_a_blocked_move_at_the_deadline");
-    if (!fixed)
-      suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1 &&
-                       f.brain.minimumMachines == 1 && f.brain.requestedScale.memoryMB == 640,
-                   "an_open_move_blocks_new_moves_but_cannot_block_a_purchase_forever");
-    f.stayHigh({memory}, 92);
-    suite.expect(f.brain.progressCount == 1 && f.brain.requestedMoves.empty() && f.deployment.nShardGroups == 1,
-                 "a_persistently_blocked_move_is_reported_once");
-    f.brain.openMove = {};
-    f.stayHigh({memory}, 2);
-    suite.expect(f.brain.requestedMoves.size() == 1, "the_blocked_move_starts_when_the_slot_clears");
+    suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.deployment.nShardGroups == 1 &&
+                     !f.reported("stateful.stepWithoutRoom"),
+                 fixed ? "a_stuck_move_holds_a_fixed_fleet_back_for_one_wait" : "a_stuck_move_holds_a_move_back_for_one_wait_and_buys_nothing");
+    f.stayHigh({memory}, 28);
+    suite.expect(f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.deployment.nShardGroups == 1,
+                 "the_next_move_waits_for_a_young_one");
     f.brain.iaas = nullptr;
   }
 
-  for (bool direct : {false, true})
   {
-    // An occupied slot alone does not mean a move would help.
+    // An open move alone does not mean that a move would help.
     Crowd f(suite, 1);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
-    if (direct) f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = f.machines[3].memoryMB_available = 8192;
-    f.brain.openMove.deploymentID = f.others[0].plan.config.deploymentID();
+    f.brain.stuckMove.deploymentID = f.others[0].plan.config.deploymentID();
     f.stayHigh({memory}, 32);
     suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1 &&
-                     f.brain.progressContaining(direct ? "another move is in progress" : "moving members makes none") == 1,
-                 direct ? "a_direct_move_can_also_be_blocked" : "a_full_fleet_does_not_blame_an_open_move");
+                     f.brain.progressContaining("moving members makes none") == 1,
+                 "a_full_fleet_does_not_blame_an_open_move");
   }
 
-  for (bool slowCopies : {false, true})
+  {
+    // A member that moves at its larger size waits for a stuck move too.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = f.machines[3].memoryMB_available = 8192;
+    f.brain.stuckMove.deploymentID = f.others[0].plan.config.deploymentID();
+    f.stayHigh({memory}, 30);
+    const bool waited = f.brain.requestedMoves.empty() && !f.brain.scaleRequests;
+    f.stayHigh({memory}, 2);
+    suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].owner == &f.deployment &&
+                     f.brain.requestedMoves[0].target.memoryMB == 640 && !f.brain.scaleRequests && !f.brain.progressCount,
+                 "a_direct_move_waits_for_a_stuck_move_only_once");
+  }
+
+  {
+    // Two stores want room. The move of one holds the other one back for one wait.
+    Crowd f(suite, 3);
+    auto& second = f.others[0];
+    f.deployment.plan.moveConstructively = second.plan.moveConstructively = false;
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    auto next = f.deployment.plan.config, other = second.plan.config;
+    next.memoryMB += 128;
+    other.memoryMB += 128;
+    const auto& moves = f.brain.requestedMoves;
+    const bool first = f.deployment.makeRoomForStep(next, f.tickMs) && moves.size() == 1;
+    bool waits = true;
+    for (uint32_t minute = 0; minute < 30; minute += 2, f.tickMs += 120'000)
+      waits = waits && second.makeRoomForStep(other, f.tickMs) && moves.size() == 1;
+    suite.expect(f.ready && first && waits, "moves_for_two_stores_do_not_run_together");
+    suite.expect(second.makeRoomForStep(other, f.tickMs) && moves.size() == 2, "a_slow_move_holds_another_store_back_for_one_wait");
+  }
+
+  {
+    // Two stores change one after the other until the wait is over. The move
+    // that starts then is waited for like any other.
+    Crowd f(suite, 3);
+    f.deployment.plan.moveConstructively = false;
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    ContainerView *early = *f.others[0].containers.begin(), *late = *f.others[1].containers.begin();
+    early->state = ContainerState::crashedRestarting;
+    const auto& moves = f.brain.requestedMoves;
+    auto until = [&](uint32_t minutes) {
+      for (const int64_t end = f.tickMs + minutes * 60'000; f.tickMs < end; f.tickMs += 120'000) f.deployment.makeRoomForStep(next, f.tickMs);
+    };
+    until(16);
+    late->state = ContainerState::crashedRestarting;
+    until(4);
+    early->state = ContainerState::healthy;
+    until(10);
+    const bool waited = moves.empty();
+    until(2);
+    const bool started = moves.size() == 1;
+    until(28);
+    suite.expect(f.ready && waited && started && moves.size() == 1, "a_move_that_starts_after_a_whole_wait_is_waited_for");
+    until(6);
+    suite.expect(moves.size() == 2, "a_slow_move_for_room_is_waited_for_once");
+  }
+
+  for (const auto& [stuckMove, slowCopies] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}})
   {
     Crowd f(suite, 3);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
     f.machines[3].memoryMB_available = 8192;
-    (*f.others[2].containers.begin())->state = ContainerState::crashedRestarting;
+    if (stuckMove) f.brain.stuckMove.deploymentID = f.others[2].plan.config.deploymentID();
+    else (*f.others[2].containers.begin())->state = ContainerState::crashedRestarting;
     f.stayHigh({memory}, 30);
     const bool waited = f.brain.requestedMoves.empty();
     for (size_t round = 1; round <= 3; ++round)
@@ -6877,6 +6935,8 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     f.tick();
     suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 3 && f.brain.scaleRequests == 0 &&
                      f.deployment.plan.config.memoryMB == 640,
+                 stuckMove ? (slowCopies ? "three_moves_share_one_wait_across_two_days_of_a_stuck_move" :
+                                           "three_moves_wait_only_once_for_a_stuck_move") :
                  slowCopies ? "three_moves_share_one_wait_across_two_days_of_unsettled_placement" :
                               "three_moves_wait_only_once_for_a_store_that_never_settles");
   }
