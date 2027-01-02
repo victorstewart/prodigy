@@ -23739,7 +23739,8 @@ public:
     // Seed stateful/stateless targets before overprovisioned measuring.
     (void)calculateTargets();
 
-    nTargetBase = UINT32_MAX;
+    // Without limit, but nTarget() must not wrap around.
+    nTargetBase = UINT32_MAX - nTargetSurge;
 
     architect(nullptr, true);
 

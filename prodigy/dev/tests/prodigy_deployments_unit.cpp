@@ -20677,6 +20677,9 @@ static void testRolloutReusesTheMachinesItFrees(TestSuite& suite)
   h.deployment.next = &successor;
   h.brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
   h.brain.deploymentsByApp.insert_or_assign(successor.plan.config.applicationID, &successor);
+  h.deployment.nTargetSurge = 1;
+  suite.expect(successor.measure() == 4 && successor.nTargetSurge == 1, "surge_copies_leave_the_measured_room_as_it_is");
+  h.deployment.nTargetSurge = 0;
   suite.expect(successor.measure() == 4 && successor.containers.empty(), "freed_machines_count_for_admission");
 
   successor.deploy();
