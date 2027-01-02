@@ -180,6 +180,20 @@ def guest(case, phase, resets):
             remote(b'touch /containers/first-boot-test /mnt/prodigy-data/first-boot-test\n'
                    b'findmnt -nro UUID -M /containers >/var/tmp/first-boot-ids\n'
                    b'findmnt -nro UUID -M /mnt/prodigy-data >>/var/tmp/first-boot-ids\n')
+            # Starting Prodigy is what mounts both volumes after a restart.
+            remote(b'''cat >/etc/systemd/system/prodigy.service <<'UNIT'
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=mountpoint /containers
+ExecStart=mountpoint /mnt/prodigy-data
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl enable prodigy.service
+''')
+        if phase == 'remount':
+            remote(b'systemctl is-active prodigy.service\n')
         if phase in ('install', 'remount'):
             remote(b'''test "$(findmnt -nro FSTYPE -M /containers)" = btrfs
 test "$(findmnt -nro FSTYPE -M /mnt/prodigy-data)" = xfs
@@ -236,6 +250,11 @@ with tempfile.TemporaryDirectory(dir=scratch) as tmp:
         Path('meta').write_text(json.dumps({'instance-id': str(uuid.uuid4()), 'public-keys': [Path('client.pub').read_text().strip()]}))
         # The guest's network has no way out, so nothing may wait for it.
         Path('network').write_text('{"version": 2, "ethernets": {"net": {"match": {"driver": "virtio_net"}, "dhcp4": true, "optional": true}}}')
+        if case == 'watchdog':
+            # Ubuntu blacklists watchdog drivers, so load this one by its name first.
+            part = b'--=prodigy=\nContent-Type: text/cloud-boothook\n'
+            before, after = Path('user-data').read_bytes().split(part)
+            Path('user-data').write_bytes(before + part + b'\n#!/bin/sh\nmodprobe i6300esb\n' + part + after)
         run('cloud-localds', '--network-config=network', 'seed.iso', 'user-data', 'meta')
         if case == 'occupied':
             run('mkfs.ext4', '-q', '-F', 'other.raw')

@@ -98,7 +98,7 @@ check leaves_a_busy_system_alone 'unchanged && grep -q "did not finish" "${work}
 for tool in e2fsck resize2fs
 do
    begin; first_start
-   printf '#!/bin/sh\nexit 8\n' >"${pivot}$(command -v "${tool}")"
+   printf '#!/bin/sh\nexit 8\n' >"${pivot}$(PATH=/usr/sbin:/usr/bin:/sbin:/bin command -v "${tool}")"
    shutdown
    check "keeps_the_partition_when_${tool}_fails" 'unchanged && grep -q "could not shrink" "${work}/state" && grep -q "^ends with reboot" "${work}/out"'
 done

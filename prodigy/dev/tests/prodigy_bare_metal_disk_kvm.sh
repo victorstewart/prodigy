@@ -22,6 +22,10 @@ write_files:
   - path: /run/prodigy-disposable-linux
     content: prodigy-disposable-linux-v1
 runcmd:
+  # A login prompt that starts here hangs up the console and loses the output.
+  - systemctl mask --now serial-getty@ttyS0.service
+  # udev would bring back the volume group of a case that has just ended.
+  - "echo 'global { event_activation = 0 }' >>/etc/lvm/lvmlocal.conf"
   - mkdir /test
   - tar -C /test -xf /dev/vdb
   - |

@@ -2292,7 +2292,8 @@ if [ "$(stat -f -c %T /containers)" != btrfs ]; then
         set -- lvextend --extents "+$prodigy_extents"
         prodigy_target=prodigy/$prodigy_volume
       fi
-      [ "$prodigy_stripes" = 1 ] && set -- "$@" --type linear || set -- "$@" --type striped --stripes "$prodigy_stripes" --stripesize 256k
+      # Also say 1: an extension otherwise takes the stripes of the last segment.
+      set -- "$@" --type striped --stripes "$prodigy_stripes" --stripesize 256k
       "$@" "$prodigy_target" $prodigy_disks </dev/null >&2 || exit 1
     done && vgchange --addtag complete prodigy >&2 || prodigy_disk_failure 'cannot lay out its volumes'
   fi
