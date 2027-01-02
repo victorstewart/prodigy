@@ -290,6 +290,7 @@ public:
 
   using Neuron::storageChecks;
   using Neuron::storageChecksPaused;
+  using Neuron::plannedStorageMounts;
   using Neuron::stopStorageTelemetry;
   using Neuron::ensureStorageTelemetryIO;
   using Neuron::internetBenchmarkClockMs;
@@ -1202,6 +1203,78 @@ static void testStorageStepAbandonment(TestSuite& suite)
                "storage_abandoned_scan_drops_late_publication");
 }
 
+static void testStorageStepDrop(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv;
+  StorageGate started;
+  std::atomic<bool> droppedRan = false;
+  std::vector<int> order;
+  ProdigyStorageSteps steps;
+  auto done = [&](int id) {
+    return [&, id](bool ok, int error, String reason) {
+      order.push_back(ok ? id : error == ETIMEDOUT && reason == a ? -id : 0);
+    };
+  };
+  auto always = [] { return true; };
+  steps.submit({1}, {a}, [&](String *reason) { return started.wait(reason); }, done(1), false, {}, always);
+  steps.submit({2}, {a}, [&](String *) { droppedRan = true; return true; }, done(2), false, {}, always);
+  steps.submit({3}, {a}, [](String *) { return true; }, done(3));
+  runRingUntil(ring, [&] {
+    if (!started.entered) return false;
+    if (!started.release)
+    {
+      steps.refresh({a});
+      suite.expect(steps.setAside() && order == std::vector<int>{-2}, "storage_drops_only_the_droppable_step_that_waits");
+      started.release = true;
+    }
+    if (order.size() == 2) steps.refresh({});
+    steps.reap();
+    return order.size() == 3 && steps.quiesceForExec();
+  }, 5000);
+  started.release = true;
+  suite.expect(!ring.timedOut && !droppedRan && order == std::vector<int>{-2, 1, 3},
+               "storage_droppable_step_that_started_finishes_late");
+}
+
+static void testStorageStepKeepsItsPlace(TestSuite& suite)
+{
+  ArtifactRing ring;
+  const String a = "/a"_ctv, b = "/b"_ctv;
+  StorageGate first;
+  std::atomic<bool> droppedRan = false;
+  std::vector<int> order;
+  unsigned blocked = 0;
+  bool answers = false;
+  ProdigyStorageSteps steps;
+  auto done = [&](int id) {
+    return [&, id](bool ok, int error, String reason) {
+      order.push_back(ok ? id : error == ETIMEDOUT && reason == b ? -id : 0);
+    };
+  };
+  steps.submit({1}, {a}, [&](String *reason) { return first.wait(reason); }, done(1));
+  steps.submit({2}, {a}, [](String *) { return true; }, done(2), false, [&] { ++blocked; }, [&] { return answers; });
+  steps.submit({3}, {a, b}, [&](String *) { droppedRan = true; return true; }, done(3), false, [&] { ++blocked; },
+               [&] { return answers; });
+  runRingUntil(ring, [&] {
+    if (!first.entered) return false;
+    if (!blocked)
+    {
+      steps.refresh({a, b});
+      steps.refresh({a, b});
+      suite.expect(steps.setAside() && order.empty() && blocked == 2, "storage_droppable_steps_wait_while_no_disk_answers");
+      answers = true;
+      steps.refresh({b});
+    }
+    if (order.size() == 2) first.release = true;
+    steps.reap();
+    return order.size() == 3 && steps.quiesceForExec();
+  }, 5000);
+  first.release = true;
+  suite.expect(!ring.timedOut && !droppedRan && order == std::vector<int>{-3, 2, 1} && blocked == 2,
+               "storage_droppable_step_leaves_or_runs_once_a_disk_answers");
+}
+
 static void testStorageStepLimit(TestSuite& suite)
 {
   ArtifactRing ring;
@@ -1255,6 +1328,8 @@ static void testStorageSteps(TestSuite& suite)
 {
   testStorageStepOrder(suite);
   testStorageStepAbandonment(suite);
+  testStorageStepDrop(suite);
+  testStorageStepKeepsItsPlace(suite);
   testStorageStepLimit(suite);
 }
 
@@ -4141,6 +4216,119 @@ static void testInPlaceImageTurnOnSilentMount(TestSuite& suite)
   thisNeuron = saved;
 }
 
+// These grants reach the queue while their disks still answer. They end before
+// a device is made, because both scratch disks lie on the disk of /containers.
+static void testFreshGrantLeavesSilentMount(TestSuite& suite)
+{
+  ScopedArtifactStore store;
+  ArtifactRing ring;
+  TestNeuron neuron = {};
+  StorageGate onA, onB, again, alone; // outlive the drain below
+  auto *saved = thisNeuron;
+  thisNeuron = &neuron;
+  if (suite.require(store.root.size() && neuron.startForArtifactTest(store.root), "fresh_grant_worker"))
+  {
+    const auto base = std::filesystem::absolute(store.root.c_str());
+    ScopedContainersRoot roots(prodigyStringFromFilesystemPath(base));
+    for (const char *disk : {"a", "b"}) std::filesystem::create_directory(base / disk);
+    const String a = prodigyStringFromFilesystemPath(base / "a"), b = prodigyStringFromFilesystemPath(base / "b");
+    const std::string disks = (base / "a").string() + ":" + (base / "b").string();
+    ::setenv("PRODIGY_DEV_MODE", "1", 1);
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", disks.c_str(), 1);
+    auto silence = [&](const Vector<String>& mounts) {
+      neuron.silentStorageMounts = mounts;
+      neuron.storageSteps.refresh(mounts);
+    };
+    Container existing = {}, fresh = {}, stranded = {}, replanned = {}, single = {};
+    uint128_t uuid = 0xc011a300;
+    for (Container *member : {&existing, &fresh, &stranded, &replanned, &single})
+    {
+      member->plan.uuid = ++uuid;
+      member->name.assignItoa(uuid);
+      member->plan.config.applicationID = 62'904;
+      member->plan.config.versionID = 7;
+      member->plan.config.storageMB = 512;
+    }
+    StorageStepTask waits, moves, strands, replans, stays, strandedSettled, singleSettled;
+    String waited, moved, ended, settled;
+    // Returns once the grant waits behind a step that hangs on `mount`.
+    auto queueBehind = [&](StorageGate& gate, uint128_t id, const String& mount, size_t disks, Container& member, StorageStepTask& task) {
+      ring.timedOut = false;
+      neuron.plannedStorageMounts.clear();
+      ended.clear();
+      neuron.storageSteps.submit({id}, {mount}, [&gate](String *why) { return gate.wait(why); }, {});
+      task.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&member, &ended, false); });
+      runRingUntil(ring, [&] { return gate.entered && neuron.plannedStorageMounts.size() == disks; }, 5000);
+    };
+    // The artifact worker takes its work in order. A grant that left the queue
+    // before this has its disks, or its refusal, afterwards.
+    auto settle = [&](StorageStepTask& marker) {
+      marker.start([&] { return ContainerManager::runStorageStepOnWorker([](String *) { return true; }, &settled); });
+      runRingUntil(ring, [&] { return marker.completed; }, 5000);
+    };
+    neuron.storageSteps.submit({1}, {a}, [&](String *why) { return onA.wait(why); }, {});
+    // The artifact worker resolves them in this order, and planning the
+    // mounts is the last act before the grant is queued.
+    waits.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&existing, &waited, true); });
+    moves.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&fresh, &moved, false); });
+    runRingUntil(ring, [&] { return onA.entered && neuron.plannedStorageMounts.size() == 2; }, 5000);
+    suite.expect(!ring.timedOut && !waits.completed && !moves.completed, "fresh_grant_waits_behind_the_disk_that_hangs");
+    silence({a});
+    runRingUntil(ring, [&] { return moves.completed; }, 5000);
+    suite.expect(!ring.timedOut && !onA.release && std::strstr(moved.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_that_waits_runs_on_the_disk_that_answers");
+    suite.expect(!waits.completed, "existing_storage_keeps_waiting_for_its_disk");
+
+    // Planned on B alone, because A is silent.
+    queueBehind(onB, 2, b, 1, stranded, strands);
+    silence({a, b});
+    settle(strandedSettled);
+    suite.expect(!ring.timedOut && !strands.completed && ContainerManager::blockedStorageSteps.contains(stranded.plan.uuid),
+                 "fresh_grant_without_an_answering_disk_keeps_waiting");
+    silence({b});
+    runRingUntil(ring, [&] { return strands.completed; }, 5000);
+    suite.expect(!ring.timedOut && !onB.release && std::strstr(ended.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_runs_on_an_answering_disk_outside_its_plan");
+
+    ring.timedOut = false;
+    onA.release = onB.release = true;
+    silence({});
+    runRingUntil(ring, [&] { return waits.completed && moves.completed && strands.completed; }, 5000);
+    suite.expect(!ring.timedOut && waited.equal("retained direct storage is unavailable"_ctv),
+                 "existing_storage_runs_once_its_disk_answers");
+
+    queueBehind(again, 3, a, 2, replanned, replans);
+    neuron.plannedStorageMounts.clear();
+    silence({a});
+    silence({a, b});
+    runRingUntil(ring, [&] { return replans.completed || neuron.plannedStorageMounts.size() == 2; }, 5000);
+    suite.expect(!ring.timedOut && !replans.completed, "fresh_grant_waits_when_the_last_disk_falls_silent_meanwhile");
+    silence({a});
+    runRingUntil(ring, [&] { return replans.completed; }, 5000);
+    suite.expect(!ring.timedOut && !again.release && std::strstr(ended.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_planned_twice_runs_on_the_disk_that_answers");
+    again.release = true;
+
+    silence({});
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", (base / "a").c_str(), 1);
+    queueBehind(alone, 4, a, 1, single, stays);
+    silence({a});
+    settle(singleSettled);
+    suite.expect(!ring.timedOut && !stays.completed, "fresh_grant_waits_for_the_only_disk");
+    silence({});
+    runRingUntil(ring, [&] { return stays.completed; }, 5000);
+    suite.expect(!ring.timedOut && std::strstr(ended.c_str(), "refusing unquoted container storage"),
+                 "fresh_grant_runs_once_the_only_disk_answers");
+    alone.release = true;
+    ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+    ::unsetenv("PRODIGY_DEV_MODE");
+  }
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(!ring.timedOut, "fresh_grant_queues_drained");
+  thisNeuron = saved;
+}
+
 #include "prodigy_hung_disk_fixture.h"
 
 static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
@@ -5039,6 +5227,7 @@ int main()
     TestSuite suite = {};
     testStorageSteps(suite);
     testInPlaceImageTurnOnSilentMount(suite);
+    testFreshGrantLeavesSilentMount(suite);
     std::printf("STORAGE_STEPS passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -5196,6 +5385,7 @@ int main()
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testStorageSteps(suite);
   testInPlaceImageTurnOnSilentMount(suite);
+  testFreshGrantLeavesSilentMount(suite);
   testAdoptedStorageDestroyedBeforeInventory(suite);
   testStorageMountDiscovery(suite);
   testStatefulCopies(suite);

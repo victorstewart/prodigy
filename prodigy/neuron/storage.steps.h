@@ -25,6 +25,9 @@ class ProdigyStorageSteps {
     Done done;
     bool abandonable;
     std::function<void()> blocked;
+    // Gives up its place like an abandonable step, but only while it waits
+    // and this answers true. It must not submit a step.
+    std::function<bool()> droppable;
     bool limitLogged = false;
   };
 
@@ -141,11 +144,13 @@ class ProdigyStorageSteps {
       if (next != waiting.end() && silent.empty()) break;
       Step& step = **it;
       String mount = obstruction(step);
-      if (!mount.empty() && (step.blocked || step.abandonable))
+      const bool drop = !mount.empty() && (step.abandonable || (step.droppable && step.droppable()));
+      if (drop || (!mount.empty() && step.blocked))
       {
         std::unique_ptr<Step> dropped;
-        if (step.abandonable)
+        if (drop)
         {
+          step.abandonable = true;
           dropped = std::move(*it);
           waiting.erase(it);
         }
@@ -183,7 +188,7 @@ public:
   ProdigyStorageSteps& operator=(const ProdigyStorageSteps&) = delete;
 
   void submit(Vector<uint128_t> containers, Vector<String> mounts, Work work, Done done,
-              bool abandonable = false, std::function<void()> blocked = {})
+              bool abandonable = false, std::function<void()> blocked = {}, std::function<bool()> droppable = {})
   {
     if (stopping)
     {
@@ -191,7 +196,7 @@ public:
       return;
     }
     waiting.push_back(std::make_unique<Step>(Step{std::move(containers), std::move(mounts), std::move(work),
-                                                  std::move(done), abandonable, std::move(blocked)}));
+                                                  std::move(done), abandonable, std::move(blocked), std::move(droppable)}));
     if (!active.step || !obstruction(*waiting.back()).empty()) pump();
   }
 

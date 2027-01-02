@@ -97,7 +97,7 @@ static int testHungDisk(TestSuite& suite)
   StorageStepTask first, next, restart;
   String firstFailure;
   suspendBeforeSync = firstDevice;
-  bool launched = false, checking = false, granting = false, removing = false;
+  bool launched = false, checking = false, removing = false;
   auto suspendedAt = std::chrono::steady_clock::now();
   measure("grant-and-remove", [&] {
     if (!launched)
@@ -112,15 +112,11 @@ static int testHungDisk(TestSuite& suite)
       checking = true;
       suspendedAt = std::chrono::steady_clock::now();
       neuron.driveStorageCheck();
+      // Queued for all three disks, because A is not silent yet.
+      next.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&healthy, &failure, false); });
     }
     check(millisecondsSince(suspendedAt) <= 60'000, "hung_disk_healthy_work_within_one_minute");
-    if (!silent()) return false;
-    if (!granting)
-    {
-      granting = true;
-      next.start([&] { return ContainerManager::prepareGrantedContainerStorageAsync(&healthy, &failure, false); });
-      return false;
-    }
+    check(silent() || !next.completed, "hung_disk_new_grant_waits_until_the_disk_is_silent");
     if (!next.completed) return false;
     if (!removing)
     {

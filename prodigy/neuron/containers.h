@@ -11322,7 +11322,7 @@ public:
   // The artifact worker reads only the store's directory entries, records
   // and kernel metadata. Ring filters fresh grants against the latest checks.
   static ProdigyHostTask<bool> resolveStorageMounts(const Container *container, Vector<String>& mounts,
-                                                    String *failure)
+                                                    String *failure, bool *freshGrant = nullptr)
   {
     mounts = knownStorageMounts(container);
     if (!mounts.empty() || !container->plan.config.storageMB) co_return true;
@@ -11333,9 +11333,13 @@ public:
             [name = container->name, configured, &mounts, &fresh](String *reason) {
               return discoverStorageMounts(name, configured, mounts, fresh, reason);
             }, failure)) co_return false;
+    if (freshGrant) *freshGrant = fresh;
     co_return !fresh || answeringStorageMounts(mounts, failure);
   }
 
+  // A fresh grant that waits for a silent disk is planned again as soon as
+  // any disk of this machine answers. Until then it keeps its place, as
+  // storage that exists always does for its own disks.
   static ProdigyHostTask<bool> prepareGrantedContainerStorageAsync(Container *container, String *failure,
                                                                    bool requireExisting, const RetainedStorage *retained = nullptr)
   {
@@ -11347,18 +11351,36 @@ public:
       mounts = retained->mounts;
       ids.push_back(retained->sourceUUID);
     }
-    else if (!co_await resolveStorageMounts(container, mounts, failure)) co_return false;
-    if (thisNeuron && !requireExisting)
-      for (const String& mount : mounts) thisNeuron->planStorageMount(mount);
-    co_return co_await runDataStep(std::move(ids), mounts,
-        [container, requireExisting, retained, mounts](String *stepFailure) {
-          // A predecessor's data is not this launch's to give up.
-          if (!retained) noteStorageLaunch(container);
-          if (!requireExisting || retained) noteStatefulStorage(container);
-          if (!prepareGrantedContainerStorage(container, stepFailure, requireExisting, retained, &mounts)) return false;
-          noteStatefulStorage(container);
-          return true;
-        }, failure);
+    for (Vector<String> queued;; queued = mounts)
+    {
+      bool fresh = false, started = false;
+      if (!retained && !co_await resolveStorageMounts(container, mounts, failure, &fresh))
+      {
+        // A grant that was already queued waits on when no disk answers now.
+        if (!fresh || queued.empty()) co_return false;
+        mounts = queued;
+      }
+      std::function<bool()> diskAnswers;
+      if (fresh && !requireExisting)
+        diskAnswers = [] {
+          Vector<String> answering;
+          return answeringStorageMounts(answering, nullptr) && !answering.empty();
+        };
+      if (thisNeuron && !requireExisting)
+        for (const String& mount : mounts) thisNeuron->planStorageMount(mount);
+      const bool prepared = co_await runDataStep(ids, mounts,
+          [container, requireExisting, retained, mounts, &started](String *stepFailure) {
+            started = true;
+            // A predecessor's data is not this launch's to give up.
+            if (!retained) noteStorageLaunch(container);
+            if (!requireExisting || retained) noteStatefulStorage(container);
+            if (!prepareGrantedContainerStorage(container, stepFailure, requireExisting, retained, &mounts)) return false;
+            noteStatefulStorage(container);
+            return true;
+          }, failure, false, {}, std::move(diskAnswers));
+      // Only a grant that was dropped from the queue ends so without a start.
+      if (started || errno != ETIMEDOUT) co_return prepared;
+    }
   }
 
   static bool prepareGrantedContainerStorage(Container *container, String *failureReport = nullptr,
@@ -15514,11 +15536,13 @@ public:
   // Ring owns the queue. Abandonable work owns a private snapshot.
   static ProdigyHostTask<bool> runDataStep(Vector<uint128_t> ids, Vector<String> mounts,
                                            std::function<bool(String *)> step, String *failure,
-                                           bool abandonable = false, std::function<void()> blocked = {})
+                                           bool abandonable = false, std::function<void()> blocked = {},
+                                           std::function<bool()> droppable = {})
   {
     if (!thisNeuron || !prodigyEnsureSigchldDefaultWaitable())
     {
       if (failure) failure->assign("container storage worker unavailable"_ctv);
+      errno = EAGAIN;
       co_return false;
     }
     struct Result {
@@ -15544,7 +15568,7 @@ public:
           [complete, marks = std::move(marks)](bool ok, int error, String reason) mutable {
             marks.reset();
             complete(Result{ok, error, std::move(reason)});
-          }, abandonable, std::move(blocked));
+          }, abandonable, std::move(blocked), std::move(droppable));
     });
     if (failure) *failure = std::move(result.failure);
     errno = result.error;
