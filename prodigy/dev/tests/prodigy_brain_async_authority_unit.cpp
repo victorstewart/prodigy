@@ -568,6 +568,7 @@ static int runMasterAuthorityReplicationLoad()
   uint32_t replicated = 0;
   bool wireValid = true, authorityMutationPending = false, inOrder = true;
   uint64_t lastGeneration = 0;
+  size_t idsAhead = 0;
   auto heartbeatStarted = Clock::now();
   auto replicationStarted = heartbeatStarted;
   ring.onTick = [&] {
@@ -596,6 +597,19 @@ static int runMasterAuthorityReplicationLoad()
         replicationUs.push_back(micros(now - replicationStarted));
         ++replicated;
         authorityMutationPending = false;
+        // No receipt answers here, so every revision brings every ID again.
+        wireValid &= idsAhead == brain.reservedApplicationIDsByName.size();
+        idsAhead = 0;
+      }
+      else if (BrainTopic(message->topic) == BrainTopic::replicateApplicationIDReservation)
+      {
+        uint16_t applicationID = 0;
+        String applicationName;
+        Message::extractArg<ArgumentNature::fixed>(args, applicationID);
+        Message::extractToStringView(args, applicationName);
+        auto reserved = brain.reservedApplicationIDsByName.find(applicationName);
+        wireValid &= reserved != brain.reservedApplicationIDsByName.end() && reserved->second == applicationID;
+        ++idsAhead;
       }
       else wireValid = false;
     });

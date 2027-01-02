@@ -352,7 +352,9 @@ public:
     brain.durableMasterAuthorityRuntimeStateGeneration = authority.generation;
     brain.servedTopology = topology;
     brain.brainPeerHeartbeatIntervalMs = 100;
-    brain.brainPeerHeartbeatTimeoutMs = 700;
+    // Long enough that a test machine with other work on its CPUs doesn't take
+    // a live Brain for a dead one.
+    brain.brainPeerHeartbeatTimeoutMs = 3000;
     brain.nBrains = uint8_t(topology.machines.size());
     brain.brainSocket.setIPVersion(AF_INET6);
     setsockopt(brain.brainSocket.fd, IPPROTO_IPV6, IPV6_V6ONLY, (const int[]) {0}, sizeof(int));
