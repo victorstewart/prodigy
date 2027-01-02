@@ -206,3 +206,9 @@ forgets its promise while only B and D install the change, A and C can
 still elect an old leader. A replacement therefore needs durable
 fencing before a vote is acknowledged. This is a bounded model, with
 no live election, placement, recovery or provider claim.
+
+## Restart and placement retirement · 2027-01-02
+
+After a coordinator restart, 33 of 44 incomplete replacement cases regained both majorities and D's fresh consent with one machine offline. The 11 waiting for D succeeded on its return. This assumes the same proposal is known and voters retain exclusive promises. A ready E could win in 16 cases using only uncommitted original voters. Releasing promises because no outcome is visible can authorize conflicting replacements if D already voted. Keep production replacement blocked until the authority can recover and enforce the agreement.
+
+After D returned and the leader restarted during publication, 22 of 4,950 simulated cases allowed C's immediate removal. Replaying the decision raised that to 165. All passed only after assuming successful placement repair and drain. With durable votes and current checks, no simultaneous majorities or last-copy losses occurred. A stale drain report would have erased the sole usable copy in 22 cases. Keep removal blocked. The fixture restores the retirement mark but cannot recover consent from it or establish current placement.
