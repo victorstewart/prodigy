@@ -6812,17 +6812,51 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                  "a_refused_direct_move_reaches_supply");
   }
 
+  for (bool fixed : {false, true})
   {
-    // Even a useful move cannot start while another one is still open.
+    // A useful move still fits when the wait expires. Only its start is blocked.
+    struct Provider : DevBrainIaaS {
+      bool supportsAutoProvision() const override { return true; }
+    } provider;
+    DevBrainIaaS fixedFleet;
     Crowd f(suite, 3);
+    f.brain.iaas = fixed ? &fixedFleet : &provider;
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
     f.machines[3].memoryMB_available = 8192;
     f.brain.openMove.deploymentID = f.others[2].plan.config.deploymentID();
-    f.stayHigh({memory}, 34);
-    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests > 0,
-                 "an_open_move_blocks_new_moves_but_cannot_block_a_purchase_forever");
+    f.stayHigh({memory}, 30); // Evaluations at minutes 0 through 28.
+    const bool waited = f.reported("stateful.makingRoom") && !f.brain.scaleRequests && !f.brain.progressCount;
+    f.stayHigh({memory}, 2);
+    suite.expect(f.ready && waited && f.brain.requestedMoves.empty() && f.deployment.nShardGroups == 1 &&
+                     f.reported("stateful.stepWithoutRoom") && f.brain.progressContaining("another move is in progress") == 1,
+                 fixed ? "fixed_fleet_reports_a_blocked_move_at_the_deadline" : "provider_reports_a_blocked_move_at_the_deadline");
+    if (!fixed)
+      suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1 &&
+                       f.brain.minimumMachines == 1 && f.brain.requestedScale.memoryMB == 640,
+                   "an_open_move_blocks_new_moves_but_cannot_block_a_purchase_forever");
+    f.stayHigh({memory}, 92);
+    suite.expect(f.brain.progressCount == 1 && f.brain.requestedMoves.empty() && f.deployment.nShardGroups == 1,
+                 "a_persistently_blocked_move_is_reported_once");
+    f.brain.openMove = {};
+    f.stayHigh({memory}, 2);
+    suite.expect(f.brain.requestedMoves.size() == 1, "the_blocked_move_starts_when_the_slot_clears");
+    f.brain.iaas = nullptr;
   }
 
+  for (bool direct : {false, true})
+  {
+    // An occupied slot alone does not mean a move would help.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    if (direct) f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = f.machines[3].memoryMB_available = 8192;
+    f.brain.openMove.deploymentID = f.others[0].plan.config.deploymentID();
+    f.stayHigh({memory}, 32);
+    suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1 &&
+                     f.brain.progressContaining(direct ? "another move is in progress" : "moving members makes none") == 1,
+                 direct ? "a_direct_move_can_also_be_blocked" : "a_full_fleet_does_not_blame_an_open_move");
+  }
+
+  for (bool slowCopies : {false, true})
   {
     Crowd f(suite, 3);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
@@ -6834,13 +6868,17 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     {
       f.stayHigh({memory}, 4);
       if (f.brain.requestedMoves.size() != round) break;
+      // The neighbour stays unsettled through two day-long copies. Once
+      // each copy finishes, the next one must start without a fresh wait.
+      if (slowCopies && round < 3) f.tickMs += 24 * 60 * 60 * 1000;
       f.finishMove();
     }
     f.high(memory);
     f.tick();
     suite.expect(f.ready && waited && f.brain.requestedMoves.size() == 3 && f.brain.scaleRequests == 0 &&
                      f.deployment.plan.config.memoryMB == 640,
-                 "three_moves_wait_only_once_for_a_store_that_never_settles");
+                 slowCopies ? "three_moves_share_one_wait_across_two_days_of_unsettled_placement" :
+                              "three_moves_wait_only_once_for_a_store_that_never_settles");
   }
 
   {

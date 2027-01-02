@@ -11890,6 +11890,7 @@ private:
       sizes.back().memoryMB = plan.config.memoryMB;
     }
     bool shortfall = false;
+    bool moveBlocked = false;
     if (!stepped)
       for (const ApplicationConfig& size : sizes)
       {
@@ -11916,6 +11917,7 @@ private:
             }
             roomMovesRefused.push_back({uuid, 0, nowMs, std::max(refusedMoveIntervalMs, 2 * scalerPauseMs())});
           }
+          else moveBlocked = true;
           // A busy move slot can postpone the move, but the same bounded
           // wait as for other moves must still allow a capacity request.
           shortfall = true;
@@ -11925,12 +11927,13 @@ private:
       }
     if (coresShort)
     {
-      if ((sizes.size() && makeRoomForStep(withCores(larger), nowMs)) || makeRoomForStep(withCores(plan.config), nowMs)) return;
+      if ((sizes.size() && makeRoomForStep(withCores(larger), nowMs, &moveBlocked)) ||
+          makeRoomForStep(withCores(plan.config), nowMs, &moveBlocked)) return;
     }
     for (const ApplicationConfig& size : sizes)
-      if (makeRoomForStep(size, nowMs)) return;
+      if (makeRoomForStep(size, nowMs, &moveBlocked)) return;
     if (stepped || (sizes.empty() && !coresShort)) return;
-    reportStepWithoutRoom(coresShort, nowMs);
+    reportStepWithoutRoom(coresShort, nowMs, moveBlocked);
     if (shortfall) requestStatefulShortfall(larger);
     // More load can pass again. Memory and storage never do. Each machine
     // that did not help has to prove itself needed anew.
@@ -12026,7 +12029,7 @@ public:
 
   // A wait or an admitted move defers supply. An open move only prevents
   // starting a second copy. Never grant a fresh wait for each refused member.
-  bool makeRoomForStep(const ApplicationConfig& next, int64_t nowMs)
+  bool makeRoomForStep(const ApplicationConfig& next, int64_t nowMs, bool *moveBlocked = nullptr)
   {
     roomJudgedAtMs = nowMs;
     const std::weak_ptr<uint8_t> alive = lifetime;
@@ -12045,7 +12048,13 @@ public:
         source = 0;
         break;
       }
-      if (open || verdict != RoomVerdict::moves || !move.member || !move.destination) return false;
+      if (verdict != RoomVerdict::moves || !move.member || !move.destination) return false;
+      if (open)
+      {
+        // A later probe for a smaller step must not erase an earlier viable move.
+        if (moveBlocked) *moveBlocked = true;
+        return false;
+      }
       ApplicationDeployment *owner = move.owner;
       const std::weak_ptr<uint8_t> ownerAlive = owner->lifetime;
       ownerID = owner->plan.config.deploymentID();
@@ -12081,7 +12090,7 @@ public:
   }
 
 private:
-  void reportStepWithoutRoom(bool cores, int64_t nowMs)
+  void reportStepWithoutRoom(bool cores, int64_t nowMs, bool moveBlocked)
   {
     String name;
     name.assign("stateful.stepWithoutRoom"_ctv);
@@ -12089,7 +12098,10 @@ private:
     if (stepWithoutRoom.seen(nowMs, scalerPauseMs()) > 0) return;
     String message = {}, resource = {};
     resource.assign(std::string_view(cores ? "cores" : "memory or storage"));
-    message.snprintf<"a rule asks for more {}, but no machine that holds a member has room, and moving members makes none"_ctv>(resource);
+    if (moveBlocked)
+      message.snprintf<"a rule asks for more {}. A move that could make room cannot start while another move is in progress"_ctv>(resource);
+    else
+      message.snprintf<"a rule asks for more {}, but no machine that holds a member has room, and moving members makes none"_ctv>(resource);
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
   }
 
