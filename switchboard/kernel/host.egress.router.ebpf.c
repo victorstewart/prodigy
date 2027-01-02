@@ -55,14 +55,12 @@ __attribute__((__always_inline__)) static inline bool host_egress_is_exact_overl
   return false;
 }
 
-// The portal a host-stack packet names: destination address, port and
-// transport. Read with bpf_skb_load_bytes() so the common miss linearizes
-// nothing.
-__attribute__((__always_inline__)) static inline bool host_egress_portal_definition(struct __sk_buff *skb,
-                                                                                    __be16 wireProtocol,
-                                                                                    struct portal_definition *portal)
+// Whether a host-stack packet names a portal by its destination address, port
+// and transport. Read with bpf_skb_load_bytes() so the common miss linearizes
+// nothing. Its own function, because the program needs the stack.
+__attribute__((noinline)) static bool host_egress_names_portal(struct __sk_buff *skb, __be16 wireProtocol)
 {
-  bpf_memset(portal, 0, sizeof(*portal));
+  struct portal_definition portal = {};
   __be16 ports[2] = {};
   if (wireProtocol == BE_ETH_P_IPV6)
   {
@@ -73,8 +71,8 @@ __attribute__((__always_inline__)) static inline bool host_egress_portal_definit
     {
       return false;
     }
-    bpf_memcpy(portal->addr6, ip6.daddr.s6_addr, sizeof(portal->addr6));
-    portal->proto = ip6.nexthdr;
+    bpf_memcpy(portal.addr6, ip6.daddr.s6_addr, sizeof(portal.addr6));
+    portal.proto = ip6.nexthdr;
   }
   else if (wireProtocol == BE_ETH_P_IP)
   {
@@ -86,15 +84,15 @@ __attribute__((__always_inline__)) static inline bool host_egress_portal_definit
     {
       return false;
     }
-    portal->addr4 = ip4.daddr;
-    portal->proto = ip4.protocol;
+    portal.addr4 = ip4.daddr;
+    portal.proto = ip4.protocol;
   }
   else
   {
     return false;
   }
-  portal->port = ports[1];
-  return portal->port != 0;
+  portal.port = ports[1];
+  return portal.port != 0 && bpf_map_lookup_elem(&ext_portals, &portal) != NULL;
 }
 
 // This machine's own sockets reach a wormhole the cluster serves the way a
@@ -116,15 +114,10 @@ __attribute__((__always_inline__)) static inline int host_egress_route_wormhole(
   }
 
   __be16 wireProtocol = 0;
+  if (bpf_skb_load_bytes(skb, __builtin_offsetof(struct ethhdr, h_proto), &wireProtocol, sizeof(wireProtocol)) != 0 ||
+      host_egress_names_portal(skb, wireProtocol) == false)
   {
-    // Scoped, so that the rest of the program can use its stack bytes.
-    struct portal_definition portal = {};
-    if (bpf_skb_load_bytes(skb, __builtin_offsetof(struct ethhdr, h_proto), &wireProtocol, sizeof(wireProtocol)) != 0 ||
-        host_egress_portal_definition(skb, wireProtocol, &portal) == false ||
-        bpf_map_lookup_elem(&ext_portals, &portal) == NULL)
-    {
-      return TC_ACT_OK;
-    }
+    return TC_ACT_OK;
   }
 
   *handled = true;
@@ -231,6 +224,30 @@ __attribute__((__always_inline__)) static inline int host_egress_route_wormhole(
   return TC_ACT_OK;
 }
 
+// What becomes of a packet that an envelope was just added to. Its own
+// function, because the program above it needs the stack.
+//
+// A container's own program wraps what the container sends to other containers
+// and to the cluster's public addresses, and marks what it cannot wrap. So any
+// other packet that this machine merely forwards and that claims a container's
+// address came in bare from outside, and an envelope from here would vouch for
+// it.
+//
+// The host stack chose this device for the original destination, not for the
+// envelope's.
+__attribute__((noinline)) int host_egress_send_envelope(struct __sk_buff *skb, __u32 envelopeBytes)
+{
+  if (skb == NULL) return TC_ACT_SHOT;
+  __u8 source[16] = {};
+  if (skb->ingress_ifindex != 0 && skb->mark != SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK &&
+      bpf_skb_load_bytes(skb, sizeof(struct ethhdr) + envelopeBytes + __builtin_offsetof(struct ipv6hdr, saddr), source, sizeof(source)) == 0 &&
+      switchboardNamesContainerIPv6(source))
+  {
+    return TC_ACT_SHOT;
+  }
+  return overlayRedirectToOtherDevice(skb);
+}
+
 SEC("tcx/egress")
 int host_egress(struct __sk_buff *skb)
 {
@@ -271,11 +288,7 @@ int host_egress(struct __sk_buff *skb)
   {
     skb->mark = 0;
   }
-  // Only an envelope added above grows the packet. The host stack chose this
-  // device for the original destination, not for the envelope's.
-  if (result == TC_ACT_OK && skb->len > originalBytes)
-  {
-    return overlayRedirectToOtherDevice(skb);
-  }
+  // Only an envelope added above grows the packet.
+  if (result == TC_ACT_OK && skb->len > originalBytes) return host_egress_send_envelope(skb, skb->len - originalBytes);
   return result;
 }

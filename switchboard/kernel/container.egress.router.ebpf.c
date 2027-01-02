@@ -575,6 +575,8 @@ forward_to_host: ;
   if (outbound_action == TC_ACT_REDIRECT) return NETKIT_REDIRECT;
   if (outbound_action != TC_ACT_OK) return NETKIT_DROP;
 
+  if (protocol == BE_ETH_P_IPV6 && skb->mark == 0) skb->mark = SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK;
+
   // Only an envelope between link-local addresses crosses this handoff.
   // Routed ULA/global paths retain their established host-stack behavior.
   containerHandOffLinkLocalEnvelope(skb);
