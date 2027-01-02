@@ -174,7 +174,7 @@ public:
   // process, reduced to the binding that the reset authority checks.
   void inheritWorkerExecCarrierForTest(const ProdigyWorkerBundleTransitionBinding& binding, const String& installed)
   {
-    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot = WorkerExecSnapshot{};
     inheritedWorkerExecSnapshot->binding = binding;
     installedBundleDigest = installed;
     installedBundleDigestReady = true;

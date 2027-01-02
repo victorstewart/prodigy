@@ -2954,7 +2954,7 @@ public:
   // The endpoints of this container came with the process that exec'd.
   void sealLocalOwner(const Container& container, uint32_t containerID)
   {
-    if (!inheritedWorkerExecSnapshot) inheritedWorkerExecSnapshot.emplace();
+    if (!inheritedWorkerExecSnapshot) inheritedWorkerExecSnapshot = WorkerExecSnapshot{};
     auto& proof = inheritedWorkerExecSnapshot->endpoints.emplace_back();
     proof.endpoint.containerID = containerID;
     proof.endpoint.containerUUID = container.plan.uuid;
