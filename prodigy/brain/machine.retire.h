@@ -187,6 +187,7 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
     types.push_back({&prototype, uint32_t(other.budget - used), std::nullopt});
   }
 
+  sortRetireMembersForPlacement(displaced);
   const auto placement = calculateRetirePlacement(displaced, existing, types);
   if (!placement.possible)
   {
@@ -217,6 +218,8 @@ inline bool Brain::planMachineTypeRetirement(RetireMachineType& reply, bool& com
       if (entry.cloud.schema.equals(growth.schema)) ++growth.count;
     reply.plan.snprintf_add<"Rent {itoa} of type {}. Monthly price unavailable.\n"_ctv>(uint64_t(placement.rentals[i]), growth.schema);
   }
+  if (placement.inconclusive)
+    reply.plan.append("The search limit was reached, fewer machines may be enough.\n"_ctv);
   if (reply.plan.size() > reply.planLimit || reply.growth.size() > 256) return refuse("the retirement plan exceeds the reply limit"_ctv);
   if (rented)
   {

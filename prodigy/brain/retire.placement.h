@@ -1,6 +1,8 @@
 #pragma once
 #include <map>
+#include <numeric>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -20,12 +22,25 @@ struct RetireType {
 
 struct RetirePlacement {
   bool possible = false;
+  // Every search ended at its limit: nothing is proven without a plan, and
+  // with one a cheaper plan may exist.
   bool inconclusive = false;
   std::vector<uint32_t> rentals;
   std::optional<uint64_t> price;
   std::vector<size_t> blocked;
   std::vector<uint32_t> extraBudget;
 };
+
+// The search places members in this order. Small ones placed first would take
+// the room that only few machines have for a store or a large member.
+static inline void sortRetireMembersForPlacement(std::vector<RetireMember>& members)
+{
+  const auto size = [](const RetireMember& member) {
+    return std::tuple(member.deployment->plan.isStateful, member.config.totalMemoryMB(),
+                      applicationRequestedCPUMillis(member.config), member.config.totalStorageMB());
+  };
+  std::stable_sort(members.begin(), members.end(), [&](const auto& a, const auto& b) { return size(a) > size(b); });
+}
 
 static inline RetirePlacement calculateRetirePlacement(
     const std::vector<RetireMember>& members, const std::vector<Machine *>& existing,
@@ -114,10 +129,7 @@ static inline RetirePlacement calculateRetirePlacement(
   std::vector<Step> path(members.size() + 1);
   std::vector<uint32_t> counts(types.size());
   size_t deepest = 0;
-  // Enumerate assignments, opening an identical rental only upon its first
-  // use. Backtrack on the heap so a large deployment cannot exhaust the stack.
-  // A second, relaxed pass supplies a concrete budget remedy, never approval.
-  size_t attempts = 100000;
+  size_t attempts = 0;
   // A member with no individual fit on any current host forces at least
   // one rental. Even the cheapest machine sets a valid lower bound.
   Score lower = {};
@@ -127,11 +139,7 @@ static inline RetirePlacement calculateRetirePlacement(
     {
       bool found = false;
       for (const auto& host : hosts)
-      {
-        if (!attempts) { result.inconclusive = true; return result; }
-        --attempts;
         if (fits(host, member, false)) { found = true; break; }
-      }
       if (found) continue;
       uint64_t minimum = priced ? UINT64_MAX : 1;
       if (priced)
@@ -141,10 +149,16 @@ static inline RetirePlacement calculateRetirePlacement(
       break;
     }
   }
-  for (bool relaxed : {false, true})
-  {
+  std::optional<Score> best;
+  // Enumerate assignments, opening an identical rental only upon its first
+  // use. Backtrack on the heap so a large deployment cannot exhaust the stack.
+  // False if the limit ended it.
+  const auto search = [&](const std::vector<size_t>& order, bool relaxed) {
     size_t depth = 0;
-    std::optional<Score> best;
+    // The first descent ends after at most one look at each host per member,
+    // so it is not counted. In a large cluster it alone would reach the limit.
+    bool descending = true;
+    bool stopped = false;
     path[0] = {};
     while (true)
     {
@@ -155,22 +169,23 @@ static inline RetirePlacement calculateRetirePlacement(
         {
           for (size_t i = 0; i < types.size(); ++i)
             if (counts[i] > types[i].remaining) result.extraBudget[i] = counts[i] - types[i].remaining;
-          return result;
+          return true;
         }
         best = step.score;
         result.rentals = counts;
-        if (step.score == lower) break;
+        if (step.score == lower) return true;
       }
-      if (depth < members.size() && (!best || step.score < *best) && step.next < hosts.size() + types.size())
+      if (!stopped && depth < members.size() && (!best || step.score < *best) && step.next < hosts.size() + types.size())
       {
-        if (!attempts--)
+        if (!descending && !attempts--)
         {
-          if (!relaxed) result.inconclusive = true;
-          return result;
+          // The way back leaves the hosts as the next search needs them.
+          stopped = true;
+          continue;
         }
         const size_t choice = step.next++;
         const bool open = choice >= hosts.size();
-        const size_t type = open ? choice - hosts.size() : SIZE_MAX;
+        const size_t type = open ? order[choice - hosts.size()] : SIZE_MAX;
         Score score = step.score;
         if (open)
         {
@@ -207,7 +222,8 @@ static inline RetirePlacement calculateRetirePlacement(
         path[depth].score = score;
         continue;
       }
-      if (!depth) break;
+      if (!depth) return !stopped;
+      descending = false;
       Step& undo = path[--depth];
       Host& host = hosts[undo.host];
       if (host.machine->rack) --rackCounts[key(host.machine, members[depth])];
@@ -220,41 +236,66 @@ static inline RetirePlacement calculateRetirePlacement(
         hosts.pop_back();
       }
     }
-    if (best)
-    {
-      result.possible = true;
-      uint128_t total = 0;
-      for (size_t i = 0; i < types.size(); ++i)
-      {
-        if (!result.rentals[i]) continue;
-        if (!types[i].price) return result;
-        total += uint128_t(result.rentals[i]) * *types[i].price;
-      }
-      if (total <= UINT64_MAX) result.price = uint64_t(total);
-      return result;
-    }
-    if (!relaxed)
-    {
-      // The first unsatisfiable prefix identifies a joint bottleneck. Also
-      // report independent obstacles beyond it, even if DFS never got there.
-      result.blocked.push_back(deepest);
-      for (size_t i = deepest + 1; i < members.size(); ++i)
-      {
-        bool found = false;
-        for (size_t j = 0; j < hosts.size() + types.size(); ++j)
-        {
-          if (!attempts--) return result;
-          if (j < hosts.size()) found = fits(hosts[j], members[i], false);
-          else
-          {
-            const auto& type = types[j - hosts.size()];
-            found = type.remaining && fits(Host(type.prototype), members[i], true);
-          }
-          if (found) break;
-        }
-        if (!found) result.blocked.push_back(i);
-      }
-    }
+  };
+
+  // A search that its limit ends finds a plan around the type that it tries
+  // first. So each type leads one search, with the others from the largest
+  // down, and the cheapest plan counts. The order in which the types were
+  // approved decides nothing. The Brain does nothing else meanwhile, so the
+  // searches after the first one share a limit.
+  const auto size = [&](size_t index) {
+    const Machine& machine = *types[index].prototype;
+    return std::tuple(machine.memoryMB_available, machine.nLogicalCores_available, machine.storageMB_available,
+                      std::string_view(reinterpret_cast<const char *>(machine.slug.data()), machine.slug.size()));
+  };
+  std::vector<size_t> largestFirst(types.size());
+  std::iota(largestFirst.begin(), largestFirst.end(), 0);
+  std::stable_sort(largestFirst.begin(), largestFirst.end(), [&](size_t a, size_t b) { return size(a) > size(b); });
+  const size_t searches = std::max<size_t>(types.size(), 1);
+  bool proven = false;
+  for (size_t leading = 0; leading < searches && !proven; ++leading)
+  {
+    std::vector<size_t> order = largestFirst;
+    if (leading) std::rotate(order.begin(), order.begin() + leading, order.begin() + leading + 1);
+    attempts = leading ? std::min<size_t>(100000, 400000 / (searches - 1)) : 100000;
+    proven = search(order, false);
   }
+  result.inconclusive = !proven;
+  if (best)
+  {
+    result.possible = true;
+    uint128_t total = 0;
+    for (size_t i = 0; i < types.size(); ++i)
+    {
+      if (!result.rentals[i]) continue;
+      if (!types[i].price) return result;
+      total += uint128_t(result.rentals[i]) * *types[i].price;
+    }
+    if (total <= UINT64_MAX) result.price = uint64_t(total);
+    return result;
+  }
+  if (!proven) return result;
+
+  // The first unsatisfiable prefix identifies a joint bottleneck. Also
+  // report independent obstacles beyond it, even if DFS never got there.
+  result.blocked.push_back(deepest);
+  for (size_t i = deepest + 1; i < members.size(); ++i)
+  {
+    bool found = false;
+    for (size_t j = 0; j < hosts.size() + types.size(); ++j)
+    {
+      if (!attempts--) return result;
+      if (j < hosts.size()) found = fits(hosts[j], members[i], false);
+      else
+      {
+        const auto& type = types[j - hosts.size()];
+        found = type.remaining && fits(Host(type.prototype), members[i], true);
+      }
+      if (found) break;
+    }
+    if (!found) result.blocked.push_back(i);
+  }
+  // A relaxed search supplies a concrete budget remedy, never approval.
+  (void)search(largestFirst, true);
   return result;
 }
