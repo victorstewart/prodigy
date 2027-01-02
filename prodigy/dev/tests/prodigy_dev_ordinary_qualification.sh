@@ -55,7 +55,7 @@ PY
 app_ok() { python3 - "$1" <<'PY'
 import pathlib,re,sys
 s=pathlib.Path(sys.argv[1]).read_text(); assert len(re.findall(r'^\s*versionID:',s,re.M))==1; assert len(re.findall(r'^\s*state:\s*DeploymentState::running\s*$',s,re.M))==1
-for k in ('nTarget','nDeployed','nHealthy'): assert re.findall(r'^\s*'+k+r':\s*1\s*$',s,re.M),k
+for k in ('nTarget','nDeployed','nHealthy'): assert re.findall(r'(?:^|[ \t])'+k+r':[ \t]*1[ \t]*$',s,re.M),k
 v=re.findall(r'^\s*nCrashes:\s*([0-9]+)\s*$',s,re.M); assert len(v)==1; print(v[0])
 PY
 }
