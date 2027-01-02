@@ -989,6 +989,20 @@ int main()
     assert(!mothershipRuntimeRecoverySnapshotValid(local,measuredSameVersion,cluster,member,topology,&failure));
     auto measuredAndMoved=measured; measuredAndMoved.topology.machines[0].rackUUID+=1;
     assert(!mothershipRuntimeRecoverySnapshotValid(local,measuredAndMoved,cluster,member,topology,&failure));
+    // The replacement of a worn machine can wait for days before it orders one.
+    ProdigyMachineReplacement replacement = {}; replacement.wornUUID=member; replacement.wornCloudID="i-1"_ctv; replacement.schema="brain-vm"_ctv;
+    auto replacing=snapshot; auto& rows=replacing.masterAuthority.runtimeState;
+    assert(prodigyWriteMachineReplacement(rows,replacement,1));
+    assert(mothershipRuntimeRecoverySnapshotValid(local,replacing,cluster,member,topology,&failure));
+    TaskExecutionRecord task = {}; task.executionID=uint64_t(1)<<48;
+    rows.taskExecutions.insert_or_assign(task.executionID,task);
+    assert(!mothershipRuntimeRecoverySnapshotValid(local,replacing,cluster,member,topology,&failure));
+    rows.taskExecutions.erase(task.executionID); replacement.orderID=7;
+    assert(prodigyWriteMachineReplacement(rows,replacement,1));
+    assert(!mothershipRuntimeRecoverySnapshotValid(local,replacing,cluster,member,topology,&failure));
+    assert(failure=="private Brain snapshot contains an unsupported in-flight authority operation"_ctv);
+    rows.taskExecutions.begin()->second.fingerprint="later version"_ctv;
+    assert(!mothershipRuntimeRecoverySnapshotValid(local,replacing,cluster,member,topology,&failure));
     snapshot.masterAuthority.runtimeState.updateSelf.state=
         uint8_t(ProdigyPersistentUpdateSelfState::Phase::waitingForBundleEchos);
     assert(!mothershipRuntimeRecoverySnapshotValid(local,snapshot,cluster,member,topology,&failure));

@@ -48,13 +48,37 @@ wear: 81% of its rated writes used, 1234.5 TB written, 640 GB a day, about 456 d
 
 Not every drive tells all of this. A SAS drive reports only the percentage, and so do some SATA drives. A SATA drive's total and daily rate appear only from 2.2 TB on, because the counter of many models starts over there. A drive without a serial number of its own shows no daily rate and no days left.
 
-`mothership listIssues` and the operator app warn about two things. A drive is nearly worn out when it has used 80% of its rated writes, has about 30 days left at the rate of at least a week, or warns that its spare blocks run out. A drive is failing when it says that it is no longer reliable or accepts no more writes. Prodigy keeps using the machine in both cases. Replace it.
+`mothership listIssues` and the operator app warn about two things. A drive is nearly worn out when it has used 80% of its rated writes, has about 30 days left at the rate of at least a week, or warns that its spare blocks run out. A drive is failing when it says that it is no longer reliable or accepts no more writes. Prodigy keeps using the machine in both cases. The issue says whether Prodigy replaces the machine or you have to.
 
 Some drives can't be read, and Prodigy then says so instead of guessing: `wear: unknown` with the reason, and one issue named `Disk wear` for the whole cluster. `clusterReport` lists every such drive; the issue names as many as fit. This is the case behind a RAID controller or a USB adapter, for a drive that doesn't answer or is gone, and for a SATA drive that has neither a sound standard statistic nor a wear attribute that Prodigy knows. Virtual and rotating disks have no write limit of their own and show `wear: not tracked`.
 
 If you swap a drive while Prodigy runs, restart Prodigy on that machine. Until then the old drive's wear shows as unknown, and a new drive under another name is not listed.
 
 The master Brain keeps these readings in memory only. After a change of master they return as the machines reconnect. Until a machine does, an open issue about its drives can show older figures. Each machine keeps the two earlier readings that the daily rate needs in `/var/lib/prodigy/disk-wear`.
+
+### Worn machines are replaced automatically
+
+When a drive has used 90% of its rated writes, the master Brain replaces the whole machine. It doesn't ask first, and it replaces one machine at a time:
+
+1. It rents a machine of the same type. If the worn machine runs a Brain, the new one gets a Brain too.
+2. It keeps the new machine empty until its own drives are read. If a drive has already used 80%, is failing or runs out of spare blocks, or the machine has less storage than the worn one's databases need, it goes back to the provider and another one is ordered a day later. That pause doubles each time, up to eight days. Drives that can't be read don't hold the replacement up.
+3. It moves everything off the worn machine, which keeps serving meanwhile. The new machine keeps room for all of it. If the worn machine runs the master, another Brain takes over.
+4. It returns the worn machine once every stateful shard group has all three copies on other machines and, for a Brain, every other Brain holds all application images. The provider deletes the drives with the machine.
+
+A worn machine can hold [data that a former member left behind](../reference/cli.md#data-that-members-left-behind) and that Prodigy keeps because it may be the last copy. The replacement then waits, before it rents anything, and an issue names the application and the reason. It goes on after you delete that data with `deleteStatefulCopy`; use `extractStatefulCopy` first if you may need it. It also waits for a store with a single writer or GPUs that got new members for a change of its CPU cores and has `moveConstructively`: it can't leave a machine until you deploy a new version of it. The issue names it.
+
+**Until the worn machine is returned, the cluster has one machine more than its budget**, usually for a few hours. That machine is only for the replacement: applications and `growMachines` can't use the extra place. A cluster with three Brains has four for that time.
+
+Prodigy does this only for machines that it rented itself, in clusters where it can rent more by itself (AWS and Vultr). Only Vultr bare metal both rents by itself and tells its wear today. In these cases it only warns, and you replace the machine:
+
+- The machine is your own or adopted.
+- It runs a Brain, and the cluster has fewer than three.
+- A registered subnet or an elastic address belongs to that one machine. If you register one during the replacement, the replacement waits until you register it for another machine.
+- The drive runs out of spare blocks or is failing, but has used less than 90%.
+
+A replacement starts, and the worn machine leaves, only while the rest of the cluster is whole: every machine is in service, every Brain is connected, and no other machine change, Prodigy update or OS update is running. OS updates wait until the replacement ends. If another Brain is lost meanwhile, Prodigy replaces that one too, as it always does. After a change of master, the new master goes on where the last one stopped.
+
+If a step makes no progress for 12 hours, no order has brought a new machine in that time, or Prodigy needs a decision from you, `mothership listIssues` and the operator app show an issue named `<machine> replacement` with the reason. **The one decision that Prodigy leaves to you is an order whose outcome it doesn't know**, for example because the master changed while the provider prepared the machine. `mothership listMachinePurchases` shows the order, and `mothership resolveMachinePurchase` settles it. Until then the cluster rents nothing else, not even the successor of a lost Brain. After that the replacement continues.
 
 Runtime update safeguards, OS-update policies, and majority requirements are documented in [Runtime and operations](../runtime.md). Bundle approval is covered by [Security](../security.md).
 
