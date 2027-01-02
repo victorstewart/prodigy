@@ -60598,7 +60598,10 @@ public:
             retain.encode(serializedRetain);
             Message::construct(bv->wBuffer, BrainTopic::replicateDeploymentCancellation, serializedRetain);
           }
-          refreshMasterAuthorityRuntimeStateFromLiveFields();
+          // The live fields are not copied into the record here. That would
+          // change a saved revision without a new generation, for example
+          // while this peer has not acknowledged its capabilities yet. Brains
+          // that hold the revision refuse other content under its generation.
           if (!authorityCommitTimeoutMs)
           {
             for (const auto& [applicationName, applicationID] : reservedApplicationIDsByName)

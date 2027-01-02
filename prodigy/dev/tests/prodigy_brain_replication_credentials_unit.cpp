@@ -69056,6 +69056,36 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     owner.brains.erase(&voterA); owner.brains.erase(&voterB); owner.brains.erase(&currentA); owner.brains.erase(&currentB);
   }
 
+  {
+    // A Brain that connects again asks for the inventory before it has
+    // acknowledged this master's capabilities. Answering it must not rewrite a
+    // saved revision: a Brain that holds that revision refuses other content at
+    // the same generation, so its acknowledgement would never count again.
+    ScopedRing reconnectRing;
+    TransportCredentialDeliveryTestBrain owner;
+    configureAuthority(owner, 300, 411);
+    owner.nBrains = 3;
+    owner.servedDeploymentHistoryKnown = true;
+    owner.masterAuthorityRuntimeState.servedDeploymentHistoryKnown = true;
+    BrainView voter;
+    suite.require(authenticatePeer(owner, voter, peerAUUID), "brain_reconnect_inventory_authenticates_voter");
+    voter.version = ProdigyBinaryVersion;
+    suite.require(owner.isActiveMaster() && !voter.lateLaunchHealthGraceCapabilityAcknowledged,
+        "brain_reconnect_inventory_precedes_capability_acknowledgement");
+    String savedBytes, savedDigest, answeredBytes, answeredDigest;
+    suite.require(owner.serializeCurrentMasterAuthorityTransition(savedBytes, savedDigest),
+        "brain_reconnect_inventory_serializes_saved_revision");
+    const uint64_t savedGeneration = owner.masterAuthorityRuntimeState.generation;
+    String inventory, frame;
+    BitseryEngine::serialize(inventory, BrainReconcileStateRequest {});
+    owner.brainHandler(&voter, buildBrainMessage(frame, BrainTopic::reconcileState, inventory));
+    suite.expect(owner.masterAuthorityRuntimeState.generation == savedGeneration &&
+        owner.serializeCurrentMasterAuthorityTransition(answeredBytes, answeredDigest) &&
+        answeredDigest.equals(savedDigest),
+        "brain_reconnect_inventory_keeps_the_saved_revision_unchanged");
+    owner.brains.erase(&voter);
+  }
+
   TransportCredentialDeliveryTestBrain brain = {};
   configureAuthority(brain, 10, 81);
   String replicatedTransitionBytes = {}, replicatedTransitionDigest = {};
