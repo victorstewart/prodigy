@@ -385,6 +385,10 @@ public:
     if (refusedMoves) return --refusedMoves, false;
     requestedMoves.push_back({deployment, source, destination, target});
     openMove.deploymentID = deployment->plan.config.deploymentID();
+    openMove.operationID = requestedMoves.size();
+    openMove.targetConfig = target;
+    openMove.relocationSourceUUID = source->uuid;
+    openMove.relocationMachineUUID = destination->uuid;
     openMove.replacementContainerUUID = failSeeds ? source->uuid + 100 + requestedMoves.size() : source->uuid;
     return true;
   }
@@ -6866,11 +6870,72 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
-    // Two stores want room. The move of one holds the other one back for one wait.
+    // A full fleet asks for a machine. Once it is there, its room is used by
+    // moves, and no second one is asked for.
+    Crowd f(suite, 3);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.brain.stuckMove.deploymentID = f.others[2].plan.config.deploymentID();
+    f.stayHigh({memory}, 32);
+    const bool asked = f.brain.scaleRequests == 1 && f.brain.requestedMoves.empty();
+    f.machines[3].memoryMB_available = 8192;
+    for (size_t round = 1; round <= 3; ++round)
+    {
+      f.stayHigh({memory}, 10);
+      if (f.brain.requestedMoves.size() != round) break;
+      f.finishMove();
+    }
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && asked && f.brain.requestedMoves.size() == 3 && f.brain.scaleRequests == 1 && f.deployment.plan.config.memoryMB == 640,
+                 "a_bought_machine_ends_the_demand");
+  }
+
+  {
+    // What moves between the present machines make room for is not ordered.
+    Crowd f(suite);
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.machines[3].memoryMB_available = 8192;
+    f.deployment.requestStatefulShortfall(next);
+    const bool held = f.ready && !f.brain.scaleRequests;
+    f.machines[3].memoryMB_available = 0;
+    f.deployment.requestStatefulShortfall(next);
+    suite.expect(held && f.brain.scaleRequests == 1 && f.brain.requestedScale.memoryMB == next.memoryMB,
+                 "a_machine_is_ordered_only_when_no_move_makes_room");
+    next = f.deployment.plan.config;
+    ++next.nLogicalCores;
+    for (uint32_t index = 0; index < 6; ++index)
+    {
+      f.machines[index].memoryMB_available = index == 0 || index == 3 ? 4096 : 0;
+      f.busyCores(index, index == 0 ? 8 : 4);
+    }
+    f.deployment.requestStatefulShortfall(next);
+    const bool coresHeld = f.brain.scaleRequests == 1;
+    f.busyCores(3, 8);
+    f.deployment.requestStatefulShortfall(next);
+    suite.expect(coresHeld && f.brain.scaleRequests == 2 && f.brain.requestedScale.nLogicalCores == next.nLogicalCores,
+                 "a_machine_for_cores_is_ordered_only_when_no_move_makes_room");
+  }
+
+  {
+    // A new shard group needs machines of its own, whatever a move could do for an overcommitted one.
+    Crowd f(suite);
+    f.machines[0].memoryMB_available = -100;
+    f.machines[3].memoryMB_available = f.deployment.plan.config.totalMemoryMB();
+    ApplicationDeployment::RoomMove move = {};
+    const bool relieves = f.deployment.planRoom(f.deployment.plan.config, move) == ApplicationDeployment::RoomVerdict::moves && move.member;
+    f.deployment.requestStatefulShortfall(f.deployment.plan.config);
+    suite.expect(f.ready && relieves && f.brain.scaleRequests == 1 && f.brain.requestedScale.memoryMB == 512,
+                 "a_new_shard_group_is_ordered_beside_an_overcommitted_machine");
+  }
+
+  {
+    // Two stores want room on two machines. The move of one holds the other one
+    // back for one wait. What it frees then needs no copy of the other one.
     Crowd f(suite, 3);
     auto& second = f.others[0];
     f.deployment.plan.moveConstructively = second.plan.moveConstructively = false;
-    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[2].memoryMB_available = 4096;
     f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 8192;
     auto next = f.deployment.plan.config, other = second.plan.config;
     next.memoryMB += 128;
@@ -6881,7 +6946,9 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     for (uint32_t minute = 0; minute < 30; minute += 2, f.tickMs += 120'000)
       waits = waits && second.makeRoomForStep(other, f.tickMs) && moves.size() == 1;
     suite.expect(f.ready && first && waits, "moves_for_two_stores_do_not_run_together");
-    suite.expect(second.makeRoomForStep(other, f.tickMs) && moves.size() == 2, "a_slow_move_holds_another_store_back_for_one_wait");
+    suite.expect(second.makeRoomForStep(other, f.tickMs) && moves.size() == 2 && moves[0].member->machine == &f.machines[0] &&
+                     moves[1].member->machine == &f.machines[1],
+                 "a_slow_move_holds_another_store_back_for_one_wait");
   }
 
   {
@@ -6909,8 +6976,143 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     const bool started = moves.size() == 1;
     until(28);
     suite.expect(f.ready && waited && started && moves.size() == 1, "a_move_that_starts_after_a_whole_wait_is_waited_for");
-    until(6);
-    suite.expect(moves.size() == 2, "a_slow_move_for_room_is_waited_for_once");
+    until(23 * 60);
+    suite.expect(moves.size() == 1, "a_slow_move_for_room_needs_no_second_copy");
+    until(90);
+    suite.expect(moves.size() == 2, "a_move_that_never_ends_is_counted_on_for_a_day");
+  }
+
+  {
+    // The only free machine takes the first copy and is full then. The store
+    // waits for that copy as long as it takes, and orders nothing.
+    Crowd f(suite, 1);
+    auto larger = f.rule(memory, D::memory);
+    larger.increment = 512;
+    f.deployment.plan.verticalScalers.push_back(larger);
+    const int32_t room = 900 + int32_t(f.overhead); // Too little for the larger size.
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = room;
+    f.stayHigh({memory}, 2);
+    const bool started = f.brain.requestedMoves.size() == 1 && f.brain.requestedMoves[0].owner == &f.others[0];
+    f.machines[3].memoryMB_available = 0;
+    f.stayHigh({memory}, 60);
+    suite.expect(f.ready && started && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.reported("stateful.makingRoom") &&
+                     f.brain.progressContaining("no move of a member can make it now") == 0,
+                 "a_slow_move_in_a_full_fleet_buys_nothing");
+    f.machines[3].memoryMB_available = room;
+    if (started) f.finishMove();
+    f.high(memory);
+    f.tick();
+    suite.expect(f.deployment.plan.config.memoryMB == 1024 && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests,
+                 "a_store_grows_in_place_after_its_slow_move");
+  }
+
+  for (const bool crashes : {false, true})
+  {
+    // A move of another store is about to make the room, although it was not
+    // started for it. Nobody counts on it after a day, or once its replacement
+    // crashes again and again.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    ContainerView replacement;
+    replacement.uuid = 0x19609480;
+    replacement.state = ContainerState::scheduled;
+    replacement.nCrashes = 0;
+    f.brain.containers.insert_or_assign(replacement.uuid, &replacement);
+    auto& move = f.brain.stuckMove;
+    move.deploymentID = f.others[0].plan.config.deploymentID();
+    move.operationID = 7;
+    for (const ContainerView *member : f.others[0].containers)
+      if (member->machine == &f.machines[0]) move.relocationSourceUUID = member->uuid;
+    move.relocationMachineUUID = f.machines[4].uuid;
+    move.replacementContainerUUID = replacement.uuid;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    const ProdigyMachineDeployableCapacity shape = {8, 8192, 2048, 2048};
+    f.deployment.requestStatefulShortfall(next);
+    suite.expect(f.ready && !f.brain.scaleRequests && !f.deployment.rentedMachinesMakeRoom(next, shape, 1),
+                 "no_machine_is_ordered_or_priced_for_room_on_its_way");
+    f.stayHigh({memory}, 40);
+    if (crashes)
+    {
+      replacement.state = ContainerState::crashedRestarting;
+      replacement.nCrashes = 1;
+    }
+    f.stayHigh({memory}, crashes ? 20 : 23 * 60);
+    suite.expect(f.brain.requestedMoves.empty() && !f.brain.scaleRequests,
+                 crashes ? "a_replacement_that_crashed_once_is_waited_for" : "a_move_is_waited_for_almost_a_day");
+    if (crashes) replacement.nCrashes = 2;
+    f.stayHigh({memory}, crashes ? 4 : 30);
+    suite.expect(f.brain.requestedMoves.empty() && f.brain.scaleRequests > 0,
+                 crashes ? "a_replacement_that_keeps_crashing_makes_no_room" : "a_move_older_than_a_day_makes_no_room");
+    f.brain.containers.erase(replacement.uuid);
+  }
+
+  {
+    // The member could move at its larger size, but soon its machine has the
+    // room. It stays, and the store grows in place.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = 8192;
+    ContainerView *leaving = nullptr;
+    for (ContainerView *member : f.others[0].containers)
+      if (member->machine == &f.machines[0]) leaving = member;
+    f.machines[4].memoryMB_available = 512 + f.overhead;
+    const bool opened = f.brain.prepareMemberRelocations(&f.others[0], leaving, &f.machines[4], f.others[0].plan.config, {});
+    f.stayHigh({memory}, 60);
+    suite.expect(f.ready && opened && f.brain.requestedMoves.size() == 1 && !f.brain.scaleRequests && f.deployment.plan.config.memoryMB == 512,
+                 "a_direct_move_waits_for_room_on_its_way");
+    if (opened) f.finishMove();
+    f.high(memory);
+    f.tick();
+    suite.expect(f.brain.requestedMoves.size() == 1 && f.deployment.plan.config.memoryMB == 640, "a_member_stays_where_its_machine_got_room");
+  }
+
+  {
+    // No provider can add a machine. Room on its way is no reason for a new shard group.
+    Crowd f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[1].memoryMB_available = f.machines[2].memoryMB_available = 4096;
+    for (uint32_t index = 3; index < 6; ++index) f.machines[index].memoryMB_available = 512 + f.overhead;
+    auto& move = f.brain.stuckMove;
+    move.deploymentID = f.others[1].plan.config.deploymentID();
+    move.operationID = 7;
+    for (const ContainerView *member : f.others[1].containers)
+      if (member->machine == &f.machines[0]) move.relocationSourceUUID = member->uuid;
+    f.stayHigh({memory}, 60);
+    suite.expect(f.ready && f.deployment.nShardGroups == 1 && f.brain.requestedMoves.empty(), "a_new_group_waits_for_room_on_its_way");
+    // A part of that step fits now and needs no such room.
+    f.machines[0].memoryMB_available = 64;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.deployment.plan.config.memoryMB == 512 + 64 && f.deployment.nShardGroups == 1 && f.brain.requestedMoves.empty(),
+                 "a_smaller_step_that_fits_does_not_wait_for_room_on_its_way");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // Room is on its way on one of two full machines. No move makes any on the
+    // other one, because the free machines would be full again. So the store
+    // takes its own move there, and orders nothing.
+    Crowd f(suite, 1);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[2].memoryMB_available = 4096;
+    f.machines[3].memoryMB_available = f.machines[4].memoryMB_available = 640 + f.overhead;
+    auto& move = f.brain.stuckMove;
+    move.deploymentID = f.others[0].plan.config.deploymentID();
+    move.operationID = 7;
+    for (const ContainerView *member : f.others[0].containers)
+      if (member->machine == &f.machines[0]) move.relocationSourceUUID = member->uuid;
+    auto next = f.deployment.plan.config;
+    next.memoryMB += 128;
+    f.stayHigh({memory}, 40);
+    const auto& moves = f.brain.requestedMoves;
+    suite.expect(f.ready && moves.size() == 1 && moves[0].owner == &f.deployment && moves[0].target.memoryMB == next.memoryMB && !f.brain.scaleRequests,
+                 "room_on_its_way_on_one_machine_does_not_stop_a_direct_move");
   }
 
   for (const auto& [stuckMove, slowCopies] : {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}})

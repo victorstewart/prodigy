@@ -73849,6 +73849,7 @@ int main(void)
     testRestoredRuntimeRequiresFreshInventory(suite);
     testStatefulServingLaunchAdmission(suite);
     testStatefulClientChangeFollowsTheSingleHolder(suite);
+    testStoreOrdersOneMachineForAStep(suite);
     testStatefulServingResourceAdjustment(suite);
     // Stores take the same generic vertical path as any other application.
     testStatefulServingResourceAdjustment(suite, TestMesh::ReplicatedA::applicationID, true);

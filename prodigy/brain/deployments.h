@@ -9163,6 +9163,7 @@ public:
     constexpr int64_t smallestUsefulStepMB = 64;
     const int64_t smallest = resource == ScalingDimension::cpu ? 1 : std::min<int64_t>(diff, smallestUsefulStepMB);
     bool undecided = false;
+    bool comes = false;
     for (int64_t step = diff; step >= smallest; step /= 2)
     {
       auto next = live;
@@ -9189,8 +9190,11 @@ public:
       Machine *destination = nullptr;
       Vector<ProdigyMemberRelocationReservation> pending;
       bool shortfall = false;
-      if (verticalHeadroom(next, containersPerMachine) ||
-          selectMemberRelocations(next, source, destination, pending, &shortfall))
+      const bool inPlace = verticalHeadroom(next, containersPerMachine);
+      // While room for a larger step is on its way, a smaller one only counts
+      // where it fits now.
+      if (!inPlace && comes) continue;
+      if (inPlace || selectMemberRelocations(next, source, destination, pending, &shortfall))
       {
         diff = step;
         return false;
@@ -9199,15 +9203,18 @@ public:
       if (!shortfall) return false;
       RoomMove move = {};
       const RoomVerdict verdict = planRoom(next, move);
-      if (verdict == RoomVerdict::moves && move.member)
+      if (verdict == RoomVerdict::moves && (move.member || move.comes))
       {
         diff = step;
-        return false;
+        if (move.member) return false;
+        comes = true;
+        continue;
       }
       // Temporary authority or inventory fences never prove saturation.
       if (verdict == RoomVerdict::waits) return false;
       undecided |= otherStoresChange();
     }
+    if (comes) return false;
     if (!undecided) roomWaits = {};
     return !undecided || roomWaits.seen(roomJudgedAtMs, scalerPauseMs()) >= roomWaitMs;
   }
@@ -11925,7 +11932,10 @@ private:
         shortfall = false;
         if (selectMemberRelocations(size, source, destination, pending, &shortfall))
         {
-          if (!otherStoresChange(true) || roomWaits.seen(nowMs, scalerPauseMs()) >= roomWaitMs)
+          const bool held = otherStoresChange(true) && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs;
+          RoomMove awaited = {};
+          const bool comes = planRoom(size, awaited) == RoomVerdict::moves && awaited.comes;
+          if (!held && !comes)
           {
             // Check before admission opens our own move. Another store may
             // still be consuming the same wait even when our move fits.
@@ -12019,6 +12029,25 @@ public:
   RoomAttempt roomAttempt;
   int64_t unsettledSinceMs = 0;
   static constexpr int64_t refusedMoveIntervalMs = 60 * 60 * 1000;
+  // The open move of this store that another one counted on last, and since when.
+  uint64_t awaitedMoveID = 0;
+  int64_t awaitedMoveSinceMs = 0;
+  static constexpr int64_t awaitedMoveMs = 24 * 60 * 60 * 1000;
+
+  // Whether the open move of this store can still be counted on to end. One
+  // whose replacement crashes again and again may never do so.
+  bool openMoveMayEnd(const ProdigyStatefulServingAuthority& move, int64_t nowMs)
+  {
+    if (awaitedMoveID != move.operationID || !awaitedMoveSinceMs)
+    {
+      awaitedMoveID = move.operationID;
+      awaitedMoveSinceMs = nowMs;
+    }
+    const auto replacement = thisBrain->containers.find(move.replacementContainerUUID);
+    return nowMs - awaitedMoveSinceMs < awaitedMoveMs &&
+        !(replacement != thisBrain->containers.end() && replacement->second->state == ContainerState::crashedRestarting &&
+          replacement->second->nCrashes > 1);
+  }
 
   static bool memberMarkedWithin(const Vector<std::pair<uint128_t, int64_t>>& marks, uint128_t member, int64_t nowMs, int64_t intervalMs)
   {
@@ -12066,7 +12095,8 @@ public:
       const RoomVerdict verdict = planRoom(next, move, nullptr, 0, allowed);
       const bool changing = otherStoresChange() || verdict == RoomVerdict::waits;
       if (!changing) roomWaits = {};
-      if (changing && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs)
+      const bool held = changing && roomWaits.seen(nowMs, scalerPauseMs()) < roomWaitMs;
+      if (held || (verdict == RoomVerdict::moves && !move.member && move.comes))
       {
         source = 0;
         break;
@@ -23852,6 +23882,7 @@ public:
     const ProdigyMachineDeployableCapacity *shape = nullptr;  // that machine's shape
     MachineResourcesDelta planned = {};                       // what the moves decided so far take and leave
     uint32_t members = 0;                                     // of the store that steps
+    bool comes = false;                                       // an open move makes the room when it ends
   };
 
   struct RoomLeft { int64_t cores = 0, sharedCPUMillis = 0, memoryMB = 0, storageMB = 0, artifactMB = 0, dataMB = 0; };
@@ -23908,6 +23939,20 @@ public:
         (host.machine ? host.machine->storageGrowthFits(live, next, count, &host.planned.storageReserved) : fits(dataGrowth, left.dataMB));
   }
 
+  // Takes off the host what open moves of other stores take away when they end.
+  static void creditOpenMoves(RoomHost& host, int64_t nowMs)
+  {
+    for (const auto& [id, members] : host.machine->containersByDeploymentID)
+    {
+      const auto found = thisBrain->deployments.find(id);
+      const auto *move = thisBrain->memberRelocation(id);
+      if (found == thisBrain->deployments.end() || !found->second || !move) continue;
+      for (const ContainerView *member : members)
+        if (member && member->uuid == move->relocationSourceUUID && found->second->openMoveMayEnd(*move, nowMs))
+          prodigyApplyPlannedMachineScalarDelta(host.planned, found->second->reservedConfigForContainer(member), -1);
+    }
+  }
+
   // A store whose copies may move one by one, new copy first.
   bool membersMoveForRoom(void) const
   {
@@ -23956,11 +24001,13 @@ public:
     ApplicationDeployment *owner = nullptr;
     ContainerView *member = nullptr;
     Machine *destination = nullptr;
+    bool comes = false; // an open move makes the room on some machine
   };
 
   // Which moves, one after the other, let this store take the step on every
   // machine that holds one of its members. Each move takes a copy at its
   // present size from a machine that blocks the step, and blocks no other.
+  // A machine where an open move makes the room needs none, and takes no copy.
   // Copies of a store that is changing stay where they are. `waits` means that
   // this store has to settle first. `rented` machines of `shape` count as
   // empty ones, to price a request.
@@ -24017,6 +24064,13 @@ public:
       if (host == hostOf.end()) return RoomVerdict::waits;
       ++host->second->members;
     }
+    for (RoomHost& host : hosts)
+      if (host.machine && !roomForStep(host, next))
+      {
+        creditOpenMoves(host, nowMs);
+        host.comes = roomForStep(host, next);
+        first.comes |= host.comes;
+      }
 
     bytell_hash_map<const ContainerView *, RoomHost *> moved;
     // The moves run one after the other, so a planned one has left its old
@@ -24068,10 +24122,10 @@ public:
     {
       auto blocked = std::find_if(hosts.begin(), hosts.end(), [&](const RoomHost& host) { return !roomForStep(host, next); });
       if (blocked == hosts.end()) return RoomVerdict::moves;
-      if (!blocked->machine) return RoomVerdict::none;
+      if (!blocked->machine) break;
       Vector<RoomHost *> destinations;
       for (RoomHost& host : hosts)
-        if (&host != &*blocked && roomForStep(host, next)) destinations.push_back(&host);
+        if (&host != &*blocked && !host.comes && roomForStep(host, next)) destinations.push_back(&host);
       auto moreRoom = [](const RoomHost *a, const RoomHost *b) {
         const double left = roomShare(*a), right = roomShare(*b);
         return left != right ? left > right : a < b; // hosts are in UUID order
@@ -24129,18 +24183,20 @@ public:
             // Among equally ranked destinations, balance first, then seed size.
             const std::tuple score {relieved, int64_t(share * 16), -int64_t(member->runtime_storageMB) - member->runtime_memoryMB};
             if (bestHost && score <= bestScore) continue;
-            best = {owner, member, host->machine};
+            best = {owner, member, host->machine, first.comes};
             bestHost = host;
             bestScore = score;
           }
         }
       }
-      if (!bestHost) return RoomVerdict::none;
+      if (!bestHost) break;
       shift(*blocked, best.owner, -1);
       shift(*bestHost, best.owner, 1);
       moved.insert_or_assign(best.member, bestHost);
       if (!first.member) first = best;
     }
+    // Room on its way on one machine is none for the step.
+    first = {};
     return RoomVerdict::none;
   }
 
@@ -24207,7 +24263,13 @@ public:
     // The funding owner prices every approved machine type, and there one
     // machine can be enough: single members move to it, not whole groups.
     if (statefulStepGrows(target) && statefulRefusalMovesMember())
-      return statefulScaleAdmissible(target) && thisBrain->requestStatefulScaleCapacity(this, target, 1);
+    {
+      // Never for room that moves between the machines here make, or that an open one is making.
+      RoomMove present = {};
+      return statefulScaleAdmissible(target) &&
+          !(planRoom(target, present) == RoomVerdict::moves && (present.member || present.comes)) &&
+          thisBrain->requestStatefulScaleCapacity(this, target, 1);
+    }
     // With one slot per existing group, three new machines suffice for
     // every possible residual. The funding owner rechecks each real width.
     for (uint32_t count = 1; count <= statefulShardGroupReplicaCount; ++count)

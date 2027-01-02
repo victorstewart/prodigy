@@ -3828,6 +3828,109 @@ static void testDeferredResizeObservationIdentity(TestSuite& suite)
   suite.expect(!observation.matches(&record, 7, 11), "resize_altered_replay_cannot_replace_durable_observation");
 }
 
+// A store without room for its step orders one machine. While that machine is
+// on its way, and once it has joined, the store orders no other one.
+static void testStoreOrdersOneMachineForAStep(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  ProvisioningTicketFixture fixture(62'031);
+  auto& brain = fixture.brain;
+  auto& provider = fixture.provider;
+  auto& deployment = fixture.deployment;
+  fixture.approveShape();
+  const String type = brain.masterAuthorityRuntimeState.machineSchemas.front().schema;
+  brain.brainConfig.bootstrapSshUser = "root"_ctv;
+  brain.brainConfig.bootstrapSshPrivateKeyPath = "/tmp/test-key"_ctv;
+  brain.brainConfig.remoteProdigyPath = "/root/prodigy"_ctv;
+  brain.brainConfig.controlSocketPath = "/run/prodigy/control.sock"_ctv;
+  deployment.plan.config.memoryMB = 1024;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.moveConstructively = true;
+  deployment.state = DeploymentState::running;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  MachineConfig owned = {};
+  owned.slug.assign("owned-host"_ctv);
+  owned.nLogicalCores = 8;
+  owned.nMemoryMB = owned.nStorageMB = 8192;
+  brain.brainConfig.configBySlug.insert_or_assign(owned.slug, owned);
+
+  Machine machines[3] = {};
+  Rack racks[3] = {};
+  ContainerView members[3] = {};
+  auto serve = [&](Machine& machine, uint32_t index, const String& slug) {
+    machine.slug = slug;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.fragment = machine.reportedFragment = 100 + index;
+    machine.reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 8;
+    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
+    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 8192;
+    prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+    machine.hardware = {};
+    machine.hardware.cpu.architecture = brain.brainConfig.architecture;
+    machine.hardwareRestoredFromTopology = false;
+    seedPlacementInventory(machine, 4096, 4096);
+    connectServingNeuron(brain, machine, index);
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.neurons.insert(&machine.neuron);
+  };
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    machines[index].uuid = index ? uint128_t(0x62031100 + index) : fixture.self.uuid;
+    machines[index].private4 = 0x0a090014 + index;
+    machines[index].lifetime = MachineLifetime::owned;
+    racks[index].uuid = machines[index].rackUUID = 0x62031200 + index;
+    racks[index].machines.insert(&machines[index]);
+    machines[index].rack = &racks[index];
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    serve(machines[index], index, owned.slug);
+    seatServingMember(brain, deployment, machines[index], members[index], index, 0, true);
+  }
+  brain.authoritativeTopology.machines.front().rackUUID = racks[0].uuid;
+  machines[0].memoryMB_available = 0;
+  ApplicationConfig larger = deployment.plan.config;
+  larger.memoryMB += 256;
+  const auto asks = [&] {
+    const bool ordered = deployment.requestStatefulShortfall(larger);
+    brain.flushProvisioningAcknowledgements();
+    return ordered;
+  };
+
+  provider.suspendSpinForResult = true;
+  provider.snapshotsToReturn.push_back(makeMachineSnapshot(type, "10.9.0.23"_ctv, "ordered-1"_ctv, 0x62031103));
+  suite.expect(asks() && provider.spinCalls == 1 && provider.spinCounts.front() == 1 && provider.purchasePermits == 1 && provider.suspendedSpinStack,
+               "store_without_room_orders_one_machine");
+  suite.expect(asks() && provider.spinCalls == 1, "store_waits_for_the_machine_that_is_bought");
+  provider.finishSuspendedSpinFailure();
+  const auto& state = brain.masterAuthorityRuntimeState;
+  Machine *joined = brain.findMachineByUUID(0x62031103);
+  if (suite.require(joined && brain.authoritativeTopology.machines.size() == 2 && state.pendingAddMachinesOperations.empty() &&
+                        state.pendingAddMachinesProvisioningIntents.empty(), "ordered_machine_is_recorded"))
+  {
+    serve(machines[0], 0, owned.slug);
+    machines[0].memoryMB_available = 0;
+    (void)asks();
+    suite.expect(provider.spinCalls == 1, "store_waits_for_the_machine_that_starts");
+    serve(*joined, 3, type);
+    ApplicationDeployment::RoomMove move = {};
+    suite.expect(!asks() && provider.spinCalls == 1 && provider.purchasePermits == 1 && state.pendingAddMachinesOperations.empty() &&
+                     deployment.planRoom(larger, move) == ApplicationDeployment::RoomVerdict::moves && move.member == &members[0] &&
+                     move.destination == joined,
+                 "store_uses_the_machine_that_joined_and_orders_no_other");
+  }
+  deployment.containers.clear();
+  brain.containers.clear();
+  brain.neurons.clear();
+  brain.machines.clear();
+  brain.machinesByUUID.clear();
+  brain.racks.clear();
+  if (joined) delete joined->rack;
+  delete joined;
+}
+
 static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t applicationID = 0x7a51,
                                                   bool neverShard = false, bool relocate = false)
 {
