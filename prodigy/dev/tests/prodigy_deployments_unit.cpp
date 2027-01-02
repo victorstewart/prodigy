@@ -6851,7 +6851,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     f.brain.stuckMove.deploymentID = f.others[0].plan.config.deploymentID();
     f.stayHigh({memory}, 32);
     suite.expect(f.ready && f.brain.requestedMoves.empty() && f.brain.scaleRequests == 1 &&
-                     f.brain.progressContaining("moving members makes none") == 1,
+                     f.brain.progressContaining("no move of a member can make it now") == 1,
                  "a_full_fleet_does_not_blame_an_open_move");
   }
 

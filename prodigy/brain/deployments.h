@@ -12147,7 +12147,7 @@ private:
     if (stepWithoutRoom.seen(nowMs, scalerPauseMs()) > 0) return;
     String message = {}, resource = {};
     resource.assign(std::string_view(cores ? "cores" : "memory or storage"));
-    message.snprintf<"a rule asks for more {}, but no machine that holds a member has room, and moving members makes none"_ctv>(resource);
+    message.snprintf<"a rule asks for more {}, but a machine that holds a member has no room, and no move of a member can make it now"_ctv>(resource);
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
   }
 
