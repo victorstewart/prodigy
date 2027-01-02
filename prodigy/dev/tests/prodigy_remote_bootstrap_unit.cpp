@@ -1,7 +1,9 @@
 #include <string_view>
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/remote.bootstrap.h>
+#ifndef __APPLE__ // For what Prodigy itself does on its Linux machine.
 #include <prodigy/systemd.unit.renewal.h>
+#endif
 #include <prodigy/iaas/bare.metal.user.data.h>
 #include <prodigy/brain.reachability.h>
 #include <prodigy/command.capture.h>
@@ -20,17 +22,32 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <netinet/in.h>
+#include <pwd.h>
 #include <signal.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/event.h>
+#else
 #include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <prodigy/dev/tests/test_scratch.h>
+
+// Some cases run here a command that is written for a Linux machine. macOS,
+// where Mothership runs too, lacks what the command reads.
+#ifdef __APPLE__
+static constexpr bool runsLinuxCommands = false;
+#else
+static constexpr bool runsLinuxCommands = true;
+#endif
 
 class TestSuite {
 public:
@@ -217,6 +234,41 @@ static bool writeFileWithMode(const String& path, const String& content, mode_t 
   return ::chmod(pathText.c_str(), mode) == 0;
 }
 
+// A stand-in for an installed Prodigy bundle, in a data folder of its own.
+class ScopedBundleHome {
+private:
+
+  std::string root = prodigyTestScratchTemplate("prodigy-bundle-home-XXXXXX");
+  std::optional<ScopedEnvVar> dataHome = {};
+
+public:
+
+  ScopedBundleHome()
+  {
+    if (::mkdtemp(root.data()) == nullptr)
+    {
+      root.clear();
+      return;
+    }
+    dataHome.emplace("XDG_DATA_HOME", String(root.c_str()));
+    String home = {}, path = {}, digest = {};
+    home.snprintf<"{}/prodigy"_ctv>(String(root.c_str()));
+    prodigyResolveBundlePathForDirectory(home, prodigyCurrentBuildMachineArchitecture(), path);
+    if (ensureDirectory(home) && writeFileWithMode(path, "not a real bundle"_ctv, 0600) && prodigyComputeFileSHA256Hex(path, digest))
+    {
+      path.append(".sha256"_ctv);
+      digest.append('\n');
+      (void)writeFileWithMode(path, digest, 0600);
+    }
+  }
+
+  ~ScopedBundleHome()
+  {
+    std::error_code ignored = {};
+    if (!root.empty()) std::filesystem::remove_all(root, ignored);
+  }
+};
+
 // defaultSigpipe gives the command SIGPIPE's default action, as sshd gives
 // a session's command; a shell cannot restore a signal ignored when it
 // started, and this process may ignore SIGPIPE.
@@ -300,13 +352,63 @@ static uint16_t reserveLoopbackPort(void)
 
 // Fixture children must not outlive the test process. A timeout or crash kills
 // the test without running destructors, so the kernel delivers SIGKILL to the
-// child when its parent dies.
+// child when its parent dies. macOS has no such signal: a process of its own
+// watches the parent and the child there, and ends with whichever ends first.
 static void bindFixtureChildToParent(pid_t parent)
 {
+#ifdef __APPLE__
+  const pid_t child = ::getpid();
+  const pid_t starter = ::fork();
+  if (starter == 0)
+  {
+    const pid_t watcher = ::fork();
+    if (watcher != 0)
+    {
+      _exit(watcher > 0 ? 0 : 1);
+    }
+    const int queue = ::kqueue();
+    struct kevent change = {}, event = {};
+    EV_SET(&change, uintptr_t(child), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, nullptr);
+    if (::kevent(queue, &change, 1, nullptr, 0, nullptr) != 0)
+    {
+      _exit(0);
+    }
+    // A parent that is gone already cannot be watched.
+    event.ident = uintptr_t(parent);
+    EV_SET(&change, uintptr_t(parent), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, nullptr);
+    if (::kevent(queue, &change, 1, nullptr, 0, nullptr) == 0)
+    {
+      while (::kevent(queue, nullptr, 0, &event, 1, nullptr) != 1) {}
+    }
+    if (event.ident == uintptr_t(parent))
+    {
+      (void)prodigyTestKill(child, SIGKILL);
+    }
+    _exit(0);
+  }
+  int status = -1;
+  if (starter < 0 || ::waitpid(starter, &status, 0) != starter || status != 0 || ::getppid() != parent)
+  {
+    _exit(126);
+  }
+#else
   if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent)
   {
     _exit(126);
   }
+#endif
+}
+
+// An sshd that does not run as root opens sessions for its own account only.
+static const String& fixtureSSHUser(void)
+{
+  static const String user = [] {
+    String name = {};
+    const struct passwd *account = ::getpwuid(::geteuid());
+    name.assign(account != nullptr ? account->pw_name : "root");
+    return name;
+  }();
+  return user;
 }
 
 class ScopedSilentTCPPeer {
@@ -779,6 +881,10 @@ public:
 
 static bool processGone(pid_t pid)
 {
+#ifdef __APPLE__
+  // launchd reaps what lost its parent.
+  return ::kill(pid, 0) != 0 && errno == ESRCH;
+#else
   char statPath[64] = {};
   std::snprintf(statPath, sizeof(statPath), "/proc/%d/stat", int(pid));
   FILE *file = std::fopen(statPath, "r");
@@ -791,6 +897,7 @@ static bool processGone(pid_t pid)
   std::fclose(file);
   const char *closing = readLine ? std::strrchr(line, ')') : nullptr;
   return closing != nullptr && closing[1] == ' ' && closing[2] == 'Z';
+#endif
 }
 
 // Kill a process that owns a ScopedSSHD without letting its destructor run,
@@ -861,11 +968,22 @@ static bool sshdFixtureDiesWithOwner(String& failure)
   return false;
 }
 
-// Every process below root, by parent PID from /proc.
-static std::vector<pid_t> descendantProcesses(pid_t root)
+// Every process with its parent.
+static std::vector<std::pair<pid_t, pid_t>> processParents(void)
 {
-  std::vector<pid_t> found = {};
   std::vector<std::pair<pid_t, pid_t>> parents = {};
+#ifdef __APPLE__
+  std::vector<pid_t> pids(size_t(std::max(::proc_listallpids(nullptr, 0), 0)) + 256);
+  const int count = ::proc_listallpids(pids.data(), int(pids.size() * sizeof(pid_t)));
+  for (int index = 0; index < count; ++index)
+  {
+    struct proc_bsdshortinfo info = {};
+    if (::proc_pidinfo(pids[size_t(index)], PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof(info)) == int(sizeof(info)))
+    {
+      parents.emplace_back(pids[size_t(index)], pid_t(info.pbsi_ppid));
+    }
+  }
+#else
   std::error_code error = {};
   for (const auto& entry : std::filesystem::directory_iterator("/proc", error))
   {
@@ -882,6 +1000,15 @@ static std::vector<pid_t> descendantProcesses(pid_t root)
     int parent = 0;
     if (std::sscanf(close + 1, " %c %d", &state, &parent) == 2) parents.emplace_back(pid_t(std::atoi(name.c_str())), pid_t(parent));
   }
+#endif
+  return parents;
+}
+
+// Every process below root.
+static std::vector<pid_t> descendantProcesses(pid_t root)
+{
+  std::vector<pid_t> found = {};
+  const std::vector<std::pair<pid_t, pid_t>> parents = processParents();
   std::vector<pid_t> frontier = {root};
   while (!frontier.empty())
   {
@@ -925,7 +1052,7 @@ static void testBlockingSSHFailuresAreBounded(TestSuite& suite, const ScopedSSHD
 {
   auto connect = [&](LIBSSH2_SESSION *& session, int& fd) -> bool {
     String failure = {};
-    return prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, sshd.port, sshd.hostPublicKeyOpenSSH, "root"_ctv,
+    return prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, sshd.port, sshd.hostPublicKeyOpenSSH, fixtureSSHUser(),
                                             prodigyTestClientSSHPrivateKeyPath(), session, fd, &failure);
   };
 
@@ -997,7 +1124,7 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     int fd = -1;
     String failure = {};
     const auto began = Clock::now();
-    const bool ok = prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, sshd.port, sshd.hostPublicKeyOpenSSH, "root"_ctv,
+    const bool ok = prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, sshd.port, sshd.hostPublicKeyOpenSSH, fixtureSSHUser(),
                                                      prodigyTestClientSSHPrivateKeyPath(), session, fd, &failure) &&
                     prodigyRunBlockingSSHCommand(session, fd, "sleep 1"_ctv, &failure);
     std::fprintf(stderr, "REMOTE_STOP legacy blocking ok=%d callMs=%.1f (the calling Ring is held for the whole stop)\n", int(ok), msSince(began));
@@ -1066,7 +1193,7 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
   ProdigyRemoteBootstrapPlan plan = {};
   plan.ssh.address.assign("127.0.0.1"_ctv);
   plan.ssh.port = sshd.port;
-  plan.ssh.user.assign("root"_ctv);
+  plan.ssh.user.assign(fixtureSSHUser());
   plan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
   plan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
   plan.stopCommand.assign("sleep 1"_ctv);
@@ -1276,7 +1403,7 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     ClusterMachine adopted = {};
     adopted.ssh.address.assign("127.0.0.1"_ctv);
     adopted.ssh.port = sshd.port;
-    adopted.ssh.user.assign("root"_ctv);
+    adopted.ssh.user.assign(fixtureSSHUser());
     adopted.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
     adopted.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
 
@@ -1311,8 +1438,9 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
                  int(blockingOk), blockingMs, int(parsed), probeCallMs, probeGapMs, probeTotalMs,
                  unsigned(ringResources.totalLogicalCores), unsigned(ringResources.totalMemoryMB),
                  blockingFailure.c_str(), probeFailure.c_str());
-    suite.expect(planned && !guardHit && parsed && ringResources.totalLogicalCores == blockingResources.totalLogicalCores &&
-                     ringResources.totalMemoryMB == blockingResources.totalMemoryMB,
+    suite.expect(planned && !guardHit && probeSettled &&
+                     (!runsLinuxCommands || (parsed && ringResources.totalLogicalCores == blockingResources.totalLogicalCores &&
+                                             ringResources.totalMemoryMB == blockingResources.totalMemoryMB)),
                  "adopted_machine_probe_completes_on_the_ring");
     suite.expect(probeCallMs < 50 && probeGapMs < 50, "adopted_machine_probe_keeps_the_ring_serving");
   }
@@ -1327,7 +1455,7 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     ClusterMachine sourceBrain = {};
     sourceBrain.ssh.address.assign("127.0.0.1"_ctv);
     sourceBrain.ssh.port = sshd.port;
-    sourceBrain.ssh.user.assign("root"_ctv);
+    sourceBrain.ssh.user.assign(fixtureSSHUser());
     sourceBrain.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
     sourceBrain.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
 
@@ -1357,7 +1485,7 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     ProdigyRemoteBootstrapPlan pingPlan = {};
     pingPlan.ssh.address.assign("127.0.0.1"_ctv);
     pingPlan.ssh.port = sshd.port;
-    pingPlan.ssh.user.assign("root"_ctv);
+    pingPlan.ssh.user.assign(fixtureSSHUser());
     pingPlan.ssh.privateKeyPath.assign(prodigyTestClientSSHPrivateKeyPath());
     pingPlan.ssh.hostPublicKeyOpenSSH.assign(sshd.hostPublicKeyOpenSSH);
     pingPlan.connectRetryBudgetMs = 5'000;
@@ -1379,7 +1507,8 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
                  int(blockingLocalOk && blockingLocal.reachable), blockingLocalMs, int(blockingRemoteOk && blockingRemote.reachable), blockingRemoteMs,
                  int(localOk), localCallMs, localGapMs, int(remoteOk), remoteCallMs, remoteGapMs,
                  blockingFailure.c_str(), local.failure.c_str(), remote.failure.c_str());
-    suite.expect(localOk && remoteOk, "candidate_brain_reachability_probes_complete_on_the_ring");
+    suite.expect(!guardHit && localSettled && remoteSettled && local.ok && remote.ok && (!runsLinuxCommands || (localOk && remoteOk)),
+                 "candidate_brain_reachability_probes_complete_on_the_ring");
     suite.expect(localCallMs < 5 && remoteCallMs < 50 && localGapMs < 50 && remoteGapMs < 50,
                  "candidate_brain_reachability_probes_keep_the_ring_serving");
   }
@@ -1430,6 +1559,11 @@ static void testRemoteBootstrapInstallLockGuards(TestSuite& suite)
     const char *command;
     const char *probe;
   };
+  if (!runsLinuxCommands)
+  {
+    std::puts("install lock skipped: macOS has no flock");
+    return;
+  }
   for (const InstallShell shell : {InstallShell {"bash", "bash"}, InstallShell {"dash", "dash"}, InstallShell {"busybox sh", "busybox"}})
   {
     String probe = {};
@@ -1531,6 +1665,7 @@ RestartSec=1
 WantedBy=multi-user.target
 )unit";
 
+#ifndef __APPLE__
 static void testUpdatedProdigyRenewsItsSystemdUnit(TestSuite& suite)
 {
   using Renewal = ProdigySystemdUnitRenewal;
@@ -1688,14 +1823,17 @@ static void testLoopModuleNeverStopsAStart(TestSuite& suite)
   suite.expect(prodigyRunBlockingLocalCommandCaptureStdout(command, output, nullptr, &failure) && output.equals("load loop\n-o\n"_ctv),
                "missing_loop_module_does_not_stop_the_start");
 }
+#endif
 
 int main(void)
 {
   TestSuite suite;
   testRemoteBootstrapInstallLockGuards(suite);
   testSystemdUnitNeverGivesUp(suite);
+#ifndef __APPLE__
   testUpdatedProdigyRenewsItsSystemdUnit(suite);
   testLoopModuleNeverStopsAStart(suite);
+#endif
 
   {
     int fd = 41;
@@ -1899,7 +2037,7 @@ int main(void)
       LIBSSH2_SESSION *session = nullptr;
       int fd = -1;
       String loginFailure = {};
-      suite.expect(prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, hardened.port, hardened.hostPublicKeyOpenSSH, "root"_ctv,
+      suite.expect(prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, hardened.port, hardened.hostPublicKeyOpenSSH, fixtureSSHUser(),
                                                     prodigyTestClientSSHPrivateKeyPath(), session, fd, &loginFailure),
                    "bootstrap_ssh_hardened_sshd_accepts_key_login");
       prodigyCloseBlockingSSHSession(session, fd);
@@ -1948,7 +2086,7 @@ int main(void)
               "127.0.0.1"_ctv,
               sshd.port,
               sshd.hostPublicKeyOpenSSH,
-              "root"_ctv,
+              fixtureSSHUser(),
               prodigyTestClientSSHPrivateKeyPath(),
               session,
               fd,
@@ -1977,7 +2115,7 @@ int main(void)
                 "127.0.0.1"_ctv,
                 sshd.port,
                 sshd.hostPublicKeyOpenSSH,
-                "root"_ctv,
+                fixtureSSHUser(),
                 prodigyTestClientSSHPrivateKeyPath(),
                 session,
                 fd,
@@ -2069,7 +2207,7 @@ int main(void)
               "127.0.0.1"_ctv,
               sshd.port,
               bootstrapPublicKey,
-              "root"_ctv,
+              fixtureSSHUser(),
               prodigyTestClientSSHPrivateKeyPath(),
               session,
               fd,
@@ -2083,7 +2221,7 @@ int main(void)
       MothershipProdigyClusterMachine machine = {};
       machine.ssh.address.assign("127.0.0.1"_ctv);
       machine.ssh.port = sshd.port;
-      machine.ssh.user.assign("root"_ctv);
+      machine.ssh.user.assign(fixtureSSHUser());
       machine.ssh.privateKeyPath = prodigyTestClientSSHPrivateKeyPath();
       machine.ssh.hostPublicKeyOpenSSH = sshd.hostPublicKeyOpenSSH;
 
@@ -2187,11 +2325,21 @@ int main(void)
   expectedRuntimeEnvironment.aws.bootstrapCredentialRefreshFailureHint.reset();
   prodigyApplyInternalRuntimeEnvironmentDefaults(expectedRuntimeEnvironment);
 
+  // The Linux build puts Prodigy's bundle beside this program. A Mac builds
+  // none, and a plan only measures and copies it.
+  std::optional<ScopedBundleHome> bundleHome = {};
+  if (!runsLinuxCommands) bundleHome.emplace();
+
   ProdigyRemoteBootstrapPlan plan = {};
-  suite.expect(
-      prodigyBuildRemoteBootstrapPlan(target, request, topology, runtimeEnvironment, plan, &failure),
-      "build_remote_bootstrap_plan");
+  const bool planBuilt = prodigyBuildRemoteBootstrapPlan(target, request, topology, runtimeEnvironment, plan, &failure);
+  suite.expect(planBuilt, "build_remote_bootstrap_plan");
   suite.expect(failure.size() == 0, "build_remote_bootstrap_plan_clears_failure");
+  if (planBuilt == false)
+  {
+    // Every case from here on reads the plan.
+    std::fprintf(stderr, "DETAIL: build_remote_bootstrap_plan='%s'\n", failure.c_str());
+    return EXIT_FAILURE;
+  }
   suite.expect(plan.recoveryFreshGuestCommand.empty(), "ordinary_bootstrap_has_no_recovery_guard");
   ProdigyRemoteBootstrapPlan recoveryPlan = plan;
   prodigyRequireFreshRemoteBootstrapGuest(recoveryPlan);
@@ -2450,13 +2598,19 @@ int main(void)
 
   ProdigyPreparedRemoteBootstrapPlan prepared = {};
   const auto prepareBegan = std::chrono::steady_clock::now();
-  suite.expect(prodigyPrepareRemoteBootstrapPlan(target, plan, prepared, &failure), "prepare_remote_bootstrap_payload");
+  const bool payloadPrepared = prodigyPrepareRemoteBootstrapPlan(target, plan, prepared, &failure);
+  suite.expect(payloadPrepared, "prepare_remote_bootstrap_payload");
   // B5/B6: this is the time a Brain's Ring spent per machine before the
   // preparation moved to the artifact worker.
   std::fprintf(stderr, "REMOTE_PREPARE bundleBytes=%llu payloadBytes=%llu callMs=%.1f\n",
                (unsigned long long)prepared.bundleBytes, (unsigned long long)prepared.stagePayloadBytes,
                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prepareBegan).count());
   suite.expect(failure.size() == 0, "prepare_remote_bootstrap_payload_clears_failure");
+  if (payloadPrepared == false)
+  {
+    std::fprintf(stderr, "DETAIL: prepare_remote_bootstrap_payload='%s'\n", failure.c_str());
+    return EXIT_FAILURE;
+  }
   suite.expect(prodigyFileReadable(prepared.localStagePayloadPath), "prepared_stage_payload_exists");
   suite.expect(prepared.stagePayloadBytes > prepared.bundleBytes, "prepared_stage_payload_has_wrapper_bytes");
 
@@ -2475,6 +2629,11 @@ int main(void)
     prodigyAppendShellSingleQuoted(extractPayloadCommand, payloadExtractRoot);
     suite.expect(prodigyRunLocalShellCommand(extractPayloadCommand, &failure), "prepared_stage_payload_extracts");
     suite.expect(failure.size() == 0, "prepared_stage_payload_extracts_clears_failure");
+    // The tar of macOS would merge such files again, and not list them.
+    String straysCommand = {};
+    straysCommand.assign("! LC_ALL=C grep -qaF './._var' "_ctv);
+    prodigyAppendShellSingleQuoted(straysCommand, prepared.localStagePayloadPath);
+    suite.expect(prodigyRunLocalShellCommand(straysCommand), "prepared_stage_payload_has_no_macos_metadata_files");
 
     String extractedPath = {};
     String extractedContent = {};
@@ -2619,6 +2778,10 @@ int main(void)
   suite.expect(stringContains(plan.installCommand, "/root/prodigy.bundle.new.tar.zst.sha256"), "plan_install_command_bundle_sha256_temp_path");
   suite.expect(stringContains(plan.installCommand, "/opt/prodigy-root.new/prodigy.bundle.tar.zst.sha256"), "plan_install_command_bundle_sha256_path");
   suite.expect(parsedBootState.bootstrapConfig.bootstrapPeers.size() == 2, "plan_boot_json_deduped_brain_peers");
+  if (parsedBootState.bootstrapConfig.bootstrapPeers.size() != 2)
+  {
+    return EXIT_FAILURE;
+  }
   suite.expect(parsedBootState.bootstrapConfig.bootstrapPeers[0].addresses.size() == 1, "plan_boot_json_sorted_peer_0_candidate_count");
   expectBootstrapPeerCandidate(suite, parsedBootState.bootstrapConfig.bootstrapPeers[0], 0, "10.0.0.29"_ctv, 0, "plan_boot_json_sorted_peer_0");
   suite.expect(parsedBootState.bootstrapConfig.bootstrapPeers[1].addresses.size() == 1, "plan_boot_json_sorted_peer_1_candidate_count");
@@ -3230,16 +3393,20 @@ int main(void)
     };
     suite.expect(preparation != std::string_view::npos && shellSyntaxValid(command),
                  "container_storage_command_shape");
-    suite.expect(invoke("#!/bin/sh\ntouch \"$MOCK_CALLED\"\n"_ctv) > 0 && !std::filesystem::exists(called.c_str()),
-                 "container_storage_old_binary_never_invoked");
-    suite.expect(invoke("#!/bin/sh\necho PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\nexit 1\n"_ctv) > 0,
-                 "container_storage_failed_preparation_not_masked");
-    suite.expect(invoke("#!/bin/sh\necho PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V0\n# PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"_ctv) > 0,
-                 "container_storage_wrong_receipt_rejected");
-    String verified = "#!/bin/sh\n# PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"
-                      "[ \"$1\" = --container-storage ] && [ \"$2\" = prepare ] || exit 2\n"
-                      "echo PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"_ctv;
-    suite.expect(invoke(verified) == 0, "container_storage_verified_receipt");
+    if (runsLinuxCommands)
+    {
+      suite.expect(invoke("#!/bin/sh\ntouch \"$MOCK_CALLED\"\n"_ctv) > 0 && !std::filesystem::exists(called.c_str()),
+                   "container_storage_old_binary_never_invoked");
+      suite.expect(invoke("#!/bin/sh\necho PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\nexit 1\n"_ctv) > 0,
+                   "container_storage_failed_preparation_not_masked");
+      suite.expect(invoke("#!/bin/sh\necho PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V0\n# PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"_ctv) > 0,
+                   "container_storage_wrong_receipt_rejected");
+      String verified = "#!/bin/sh\n# PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"
+                        "[ \"$1\" = --container-storage ] && [ \"$2\" = prepare ] || exit 2\n"
+                        "echo PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1\n"_ctv;
+      suite.expect(invoke(verified) == 0, "container_storage_verified_receipt");
+    }
+    else std::puts("container storage receipt skipped: it needs /proc");
     std::filesystem::remove_all(storageMockRoot);
   }
   String expectedPlanDiagnosticsNeedle = {};

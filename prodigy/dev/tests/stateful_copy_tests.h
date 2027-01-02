@@ -592,3 +592,118 @@ static void testStatefulCopyCommands(TestSuite& suite)
   brain.weAreMaster = false;
   suite.expect(says(remove(true).failure, "not the master"), "stateful_copy_removal_needs_the_master");
 }
+
+// A machine whose storage failed leaves with its drives. What may be the last
+// copy on them holds it until an operator gives that up.
+static void testFailedStorageWaitsForTheLastCopy(TestSuite& suite)
+{
+  enum class Copy { doubted, superseded, ofARemovedApplication, unlisted, unrecordedAndHidden, ofAGroupThatIsShortNow, ofALostMember, beingDeleted, neverHealthy, unreadable, spare };
+  for (const Copy copy : {Copy::doubted, Copy::superseded, Copy::ofARemovedApplication, Copy::unlisted, Copy::unrecordedAndHidden,
+                          Copy::ofAGroupThatIsShortNow, Copy::ofALostMember, Copy::beingDeleted, Copy::neverHealthy, Copy::unreadable, Copy::spare})
+  {
+    StatefulCopyFixture fx;
+    auto& brain = fx.brain;
+    Machine& machine = fx.machines[3];
+    const bool doubted = copy == Copy::doubted || copy == Copy::superseded || copy == Copy::unlisted;
+    brain.brainConfig.clusterUUID = 0x7300;
+    brain.holdRuntimePersistence = true;
+    (void)brain.reservedApplicationNamesByID.insert_or_assign(fx.app, String("Orders"_ctv));
+    const auto says = [&](std::string_view part) {
+      const String& text = machine.hardwareFailureReport;
+      return std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(part) != std::string_view::npos;
+    };
+    const auto stays = [&] {
+      String frame;
+      brain.neuronHandler(&machine.neuron, buildNeuronMessage(frame, NeuronTopic::hardwareFailure, "container storage failed: /mnt/data: Input/output error"_ctv));
+      return machine.state == MachineState::healthy;
+    };
+    const auto ask = [&](uint8_t action, bool acceptLastCopy) {
+      StatefulCopies request = {};
+      request.clusterUUID = 0x7300;
+      request.action = action;
+      request.machineUUID = machine.uuid;
+      request.containerUUID = fx.lost.uuid;
+      request.acceptLastCopy = acceptLastCopy;
+      brain.answerStatefulCopies(request);
+      return request;
+    };
+
+    ContainerView other;
+    if (copy == Copy::unrecordedAndHidden)
+    {
+      fx.seat(other, 0x7231, machine);
+      fx.end(other);
+    }
+    // Two members of its group were gone when it ended. They came back.
+    fx.members[0].processLost = fx.members[1].processLost = doubted;
+    if (copy == Copy::neverHealthy) fx.lost.reportedHealthy = false;
+    if (copy == Copy::ofALostMember) fx.lost.processLost = true;
+    else fx.end(fx.lost);
+    fx.members[0].processLost = fx.members[1].processLost = false;
+    if (copy == Copy::superseded) brain.supersededMembers.push_back(ProdigySupersededMember {fx.lost.uuid, machine.uuid});
+    if (copy == Copy::ofARemovedApplication) brain.deploymentsByApp.erase(fx.app);
+    if (copy == Copy::unrecordedAndHidden) std::erase_if(brain.statefulCopyRecords, [&](const auto& record) { return record.containerUUID == fx.lost.uuid; });
+    // These lost members after it had ended. One may be replaced later.
+    if (copy == Copy::ofAGroupThatIsShortNow || copy == Copy::ofALostMember || copy == Copy::beingDeleted || copy == Copy::neverHealthy)
+      fx.members[0].processLost = fx.members[1].processLost = true;
+    if (copy == Copy::unreadable || copy == Copy::spare) fx.members[0].processLost = true;
+    brain.driveStatefulCopies();
+    suite.expect(stays() && says(copy == Copy::ofALostMember ? "only 1 healthy members" : "its replacement waits: it has not told yet what data"),
+                 "failed_storage_waits_for_the_list_of_copies");
+
+    if (copy == Copy::unlisted || copy == Copy::unrecordedAndHidden)
+    {
+      if (copy == Copy::unlisted) fx.report(machine, {}, {}, false);
+      else
+      {
+        // Connected for long. Now the storage hides one of its copies.
+        fx.report(machine, {fx.copyOf(fx.lost), fx.copyOf(other)});
+        brain.statefulCopiesByMachine[machine.uuid].partialSinceMs -= brain.statefulCopyListingPatienceMs;
+        fx.report(machine, {fx.copyOf(other)}, {}, false);
+      }
+      suite.expect(stays() && says("has not told yet"), "failed_storage_gets_time_for_a_full_list");
+      brain.statefulCopiesByMachine[machine.uuid].partialSinceMs -= brain.statefulCopyListingPatienceMs;
+    }
+    else if (copy == Copy::beingDeleted || copy == Copy::unreadable)
+    {
+      ProdigyStatefulCopy listed = fx.copyOf(fx.lost);
+      listed.deleting = copy == Copy::beingDeleted;
+      if (copy == Copy::unreadable) listed.deploymentID = listed.shardGroup = 0;
+      fx.report(machine, {listed});
+    }
+    else if (copy == Copy::superseded) fx.report(machine, {}, {fx.lost.uuid});
+    else fx.report(machine, {fx.copyOf(fx.lost)});
+    if (copy == Copy::spare || copy == Copy::unreadable || copy == Copy::neverHealthy)
+    {
+      suite.expect(!fx.hold().empty() && !stays(), "failed_storage_does_not_wait_for_a_copy_that_its_group_can_spare");
+      brain.finishRuntimePersistence(false);
+      continue;
+    }
+    suite.expect(stays() && says("it still has data of Orders shard group 0: ") && says("deleteStatefulCopy for container ") &&
+                     says(doubted ? "lost a majority of its members" : copy == Copy::ofARemovedApplication ? "its application was removed"
+                              : copy == Copy::unrecordedAndHidden ? "no Brain has a record" : "only 1 healthy members of shard group 0"),
+                 "failed_storage_waits_for_what_may_be_the_last_copy");
+    if (copy == Copy::ofAGroupThatIsShortNow)
+    {
+      fx.members[0].processLost = false;
+      suite.expect(!stays(), "failed_storage_goes_once_a_majority_has_the_data");
+      brain.finishRuntimePersistence(false);
+      continue;
+    }
+    if (copy == Copy::unrecordedAndHidden)
+    {
+      const StatefulCopies listed = ask(StatefulCopies::list, false);
+      suite.expect(listed.copies.size() == 1 && listed.copies[0].onMachine && !listed.copies[0].deleting, "copy_on_partly_listed_storage_can_be_extracted");
+    }
+    (void)fx.asked(machine);
+    suite.expect(!ask(StatefulCopies::remove, false).success && stays(), "last_copy_on_failed_storage_needs_the_flag");
+    suite.expect(ask(StatefulCopies::remove, true).success, "last_copy_on_failed_storage_can_be_given_up");
+    const bool mayRun = copy == Copy::superseded || copy == Copy::ofALostMember;
+    suite.expect(fx.asked(machine).size() == (mayRun || copy == Copy::beingDeleted ? 0 : 1), "no_machine_deletes_the_data_of_a_container_that_may_still_run");
+    const StatefulCopies listed = ask(StatefulCopies::list, false);
+    suite.expect(listed.current && listed.copies.size() == 1 && listed.copies[0].onMachine && listed.copies[0].deleting,
+                 "copy_that_was_given_up_is_listed_as_going");
+    suite.expect(!stays(), "failed_storage_goes_once_its_last_copy_is_given_up");
+    brain.finishRuntimePersistence(false);
+  }
+}

@@ -319,6 +319,19 @@ static inline bool mothershipBuildOfflineDNSCleanupInventory(const String& state
   return true;
 }
 
+// `reported` is a machine's answer to `uname -m`. The binary that this command
+// sends there is built for the cluster's architecture.
+static inline bool mothershipMachineReportsArchitecture(const String& reported, MachineCpuArchitecture architecture, String *failure = nullptr)
+{
+  uint64_t size = reported.size();
+  while (size > 0 && (reported[size - 1] == '\n' || reported[size - 1] == '\r')) --size;
+  const String machine = reported.substr(0, size, Copy::yes);
+  const String expected(machineCpuArchitectureName(architecture));
+  if (machine.equals(expected)) return true;
+  if (failure) failure->snprintf<"offline DNS recovery needs a machine of architecture {}, and this one reports {}"_ctv>(expected, machine);
+  return false;
+}
+
 // A deliberately narrow seam for the offline recovery ordering.  It keeps the
 // unit proof independent of SSH and DNS transports: every root is quiesced,
 // then every public inventory agrees, then DNS is removed, then (and only then)
@@ -326,6 +339,8 @@ static inline bool mothershipBuildOfflineDNSCleanupInventory(const String& state
 class MothershipOfflineDNSRecoveryHooks {
 public:
   virtual ~MothershipOfflineDNSRecoveryHooks() = default;
+  // Whether the later steps can run on this machine. Changes nothing there.
+  virtual bool prepare(const MothershipProdigyClusterMachine& machine, String *failure) = 0;
   virtual bool quiesce(const MothershipProdigyClusterMachine& machine, String *failure) = 0;
   virtual bool exportInventory(const MothershipProdigyClusterMachine& machine, MothershipOfflineDNSCleanupInventory& inventory, String *failure) = 0;
   virtual bool removeDNS(const MothershipOfflineDNSCleanupInventory& inventory, uint32_t& removed, String *failure) = 0;
@@ -1196,6 +1211,8 @@ static inline bool mothershipRunOfflineDNSRecovery(const MothershipProdigyCluste
     bool found = false; for (const MothershipProdigyClusterMachine& registered : machines) if (registered.ssh.address == expected.machines[i].sshAddress) found = true;
     if (found == false) { if (failure) failure->assign("offline DNS recovery adopted machine membership mismatch"_ctv); return false; }
   }
+  for (const MothershipProdigyClusterMachine& machine : machines)
+    if (hooks.prepare(machine, failure) == false) return false;
   for (const MothershipProdigyClusterMachine& machine : machines)
     if (hooks.quiesce(machine, failure) == false) return false;
   MothershipOfflineDNSCleanupInventory inventory = {};

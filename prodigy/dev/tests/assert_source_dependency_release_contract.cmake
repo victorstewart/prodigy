@@ -34,9 +34,9 @@ endforeach()
 file(READ "${PRODIGY_ROOT}/depos.project.cmake" _prodigy_depos_project)
 foreach(_prodigy_basics_release_contract IN ITEMS
    [[PRODIGY_BASICS_RELEASE_VERSION
-  "0.4.14-rc.10"]]
-   [[https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.10/basics.DepoFile]]
-   [[a80de689e9b71666fc4a3d46524c1153aaa76fbfde95ee2a2a96fc29ad9deb7c]]
+  "0.4.14-rc.11"]]
+   [[https://github.com/victorstewart/basics/releases/download/v0.4.14-rc.11/basics.DepoFile]]
+   [[fa457553dcc83fc9e6cbd289eb94183f678a332be3b2d1714a7a37624160f9f5]]
 )
    string(FIND "${_prodigy_depos_project}" "${_prodigy_basics_release_contract}"
       _prodigy_basics_release_contract_index)
@@ -92,8 +92,8 @@ if (NOT _prodigy_source_dependency_script MATCHES
    message(FATAL_ERROR "The source-dependency release producer must declare its Basics dependency.")
 endif()
 if (NOT _prodigy_source_dependency_script MATCHES
-   "basics_version=\"0\\.4\\.14-rc\\.10\"")
-   message(FATAL_ERROR "The source-dependency release producer must pin Basics 0.4.14-rc.10.")
+   "basics_version=\"0\\.4\\.14-rc\\.11\"")
+   message(FATAL_ERROR "The source-dependency release producer must pin Basics 0.4.14-rc.11.")
 endif()
 if (NOT _prodigy_source_dependency_script MATCHES
    "basics_package=\"basics\"")

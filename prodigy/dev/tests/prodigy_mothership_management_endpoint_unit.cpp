@@ -273,6 +273,42 @@ private:
   std::vector<int> held;
 };
 
+// A TCP listener with a full backlog: the kernel drops further dials, so they
+// wait until their deadline as if the machine were gone.
+class UnansweringListener {
+public:
+  sockaddr_in address = {};
+
+  bool start(void)
+  {
+    fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || ::listen(fd, 1) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr *>(&address), &length) != 0) return false;
+    for (int attempt = 0; attempt < 64; ++attempt)
+    {
+      const int filler = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      if (filler < 0) return false;
+      held.push_back(filler);
+      if (::connect(filler, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 && errno != EINPROGRESS) return false;
+      if (!prodigyManagementWait(filler, POLLOUT, prodigyManagementSteadyMs() + 200)) return errno == ETIMEDOUT;
+    }
+    return false;
+  }
+
+  ~UnansweringListener()
+  {
+    for (int descriptor : held) ::close(descriptor);
+    if (fd >= 0) ::close(fd);
+  }
+
+private:
+  int fd = -1;
+  std::vector<int> held;
+};
+
 // stop() runs on the Brain's Ring; it must return while that Ring is the
 // thread not draining the control socket. A hang here is the deadlock, so the
 // test reports it and exits rather than waiting forever.
@@ -740,6 +776,30 @@ int main(void)
     expect(handshaken && serverClosesWithin(client, 2000), "session closes when the control socket refuses a connection");
     expect(stopsWithin(runtime, 3000, "stop() returns with a full control socket backlog"),
            "stop() returns with a full control socket backlog");
+    if (client >= 0) ::close(client);
+  }
+
+  {
+    // A relaying Brain is still dialing a master that answers nothing, such as
+    // a machine that lost power. The dial has the whole handshake timeout.
+    UnansweringListener silent;
+    expect(silent.start(), "a listener that answers no dial starts");
+    ProdigyManagementEndpointRuntime runtime;
+    auto config = runtimeConfig(pins, masterControl.path);
+    config.handshakeTimeoutMs = 20'000;
+    expect(runtime.start(config, &failure), "runtime relaying to an unanswering master starts");
+    sockaddr_storage storage = {};
+    std::memcpy(&storage, &silent.address, sizeof(silent.address));
+    runtime.setRelayTarget(storage, sizeof(silent.address));
+    const int client = connectLoopback(runtime.boundPort());
+    std::array<uint8_t, prodigyManagementHelloBytes> hello = {};
+    std::memcpy(hello.data(), prodigyManagementHelloMagic, 4);
+    expect(client >= 0 && prodigyManagementWriteAll(client, hello.data(), hello.size(), prodigyManagementSteadyMs() + 1000),
+           "client asks the relaying Brain for a session");
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    expect(runtime.counters.accepted.load() == 1 && runtime.counters.relayRefused.load() == 0, "the relaying Brain is still dialing");
+    expect(stopsWithin(runtime, 2000, "stop() returns while a relay dials a master that answers nothing"),
+           "stop() returns while a relay dials a master that answers nothing");
     if (client >= 0) ::close(client);
   }
 

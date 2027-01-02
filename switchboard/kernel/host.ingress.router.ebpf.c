@@ -1230,6 +1230,37 @@ __attribute__((__always_inline__)) static inline int maybe_route_hosted_ingress_
   return TC_ACT_OK;
 }
 
+// A machine wraps what its containers send to an open public address, to an
+// address hosted on another machine or to a prefix whose addresses name
+// containers, so a bare packet to one of these may not claim to come from a
+// container.
+__attribute__((noinline)) int switchboardBareContainerSourceRefused(struct __sk_buff *skb)
+{
+  struct ipv6hdr ip6h;
+  if (skb == NULL || bpf_skb_load_bytes(skb, sizeof(struct ethhdr), &ip6h, sizeof(ip6h)) != 0)
+  {
+    return 0;
+  }
+  __u32 machine_fragment = 0;
+  if (lookupHostedIngressMachineFragmentIPv6(ip6h.daddr.s6_addr32, &machine_fragment) ||
+      overlayRoutablePrefixesContainIPv6(ip6h.daddr.s6_addr32))
+  {
+    return 1;
+  }
+
+  __be16 ports[2] = {};
+  if ((ip6h.nexthdr != IPPROTO_TCP && ip6h.nexthdr != IPPROTO_UDP) ||
+      bpf_skb_load_bytes(skb, sizeof(struct ethhdr) + sizeof(ip6h), ports, sizeof(ports)) != 0)
+  {
+    return 0;
+  }
+  struct portal_definition portal = {};
+  bpf_memcpy(portal.addr6, ip6h.daddr.s6_addr32, sizeof(portal.addr6));
+  portal.port = ports[1];
+  portal.proto = ip6h.nexthdr;
+  return bpf_map_lookup_elem(&ext_portals, &portal) != NULL;
+}
+
 // A container's own IPv6 traffic to a host outside the cluster leaves without
 // an envelope, and that host's answer returns the same way. Every machine wraps
 // or drops what it sends to a container, so a bare packet that claims any
@@ -1542,6 +1573,17 @@ int host_ingress(struct __sk_buff *skb)
   if (handledWormholeOverlay)
   {
     return wormholeOverlayAction;
+  }
+
+  // Host egress hands over a local container's packet to a port served here.
+  if (eth->h_proto == BE_ETH_P_IPV6 && skb->mark != SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK)
+  {
+    const struct ipv6hdr *ip6h = (const struct ipv6hdr *)(eth + 1);
+    if ((const void *)(ip6h + 1) <= data_end && switchboardNamesContainerIPv6(ip6h->saddr.s6_addr) &&
+        switchboardBareContainerSourceRefused(skb))
+    {
+      return TC_ACT_SHOT;
+    }
   }
 
   bool handledIPv4Portal = false;

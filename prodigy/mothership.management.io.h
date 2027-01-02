@@ -4,6 +4,7 @@
 // endpoint. Mothership's control client and the Brain's endpoint runtime
 // both use them; neither owns any cryptography (see mothership.management.h).
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -95,7 +96,9 @@ static inline bool prodigyManagementWriteAll(int fd, const uint8_t *data, uint64
 
 // Connect a TCP socket to a numeric address within the deadline. Returns a
 // blocking-mode fd (all I/O above polls and never waits in a call) or -1.
-static inline int prodigyManagementConnectTCP(const sockaddr *address, socklen_t length, int64_t deadlineMs)
+// `abandon`, when given, ends the attempt within a tenth of a second.
+static inline int prodigyManagementConnectTCP(const sockaddr *address, socklen_t length, int64_t deadlineMs,
+                                              const std::atomic<bool> *abandon = nullptr)
 {
   const int fd = ::socket(address->sa_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   if (fd < 0) return -1;
@@ -103,7 +106,15 @@ static inline int prodigyManagementConnectTCP(const sockaddr *address, socklen_t
   (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   if (::connect(fd, address, length) != 0)
   {
-    if (errno != EINPROGRESS || !prodigyManagementWait(fd, POLLOUT, deadlineMs))
+    bool connected = false;
+    for (bool waiting = errno == EINPROGRESS; waiting;)
+    {
+      const int64_t sliceMs = prodigyManagementSteadyMs() + 100;
+      const bool whole = abandon == nullptr || (deadlineMs > 0 && deadlineMs <= sliceMs);
+      connected = prodigyManagementWait(fd, POLLOUT, whole ? deadlineMs : sliceMs);
+      waiting = !connected && !whole && errno == ETIMEDOUT && !abandon->load();
+    }
+    if (!connected)
     {
       const int saved = errno;
       ::close(fd);

@@ -475,6 +475,29 @@ static void logAddress(const char *label, const IPAddress& address, uint16_t por
   std::printf("INFO: %s %s port %u\n", label, text, unsigned(port));
 }
 
+// What a Neuron puts on lo, found again by the process that replaces it.
+static void testManagementEndpointAddressMark(TestSuite& suite)
+{
+  NetDevice loopback = {};
+  loopback.name.assign("lo"_ctv);
+  loopback.getInfo();
+  suite.expect(loopback.ifidx > 0, "management_endpoint_mark_resolves_lo");
+  loopback.bringUp();
+  IPPrefix ours = {}, foreign = {};
+  ours.network = parseAddress("2a01:4f8:c0c:9abc::30");
+  foreign.network = parseAddress("2a01:4f8:c0c:9abc::31");
+  ours.cidr = foreign.cidr = 128;
+  Vector<IPPrefix> found = {};
+  suite.expect(addNeuronLoopbackAddress(loopback, foreign, 0), "neuron_loopback_address_without_the_mark"); // the fleet link
+  suite.expect(readMarkedAddresses(loopback, managementEndpointAddressMark, found) && found.empty(), "management_endpoint_mark_ignores_other_addresses");
+  suite.expect(addNeuronLoopbackAddress(loopback, ours, managementEndpointAddressMark) && readMarkedAddresses(loopback, managementEndpointAddressMark, found) && found.size() == 1 && found[0].equals(ours),
+               "management_endpoint_mark_finds_what_a_neuron_added");
+  suite.expect(ipv6AddressDeprecatedForever(readIPv6AddressState(loopback.ifidx, ours.network)), "neuron_loopback_address_is_never_a_default_source");
+  // An earlier release added it without the mark.
+  suite.expect(addNeuronLoopbackAddress(loopback, foreign, managementEndpointAddressMark) && readMarkedAddresses(loopback, managementEndpointAddressMark, found) && found.size() == 2,
+               "management_endpoint_mark_reaches_an_address_that_is_already_there");
+}
+
 int main(int argc, char **argv)
 {
   if (argc != 2)
@@ -503,6 +526,7 @@ int main(int argc, char **argv)
     return 1;
   }
   peer.bringUp();
+  testManagementEndpointAddressMark(suite);
 
   // The container's own mesh address, a hostPublicAddress whitehole shared
   // by two ports, and a registered-prefix whitehole. Public, non-Teredo

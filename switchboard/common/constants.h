@@ -68,6 +68,10 @@
 
 #define SWITCHBOARD_WORMHOLE_SKB_MARK 0x57584d01U
 #define SWITCHBOARD_WORMHOLE_REPLY_VALIDATED_SKB_MARK 0x57584d02U
+// Container egress checked the source of this packet. A container that just
+// started can still miss the routes to wrap it with; the host's programs then
+// do that, and take no other forwarded packet for a container's.
+#define SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK 0x57584d03U
 #define SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK 0x4f564c44U
 // A packet container egress wrapped for another cluster. Host egress sends it as it is.
 #define SWITCHBOARD_FLEET_WRAPPED_SKB_MARK 0x464c5431U

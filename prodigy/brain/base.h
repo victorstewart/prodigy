@@ -2427,9 +2427,9 @@ public:
   // endpoint /128 and the master's machine. False when none is configured or
   // this Brain is not the master (only the master programs Switchboard).
   // What the master tells one machine's Neuron about local endpoint delivery
-  // (the endpoint for its own machine, empty for every other). False when
-  // there is nothing to send, so clusters without an endpoint never see the
-  // topic.
+  // (the endpoint for its own machine, empty for every other, and for all when
+  // the cluster has no endpoint). False when there is nothing to send, as for a
+  // Neuron that may not know the topic.
   virtual bool managementEndpointDeliveryFor(Machine *machine, SwitchboardManagementEndpointDelivery& delivery) const
   {
     (void)machine;

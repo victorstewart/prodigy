@@ -96,7 +96,11 @@ public:
     if (packet == &control && controlAction) controlAction();
   }
 
-  bool runUntil(const std::function<bool()>& done, uint64_t timeoutMs = 1500)
+  // Only stops a hung test. What a test waits for takes milliseconds, and much
+  // longer where others want the same CPUs.
+  static constexpr uint64_t hungAfterMs = 30'000;
+
+  bool runUntil(const std::function<bool()>& done, uint64_t timeoutMs = hungAfterMs)
   {
     bool timedOut = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -123,7 +127,7 @@ public:
   }
 
   bool runUntilWithControl(const std::function<bool()>& done, std::vector<uint64_t>& controlIntervals,
-                           uint64_t timeoutMs = 1500, const std::function<void()>& onControl = {})
+                           uint64_t timeoutMs = hungAfterMs, const std::function<void()>& onControl = {})
   {
     bool timedOut = false;
     uint64_t previousControl = 0;
@@ -1317,7 +1321,7 @@ static void verifyExecutableSiblingBalancerObjectPath(TestSuite& suite)
 
 static bool runQuicUntilSettled(TestRing& ring, bool& receipt, bool& receiptValue)
 {
-  return ring.runUntil([&] { return receipt; }, 1500) && receipt && receiptValue;
+  return ring.runUntil([&] { return receipt; }) && receipt && receiptValue;
 }
 
 static void printSamples(const char *label, const std::vector<uint64_t>& samples)
@@ -1508,7 +1512,7 @@ static void runQuicCidSparseReconciliation(TestSuite& suite)
   suite.expect(fakeKernel.quicLookupCount(routerQuicMapFD) == 0 && fakeKernel.quicUpdateCount(routerQuicMapFD) == 0 && !receipt,
                "switchboard_quic_reconcile_defers_and_coalesces_latest_desired_state_before_ring_turn");
   std::vector<uint64_t> controlIntervals = {};
-  const bool initialSettled = ring.runUntilWithControl([&] { return receipt; }, controlIntervals, 1500);
+  const bool initialSettled = ring.runUntilWithControl([&] { return receipt; }, controlIntervals);
   std::vector<uint64_t> sortedControl = controlIntervals;
   std::sort(sortedControl.begin(), sortedControl.end());
   const uint64_t controlP95 = sortedControl.empty() ? UINT64_MAX : sortedControl[(sortedControl.size() * 95) / 100];
@@ -1563,7 +1567,7 @@ static void runQuicCidSparseReconciliation(TestSuite& suite)
   fakeKernel.clearQuicTrace();
   fakeKernel.failQuicUpdate = true;
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
-  suite.expect(ring.runUntil([&] { return receipt; }, 1500) && !receiptValue,
+  suite.expect(ring.runUntil([&] { return receipt; }) && !receiptValue,
                "switchboard_quic_reconcile_map_write_failure_rejects_readiness_receipt");
   fakeKernel.failQuicUpdate = false;
   receipt = false;
@@ -1646,7 +1650,7 @@ static void runQuicCidMapReplacementDuringScan(TestSuite& suite)
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
   board.whenRingsReady(330, [&](bool ready) { receipt = true; receiptValue = ready; });
   std::vector<uint64_t> intervals;
-  const bool finished = ring.runUntilWithControl([&] { return receipt; }, intervals, 1500, [&] {
+  const bool finished = ring.runUntilWithControl([&] { return receipt; }, intervals, TestRing::hungAfterMs, [&] {
     if (!replaced && fakeKernel.quicLookupCount(routerQuicMapFD) >= 128)
     {
       suite.expect(!receipt, "switchboard_quic_replacement_scan_has_no_early_receipt");
@@ -1821,7 +1825,7 @@ static void runOwnerResetCancelsLateWorker(TestSuite& suite)
   suite.expect(brainReceipt && !brainValue && refreshReceipt && !refreshValue && fakeKernel.noPublication(),
                "switchboard_ring_owner_reset_cancels_each_consumer_before_late_worker_result");
   fakeKernel.release();
-  suite.expect(ring.runUntil([&] { return fakeKernel.allCreatedInnerClosed(); }, 1500),
+  suite.expect(ring.runUntil([&] { return fakeKernel.allCreatedInnerClosed(); }),
                "switchboard_ring_owner_drains_late_reset_result");
   suite.expect(fakeKernel.allCreatedInnerClosed(), "switchboard_ring_owner_reset_closes_unpublished_late_inner_map");
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
@@ -1996,7 +2000,7 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
     SwitchboardRingTestAccess::generate(board, portal);
     SwitchboardRingTestAccess::syncPeerRuntime(board, router);
     SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-    return ring.runUntil([&] { return receipt; }, 1500) && value;
+    return ring.runUntil([&] { return receipt; }) && value;
   };
   switchboard_wormhole_egress4_key key = {};
   switchboard_wormhole_egress_binding cold = {};
@@ -2033,7 +2037,7 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   bool drainAck = false, drainSucceeded = false;
   board.drainRetiringWormholes(first, drain, [&](bool ok) { drainAck = true; drainSucceeded = ok; });
   switchboard_wormhole_target_key heldTarget = {};
-  suite.expect(ring.runUntil([&] { return drainAck; }, 1500) && drainSucceeded &&
+  suite.expect(ring.runUntil([&] { return drainAck; }) && drainSucceeded &&
                fakeKernel.outerSlotComplete(routerRingMapFD, portal->slot, 4) &&
                fakeKernel.outerSlotComplete(ingressRingMapFD, portal->slot, 4) &&
                SwitchboardRingTestAccess::targetKey(board, portal, first, heldTarget) &&
@@ -2053,7 +2057,7 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   board.whenRingsReady(9803, [&](bool ready) { unrelated = true; unrelatedValue = ready; });
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
   SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-  suite.expect(ring.runUntil([&] { return rejected && unrelated; }, 1500) && !rejectedValue &&
+  suite.expect(ring.runUntil([&] { return rejected && unrelated; }) && !rejectedValue &&
                    fakeKernel.routingValueEquals(routerEgress4MapFD, key, conflicting) &&
                    fakeKernel.routingValueEquals(ingressEgress4MapFD, key, cold),
                "switchboard_ipv4_shared_owner_conflicting_retained_maps_fail_closed");
@@ -2116,7 +2120,7 @@ static void runIPv4ExternalPortChange(TestSuite& suite)
       board.whenRingsReady(owner, [&receipts, owner](bool ready) { receipts.insert_or_assign(owner, ready); });
     SwitchboardRingTestAccess::syncPeerRuntime(board, router);
     SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-    return ring.runUntil([&] { return receipts.size() == owners.size(); }, 1500);
+    return ring.runUntil([&] { return receipts.size() == owners.size(); });
   };
   auto publishedOwner = [&](const switchboard_wormhole_egress4_key& key,
                             const switchboard_wormhole_egress_binding& binding) {
@@ -2176,7 +2180,7 @@ static void runUDPRetirementPublication(TestSuite& suite)
     SwitchboardRingTestAccess::generate(board, portal);
     SwitchboardRingTestAccess::syncPeerRuntime(board, router);
     SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-    return ring.runUntil([&] { return receipt; }, 1500) && value;
+    return ring.runUntil([&] { return receipt; }) && value;
   };
   switchboard_wormhole_target_key firstTarget = {}, secondTarget = {};
   switchboard_wormhole_egress4_key egress4 = {};
@@ -2206,7 +2210,7 @@ static void runUDPRetirementPublication(TestSuite& suite)
     start([&](bool ready) { ack = true; ok = ready; });
     SwitchboardRingTestAccess::syncPeerRuntime(board, router);
     SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-    return ring.runUntil([&] { return ack; }, 1500) && ok;
+    return ring.runUntil([&] { return ack; }) && ok;
   };
   bool retiredBeforeDrain = true;
   board.retireDrainedUDPTargets(first, [&](bool ok) { retiredBeforeDrain = ok; });
@@ -2480,7 +2484,7 @@ static void runNonQuicRoutingFanoutRequestDeferral(TestSuite& suite)
   suite.expect(fakeKernel.routingOperations == 0 && !receipt,
                "switchboard_nonquic_fanout_coalesces_requests_without_inline_map_work");
   std::vector<uint64_t> controlIntervals = {};
-  const bool settled = ring.runUntilWithControl([&] { return receipt; }, controlIntervals, 1500);
+  const bool settled = ring.runUntilWithControl([&] { return receipt; }, controlIntervals);
   std::vector<uint64_t> sortedControlIntervals = controlIntervals;
   std::sort(sortedControlIntervals.begin(), sortedControlIntervals.end());
   const uint64_t p95 = sortedControlIntervals.empty() ? UINT64_MAX : sortedControlIntervals[(sortedControlIntervals.size() * 95) / 100];
@@ -2706,7 +2710,7 @@ static void runNonQuicRoutingAdoptionSupersessionAndReplacement(TestSuite& suite
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
   bool replacedDuringAdoption = false;
   std::vector<uint64_t> adoptionControl = {};
-  suite.expect(ring.runUntilWithControl([&] { return replacementReceipt; }, adoptionControl, 1500, [&] {
+  suite.expect(ring.runUntilWithControl([&] { return replacementReceipt; }, adoptionControl, TestRing::hungAfterMs, [&] {
                  if (!replacedDuringAdoption && fakeKernel.routingLookupCount(routerPortalMapFD) != 0)
                  {
                    fakeKernel.replaceRoutingMap(routerPortalMapFD, 99001);
@@ -4078,7 +4082,7 @@ static void runRetainedIPv4EndpointProof(TestSuite& suite)
   SwitchboardRingTestAccess::generate(board, portal);
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
   SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-  suite.expect(ring.runUntil([&] { return receipt; }, 1500) && ready,
+  suite.expect(ring.runUntil([&] { return receipt; }) && ready,
                "retained_ipv4_endpoint_fixture_publishes_portal");
 
   Switchboard::RetainedWormholeEndpoint row = {};

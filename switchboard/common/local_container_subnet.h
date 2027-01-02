@@ -25,6 +25,13 @@ __attribute__((__always_inline__)) static inline bool switchboardContainerNetwor
           addr6[10] == container_network_subnet6.value[10]);
 }
 
+// The last byte numbers the containers of one machine. Zero is the machine
+// itself, whose own sockets may use that address.
+__attribute__((__always_inline__)) static inline bool switchboardNamesContainerIPv6(const __u8 *addr6)
+{
+  return switchboardContainerNetworkPrefixMatchesIPv6(addr6) && addr6[15] != 0;
+}
+
 static inline bool switchboardLocalContainerSubnetMatchesIPv6(const __u8 *addr6, const struct local_container_subnet6 *subnet)
 {
   if (addr6 == 0 || subnet == 0)

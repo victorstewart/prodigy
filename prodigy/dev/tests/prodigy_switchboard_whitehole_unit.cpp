@@ -1681,6 +1681,69 @@ static void exerciseHostIngressGenericPortal(TestSuite& suite, bool ipv6, uint8_
                    ? (proto == IPPROTO_TCP ? "switchboard_host_ingress_ipv6_tcp_portal_redirects_to_container" : "switchboard_host_ingress_ipv6_udp_portal_redirects_to_container")
                    : (proto == IPPROTO_TCP ? "switchboard_host_ingress_ipv4_tcp_portal_redirects_to_container" : "switchboard_host_ingress_ipv4_udp_portal_redirects_to_container"));
 
+  if (ipv6)
+  {
+    // A machine wraps what a container sends to a public address, so no bare
+    // packet to an open port may claim a container's address.
+    const char *label = proto == IPPROTO_TCP ? "switchboard_host_ingress_ipv6_tcp_portal" : "switchboard_host_ingress_ipv6_udp_portal";
+    const uint8_t claimed[][5] = {
+        {localSubnet.dpfx, 0x16, 0x25, 0x5b, 0x09},
+        {uint8_t(localSubnet.dpfx + 1), 0x16, 0x25, 0x5b, 0x09},
+        {containerID[0], containerID[1], containerID[2], containerID[3], containerID[4]},
+    };
+    const char *const whose[] = {"sibling", "other_site", "target"};
+    const auto verdict = [&](const uint8_t source[16], const uint8_t destination[16], uint16_t port, uint32_t mark = 0) -> int {
+      std::vector<uint8_t> bare = makeIPv6L4EthernetFrame(source, destination, proto, 49'152, port);
+      std::vector<uint8_t> scratch(bare.size());
+      struct __sk_buff context = {};
+      context.mark = mark;
+      LIBBPF_OPTS(bpf_test_run_opts, bareOpts,
+                  .data_in = bare.data(),
+                  .data_out = scratch.data(),
+                  .data_size_in = static_cast<__u32>(bare.size()),
+                  .data_size_out = static_cast<__u32>(scratch.size()),
+                  .ctx_in = &context,
+                  .ctx_size_in = sizeof(context),
+                  .repeat = 1, );
+      return bpf_prog_test_run_opts(ingressProgram.prog_fd, &bareOpts) == 0 ? int(bareOpts.retval) : -1;
+    };
+    const auto expectNamed = [&](bool condition, const char *what, const char *who = "") {
+      char name[256] = {};
+      std::snprintf(name, sizeof(name), "%s_%s%s", label, what, who);
+      suite.expect(condition, name);
+    };
+    // An address whose last bytes name a container of this machine.
+    uint8_t distributed6[16] = {};
+    std::memcpy(distributed6, external6, sizeof(distributed6));
+    std::memcpy(distributed6 + 11, containerID, sizeof(containerID));
+    switchboard_overlay_prefix6_key distributed = {};
+    distributed.prefixlen = 128;
+    std::memcpy(distributed.addr, distributed6, sizeof(distributed.addr));
+    expectNamed(updateProgramMapElement(ingressProgram, "ovl_pfx6"_ctv, distributed, uint8_t(1)), "installs_distributed_prefix");
+    expectNamed(verdict(client6, distributed6, 22) == TC_ACT_REDIRECT, "delivers_a_client_to_a_distributed_address");
+    for (size_t index = 0; index < 3; ++index)
+    {
+      uint8_t source[16] = {};
+      makeContainerIPv6(source, claimed[index][0], claimed[index][1], claimed[index][2], claimed[index][3], claimed[index][4]);
+      expectNamed(verdict(source, external6, externalPortHost) == TC_ACT_SHOT, "refuses_a_bare_packet_that_claims_a_container_", whose[index]);
+      expectNamed(verdict(source, distributed6, 22) == TC_ACT_SHOT, "refuses_a_bare_packet_to_a_distributed_address_that_claims_a_container_", whose[index]);
+      expectNamed(verdict(source, external6, 22) == TC_ACT_OK, "leaves_an_unopened_port_to_the_host_", whose[index]);
+    }
+    // Host egress hands over what this machine's own sockets send to a port
+    // served here. They may use the machine's address in the container network.
+    uint8_t machine6[16] = {};
+    makeContainerIPv6(machine6, containerID[0], containerID[1], containerID[2], containerID[3], 0);
+    expectNamed(verdict(machine6, external6, externalPortHost) == TC_ACT_REDIRECT, "delivers_a_packet_from_the_machine_itself");
+    // It also hands over what a container of this machine sent before the
+    // container's own program knew the port.
+    uint8_t checked6[16] = {};
+    makeContainerIPv6(checked6, claimed[0][0], claimed[0][1], claimed[0][2], claimed[0][3], claimed[0][4]);
+    expectNamed(verdict(checked6, external6, externalPortHost, SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK) == TC_ACT_REDIRECT,
+                "delivers_a_packet_that_container_egress_checked");
+    expectNamed(verdict(checked6, external6, externalPortHost, SWITCHBOARD_OVERLAY_DIRECT_EGRESS_SKB_MARK) == TC_ACT_SHOT,
+                "takes_no_other_mark_for_that_check");
+  }
+
   exerciseQuotedPortalReply(suite, ingressProgram, ingressProgram, frame, portal, containerID, targetPort, meta.slot + 1u);
 
   if (runResult == 0)
@@ -2166,6 +2229,18 @@ static void exerciseHostIngressHostedIngressRoute(TestSuite& suite, bool ipv6, u
       expectNamed(inner4->daddr == destination4.s_addr, "preserves_inner_destination");
       expectNamed(inner4->protocol == proto, "preserves_inner_protocol");
     }
+  }
+
+  if (ipv6)
+  {
+    // The envelope would vouch for a source that nothing has checked.
+    makeContainerIPv6(source6, 0x01, 0x16, 0x25, 0x5b, 0x09);
+    std::vector<uint8_t> bare = makeIPv6L4EthernetFrame(source6, destination6, proto, 49'152, 443);
+    opts.data_in = bare.data();
+    opts.data_size_in = static_cast<__u32>(bare.size());
+    opts.data_size_out = static_cast<__u32>(output.size());
+    expectNamed(bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts) == 0 && opts.retval == TC_ACT_SHOT,
+                "wraps_no_bare_packet_from_a_claimed_container");
   }
 
   ingressProgram.close();
@@ -6292,6 +6367,21 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
   std::vector<uint8_t> clientOutput = {}, serverHostOutput = {}, serverOutput = {}, clientHostOutput = {}, delivered = {};
   uint32_t mark = 0;
 
+  if (!whiteholeClient && !declaredBehindPrefixOwner && !hostedWhitehole)
+  {
+    // A container that just started may not know the port yet. What it sends
+    // leaves bare, and the mark tells the host that its source was checked.
+    const std::vector<uint8_t> early = makeIPv6L4EthernetFrame(clientSource, routable, proto, clientPort, 444);
+    expectNamed(run(clientEgress, early, 0, clientOutput, &mark) == NETKIT_PASS && clientOutput.size() == early.size() &&
+                    mark == SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK,
+                "client_egress_marks_a_bare_packet_as_checked");
+    uint8_t sibling6[16] = {};
+    makeContainerIPv6(sibling6, client[0], client[1], client[2], client[3], uint8_t(client[4] + 1));
+    expectNamed(run(clientEgress, makeIPv6L4EthernetFrame(sibling6, routable, proto, clientPort, 444),
+                    SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK, clientOutput, nullptr) == NETKIT_DROP,
+                "client_egress_checks_a_source_whatever_its_mark");
+  }
+
   // One client -> server -> client exchange. TCP carries SYN, SYN-ACK, then
   // the client's ACK and a second server segment over the established owner.
   auto exchange = [&](const char *phase, bool syn, bool ack, uint32_t seq, uint32_t ackSeq,
@@ -7216,10 +7306,12 @@ static void exerciseHostEgressEncapsulatesWormholeOnce(TestSuite& suite, uint8_t
     expectNamed(updateProgramMapElement(sender, "ext_portals"_ctv, empty, emptyMeta), "installs_unresolvable_portal");
   }
 
-  auto run = [&](const std::vector<uint8_t>& frame, std::vector<uint8_t>& output) -> uint32_t {
+  auto run = [&](const std::vector<uint8_t>& frame, std::vector<uint8_t>& output, uint32_t arrivedOn = 0, uint32_t mark = 0) -> uint32_t {
     output.resize(frame.size() + 128u);
     struct __sk_buff context = {};
     context.ifindex = 1;
+    context.ingress_ifindex = arrivedOn;
+    context.mark = mark;
     LIBBPF_OPTS(bpf_test_run_opts, opts,
                 .data_in = frame.data(), .data_out = output.data(),
                 .data_size_in = static_cast<__u32>(frame.size()),
@@ -7349,6 +7441,37 @@ static void exerciseHostEgressEncapsulatesWormholeOnce(TestSuite& suite, uint8_t
   expectNamed(hostedOuter != nullptr && hostedOuter->nexthdr == IPPROTO_IPV6 &&
                   std::memcmp(hostedOuter->daddr.s6_addr, ownerUnderlay, 16) == 0,
               "non_portal_destination_keeps_hosted_ingress_route_to_owner");
+
+  // An envelope vouches for its inner source. A packet that this machine only
+  // forwards gets none if it claims a container's address, whichever way it
+  // would leave: to an open port, to a hosted address or to a container.
+  {
+    uint8_t claimed6[16] = {}, machine6[16] = {}, server6[16] = {};
+    makeContainerIPv6(claimed6, localServer[0], localServer[1], localServer[2], localServer[3], localServer[4]);
+    makeContainerIPv6(machine6, localServer[0], localServer[1], localServer[2], localServer[3], 0);
+    makeContainerIPv6(server6, server[0], server[1], server[2], server[3], server[4]);
+    switchboard_overlay_config overlay = {};
+    overlay.container_network_enabled = 1;
+    sender.setArrayElement("ovl_config"_ctv, 0, overlay);
+    const auto enveloped = [&](const uint8_t source[16], const uint8_t destination[16], uint16_t port, uint32_t arrivedOn, uint32_t mark = 0) {
+      const std::vector<uint8_t> frame = makeIPv6L4EthernetFrame(source, destination, proto, 49'152, port, 32);
+      const uint32_t verdict = run(frame, output, arrivedOn, mark);
+      return verdict == TC_ACT_OK && output.size() > frame.size() ? 1 : verdict == TC_ACT_SHOT ? 0 : -1;
+    };
+    const struct { const uint8_t *address; uint16_t port; const char *refused, *forwarded, *own, *checked; } ways[] = {
+        {routable, 443, "forwarded_claim_to_an_open_port_is_refused", "forwarded_client_reaches_an_open_port", "own_packet_reaches_an_open_port", "checked_container_reaches_an_open_port"},
+        {routable, 80, "forwarded_claim_to_a_hosted_address_is_refused", "forwarded_client_reaches_a_hosted_address", "own_packet_reaches_a_hosted_address", "checked_container_reaches_a_hosted_address"},
+        {server6, 22, "forwarded_claim_to_a_container_is_refused", "forwarded_machine_source_reaches_a_container", "own_packet_reaches_a_container", "checked_container_reaches_a_container"},
+    };
+    for (const auto& way : ways)
+    {
+      expectNamed(enveloped(claimed6, way.address, way.port, 1) == 0, way.refused);
+      expectNamed(enveloped(way.address == server6 ? machine6 : senderPublic, way.address, way.port, 1) == 1, way.forwarded);
+      expectNamed(enveloped(machine6, way.address, way.port, 0) == 1, way.own);
+      // A container that just started may miss the routes to wrap it itself.
+      expectNamed(enveloped(claimed6, way.address, way.port, 1, SWITCHBOARD_CONTAINER_SOURCE_VALIDATED_SKB_MARK) == 1, way.checked);
+    }
+  }
 
   sender.close();
 }
@@ -8982,6 +9105,53 @@ static void exerciseBalancerLocalIPv6PortalPassesUnchangedToHostIngress(TestSuit
               "preserves_frame_bytes_for_host_ingress");
 
   expectNamed(perCPUCounterAt(balancerProgram, "sb_nomap_drop"_ctv, 0) == 1, "installed_portal_does_not_count_as_miss");
+
+  // Whether a bare packet to an open port may name a container as its source
+  // is for host ingress to decide.
+  portal.proto = IPPROTO_UDP;
+  expectNamed(updateProgramMapElement(balancerProgram, "ext_portals"_ctv, portal, meta), "installs_udp_portal");
+  uint8_t remoteContainerID[5] = {localSubnet.dpfx, 0x16, 0x25, 0x5b, 0x21};
+  portal_definition remote = portal;
+  remote.port = htons(444);
+  portal_meta remoteMeta = {};
+  remoteMeta.slot = targetKey.slot = 32;
+  std::memcpy(targetKey.container, remoteContainerID, sizeof(targetKey.container));
+  expectNamed(updateProgramMapElement(balancerProgram, "ext_portals"_ctv, remote, remoteMeta) &&
+                  installSingleContainerPortalRing(balancerProgram, remoteMeta.slot, remoteContainerID) &&
+                  updateProgramMapElement(balancerProgram, "wh_targets"_ctv, targetKey, targetPort),
+              "installs_a_portal_served_elsewhere");
+  remote.proto = IPPROTO_TCP;
+  expectNamed(updateProgramMapElement(balancerProgram, "ext_portals"_ctv, remote, remoteMeta), "installs_its_tcp_portal");
+  uint8_t shared6[16] = {};
+  expectNamed(inet_pton(AF_INET6, "2602:fac0::2", shared6) == 1, "parses_shared_address");
+  const auto verdict = [&](const uint8_t source[16], const uint8_t destination[16], uint8_t proto, uint16_t port) -> int {
+    std::vector<uint8_t> bare = makeIPv6L4EthernetFrame(source, destination, proto, 49'152, port);
+    std::vector<uint8_t> scratch(bare.size() + 128u);
+    LIBBPF_OPTS(bpf_test_run_opts, bareOpts,
+                .data_in = bare.data(),
+                .data_out = scratch.data(),
+                .data_size_in = static_cast<__u32>(bare.size()),
+                .data_size_out = static_cast<__u32>(scratch.size()),
+                .repeat = 1, );
+    return bpf_prog_test_run_opts(balancerProgram.prog_fd, &bareOpts) == 0 ? int(bareOpts.retval) : -1;
+  };
+  for (const uint8_t proto : {uint8_t(IPPROTO_TCP), uint8_t(IPPROTO_UDP)})
+  {
+    const bool tcp = proto == IPPROTO_TCP;
+    uint8_t sibling6[16] = {}, machine6[16] = {};
+    makeContainerIPv6(sibling6, localSubnet.dpfx, 0x16, 0x25, 0x5b, 0x09);
+    expectNamed(verdict(client6, external6, proto, 443) == XDP_PASS, tcp ? "tcp_client_reaches_open_port" : "udp_client_reaches_open_port");
+    expectNamed(verdict(sibling6, external6, proto, 443) == XDP_PASS,
+                tcp ? "leaves_bare_tcp_from_a_container_to_host_ingress" : "leaves_bare_udp_from_a_container_to_host_ingress");
+    // The balancer itself handles what goes to a container on another machine.
+    expectNamed(verdict(client6, external6, proto, 444) == XDP_DROP && verdict(sibling6, external6, proto, 444) == XDP_PASS,
+                tcp ? "forwards_no_bare_tcp_from_a_container" : "forwards_no_bare_udp_from_a_container");
+    makeContainerIPv6(machine6, localContainerID[0], localContainerID[1], localContainerID[2], localContainerID[3], 0);
+    expectNamed(verdict(machine6, external6, proto, 443) == XDP_PASS,
+                tcp ? "passes_tcp_from_the_machine_itself" : "passes_udp_from_the_machine_itself");
+    expectNamed(verdict(sibling6, shared6, proto, 22) == XDP_PASS,
+                tcp ? "leaves_unopened_tcp_port_to_the_host" : "leaves_unopened_udp_port_to_the_host");
+  }
   balancerProgram.close();
 }
 

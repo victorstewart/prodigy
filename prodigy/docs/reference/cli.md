@@ -79,7 +79,7 @@ Prodigy keeps it, and says why, when it can't be sure that the group has everyth
 
 `extractStatefulCopy` copies the data over SSH into one new tar on your computer that only you can read. It holds the exact Btrfs image files and the record that describes them, so keep it as safe as the data itself. The command needs the machine's root SSH access. It never replaces a file, and never changes the data on the machine. The file gets its name only after its length and SHA-256 match what the machine sent; until then, or after an interruption, there is no file with that name. Prodigy doesn't delete the data while an extract of it runs.
 
-`deleteStatefulCopy` deletes the data before Prodigy does. It refuses data that a container uses. If Prodigy has a reason to keep it, this may be the last copy: the command then fails with that reason and asks for `acceptLastCopy`. The deletion can't be undone.
+`deleteStatefulCopy` deletes the data before Prodigy does. It refuses data that a container uses. If Prodigy has a reason to keep it, this may be the last copy: the command then fails with that reason and asks for `acceptLastCopy`. The deletion can't be undone. A server whose storage failed may no longer be able to delete anything. There the command gives the data up, and the server with its disks goes once nothing else needs it, also while an extract still runs, so let that finish first. If the master changes before that, run the command again.
 
 ## Adding machines
 

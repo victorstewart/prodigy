@@ -293,6 +293,14 @@ __attribute__((__always_inline__)) static inline int process_packet(struct xdp_m
     portal_meta = bpf_map_lookup_elem(&ext_portals, &portal); // check if this is an open portal
   }
 
+  // A bare packet may not claim to come from a container. Host ingress refuses
+  // it: on a device without native XDP, one that host egress hands over from a
+  // container of this machine comes by here too, and only its mark tells.
+  if (portal_meta != NULL && is_ipv6 && switchboardNamesContainerIPv6((const __u8 *)pckt.flow.srcv6))
+  {
+    return forwarded ? XDP_DROP : XDP_PASS;
+  }
+
   // Another cluster forwards only packets of QUIC connections, by their ID.
   if (forwarded && (portal_meta == NULL || (portal_meta->flags & F_QUIC_PORTAL) == 0))
   {
