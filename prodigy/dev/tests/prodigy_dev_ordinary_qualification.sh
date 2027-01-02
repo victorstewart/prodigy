@@ -14,7 +14,7 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"; prodigy_dev_reexec_in_private_mount_n
 PRODIGY_BIN="$(readlink -f "$PRODIGY_BIN")"; MOTHERSHIP_BIN="$(readlink -f "$MOTHERSHIP_BIN")"; PINGPONG_BIN="$(readlink -f "$PINGPONG_BIN")"; OBSERVER_MOTHERSHIP="$(readlink -f "$OBSERVER_MOTHERSHIP")"; [[ -z "$INITIAL_BUNDLE" ]] || INITIAL_BUNDLE="$(readlink -f "$INITIAL_BUNDLE")"
 case "$(uname -m)" in x86_64) ARCH=x86_64;; aarch64|arm64) ARCH=aarch64;; *) exit 77;; esac
 BUNDLE="$(dirname "$PRODIGY_BIN")/prodigy.$ARCH.bundle.tar.zst"; [[ -r "$BUNDLE" ]] || exit 1
-ROOT="$(mktemp -d "$REPO_ROOT/.run/prodigy-ordinary.XXXXXX")"; mkdir -p "$ROOT/share/prodigy"; ln "$BUNDLE" "$ROOT/share/prodigy/prodigy.$ARCH.bundle.tar.zst"; [[ -r "$BUNDLE.sha256" ]] && ln "$BUNDLE.sha256" "$ROOT/share/prodigy/prodigy.$ARCH.bundle.tar.zst.sha256"; export XDG_DATA_HOME="$ROOT/share"; DB="$ROOT/mothership.tidesdb"; C="ordinary-$$-$RANDOM"; W=; M=; CREATED=0; REMOVED=0
+ROOT="$(mktemp -d "$REPO_ROOT/.run/prodigy-ordinary.XXXXXX")"; mkdir -p "$ROOT/share/prodigy"; ln "$BUNDLE" "$ROOT/share/prodigy/prodigy.$ARCH.bundle.tar.zst"; [[ -r "$BUNDLE.sha256" ]] && ln "$BUNDLE.sha256" "$ROOT/share/prodigy/prodigy.$ARCH.bundle.tar.zst.sha256"; export XDG_DATA_HOME="$ROOT/share"; DB="$ROOT/mothership.tidesdb"; C="ordinary-$$-$RANDOM"; W=; M=; CREATED=0; REMOVED=0; TRAFFIC_ADDRESS=198.18.0.1; PREFIX_UUID=
 mkdir -p "$ROOT/receipts"
 observer_m() { local label=$1 seconds=$2 log=$3; shift 3; local start="$(date +%s%3N)" rc; if timeout "${seconds}s" env PRODIGY_MOTHERSHIP_TIDESDB_PATH="$DB" "$OBSERVER_MOTHERSHIP" "$@" >"$log" 2>&1; then rc=0; else rc=$?; fi; jq -nc --arg label "$label" --arg operation "$1" --argjson status "$rc" --argjson startedMs "$start" --argjson endedMs "$(date +%s%3N)" --arg role observer '{label:$label,operation:$operation,status:$status,startedMs:$startedMs,endedMs:$endedMs,role:$role}' >"$ROOT/receipts/$label-$start.json"; return "$rc"; }
 m() { local label=$1 seconds=$2 log=$3; shift 3; local start="$(date +%s%3N)" rc; if timeout "${seconds}s" env PRODIGY_MOTHERSHIP_TIDESDB_PATH="$DB" "$MOTHERSHIP_BIN" "$@" >"$log" 2>&1; then rc=0; else rc=$?; fi; jq -nc --arg label "$label" --arg operation "$1" --argjson status "$rc" --argjson startedMs "$start" --argjson endedMs "$(date +%s%3N)" '{label:$label,operation:$operation,status:$status,startedMs:$startedMs,endedMs:$endedMs}' >"$ROOT/receipts/$label-$start.json"; return "$rc"; }
@@ -39,7 +39,7 @@ cleanup() {
    exit "$rc"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-request() { jq -nc --arg name "$C" '{name:$name,deploymentMode:"test",nBrains:3,autoscaleIntervalSeconds:180,machineSchemas:[{schema:"ordinary-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}'; }
+request() { jq -nc --arg name "$C" '{name:$name,deploymentMode:"test",nBrains:3,autoscaleIntervalSeconds:180,machineSchemas:[{schema:"ordinary-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:true,interContainerMTU:9000,storageDeviceCount:1,storageDeviceMB:512}}'; }
 ready() { [[ $(rg -c '^\s*Machine: state=healthy role=brain ' "$1" || true) = 3 && $(rg -c '^\s*lifecycle controlPlaneReachable=1 runtimeReady=1 ' "$1" || true) = 3 && $(rg -c '^\s*lifecycle .*currentMaster=1([[:space:]]|$)' "$1" || true) = 1 ]]; }
 report() { m "report-$1" 8 "$ROOT/$1.cluster-report.log" clusterReport "$C"; }
 local_report() { local label=$1 socket; socket="$(jq -er '.controlSocketPath | select(type == "string" and length > 0)' "$M")"; PRODIGY_MOTHERSHIP_SOCKET="$socket" timeout 8 "$MOTHERSHIP_BIN" clusterReport local >"$ROOT/$label.cluster-report.log" 2>&1; }
@@ -63,19 +63,40 @@ app_report() { m "app-$1" 8 "$ROOT/$1.app-report.log" applicationReport "$C" "$A
 local_app_report() { local label=$1 socket; socket="$(jq -er ' .controlSocketPath | select(type == "string" and length > 0)' "$M")"; PRODIGY_MOTHERSHIP_SOCKET="$socket" timeout 8 "$MOTHERSHIP_BIN" applicationReport local "$APP" >"$ROOT/$label.app-report.log" 2>&1; }
 wait_app() { local label=$1 end=$(( $(date +%s%3N)+120000 )); while (( $(date +%s%3N)<end )); do app_report "$label" && app_ok "$ROOT/$label.app-report.log" >/dev/null && return; sleep .25; done; return 1; }
 traffic() { local label=$1 count=$2 interval=$3 rc=0; observer_m "traffic-$label" 611 "$ROOT/$label.traffic.log" probeTestClusterTraffic "$C" "$TRAFFIC_ADDRESS" 19090 ping pong 1000 0 4 "$count" "$interval" || rc=$?; python3 "$SCRIPT_DIR/prodigy_dev_ordinary_traffic_metrics.py" "$ROOT/$label.traffic.log" --clients 4 --requests-per-client "$count" --bucket 600 --label "$label" >"$ROOT/$label.metrics.json"; [[ $rc = 0 ]]; }
-select_traffic_address() {
-   local label=$1 address index=0
-   while IFS= read -r address; do
+wait_traffic_address() {
+   local label=$1 start=$(date +%s%3N) end index=0
+   end=$((start + 45000))
+   while (( $(date +%s%3N) < end )); do
       index=$((index + 1))
-      if m "discover-$label-$index" 3 "$ROOT/$label.discovery-$index.log" \
-         probeTestCluster "$C" "$address" 19090 ping pong 1500 0; then
-         TRAFFIC_ADDRESS=$address
-         printf '%s\n' "$address" >"$ROOT/$label.traffic-address.txt"
+      if m "discover-$label-$index" 3 "$ROOT/$label.discovery.log" \
+         probeTestCluster "$C" "$TRAFFIC_ADDRESS" 19090 ping pong 1500 0; then
+         printf 'address=%s waitedMs=%s\n' "$TRAFFIC_ADDRESS" "$(( $(date +%s%3N) - start ))" >"$ROOT/$label.traffic-address.txt"
          return 0
       fi
-   done < <(jq -er '.nodes[].ipv4' "$M")
-   echo "FAIL: standard pingpong endpoint unavailable" >&2
+      sleep .25
+   done
+   echo "FAIL: $TRAFFIC_ADDRESS does not answer ($label)" >&2
    return 1
+}
+# Applications have their own network, so traffic reaches this one through a
+# registered public address. A Brain that is not the leader takes the packets
+# in: the leader's crash must not cut off the address itself.
+register_public_endpoint() {
+   local ingress
+   ingress="$(python3 - "$ROOT/ready.cluster-report.log" <<'PY'
+import pathlib,re,sys
+for block in re.findall(r'(?ms)^\s*Machine:.*?(?=^\s*Machine:|\Z)',pathlib.Path(sys.argv[1]).read_text()):
+ identity=re.search(r'(?m)^\s*identity uuid=((?:0x)?[0-9a-fA-F]+)',block)
+ if identity and re.search(r'(?m)^\s*lifecycle .*\bcurrentMaster=0(?:\s|$)',block): print(hex(int(identity.group(1),16))); break
+else: raise SystemExit(1)
+PY
+)"
+   m endpoint 30 "$ROOT/endpoint.log" registerRoutableSubnet "$C" "$(jq -nc --arg uuid "$ingress" --arg prefix "$TRAFFIC_ADDRESS/32" \
+      '{name:"ordinary-public-ipv4",kind:"BGP",prefix:$prefix,usage:"wormholes",ingressScope:"singleMachine",machineUUID:$uuid}')"
+   ok "$ROOT/endpoint.log" registerRoutableSubnet
+   PREFIX_UUID="$(rg -m1 -o '\buuid=0x[0-9a-fA-F]+' "$ROOT/endpoint.log" | sed 's/uuid=//')"
+   [[ "$PREFIX_UUID" =~ ^0x[0-9a-fA-F]+$ ]]
+   m ingress 30 "$ROOT/ingress.log" configureTestClusterPublicIngressSource "$C" --keep --bind "$TRAFFIC_ADDRESS/32"
 }
 sample() { local label=$1; python3 "$SCRIPT_DIR/prodigy_dev_ordinary_resource_snapshot.py" --workspace "$W" --application-report "$ROOT/$label.app-report.log" >"$ROOT/$label.resources.json"; }
 sha256sum "$PRODIGY_BIN" "$MOTHERSHIP_BIN" "$OBSERVER_MOTHERSHIP" "$PINGPONG_BIN" "$BUNDLE" >"$ROOT/artifact-identities.sha256"; printf "runtimeMothership=%s\nobserverMothership=%s\ninitialBundle=%s\n" "$MOTHERSHIP_BIN" "$OBSERVER_MOTHERSHIP" "${INITIAL_BUNDLE:-default-sibling-bundle}" >"$ROOT/control-identities.txt"; observer_m observer-help 15 "$ROOT/observer-help.log" help; rg -q "probeTestClusterTraffic" "$ROOT/observer-help.log"; m runtime-help 15 "$ROOT/runtime-help.log" help; if [[ -n "$INITIAL_BUNDLE" ]]; then rg -q "optional test initial bundle" "$ROOT/runtime-help.log" || { echo "runtime Mothership does not advertise optional initial bundle" >&2; exit 1; }; fi; request >"$ROOT/create.json"; CREATED=1; m create 180 "$ROOT/create.log" createCluster "$(<"$ROOT/create.json")" ${INITIAL_BUNDLE:+"$INITIAL_BUNDLE"}
@@ -85,11 +106,12 @@ wait_ready ready
 python3 "$SCRIPT_DIR/prodigy_dev_ordinary_resource_snapshot.py" --workspace "$W" >"$ROOT/ready.resources.json"
 APP="OrdinaryPing-$RANDOM"; m reserve 30 "$ROOT/reserve.log" reserveApplicationID "$C" "$(jq -nc --arg applicationName "$APP" '{applicationName:$applicationName,createIfMissing:true}')"; APPID="$(rg -m1 -o 'appID=[1-9][0-9]*' "$ROOT/reserve.log"|sed 's/appID=//')"; [[ "$APPID" =~ ^[1-9][0-9]*$ ]];
 BLOB="$(dirname "$PRODIGY_BIN")/prodigy-pingpong.$ARCH.container.zst"; [[ -r "$BLOB" ]] || { echo "missing frozen standard pingpong artifact: $BLOB" >&2; exit 1; }; sha256sum "$BLOB" >"$ROOT/standard-artifact.sha256"
-jq -nc --arg arch "$ARCH" --arg application "$APP" '{name:$application,config:{type:"ApplicationType::stateless",architecture:$arch,filesystemMB:64,storageMB:64,rootFilesystemReadOnly:false,runAsID:0,memoryMB:256,nLogicalCores:1,msTilHealthy:10000,sTilHealthcheck:15,sTilKillable:30},useHostNetworkNamespace:true,apiCredentials:{requiredCredentialNames:[]},minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},advertisements:[{service:("${service:"+$application+"/clients}"),startAt:"ContainerState::scheduled",stopAt:"ContainerState::destroying",port:19090}],moveConstructively:true,requiresDatacenterUniqueTag:false}' >"$ROOT/plan.json"
+register_public_endpoint
+jq -nc --arg arch "$ARCH" --arg application "$APP" --arg prefix "$PREFIX_UUID" '{name:$application,config:{type:"ApplicationType::stateless",architecture:$arch,filesystemMB:64,storageMB:64,rootFilesystemReadOnly:false,runAsID:0,memoryMB:256,nLogicalCores:1,msTilHealthy:10000,sTilHealthcheck:15,sTilKillable:30},useHostNetworkNamespace:false,wormholes:[{name:"ordinary-ping",source:"registeredRoutablePrefix",routablePrefixUUID:$prefix,externalPort:19090,containerPort:19090,layer4:"TCP",isQuic:false}],apiCredentials:{requiredCredentialNames:[]},minimumSubscriberCapacity:1024,isStateful:false,stateless:{nBase:1,maxPerRackRatio:1.0,maxPerMachineRatio:1.0,moveableDuringCompaction:true},advertisements:[{service:("${service:"+$application+"/clients}"),startAt:"ContainerState::scheduled",stopAt:"ContainerState::destroying",port:19090}],moveConstructively:true,requiresDatacenterUniqueTag:false}' >"$ROOT/plan.json"
 m deploy 180 "$ROOT/deploy.log" deploy "$C" "$(cat "$ROOT/plan.json")" "$BLOB"
 rg -q 'SpinApplicationResponseCode::okay$' "$ROOT/deploy.log"
 wait_app deployed
-select_traffic_address pre
+wait_traffic_address pre
 traffic pre 150 0
 report pre-fault
 app_report pre-fault
@@ -107,7 +129,7 @@ IFS=$'\t' read -r new_index new_uuid < <(master "$ROOT/recovered.cluster-report.
 BASE_CRASHES="$(app_ok "$ROOT/recovered.app-report.log")"
 printf 'oldMasterUUID=%s newMasterUUID=%s preFaultCrashes=%s recoveredWorkloadCrashes=%s faultWindowCrashDelta=%s\n' \
    "$old_uuid" "$new_uuid" "$PRE_FAULT_CRASHES" "$BASE_CRASHES" "$((BASE_CRASHES-PRE_FAULT_CRASHES))" >"$ROOT/fault.txt"
-select_traffic_address post
+wait_traffic_address post
 traffic post 150 0
 # One continuous 20-minute command; reports use the read-only local socket.
 # The owner permits 1201s of scheduled work plus 10s cleanup; leave a wrapper margin.
