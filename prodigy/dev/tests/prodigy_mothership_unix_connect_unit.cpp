@@ -688,19 +688,68 @@ static void testPerClusterBootstrapSSHKey(TestSuite& suite)
                "bootstrap_key_local_operator_key_is_first_contact_only");
   if (contacts.size() != 1) return;
 
+  // Keep this extra rejected login out of the other fixture's per-source penalties.
+  {
+    ScopedControlSSHD own = {};
+    suite.expect(own.ready(), "bootstrap_key_own_sshd_fixture_ready");
+    if (own.ready())
+    {
+      MothershipFirstContactKey contact = contacts[0];
+      contact.ssh.port = own.port;
+      contact.ssh.hostPublicKeyOpenSSH = own.hostPublicKeyOpenSSH;
+      String path = {}, before = {}, after = {}, expected = {};
+      path.snprintf<"{}/authorized_keys"_ctv>(own.root);
+      Filesystem::openReadAtClose(-1, path, before);
+      bool usedOperator = false;
+      expected.snprintf<"{} is the machine that runs Mothership, which cannot be part of a cluster; list other machines"_ctv>(contact.ssh.address);
+      suite.expect(!mothershipInstallClusterBootstrapKey(contact, local.bootstrapSshKeyPackage, path, &usedOperator, &failure) &&
+                       usedOperator && failure.equals(expected),
+                   "bootstrap_key_own_machine_refused_on_operator_session");
+      Filesystem::openReadAtClose(-1, path, after);
+      suite.expect(!before.empty() && after.equals(before), "bootstrap_key_own_machine_authorized_keys_unchanged");
+    }
+  }
+
   // Real sshd: the operator key is used once to install the cluster key; the
   // cluster key then logs in on its own.
+  auto otherBoot = mothershipLocalBootstrapIdentity();
+  otherBoot.bootID.assign("another-boot"_ctv);
+  auto otherMachine = mothershipLocalBootstrapIdentity();
+  otherMachine.machineID.assign("another-machine"_ctv);
   bool usedOperatorKey = false;
-  suite.expect(mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure) &&
+  suite.expect(mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure, otherBoot) &&
                    usedOperatorKey,
                "bootstrap_key_first_contact_installs_the_cluster_key");
   if (failure.size() > 0) std::fprintf(stderr, "DETAIL: bootstrap_key_install_failure='%s'\n", failure.c_str());
   suite.expect(fileContainsLine(authorizedKeysPath, local.bootstrapSshKeyPackage.publicKeyOpenSSH),
                "bootstrap_key_cluster_public_key_is_authorized");
   usedOperatorKey = true;
-  suite.expect(mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure) &&
+  suite.expect(mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure, otherMachine) &&
                    usedOperatorKey == false,
                "bootstrap_key_installed_cluster_key_needs_no_operator_key");
+
+  suite.expect(!mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure) &&
+                   !usedOperatorKey && !failure.empty(),
+               "bootstrap_key_own_machine_refused_on_cluster_session");
+  suite.expect(mothershipInstallClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &usedOperatorKey, &failure, {}) &&
+                   !usedOperatorKey,
+               "bootstrap_key_empty_local_identity_keeps_address_check");
+
+  // An SSH endpoint that returns no identity still accepts the installed key.
+  {
+    ScopedControlSSHD silent({contacts[0].ssh.address.c_str()}, "true");
+    suite.expect(silent.ready(), "bootstrap_key_silent_sshd_fixture_ready");
+    if (silent.ready())
+    {
+      MothershipFirstContactKey contact = contacts[0];
+      contact.ssh.port = silent.port;
+      contact.ssh.hostPublicKeyOpenSSH = silent.hostPublicKeyOpenSSH;
+      (void)Filesystem::openWriteAtClose(-1, silent.authorizedKeysPath, local.bootstrapSshKeyPackage.publicKeyOpenSSH);
+      suite.expect(mothershipInstallClusterBootstrapKey(contact, local.bootstrapSshKeyPackage, silent.authorizedKeysPath, &usedOperatorKey, &failure) &&
+                       !usedOperatorKey,
+                   "bootstrap_key_empty_answer_keeps_address_check");
+    }
+  }
 
   // A creation that fails after installing the key, before the cluster is
   // stored, takes it back out: the cluster key logs in once more to remove

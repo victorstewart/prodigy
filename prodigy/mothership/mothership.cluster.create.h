@@ -1147,6 +1147,8 @@ public:
   virtual bool resolveLocalSeedMachine(const MothershipProdigyCluster& cluster, ClusterMachine& seedMachine, String *failure = nullptr) = 0;
   virtual bool bootstrapLocalSeed(const ProdigyPersistentBootState& bootState, const ProdigyPersistentLocalBrainState *initialLocalState = nullptr, String *failure = nullptr) = 0;
   virtual bool createSeedMachine(const MothershipProdigyCluster& cluster, const CreateMachinesInstruction& instruction, ClusterMachine& seedMachine, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
+  // Mark the UUID before the provider can accept a purchase.
+  virtual bool recordSeedPurchase(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   // Stores the seed the provider just created, before Prodigy runs on it. A
   // creation that is killed later then still names the machine to reach,
   // resume or remove. The end of the creation writes the whole record again.
@@ -1335,7 +1337,7 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
   });
 }
 
-// The record of a creation that has its seed but has not finished. The refresh
+// The record of a creation buying or bootstrapping its seed. The refresh
 // failure is what admits a resume, and the end of the creation replaces it.
 static inline MothershipProdigyCluster mothershipUnfinishedCreationRecord(const MothershipProdigyCluster& cluster)
 {
@@ -1615,6 +1617,12 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     {
       String localFailure;
       ProdigyTimingAttribution stageTiming = {};
+      if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && !preserveCreatedSeedOnFailure &&
+          !hooks.recordSeedPurchase(cluster, &localFailure))
+      {
+        if (localFailure.empty()) localFailure.assign("the seed purchase could not be recorded"_ctv);
+        return failWithCleanup(localFailure);
+      }
       if (hooks.createSeedMachine(cluster, seedPlan.createInstruction, seedPlan.seedMachine, &stageTiming, &localFailure) == false)
       {
         return failWithCleanup(localFailure);

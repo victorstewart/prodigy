@@ -2904,7 +2904,7 @@ public:
                               const String& clusterUUID,
                               uint32_t& destroyed,
                               String& failure,
-                              const Vector<String>& skipCloudIDs = {}) override
+                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override
   {
     auto skipped = prodigyOwnSweepExclusions(skipCloudIDs);
     String targetClusterUUID;
@@ -2973,7 +2973,7 @@ public:
                                              token,
                                              deadline);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          transaction.run(coro, targetClusterUUID, destroyed, failure, std::move(skipped));
+          transaction.run(coro, targetClusterUUID, destroyed, failure, std::move(skipped), foundMachine);
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);

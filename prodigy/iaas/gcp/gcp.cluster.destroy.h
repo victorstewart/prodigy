@@ -831,7 +831,7 @@ public:
            const String& clusterUUID,
            uint32_t& destroyed,
            String& failure,
-           Vector<String> skipCloudIDs = {})
+           Vector<String> skipCloudIDs = {}, bool *foundMachine = nullptr)
   {
     String clusterLabel;
     clusterLabel.assign(clusterUUID);
@@ -863,7 +863,7 @@ public:
     }
     // A skipped instance is matched by its numeric id or its name, since
     // callers know GCP machines by either.
-    if (failure.empty() && discoveryComplete && skipCloudIDs.empty() == false)
+    if (!skipCloudIDs.empty())
     {
       Vector<Target> kept;
       for (Target& target : targets)
@@ -881,6 +881,9 @@ public:
       }
       targets = std::move(kept);
     }
+    // Preserve sightings even if a later page failed. Only a complete
+    // inventory can proceed to deletion.
+    if (foundMachine && !targets.empty()) *foundMachine = true;
     if (failure.empty() == false || discoveryComplete == false || targets.empty())
     {
       if (failure.empty() && discoveryComplete == false)

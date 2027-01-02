@@ -251,6 +251,29 @@ static String ownership(uint32_t index, const String& clusterUUID)
   return body;
 }
 
+static void testIncompleteDiscovery(TestSuite& suite)
+{
+  for (bool excluded : {false, true})
+  {
+    ScriptedHttpClient http;
+    http.add(MultiCurlClient::Status::success, 200,
+             R"json({"items":[{"id":"100","name":"owned","labels":{"app":"prodigy","prodigy_cluster_uuid":"abc123"}}],"nextPageToken":"next"})json"_ctv);
+    http.add(MultiCurlClient::Status::success, 403, {});
+    ScriptedDelayQueue delay;
+    CoroutineStack stack;
+    uint32_t destroyed = 0;
+    String failure;
+    auto destroy = transaction(http, delay);
+    bool foundMachine = false;
+    Vector<String> skip;
+    if (excluded) skip.push_back("100"_ctv);
+    destroy.run(&stack, "abc123"_ctv, destroyed, failure, skip, &foundMachine);
+    suite.expect(drive(stack, http, delay) && !failure.empty() && !destroyed && foundMachine == !excluded &&
+                     http.requests.size() == 2 && contains(http.requests[1].url, "pageToken=next"_ctv),
+                 "gcp_failed_second_page_preserves_only_non_excluded_sightings");
+  }
+}
+
 static void testSkipCloudIDs(TestSuite& suite)
 {
   ScriptedHttpClient http;
@@ -576,6 +599,7 @@ static void testPartialReplacementAndBounds(TestSuite& suite)
 int main(void)
 {
   TestSuite suite;
+  testIncompleteDiscovery(suite);
   testSkipCloudIDs(suite);
   testAdmissionAlignedFanout(suite);
   testLaterWaveFailureSettlesEarlierMutations(suite);

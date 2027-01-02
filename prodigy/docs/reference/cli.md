@@ -119,7 +119,9 @@ If the cluster has a DNS provider, the first `removeCluster` already removed its
 
 ### The machine that runs Mothership
 
-It is never part of a cluster, not for development either. Prodigy runs there only inside an isolated test cluster. A `local` cluster of other machines is accepted. `createCluster` refuses `includeLocalMachine: true`, and `createCluster`, `setLocalClusterMembership` and `setClusterMachines` refuse an entry in `machines` whose SSH address leads back to this machine. List the cluster's machines in `machines`. Mothership compares addresses, so it cannot recognize itself behind address translation. A port other than 22 can be forwarded to a virtual machine. There `ssh.hostPublicKeyOpenSSH` decides: the entry is refused if it is a host key in `/etc/ssh` of this machine. An SSH server on this machine with another key file and another port is not recognized.
+It is never part of a cluster, not for development either. Prodigy runs there only inside an isolated test cluster. A `local` cluster of other machines is accepted. `createCluster` refuses `includeLocalMachine: true`, and `createCluster`, `setLocalClusterMembership` and `setClusterMachines` refuse an entry in `machines` whose SSH address leads back to this machine. List the cluster's machines in `machines`.
+
+Mothership checks local addresses first. On a local address with a port other than 22, which may forward to a virtual machine, it refuses a host key found in this machine's `/etc/ssh`. Before installing or accepting the cluster key, Mothership also checks the machine reached over SSH, even behind address translation. On Linux it refuses a match of both the boot ID and `/etc/machine-id`. On macOS it compares the boot session UUID alone. If either side cannot supply a complete identity, only the earlier address check applies.
 
 A cluster that an older version created can include that machine. It keeps working, and Mothership warns about it. For such a cluster, `setLocalClusterMembership` requires `includeLocalMachine`: `true` keeps the machine and `false` removes it.
 
@@ -133,7 +135,7 @@ Removal follows the same hand-over and refusal rules as for a local cluster. Onc
 
 The command also refuses the machine that a public ingress binding routes to, a cluster with an SSH spare, and one whose virtual datacenter was started by a Mothership without this command.
 
-After a removal, `repairTestClusterTransport` refuses that cluster, and `sealUpgradeQualification` rejects its upgrades: both need every machine the virtual datacenter started with. Qualify an upgrade on a cluster that has not lost a machine.
+After a removal, `repairTestClusterTransport` repairs the remaining machines at their original numbers. It still fails if an expected machine is missing. Both `sealUpgradeQualification` and `recoverTestClusterBundle` require every machine the virtual datacenter started with. Qualify an upgrade on a cluster that has kept all its machines.
 
 ### When a removal is refused
 

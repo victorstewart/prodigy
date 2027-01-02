@@ -114,7 +114,7 @@ static inline bool mothershipRunGcpClusterDestroyJob(
     uint32_t& destroyed,
     String& failure,
     MultiCurlClient::TimePoint deadline,
-    const Vector<String>& skipCloudIDs = {})
+    const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr)
 {
   String targetClusterUUID;
   targetClusterUUID.assign(clusterUUID);
@@ -158,7 +158,7 @@ static inline bool mothershipRunGcpClusterDestroyJob(
                                                    destroyed,
                                                    completed,
                                                    &failure,
-                                                   skipCloudIDs);
+                                                   skipCloudIDs, foundMachine);
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);
@@ -331,7 +331,7 @@ static inline bool mothershipRunProviderClusterSweepJob(
     uint32_t& destroyed,
     String& failure,
     MultiCurlClient::TimePoint deadline,
-    const Vector<String>& skipCloudIDs = {})
+    const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr)
 {
   destroyed = 0;
   failure.clear();
@@ -343,14 +343,14 @@ static inline bool mothershipRunProviderClusterSweepJob(
   }
   if (environment.kind == ProdigyEnvironmentKind::gcp)
   {
-    return mothershipRunGcpClusterDestroyJob(runtime, credential, environment, clusterUUID, destroyed, failure, deadline, skipCloudIDs);
+    return mothershipRunGcpClusterDestroyJob(runtime, credential, environment, clusterUUID, destroyed, failure, deadline, skipCloudIDs, foundMachine);
   }
   return mothershipRunProviderHostJob(
       runtime, environment, deadline, "cluster destroy", failure,
       [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
         provider.configureClusterIdentity(clusterID);
         if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-              mothershipDestroyProviderClusterMachines(coro, provider, clusterUUID, destroyed, completed, &jobFailure, skipCloudIDs);
+              mothershipDestroyProviderClusterMachines(coro, provider, clusterUUID, destroyed, completed, &jobFailure, skipCloudIDs, foundMachine);
             }))
         {
           co_await coro->suspendAtIndex(suspendIndex);

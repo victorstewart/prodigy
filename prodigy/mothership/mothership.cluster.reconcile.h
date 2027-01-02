@@ -466,6 +466,12 @@ static inline void mothershipLinkLocalSSHAddresses(
     }
 }
 
+static inline bool mothershipRejectOwnMachine(const ClusterMachineSSH& ssh, String *failure)
+{
+  if (failure) failure->snprintf<"{} is the machine that runs Mothership, which cannot be part of a cluster; list other machines"_ctv>(ssh.address);
+  return false;
+}
+
 // Refuses to make the machine that runs Mothership a member. Machines that
 // are in `current` already may stay.
 static inline bool mothershipRefuseOwnMachine(const Vector<MothershipProdigyClusterMachine>& machines,
@@ -475,8 +481,7 @@ static inline bool mothershipRefuseOwnMachine(const Vector<MothershipProdigyClus
   {
     if (std::any_of(current.begin(), current.end(), [&](const auto& known) { return known.ssh.address.equals(machine.ssh.address) && known.ssh.port == machine.ssh.port; })) continue;
     if (mothershipSSHReachesThisMachine(machine.ssh) == false) continue;
-    if (failure) failure->snprintf<"{} is the machine that runs Mothership, which cannot be part of a cluster; list other machines"_ctv>(machine.ssh.address);
-    return false;
+    return mothershipRejectOwnMachine(machine.ssh, failure);
   }
   return true;
 }

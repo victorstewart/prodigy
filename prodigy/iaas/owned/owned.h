@@ -90,11 +90,12 @@ public:
   }
 
   void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
-                              const Vector<String>& skipCloudIDs = {}) override
+                              const Vector<String>& skipCloudIDs = {}, bool *foundMachine = nullptr) override
   {
     (void)coro;
     (void)clusterUUID;
     (void)skipCloudIDs;
+    (void)foundMachine;
     destroyed = 0;
     error.assign("this cluster has no provider that could delete a machine"_ctv);
   }
