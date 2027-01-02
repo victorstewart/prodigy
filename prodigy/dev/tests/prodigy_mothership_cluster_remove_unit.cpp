@@ -353,6 +353,8 @@ public:
 
 class FakeOfflineDNSRecoveryHooks final : public MothershipOfflineDNSRecoveryHooks {
 public:
+  uint32_t failPrepareCall = 0;
+  uint32_t prepareCalls = 0;
   bool failExport = false;
   bool failDNS = false;
   uint32_t failWipeCall = 0;
@@ -361,6 +363,7 @@ public:
   Vector<MothershipOfflineDNSCleanupInventory> inventories = {};
   uint32_t exportCalls = 0;
   Vector<String> callOrder = {};
+  bool prepare(const MothershipProdigyClusterMachine&, String *failure) override { callOrder.push_back("prepare"_ctv); if (++prepareCalls == failPrepareCall) { if (failure) failure->assign("prepare failed"_ctv); return false; } if (failure) failure->clear(); return true; }
   bool quiesce(const MothershipProdigyClusterMachine&, String *failure) override { callOrder.push_back("quiesce"_ctv); if (failure) failure->clear(); return true; }
   bool exportInventory(const MothershipProdigyClusterMachine&, MothershipOfflineDNSCleanupInventory& result, String *failure) override { callOrder.push_back("export"_ctv); if (failExport) { if (failure) failure->assign("export failed"_ctv); return false; } result = inventories.empty() ? inventory : inventories[exportCalls < inventories.size() ? exportCalls : inventories.size() - 1]; exportCalls += 1; if (failure) failure->clear(); return true; }
   bool removeDNS(const MothershipOfflineDNSCleanupInventory&, uint32_t& removed, String *failure) override { callOrder.push_back("dns"_ctv); if (failDNS) { if (failure) failure->assign("dns failed"_ctv); return false; } removed = 1; if (failure) failure->clear(); return true; }
@@ -991,15 +994,21 @@ int main(void)
     String failure = {};
     MothershipClusterRemoveSummary summary = {};
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure), "offline_recovery_happy_path");
-    suite.expect(equalStrings(hooks.callOrder, {"quiesce", "quiesce", "export", "export", "dns", "wipe", "wipe"}), "offline_recovery_quiesces_all_before_export_dns_and_wipe");
+    suite.expect(equalStrings(hooks.callOrder, {"prepare", "prepare", "quiesce", "quiesce", "export", "export", "dns", "wipe", "wipe"}), "offline_recovery_quiesces_all_before_export_dns_and_wipe");
     hooks = {}; hooks.inventory.clusterUUID = cluster.clusterUUID; hooks.inventory.sourceSnapshotClusterUUID = cluster.clusterUUID; hooks.inventory.machines.push_back({.uuid = 101, .sshAddress = "10.0.3.1"_ctv}); hooks.inventory.machines.push_back({.uuid = 102, .sshAddress = "10.0.3.2"_ctv}); hooks.failExport = true;
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false, "offline_recovery_export_failure_rejected");
-    suite.expect(equalStrings(hooks.callOrder, {"quiesce", "quiesce", "export"}), "offline_recovery_export_failure_preserves_roots");
+    suite.expect(equalStrings(hooks.callOrder, {"prepare", "prepare", "quiesce", "quiesce", "export"}), "offline_recovery_export_failure_preserves_roots");
     hooks = {}; hooks.inventory.clusterUUID = cluster.clusterUUID; hooks.inventory.sourceSnapshotClusterUUID = cluster.clusterUUID; hooks.inventory.machines.push_back({.uuid = 101, .sshAddress = "10.0.3.1"_ctv}); hooks.inventory.machines.push_back({.uuid = 102, .sshAddress = "10.0.3.2"_ctv}); hooks.failDNS = true;
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false, "offline_recovery_dns_failure_rejected");
-    suite.expect(equalStrings(hooks.callOrder, {"quiesce", "quiesce", "export", "export", "dns"}), "offline_recovery_dns_failure_preserves_roots");
+    suite.expect(equalStrings(hooks.callOrder, {"prepare", "prepare", "quiesce", "quiesce", "export", "export", "dns"}), "offline_recovery_dns_failure_preserves_roots");
     hooks = {}; hooks.inventory.clusterUUID = cluster.clusterUUID; hooks.inventory.sourceSnapshotClusterUUID = cluster.clusterUUID; hooks.inventory.machines.push_back({.uuid = 101, .sshAddress = "10.0.3.1"_ctv}); hooks.inventory.machines.push_back({.uuid = 102, .sshAddress = "10.0.3.2"_ctv}); hooks.failWipeCall = 2;
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false && summary.dnsTeardownCompleted && summary.wipedAdoptedMachines == 1 && summary.wipedMachines.size() == 1, "offline_recovery_partial_wipe_records_completed_dns_and_progress");
+    hooks = {}; hooks.failPrepareCall = 2;
+    suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false && failure.equals("prepare failed"_ctv) && equalStrings(hooks.callOrder, {"prepare", "prepare"}),
+                 "offline_recovery_stops_no_machine_before_every_machine_can_run_it");
+    suite.expect(mothershipMachineReportsArchitecture("aarch64\n"_ctv, MachineCpuArchitecture::aarch64) && mothershipMachineReportsArchitecture("x86_64\r\n"_ctv, MachineCpuArchitecture::x86_64) &&
+                     !mothershipMachineReportsArchitecture("x86_64\n"_ctv, MachineCpuArchitecture::aarch64, &failure) && !mothershipMachineReportsArchitecture(""_ctv, MachineCpuArchitecture::aarch64),
+                 "offline_recovery_compares_a_machine_with_the_architecture_of_the_cluster");
     for (uint32_t invalidCase = 0; invalidCase < 5; ++invalidCase)
     {
       MothershipProdigyCluster invalid = cluster;
@@ -1014,7 +1023,7 @@ int main(void)
     }
     hooks = {}; hooks.inventory.clusterUUID = cluster.clusterUUID + 1;
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure) == false &&
-                 equalStrings(hooks.callOrder, {"quiesce", "quiesce", "export"}) && summary.dnsTeardownCompleted == false,
+                 equalStrings(hooks.callOrder, {"prepare", "prepare", "quiesce", "quiesce", "export"}) && summary.dnsTeardownCompleted == false,
                  "offline_recovery_foreign_snapshot_never_deletes_dns_or_roots");
 
     // The explicit configuration-defect mode remains bounded by a public
@@ -1034,13 +1043,13 @@ int main(void)
     hooks.inventories.push_back(unconfigured);
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure,
                                                  MothershipOfflineDNSRecoveryMode::strict) == false &&
-                 equalStrings(hooks.callOrder, {"quiesce", "quiesce", "export", "export"}) && summary.dnsTeardownCompleted == false,
+                 equalStrings(hooks.callOrder, {"prepare", "prepare", "quiesce", "quiesce", "export", "export"}) && summary.dnsTeardownCompleted == false,
                  "offline_strict_rejects_unconfigured_snapshot_before_dns_or_wipe");
 
     hooks = {}; hooks.inventories.push_back(configured); hooks.inventories.push_back(unconfigured);
     suite.expect(mothershipRunOfflineDNSRecovery(cluster, hooks, summary, &failure,
                                                  MothershipOfflineDNSRecoveryMode::allowUnconfiguredSnapshot) &&
-                 equalStrings(hooks.callOrder, {"quiesce", "quiesce", "export", "export", "dns", "wipe", "wipe"}),
+                 equalStrings(hooks.callOrder, {"prepare", "prepare", "quiesce", "quiesce", "export", "export", "dns", "wipe", "wipe"}),
                  "offline_unconfigured_recovery_requires_public_owner_and_configured_witness");
 
     auto rejectsUnconfigured = [&](MothershipOfflineDNSCleanupInventory first, MothershipOfflineDNSCleanupInventory second) {
@@ -1048,7 +1057,7 @@ int main(void)
       rejected.inventories.push_back(std::move(first)); rejected.inventories.push_back(std::move(second));
       return mothershipRunOfflineDNSRecovery(cluster, rejected, summary, &failure,
                                               MothershipOfflineDNSRecoveryMode::allowUnconfiguredSnapshot) == false &&
-             equalStrings(rejected.callOrder, {"quiesce", "quiesce", "export", "export"}) &&
+             equalStrings(rejected.callOrder, {"prepare", "prepare", "quiesce", "quiesce", "export", "export"}) &&
              summary.dnsTeardownCompleted == false;
     };
     MothershipOfflineDNSCleanupInventory zeroOwner = unconfigured; zeroOwner.sourceOwnerClusterUUID = 0;

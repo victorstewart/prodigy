@@ -402,6 +402,103 @@ static void testManagementEndpointReplication(TestSuite& suite, StreamingTestBra
   brain.masterAuthorityRuntimeState.mothershipManagementEndpoint.clear();
 }
 
+// A new application's ID is confirmed once every peer holds it, and a repeated
+// request no sooner. A peer without a receipt ends the wait with a failure.
+static void testApplicationIDReservationReceipts(TestSuite& suite, StreamingTestBrain& brain, Mothership& mothership, BrainView (&peers)[2])
+{
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  auto reserve = [&](uint16_t id, bool createIfMissing = true) {
+    ApplicationIDReserveRequest request = {};
+    request.applicationName.assign("ReceiptApp"_ctv);
+    request.requestedApplicationID = id;
+    request.createIfMissing = createIfMissing;
+    String serialized, frame;
+    BitseryEngine::serialize(serialized, request);
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::reserveApplicationID, serialized));
+  };
+  auto acknowledge = [&](BrainView& peer) {
+    String bytes = {}, digest = {};
+    suite.require(brain.serializeCurrentMasterAuthorityTransition(bytes, digest), "application_id_receipt_serializes_authority");
+    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
+    ProdigyMasterAuthorityStateTransitionAck receipt = {};
+    receipt.generation = brain.masterAuthorityRuntimeState.generation;
+    receipt.peerUUID = peer.uuid;
+    receipt.peerBootNs = peer.boottimens;
+    receipt.transitionDigest.assign(digest);
+    brain.acknowledgeMasterAuthorityTransition(&peer, receipt);
+  };
+  auto answer = [&](ApplicationIDReserveResponse& response) {
+    response = {};
+    return extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::reserveApplicationID, response);
+  };
+  // How often the ID was sent, and whether each time a revision followed it.
+  auto sent = [&](BrainView& peer) {
+    uint32_t copies = 0;
+    bool followed = true;
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) == BrainTopic::replicateApplicationIDReservation)
+      {
+        uint8_t *args = message->args;
+        uint16_t sentID = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, sentID);
+        if (sentID != 36'301) return;
+        ++copies;
+        followed = false;
+      }
+      else if (BrainTopic(message->topic) == BrainTopic::replicateMasterAuthorityState) followed = true;
+    });
+    peer.wBuffer.clear();
+    return followed ? copies : UINT32_MAX;
+  };
+  ApplicationIDReserveResponse response = {};
+  constexpr uint16_t id = 36'301;
+  for (uint32_t index = 0; index < 2; ++index) peers[index].wBuffer.clear();
+  reserve(id);
+  suite.require(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
+                "application_id_reply_waits_for_peer_receipts");
+  suite.expect(sent(peers[0]) == 1 && sent(peers[1]) == 1, "application_id_goes_ahead_of_the_revision_that_confirms_it");
+  acknowledge(peers[0]);
+  suite.expect(!answer(response), "application_id_reply_waits_for_every_peer_receipt");
+
+  brain.pendingApplicationIDReplies[0].deadlineMs = 1;
+  brain.flushCommittedAuthorityReplies();
+  suite.expect(answer(response) && !response.success && !response.created && response.applicationID == 0 && !response.failure.empty() &&
+                   brain.pendingApplicationIDReplies.empty(),
+               "application_id_reply_fails_when_a_receipt_stays_out");
+  reserve(id, false);
+  suite.expect(answer(response) && response.success && response.applicationID == id && brain.pendingApplicationIDReplies.empty(),
+               "application_id_lookup_waits_for_no_receipt");
+  reserve(id);
+  suite.expect(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
+               "repeated_application_id_request_waits_for_the_same_receipts");
+  brain.noteMasterAuthorityRuntimeStateChanged();
+  suite.expect(sent(peers[0]) == 0 && sent(peers[1]) == 1, "application_id_is_repeated_until_a_receipt_covers_it");
+  acknowledge(peers[1]);
+  suite.expect(answer(response) && response.success && !response.created && response.applicationID == id,
+               "application_id_reply_follows_the_final_peer_receipt");
+
+  // Once every peer has confirmed, one that is away delays no lookup.
+  peers[1].registrationFresh = false;
+  reserve(id);
+  suite.expect(answer(response) && response.success && response.applicationID == id,
+               "confirmed_application_id_is_answered_at_once");
+  peers[1].registrationFresh = true;
+
+  // The next master does not know whether the first one confirmed the ID.
+  brain.confirmedApplicationIDs.clear();
+  brain.applicationIDRevisionEpoch = 0;
+  brain.noteMasterAuthorityRuntimeStateChanged();
+  acknowledge(peers[0]);
+  reserve(id);
+  suite.expect(!answer(response) && brain.pendingApplicationIDReplies.size() == 1,
+               "application_id_from_an_earlier_term_waits_for_the_receipts_of_this_one");
+  acknowledge(peers[1]);
+  suite.expect(answer(response) && response.success && !response.created && response.applicationID == id,
+               "application_id_from_an_earlier_term_is_confirmed_by_them");
+}
+
 // Three Brains: the reply waits for every peer's receipt of the generation
 // that holds the reservation, so a promoted master already knows it. Under the
 // election rule a majority proves the same, and a Brain that is gone cannot
@@ -558,6 +655,7 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite, b
   delete inFlight;
   if (fixtureReady && !frontierElection) testLateLaunchHealthGraceReplication(suite, brain, peers);
   if (fixtureReady && !frontierElection) testManagementEndpointReplication(suite, brain, peers);
+  if (fixtureReady && !frontierElection) testApplicationIDReservationReceipts(suite, brain, mothership, peers);
   for (BrainView& peer : peers) brain.brains.erase(&peer);
   thisBrain = savedBrain;
   thisNeuron = savedNeuron;

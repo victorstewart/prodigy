@@ -115,6 +115,7 @@ public:
 
   std::map<std::string, bool> lo; // /128s held on lo
   bool loRefuses = false;
+  uint32_t endpointMarks = 0;
 
   using Neuron::fleetDatapath;
   using Neuron::syncFleetRouting;
@@ -134,9 +135,10 @@ public:
     return std::string(buffer) + "/" + std::to_string(prefix.cidr);
   }
 
-  bool installManagementEndpointLoopbackAddress(const IPPrefix& prefix) override
+  bool installManagementEndpointLoopbackAddress(const IPPrefix& prefix, uint8_t mark) override
   {
     if (loRefuses) return false;
+    endpointMarks += mark != 0;
     lo[text(prefix)] = true;
     return true;
   }
@@ -500,6 +502,7 @@ void testNeuron(void)
   __u8 present = 0;
   expect(neuron.lo.size() == 1 && neuron.lo.contains(held) && lookup(hostIngress, "host_mgmt6"_ctv, delivery, present),
          "the_masters_machine_holds_the_link_address");
+  expect(neuron.endpointMarks == 0, "the_link_address_is_not_marked_as_a_management_endpoint");
   neuron.loRefuses = true;
   neuron.fromBrain(makeRouting(11));
   expect(neuron.lo.contains(held) && !lookup(hostIngress, "host_mgmt6"_ctv, delivery, present), "an_address_lo_keeps_is_remembered");

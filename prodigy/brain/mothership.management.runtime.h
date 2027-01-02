@@ -415,7 +415,7 @@ private:
       targetLength = relayTargetLength;
     }
     if (targetLength == 0) { counters.relayRefused.fetch_add(1); return; }
-    const int upstream = prodigyManagementConnectTCP(reinterpret_cast<sockaddr *>(&target), targetLength, deadlineMs);
+    const int upstream = prodigyManagementConnectTCP(reinterpret_cast<sockaddr *>(&target), targetLength, deadlineMs, &stopping);
     if (upstream < 0) { counters.relayRefused.fetch_add(1); return; }
     detectDeadPeer(upstream);
     if (!trackLiveFD(upstream)) { ::close(upstream); return; }

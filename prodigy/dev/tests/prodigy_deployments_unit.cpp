@@ -20677,6 +20677,9 @@ static void testRolloutReusesTheMachinesItFrees(TestSuite& suite)
   h.deployment.next = &successor;
   h.brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
   h.brain.deploymentsByApp.insert_or_assign(successor.plan.config.applicationID, &successor);
+  h.deployment.nTargetSurge = 1;
+  suite.expect(successor.measure() == 4 && successor.nTargetSurge == 1, "surge_copies_leave_the_measured_room_as_it_is");
+  h.deployment.nTargetSurge = 0;
   suite.expect(successor.measure() == 4 && successor.containers.empty(), "freed_machines_count_for_admission");
 
   successor.deploy();
@@ -32103,7 +32106,7 @@ int main(void)
     deployment.countPerMachine[&machine] = 1;
 
     uint32_t budget = ApplicationDeployment::clampBudgetByRackAndMachine(&deployment, &machine, 99);
-    suite.expect(budget == 2, "clampBudgetByRackAndMachine_min_budget");
+    suite.expect(budget == 1, "clampBudgetByRackAndMachine_min_budget");
 
     deployment.countPerRack[&rack] = 5;
     budget = ApplicationDeployment::clampBudgetByRackAndMachine(&deployment, &machine, 99);
@@ -32181,6 +32184,69 @@ int main(void)
     suite.expect(deployment.nFitOnMachineClaim(&ticket, &machine, 1) == 1,
                  "nFitOnMachineClaim_rounds_fractional_concentration_limit_up");
     suite.expect(prodigyStaticPlacementMaximum(1, 0.5f) == 1, "placement_maximum_rounds_up_to_one");
+  }
+
+  {
+    constexpr struct {
+      float ratio;
+      uint32_t copies;
+      uint32_t maximum;
+    } cases[] = {
+      {0.2f, 4, 1}, {0.2f, 5, 1}, {0.2f, 6, 2}, {0.2f, 10, 2}, {0.2f, 11, 3}, {0.2f, 5000, 1000},
+      {0.1f, 10, 1}, {0.1f, 11, 2}, {0.1f, 20, 2},
+      {0.05f, 20, 1}, {0.01f, 100, 1}, {0.01f, 101, 2},
+      {0.3f, 10, 3}, {0.6f, 5, 3}, {0.7f, 10, 7}, {0.9f, 10, 9},
+      {0.25f, 4, 1}, {0.5f, 1, 1}, {0.5f, 3, 2}, {0.5f, 10, 5},
+      {0.333333f, 3, 1}, {1.0f / 3, 3, 1}, {0.666667f, 3, 2}, {0.166667f, 6, 1},
+      {0.33f, 3, 1}, {0.34f, 3, 2}, {0.67f, 3, 3},
+      {0.001f, 1001, 2}, {0.029f, 1069, 32}, {0.77f, 9813, 7557}, {0.523810f, 21, 11}, {0.857143f, 7, 6},
+      {0.0f, 5, 0}, {0.0000001f, 5, 1}, {1.0f, 5, 5}, {1.0f, UINT32_MAX, UINT32_MAX}
+    };
+    for (const auto& entry : cases)
+    {
+      char name[96];
+      std::snprintf(name, sizeof(name), "placement_maximum_%.8g_for_%u_copies", double(entry.ratio), entry.copies);
+      suite.expect(prodigyStaticPlacementMaximum(entry.copies, entry.ratio) == entry.maximum, name);
+    }
+
+    uint32_t mismatches = 0;
+    for (uint32_t n = 2; n <= 100; ++n)
+    {
+      for (uint32_t k = 0; k < n; ++k)
+      {
+        const float ratio = float(k) / float(n);
+        for (uint32_t copies = 1; copies <= 200; ++copies)
+        {
+          if (prodigyStaticPlacementMaximum(copies, ratio) != (k * copies + n - 1) / n)
+          {
+            ++mismatches;
+          }
+        }
+      }
+    }
+    suite.expect(mismatches == 0, "placement_maximum_matches_integer_ceiling");
+  }
+
+  {
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, false);
+    deployment.nTargetBase = 5;
+    Rack rack {};
+    Machine machine;
+    machine.slug = "dev-baremetal"_ctv;
+    machine.rack = &rack;
+    deployment.countPerRack[&rack] = 1;
+    deployment.countPerMachine[&machine] = 1;
+
+    deployment.plan.stateless.maxPerMachineRatio = 0.2f;
+    deployment.plan.stateless.maxPerRackRatio = 1.0f;
+    suite.expect(ApplicationDeployment::clampBudgetByRackAndMachine(&deployment, &machine, 4) == 0,
+                 "clampBudgetByRackAndMachine_one_fifth_exhausts_machine");
+
+    deployment.plan.stateless.maxPerMachineRatio = 1.0f;
+    deployment.plan.stateless.maxPerRackRatio = 0.2f;
+    suite.expect(ApplicationDeployment::clampBudgetByRackAndMachine(&deployment, &machine, 4) == 0,
+                 "clampBudgetByRackAndMachine_one_fifth_exhausts_rack");
   }
 
   {

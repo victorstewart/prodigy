@@ -80,7 +80,11 @@ ctest --test-dir .run/mothership-macos
 ```
 
 Commands that act on the machine Mothership runs on, such as test
-clusters and local VMs, need Linux and say so.
+clusters and local VMs, need Linux and say so. `captureBrainState` and the
+offline DNS cleanup of `removeCluster` run Mothership on a machine of the
+cluster. From macOS, or from Linux on another architecture, put a Linux build
+for the cluster's architecture beside `mothership`, as
+`mothership.linux.aarch64` or `mothership.linux.x86_64`.
 
 ## Enter the macOS development guest
 

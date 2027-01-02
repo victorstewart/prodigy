@@ -291,6 +291,10 @@ protected:
   // Mothership management endpoint delivered on this host (master only).
   SwitchboardManagementEndpointDelivery managementEndpointDelivery;
   SwitchboardManagementEndpointDelivery installedManagementEndpointAddress;
+  // Whether a master has said since this process started which address, if any,
+  // this machine delivers, and whether what an earlier process left is gone.
+  bool managementEndpointDeliveryReceived = false;
+  bool leftoverManagementEndpointsRemoved = false;
   ProdigyOverlayPresenceMirror<switchboard_host_management6_key> installedHostManagementKeys;
   // The fleet link address, held on lo by the master's machine only.
   IPAddress installedFleetLink = {};
@@ -1926,18 +1930,36 @@ protected:
     return absent;
   }
 
-  virtual bool installManagementEndpointLoopbackAddress(const IPPrefix& prefix)
+  virtual bool installManagementEndpointLoopbackAddress(const IPPrefix& prefix, uint8_t mark)
   {
     NetDevice loopback;
     loopback.name.assign("lo"_ctv);
     loopback.getInfo();
-    if (loopback.ifidx == 0) return false;
-    bool deprecated = false;
-    return loopback.generateRequest([&](NetlinkMessage *request) {
-      loopback.socket.addIPtoInterface(request, 0, prefix, loopback.ifidx);
-      deprecated = appendContainerWhiteholeIPv6AddressLifetime(request);
-      if (deprecated == false) reinterpret_cast<nlmsghdr *>(request->data)->nlmsg_type = NLMSG_NOOP;
-    }) && loopback.flushDiscardChecked() && deprecated;
+    return loopback.ifidx != 0 && addNeuronLoopbackAddress(loopback, prefix, mark);
+  }
+
+  virtual bool heldManagementEndpoints(Vector<IPPrefix>& addresses)
+  {
+    NetDevice loopback;
+    loopback.name.assign("lo"_ctv);
+    loopback.getInfo();
+    return loopback.ifidx != 0 && readMarkedAddresses(loopback, managementEndpointAddressMark, addresses);
+  }
+
+  // The master knows only the address that is configured now. One that was
+  // retired while this machine was away and its Neuron down is known to nobody,
+  // so every other endpoint that an earlier process left on lo goes.
+  bool removeLeftoverManagementEndpoints(void)
+  {
+    Vector<IPPrefix> held = {};
+    if (!heldManagementEndpoints(held)) return false;
+    bool removed = true;
+    for (const IPPrefix& prefix : held)
+    {
+      if (managementEndpointDelivery.configured() && std::memcmp(prefix.network.v6, managementEndpointDelivery.address.data(), 16) == 0) continue;
+      removed = removeManagementEndpointLoopbackAddress(prefix) && removed;
+    }
+    return removed;
   }
 
   // Install the master's endpoint address on lo (deprecated, no DAD, so it is
@@ -1962,6 +1984,11 @@ protected:
     }
     bool converged = prodigySyncOverlayPresenceMap(tcx_ingress_program, "host_mgmt6"_ctv, installedHostManagementKeys,
                                                    keys, hostManagementKeyLess);
+    if (managementEndpointDeliveryReceived && !leftoverManagementEndpointsRemoved)
+    {
+      leftoverManagementEndpointsRemoved = removeLeftoverManagementEndpoints();
+      converged = leftoverManagementEndpointsRemoved && converged;
+    }
     if ((installedManagementEndpointAddress == managementEndpointDelivery) == false)
     {
       auto prefixFor = [](const SwitchboardManagementEndpointDelivery& delivery) -> IPPrefix {
@@ -1984,7 +2011,7 @@ protected:
         removed = removeManagementEndpointLoopbackAddress(prefixFor(managementEndpointDelivery)) && removed;
       bool installed = removed;
       if (removed && managementEndpointDelivery.configured())
-        installed = installManagementEndpointLoopbackAddress(prefixFor(managementEndpointDelivery));
+        installed = installManagementEndpointLoopbackAddress(prefixFor(managementEndpointDelivery), managementEndpointAddressMark);
       if (installed) installedManagementEndpointAddress = managementEndpointDelivery;
       converged = installed && converged;
       basics_log("neuron management endpoint delivery %s port=%u removed=%d installed=%d\n",
@@ -2015,7 +2042,7 @@ protected:
     if (!routing.link.isNull())
     {
       if (installedFleetLink.equals(routing.link)) return true;
-      if (!installManagementEndpointLoopbackAddress(prefixOf(routing.link))) return false;
+      if (!installManagementEndpointLoopbackAddress(prefixOf(routing.link), 0)) return false;
       installedFleetLink = routing.link;
       absentFleetLink = {};
       return true;
@@ -14779,6 +14806,7 @@ public:
             break;
           }
           managementEndpointDelivery = delivery;
+          managementEndpointDeliveryReceived = true;
           (void)syncManagementEndpointDelivery();
           break;
         }
