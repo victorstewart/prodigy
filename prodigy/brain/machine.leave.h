@@ -123,9 +123,9 @@ struct BrainMachineLeave {
     return refusal;
   }
 
-  // The store that cannot leave this machine, or empty. Its plan stops no
-  // member before the next one serves, and with a serving record that works
-  // only for a store that all members write, without GPUs.
+  // The store that cannot leave this machine, or empty. A change of its cores
+  // gave it a serving record, and with one a member moves only in a store that
+  // all members write, without GPUs. A new version starts without a record.
   String storeThatStays(const Machine *machine) const
   {
     String reason = {};
@@ -136,7 +136,7 @@ struct BrainMachineLeave {
       const auto owner = brain.deployments.find(member->deploymentID);
       if (owner == brain.deployments.end() || owner->second == nullptr || owner->second->statefulRefusalMovesMember() ||
           !owner->second->plan.isStateful || !brain.statefulMembersLeaveByRelocation(owner->second->plan)) continue;
-      reason.snprintf<"{} has moveConstructively, but a store with a single writer or with GPUs cannot move that way. Deploy it with moveConstructively set to false"_ctv>(
+      reason.snprintf<"{} has a single writer or GPUs, so no member can leave a machine since its last change of CPU cores. Deploy a new version of it to end that"_ctv>(
           brain.operatorApplicationName(owner->second->plan.config.applicationID));
       break;
     }

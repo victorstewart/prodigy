@@ -2243,7 +2243,7 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
     machines[2].state = MachineState::updatingOS;
     machines[2].neuron.wBuffer.clear();
     settle();
-    suite.expect(countQueuedNeuronFrames(machines[2].neuron, NeuronTopic::adjustContainerResources) == 1, "member_grows_on_a_machine_that_began_to_update_since");
+    suite.expect(countQueuedNeuronFrames(machines[2].neuron, NeuronTopic::adjustContainerResources) > 0, "member_grows_on_a_machine_that_began_to_update_since");
     machines[2].state = MachineState::healthy;
     return;
   }

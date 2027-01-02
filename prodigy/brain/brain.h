@@ -50604,9 +50604,10 @@ public:
                     // A retired donor's machine is destroyed, so a Brain, this
                     // one included, never donates. Nor does one with data that
                     // a former member left there, or one that is emptied for
-                    // another reason: it goes when that is done.
+                    // another reason: it goes when that is done, and the one
+                    // that takes over from it stays.
                     if (machine->lifetime == MachineLifetime::ondemand && machine->isBrain == false && machine->isThisMachine == false &&
-                        machine->leavingUntilMs == 0 && machine->statefulCopyStorageMB.empty())
+                        machine->leavingUntilMs == 0 && machine->keepsRoomForUUID == 0 && machine->statefulCopyStorageMB.empty())
                     {
                       donorMachines.push_back(machine);
                     }

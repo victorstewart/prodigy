@@ -3986,15 +3986,18 @@ static void runCompactionDonorFixtures(TestSuite& suite)
                  self ? "compaction_never_drains_this_machine" : "compaction_never_drains_a_brain");
   }
 
-  // An empty machine may wait for the operator, who still wants data on it.
-  for (bool leaving : {false, true})
+  // An empty machine may wait for the operator, who still wants data on it, or
+  // for what it takes over.
+  for (const char *why : {"with_data_of_a_former_member", "that_is_emptied_for_another_reason", "that_takes_over_from_another_one"})
   {
     CompactionDonorFixture fx(62'017);
-    if (leaving) fx.donor.leavingUntilMs = INT64_MAX;
-    else fx.donor.statefulCopyStorageMB.push_back(512);
+    const std::string_view reason(why);
+    if (reason.starts_with("with")) fx.donor.statefulCopyStorageMB.push_back(512);
+    else if (reason.contains("emptied")) fx.donor.leavingUntilMs = INT64_MAX;
+    else fx.donor.keepsRoomForUUID = 0x6201701;
     fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
     suite.expect(fx.donor.state == MachineState::healthy && !fx.donor.compactionDonorRetiring && fx.brain.retiredMachineIdentities.empty(),
-                 leaving ? "compaction_keeps_a_machine_that_is_emptied_for_another_reason" : "compaction_keeps_a_machine_with_data_of_a_former_member");
+                 (std::string("compaction_keeps_a_machine_") + why).c_str());
   }
 
   // Only two of the three planned containers fit on the target.

@@ -1768,8 +1768,8 @@ static void testReplacementKeepsRoomForVolumes(TestSuite& suite)
   stays.containers.clear();
 }
 
-// A plan that only moves members while they serve, for a store that can not.
-static void testStoreThatCannotLeaveIsNamed(TestSuite& suite, bool before)
+// A store whose serving record lets no member leave. A new version has none.
+static void testStoreThatCannotLeaveIsNamed(TestSuite& suite, bool before, bool deployedAgain)
 {
   WornMachineFixture f;
   const auto expect = [&](bool ok, const char *name) { suite.expect(ok || f.print(name), name); };
@@ -1780,7 +1780,7 @@ static void testStoreThatCannotLeaveIsNamed(TestSuite& suite, bool before)
   store.plan.isStateful = true;
   store.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
   store.state = DeploymentState::running;
-  const uint64_t deploymentID = store.plan.config.deploymentID();
+  uint64_t deploymentID = store.plan.config.deploymentID();
   ContainerView member = {};
   member.uuid = 0x619400;
   member.deploymentID = deploymentID;
@@ -1793,12 +1793,19 @@ static void testStoreThatCannotLeaveIsNamed(TestSuite& suite, bool before)
   f.brain.containers.insert_or_assign(member.uuid, &member);
   f.brain.masterAuthorityRuntimeState.statefulServingAuthorities.emplace_back().deploymentID = deploymentID;
   f.look();
-  expect(f.waits(" cannot move that way") && textContains(f.stuckIssue(), "moveConstructively set to false") &&
+  expect(f.waits(" has a single writer or GPUs, ") && textContains(f.stuckIssue(), "Deploy a new version of it") &&
              (before ? f.idle() && f.iaas.spinCalls == 0 : f.waits("the worn machine still runs 1 containers: ")),
          before ? "no_machine_is_rented_for_a_store_that_cannot_leave" : "store_that_cannot_leave_is_named");
-  store.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  if (deployedAgain)
+  {
+    f.brain.deployments.erase(deploymentID);
+    store.plan.config.versionID = 2;
+    member.deploymentID = deploymentID = store.plan.config.deploymentID();
+    f.brain.deployments.insert_or_assign(deploymentID, &store);
+  }
+  else store.plan.stateful.writerMode = StatefulWriterMode::allMasters;
   f.look();
-  expect(before ? !f.idle() : f.waits("the worn machine still runs 1 containers") && !f.waits("cannot move that way") && f.stuckIssue().empty(),
+  expect(before ? !f.idle() : f.waits("the worn machine still runs 1 containers") && !f.waits("single writer") && f.stuckIssue().empty(),
          before ? "machine_is_rented_for_a_store_that_can_leave" : "store_that_can_leave_is_not_named");
   f.brain.containers.erase(member.uuid);
   f.brain.deployments.erase(deploymentID);
@@ -1992,7 +1999,8 @@ static void testMachineReplacement(TestSuite& suite)
   testWornMachineIsEmptiedFirst(suite);
   testWornMachineKeepsTheLastCopy(suite);
   testReplacementKeepsRoomForVolumes(suite);
-  for (bool before : {true, false}) testStoreThatCannotLeaveIsNamed(suite, before);
+  for (bool before : {true, false})
+    for (bool deployedAgain : {true, false}) testStoreThatCannotLeaveIsNamed(suite, before, deployedAgain);
   testMachinesThatOnlyWarn(suite);
   testReplacementAndTheBudget(suite);
   testMachineStaysFreeUntilItIsRemoved(suite);
